@@ -594,6 +594,32 @@ class ChatListScreenContentTest {
         assertEquals(Conversations.NEARBY, deleted)
     }
 
+    /** A chat's delete confirmation names the chat, so the dialog says which one goes even where it hides the row. */
+    @Test
+    fun deleteConfirmationNamesTheChat() {
+        var deleted: String? = null
+        compose.setContent {
+            KnitTheme {
+                Column {
+                    ConversationListItem(row("peer-a", "Alice"), now, onClick = {}, onDelete = { deleted = it })
+                    ConversationListItem(row("peer-b", "Bob"), now, onClick = {}, onDelete = { deleted = it })
+                }
+            }
+        }
+
+        val delete =
+            compose
+                .onNodeWithTag("chat_row_peer-b")
+                .fetchSemanticsNode()
+                .config[SemanticsActions.CustomActions]
+                .single { it.label == "Delete" }
+        compose.runOnUiThread { delete.action() }
+
+        compose.onNodeWithText("Delete chat “Bob”?").assertIsDisplayed()
+        compose.onNodeWithText("Delete").performClick()
+        assertEquals("peer-b", deleted)
+    }
+
     private fun setWhatsNew(
         state: ChatListUiState,
         onOpen: () -> Unit = {},

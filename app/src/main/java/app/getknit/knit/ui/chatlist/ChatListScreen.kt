@@ -7,6 +7,7 @@ import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkHorizontally
@@ -70,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -673,12 +675,21 @@ internal fun ConversationListItem(
     val deleteLabel = stringResource(R.string.chat_list_delete_action)
     val muteLabel = stringResource(if (muted) R.string.chat_unmute else R.string.chat_mute)
     val toggleMute = { if (muted) onUnmute(row.id) else muteChoosing = true }
+    // While its menu or the delete confirmation is up, the row stays marked as the one being acted on, so a long
+    // press that landed a row off, or a dialog that covers the list's middle, still shows which chat goes.
+    val targeted = menuOpen || showConfirm
+    val rowTint by animateColorAsState(
+        targetValue = if (targeted) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        animationSpec = KnitMotion.fastEffects(),
+        label = "chatRowTargeted",
+    )
 
     Box(modifier = modifier) {
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    .background(rowTint)
                     .then(clickModifier)
                     .padding(horizontal = 16.dp, vertical = 10.dp)
                     .clearAndSetSemantics {
@@ -879,6 +890,7 @@ internal fun ConversationListItem(
 
     if (showConfirm) {
         DeleteConfirmDialog(
+            title = row.title,
             isNearby = isNearby,
             onConfirm = {
                 onDelete(row.id)
@@ -910,9 +922,13 @@ private fun DeleteMenuItem(onClick: () -> Unit) {
     )
 }
 
-/** Delete's confirmation. "Delete chat?" would promise the room goes too; Nearby's dialog says it stays. */
+/**
+ * Delete's confirmation, naming the chat it takes so the dialog says which one even where it hides the row.
+ * "Delete chat?" would promise the room goes too; Nearby's dialog says it stays.
+ */
 @Composable
 private fun DeleteConfirmDialog(
+    title: String,
     isNearby: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
@@ -921,9 +937,11 @@ private fun DeleteConfirmDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                stringResource(
-                    if (isNearby) R.string.chat_list_clear_nearby_confirm_title else R.string.chat_list_delete_confirm_title,
-                ),
+                if (isNearby) {
+                    stringResource(R.string.chat_list_clear_nearby_confirm_title)
+                } else {
+                    stringResource(R.string.chat_list_delete_confirm_named_title, title)
+                },
             )
         },
         text = {

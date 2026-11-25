@@ -65,6 +65,8 @@ document:
 - When two phones are near each other only briefly, each now sends first the messages meant for the other,
   so a passing meeting delivers them instead of mail carried for other people. A phone whose storage is full
   also stops resending what the other just turned down.
+- Deleting a chat from the chat list now shows which one goes: the row stays highlighted while its menu is
+  open, and the confirmation names the chat.
 
 ### Fixed
 

@@ -700,7 +700,7 @@
     <string name="chat_delete_confirm_body">Ela será removida só deste aparelho.</string>
     <string name="chat_delete_confirm_action">Excluir</string>
     <string name="chat_list_delete_action">Excluir</string>
-    <string name="chat_list_delete_confirm_title">Excluir conversa?</string>
+    <string name="chat_list_delete_confirm_named_title">Excluir a conversa “%1$s”?</string>
     <string name="chat_list_delete_confirm_body">Todas as mensagens desta conversa serão removidas só deste aparelho.</string>
     <string name="chat_list_clear_nearby_confirm_title">Limpar mensagens da sala Por Perto?</string>
     <string name="chat_list_clear_nearby_confirm_body">Todas as mensagens da sala Por Perto serão removidas só deste aparelho. A sala continua na sua lista de conversas.</string>

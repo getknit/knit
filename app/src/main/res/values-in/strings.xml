@@ -680,7 +680,7 @@
     <string name="chat_delete_confirm_body">Pesan ini hanya akan dihapus dari perangkat ini.</string>
     <string name="chat_delete_confirm_action">Hapus</string>
     <string name="chat_list_delete_action">Hapus</string>
-    <string name="chat_list_delete_confirm_title">Hapus chat?</string>
+    <string name="chat_list_delete_confirm_named_title">Hapus chat “%1$s”?</string>
     <string name="chat_list_delete_confirm_body">Semua pesan di chat ini hanya akan dihapus dari perangkat ini.</string>
     <string name="chat_list_clear_nearby_confirm_title">Hapus pesan Sekitar?</string>
     <string name="chat_list_clear_nearby_confirm_body">Semua pesan Sekitar hanya akan dihapus dari perangkat ini. Ruangnya tetap ada di daftar chat Anda.</string>

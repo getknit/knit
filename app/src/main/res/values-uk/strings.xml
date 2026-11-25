@@ -710,7 +710,7 @@
     <string name="chat_delete_confirm_body">Його буде видалено лише з цього пристрою.</string>
     <string name="chat_delete_confirm_action">Видалити</string>
     <string name="chat_list_delete_action">Видалити</string>
-    <string name="chat_list_delete_confirm_title">Видалити чат?</string>
+    <string name="chat_list_delete_confirm_named_title">Видалити чат «%1$s»?</string>
     <string name="chat_list_delete_confirm_body">Усі повідомлення цього чату буде видалено лише з цього пристрою.</string>
     <string name="chat_list_clear_nearby_confirm_title">Очистити повідомлення «Поруч»?</string>
     <string name="chat_list_clear_nearby_confirm_body">Усі повідомлення «Поруч» буде видалено лише з цього пристрою. Кімната залишиться у вашому списку чатів.</string>

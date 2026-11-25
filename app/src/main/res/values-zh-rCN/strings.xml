@@ -680,7 +680,7 @@
     <string name="chat_delete_confirm_body">消息仅会从此设备上移除。</string>
     <string name="chat_delete_confirm_action">删除</string>
     <string name="chat_list_delete_action">删除</string>
-    <string name="chat_list_delete_confirm_title">删除聊天？</string>
+    <string name="chat_list_delete_confirm_named_title">删除聊天“%1$s”？</string>
     <string name="chat_list_delete_confirm_body">此聊天中的所有消息仅会从此设备上移除。</string>
     <string name="chat_list_clear_nearby_confirm_title">清除“附近”的消息？</string>
     <string name="chat_list_clear_nearby_confirm_body">“附近”的所有消息仅会从此设备上移除。该聊天室仍会保留在你的聊天列表中。</string>

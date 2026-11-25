@@ -700,7 +700,7 @@
     <string name="chat_delete_confirm_body">Il sera supprimé de cet appareil uniquement.</string>
     <string name="chat_delete_confirm_action">Supprimer</string>
     <string name="chat_list_delete_action">Supprimer</string>
-    <string name="chat_list_delete_confirm_title">Supprimer la discussion ?</string>
+    <string name="chat_list_delete_confirm_named_title">Supprimer la discussion « %1$s » ?</string>
     <string name="chat_list_delete_confirm_body">Tous les messages de cette discussion seront supprimés de cet appareil uniquement.</string>
     <string name="chat_list_clear_nearby_confirm_title">Effacer les messages du salon À proximité ?</string>
     <string name="chat_list_clear_nearby_confirm_body">Tous les messages du salon À proximité seront supprimés de cet appareil uniquement. Le salon reste dans votre liste des discussions.</string>

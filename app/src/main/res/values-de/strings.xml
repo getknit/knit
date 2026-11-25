@@ -690,7 +690,7 @@
     <string name="chat_delete_confirm_body">Die Nachricht wird nur von diesem Gerät entfernt.</string>
     <string name="chat_delete_confirm_action">Löschen</string>
     <string name="chat_list_delete_action">Löschen</string>
-    <string name="chat_list_delete_confirm_title">Chat löschen?</string>
+    <string name="chat_list_delete_confirm_named_title">Chat „%1$s“ löschen?</string>
     <string name="chat_list_delete_confirm_body">Alle Nachrichten in diesem Chat werden nur von diesem Gerät entfernt.</string>
     <string name="chat_list_clear_nearby_confirm_title">Raum „In der Nähe“ leeren?</string>
     <string name="chat_list_clear_nearby_confirm_body">Alle Nachrichten im Raum „In der Nähe“ werden nur von diesem Gerät entfernt. Der Raum bleibt in deiner Chatliste.</string>

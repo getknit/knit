@@ -700,7 +700,7 @@
     <string name="chat_delete_confirm_body">Solo se eliminará de este dispositivo.</string>
     <string name="chat_delete_confirm_action">Eliminar</string>
     <string name="chat_list_delete_action">Eliminar</string>
-    <string name="chat_list_delete_confirm_title">¿Eliminar chat?</string>
+    <string name="chat_list_delete_confirm_named_title">¿Eliminar el chat “%1$s”?</string>
     <string name="chat_list_delete_confirm_body">Todos los mensajes de este chat se eliminarán solo de este dispositivo.</string>
     <string name="chat_list_clear_nearby_confirm_title">¿Borrar los mensajes de Cerca?</string>
     <string name="chat_list_clear_nearby_confirm_body">Todos los mensajes de Cerca se eliminarán solo de este dispositivo. La sala se mantiene en tu lista de chats.</string>
