@@ -46,6 +46,8 @@ internal class TelecomCalls(
     private val scope: CoroutineScope,
     private val log: (String) -> Unit,
     private val onAnswered: () -> Unit = {},
+    // A group walkie session's title (groupCallTitle), where the build runs one.
+    private val groupTitle: suspend (groupId: String) -> String? = { null },
 ) : SystemCalls {
     private val manager by lazy { CallsManager(context.applicationContext) }
 
@@ -64,7 +66,10 @@ internal class TelecomCalls(
         onDisconnect: suspend () -> Unit,
     ): SystemCall? {
         // What a car, a watch or the headset's own voice prompt names the call by.
-        val name = runCatching { callerName(peers(), request.peerId) }.getOrNull()?.takeIf { it.isNotBlank() } ?: UNNAMED
+        val name =
+            runCatching { request.group?.let { groupTitle(it) } ?: callerName(peers(), request.peerId) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: UNNAMED
         val start = if (request.walkie) startingSpeaker() else null
         val attributes =
             CallAttributesCompat(

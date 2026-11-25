@@ -4,6 +4,7 @@ import android.os.Build
 import android.util.Log
 import androidx.compose.runtime.Composable
 import app.getknit.knit.BuildConfig
+import app.getknit.knit.call.ActiveCalls
 import app.getknit.knit.call.CallCaptioner
 import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallDirect
@@ -87,6 +88,7 @@ import app.getknit.knit.ui.call.ToneGeneratorPlayer
 import app.getknit.knit.ui.call.UdpTurnProbe
 import app.getknit.knit.ui.call.WalkieTalk
 import app.getknit.knit.ui.call.WebRtcCallMedia
+import app.getknit.knit.ui.call.groupCallTitle
 import app.getknit.knit.ui.call.stt.MoonshineSpeech
 import app.getknit.knit.ui.call.stt.SttDownloadService
 import app.getknit.knit.ui.call.stt.SttKeytermFeed
@@ -200,10 +202,14 @@ private fun callGraph(): Module =
                 scope = get<CoroutineScope>(),
                 log = { line -> Log.i(TAG, line) },
                 onAnswered = { CallService.startAnswered(context) },
+                groupTitle = { groupId ->
+                    if (GROUP_WALKIE_WIRED) groupCallTitle(context, get(), get(), groupId, get<Identity>().nodeId()) else null
+                },
             )
         }
         single<SystemCalls> { get<TelecomCalls>() }
-        single<CallControl> { get<CallManager>() }
+        // What the call surfaces follow and drive: the 1:1 call, or the group walkie's session where it is wired.
+        single<CallControl> { if (GROUP_WALKIE_WIRED) ActiveCalls(get(), get(), get<CoroutineScope>()) else get<CallManager>() }
         single { SystemCallSync(calls = get(), system = get(), scope = get<CoroutineScope>(), log = { line -> Log.i(TAG, line) }) }
         // C-3.13-12 (ADR 2026-10.kw29): which microphone path a call, live or walkie, records from — the fallback on a
         // generic system image over an older vendor, or once a call here captured only zeros. Read from the store on the
@@ -282,7 +288,16 @@ private fun Module.recordGraph() {
             log = { line -> Log.i(TAG, line) },
         )
     }
-    single { CallFaces(androidContext(), peers = { get() }, blobs = { get() }, theme = { get() }) }
+    single {
+        CallFaces(
+            androidContext(),
+            peers = { get() },
+            blobs = { get() },
+            theme = { get() },
+            groups = if (GROUP_WALKIE_WIRED) ({ get() }) else null,
+            identity = { get() },
+        )
+    }
     single {
         val calls = get<CallManager>()
         CallController(
@@ -577,7 +592,7 @@ private fun Module.walkieGraph() {
             tap = if (WALKIE_OWN_LINES) get<WalkieTranscriber>().mic else null,
             // The phone's microphone follows the live call's profile, and a dead call path teaches it (C-3.11-5).
             capture = get(),
-            muted = { get<CallManager>().state.value?.muted == true },
+            muted = { get<CallControl>().state.value?.muted == true },
         )
     }
     single {

@@ -4,8 +4,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.core.app.Person
 import androidx.core.graphics.drawable.IconCompat
+import app.getknit.knit.R
+import app.getknit.knit.call.CallState
 import app.getknit.knit.data.BlobRepository
+import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.PeerRepository
+import app.getknit.knit.data.group.GroupMembersStore
+import app.getknit.knit.data.message.ConversationKind
+import app.getknit.knit.data.message.groupTitle
+import app.getknit.knit.identity.Identity
 import app.getknit.knit.notifications.NotificationAvatars
 import app.getknit.knit.ui.theme.ThemePreferences
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +47,9 @@ internal class CallFaces(
     private val peers: () -> PeerRepository,
     private val blobs: () -> BlobRepository,
     private val theme: () -> ThemePreferences,
+    // A group walkie session's group and this phone's own id, for the group's title (null: no group walkie wired).
+    private val groups: (() -> GroupRepository)? = null,
+    private val identity: () -> Identity? = { null },
 ) {
     private val avatars by lazy { NotificationAvatars(context, theme()) }
 
@@ -51,5 +61,34 @@ internal class CallFaces(
         // A peer's photo is decoded bounded, but still decoded: never on the service's main-thread collector.
         val bitmap = withContext(Dispatchers.Default) { avatars.bitmapFor(bytes) ?: avatars.letterAvatar(name, key = peerId) }
         return CallFace(name, bitmap)
+    }
+
+    /** [state]'s face: its group's photo and title for a group walkie session, else the peer's ([of]). */
+    suspend fun ofCall(state: CallState): CallFace {
+        val groupId = state.group ?: return of(state.peerId)
+        val repository = groups?.invoke() ?: return of(state.peerId)
+        val name = groupCallTitle(context, peers(), repository, groupId, identity()?.nodeId())
+        val bytes = repository.find(groupId)?.photoShownHash?.let { blobs().bytes(it) }
+        val bitmap =
+            withContext(Dispatchers.Default) {
+                avatars.bitmapFor(bytes) ?: avatars.fallbackAvatar(ConversationKind.GROUP, name, key = groupId, faces = emptyList())
+            }
+        return CallFace(name, bitmap)
+    }
+}
+
+/** A group call's title as the chat list draws the group: its stored name, else its other members' labels. */
+internal suspend fun groupCallTitle(
+    context: Context,
+    peers: PeerRepository,
+    groups: GroupRepository,
+    groupId: String,
+    me: String?,
+): String {
+    val unnamed = context.getString(R.string.group_unnamed)
+    val group = groups.find(groupId) ?: return unnamed
+    val labels = peers.labelIndex()
+    return groupTitle(labels.shownGroup(group.name), GroupMembersStore.decode(group.members), me, fallback = unnamed) {
+        labels.labelFor(it).text
     }
 }

@@ -3613,7 +3613,11 @@ class DebugBridgeReceiver :
     }
 
     /** `CALL`'s `groupstart` (a new session) and `groupjoin` (`--es session`): on `--es group`, with its other members. */
-    private suspend fun groupJoin(intent: Intent): JSONObject {
+    private suspend fun groupJoin(
+        context: Context,
+        intent: Intent,
+        foreground: Boolean,
+    ): JSONObject {
         if (!GROUP_WALKIE_WIRED) return reply("error", "this build wires no group walkie")
         val groups = getKoin().get<GroupCallManager>()
         val groupId = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
@@ -3632,7 +3636,11 @@ class DebugBridgeReceiver :
                 else -> groups.join(session, groupId, members) to session
             }
         val ok = joined == GroupJoin.JOINED || joined == GroupJoin.ALREADY
-        return reply(if (ok) "ok" else "refused", joined.name).put("session", id ?: JSONObject.NULL)
+        // The call screen, as a call's: it starts the microphone's service once RECORD_AUDIO is granted.
+        if (ok && foreground && id != null) {
+            context.startActivity(CallActivity.intent(context, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        return reply(if (ok) "ok" else "refused", joined.name).put("session", id ?: JSONObject.NULL).put("screen", ok && foreground)
     }
 
     private fun groupCallJson(
@@ -3760,7 +3768,7 @@ class DebugBridgeReceiver :
             }
 
             "groupstart", "groupjoin" -> {
-                return groupJoin(intent)
+                return groupJoin(context, intent, foreground)
             }
 
             "groupleave" -> {

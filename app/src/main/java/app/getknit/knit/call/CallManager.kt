@@ -64,6 +64,9 @@ data class CallState(
     // C-3.3-6: an outgoing call that something reaches, yet no RINGING came back within [CallTimings.ringingMs]: the
     // link is unproven — the peer's phone may hear us and not be heard (a stack wedged outbound).
     val unproven: Boolean = false,
+    // A group walkie session's group (GroupCallManager, drawn through ActiveCalls): [peerId] is then that group's id, the
+    // conversation the surfaces name and open. Null for every call this manager holds.
+    val group: String? = null,
 )
 
 /**

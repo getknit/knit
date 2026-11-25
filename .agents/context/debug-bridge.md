@@ -463,7 +463,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   - **The group walkie** (the group mesh call's Phase 1 spike, debug builds only, `GROUP_WALKIE_WIRED`;
     `.agents/memory/roadmap.md`): `--es op groupstart --es group <groupId>` opens a session on a group this phone is
     in and replies its `session` id; `--es op groupjoin --es group <groupId> --es session <id>` joins it on each other
-    member's phone (nothing on the wire announces a session in this phase); `groupleave` leaves. In a session, `talk`
+    member's phone (nothing on the wire announces a session in this phase); `groupleave` leaves. A join with Knit in
+    the foreground opens the call screen (`screen: true`), which starts the microphone's service once RECORD_AUDIO is
+    granted. Members this phone blocked, or whose DM it never accepted, are left out of the session. In a session, `talk`
     (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk to every member as its own
     `talk` frame, and `state`'s `group` block names the `session`, its `members`, when each was last `heard` and who is
     `speaking`. A phone in a session answers a 1:1 call busy. The oracle is logcat under `KnitCall`: `walkie: heard

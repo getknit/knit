@@ -19,7 +19,7 @@ import androidx.lifecycle.lifecycleScope
 import app.getknit.knit.R
 import app.getknit.knit.call.CallAudioPolicy
 import app.getknit.knit.call.CallAudioRoute
-import app.getknit.knit.call.CallManager
+import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallRouting
 import app.getknit.knit.call.CallState
@@ -43,14 +43,15 @@ import org.koin.core.component.inject
  * stands (the timer once connected), Hang up, Mute (a live call's, or a walkie's while hands-free holds its microphone
  * open, C-3.11-11) and one route action — onto the loudspeaker,
  * or off it to the headset or the earpiece ([CallAudioPolicy.notificationTarget]) — each naming what a tap will do. It
- * is posted again on every change of [CallManager.state] and of the route, so those always show the call as it is.
+ * is posted again on every change of [CallControl.state] and of the route, so those always show the call as it is.
  * While the call is on the earpiece it also holds the [ProximityLock], so the screen goes dark at the ear wherever the
  * user left the call screen.
  */
 class CallService :
     LifecycleService(),
     KoinComponent {
-    private val calls: CallManager by inject()
+    // The call or the group walkie session the surfaces show (`ActiveCalls`, where the group walkie is wired).
+    private val calls: CallControl by inject()
     private val system: SystemCallSync by inject()
     private val faces: CallFaces by inject()
 
@@ -80,7 +81,7 @@ class CallService :
                     } else {
                         // The screen goes dark at the ear while the call is on the earpiece (C-3.13-11).
                         proximity.hold(CallAudioPolicy.screenOffNearEar(state, routing))
-                        claim(state, faces.of(state.peerId), routing, free)
+                        claim(state, faces.ofCall(state), routing, free)
                     }
                 }
             }

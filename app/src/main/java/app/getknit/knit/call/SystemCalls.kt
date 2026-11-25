@@ -15,11 +15,15 @@ import kotlinx.coroutines.launch
 /** How a call ended, as the system is told it (Telecom's `DisconnectCause` codes where calls are wired). */
 enum class SystemEnd { LOCAL, REMOTE, REJECTED, MISSED, BUSY, ERROR }
 
-/** What a call is registered with the system as: who it is with, which way it was placed, and whether it is a walkie. */
+/**
+ * What a call is registered with the system as: who it is with, which way it was placed, and whether it is a walkie;
+ * [group] for a group walkie session, which [peerId] then names ([CallState.group]).
+ */
 class SystemCallRequest(
     val peerId: String,
     val outgoing: Boolean,
     val walkie: Boolean,
+    val group: String? = null,
 )
 
 /**
@@ -216,7 +220,7 @@ class SystemCallSync(
         val call =
             if (ready) {
                 system.add(
-                    SystemCallRequest(state.peerId, state.outgoing, state.walkie),
+                    SystemCallRequest(state.peerId, state.outgoing, state.walkie, state.group),
                     onAnswer = { onSystemAnswer(h) },
                     onDisconnect = { onSystemDisconnect(h) },
                 )

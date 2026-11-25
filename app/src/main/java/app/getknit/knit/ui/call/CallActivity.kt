@@ -114,6 +114,7 @@ import app.getknit.knit.MainActivity
 import app.getknit.knit.R
 import app.getknit.knit.call.CallAudioRoute
 import app.getknit.knit.call.CallCaptioner
+import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
@@ -173,6 +174,10 @@ class CallActivity :
     ComponentActivity(),
     KoinComponent {
     private val calls: CallManager by inject()
+
+    // What the screen draws and hangs up or mutes: the 1:1 call, or the group walkie's session where it is wired
+    // (`ActiveCalls`). Answering, declining and calling back are only ever a 1:1 call's.
+    private val active: CallControl by inject()
     private val peers: PeerRepository by inject()
     private val messages: MessageRepository by inject()
     private val groups: GroupRepository by inject()
@@ -219,7 +224,7 @@ class CallActivity :
         handle(intent)
         lifecycleScope.launch {
             // Latest: a Call back from a dropped call's screen is a new call, and it must cut that screen's linger short.
-            calls.state.collectLatest { state ->
+            active.state.collectLatest { state ->
                 // Both kinds play on the call's own stream (§3.13): the walkie's bursts too, on the route Telecom holds.
                 volumeControlStream = if (state != null) AudioManager.STREAM_VOICE_CALL else AudioManager.USE_DEFAULT_STREAM_TYPE
                 when {
@@ -245,17 +250,29 @@ class CallActivity :
 
     @Composable
     private fun Host() {
-        val state by calls.state.collectAsState()
+        val state by active.state.collectAsState()
         val peerId = state?.peerId
+        // A group walkie session's group (the group mesh call's Phase 1): named and drawn as the group, with no caller card.
+        val group = state?.group
         var name by remember { mutableStateOf("") }
         var avatarHash by remember { mutableStateOf<String?>(null) }
         var caller by remember { mutableStateOf<CallerContext?>(null) }
-        LaunchedEffect(peerId) {
+        LaunchedEffect(peerId, group) {
             if (peerId == null) return@LaunchedEffect
+            if (group != null) {
+                name = groupCallTitle(this@CallActivity, peers, groups, group, identity.nodeId())
+                avatarHash = groups.find(group)?.photoShownHash
+                caller = null
+                return@LaunchedEffect
+            }
             name = callerName(peers, peerId)
             avatarHash = peers.find(peerId)?.avatarHash
             caller = runCatching { callerContext(this@CallActivity, peerId, peers, messages, groups, settings, identity) }.getOrNull()
         }
+        // Whose burst plays now, by name, in a group session: the talk line says who is talking.
+        val speakerId by (walkie?.speaking ?: NO_SPEAKER).collectAsState()
+        var speaking by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(speakerId, group) { speaking = speakerId?.takeIf { group != null }?.let { callerName(peers, it) } }
         // Over the lock screen the last message stays hidden; unlocking with the call up shows it without a restart.
         val keyguard = remember { getSystemService(KeyguardManager::class.java) }
         var locked by remember { mutableStateOf(keyguard?.isKeyguardLocked == true) }
@@ -321,11 +338,14 @@ class CallActivity :
             onOpenChat = { peerId?.let(::openChat) },
             onAnswer = { state?.id?.let(::answer) },
             onDecline = { state?.id?.let { id -> lifecycleScope.launch { calls.decline(id) } } },
-            onHangUp = { lifecycleScope.launch { calls.hangUp() } },
-            // A live call back where the build takes one, else a mesh call.
-            onCallBack = { peerId?.let { peer -> lifecycleScope.launch { calls.start(peer, callBackKind(calls)) } } },
+            onHangUp = { lifecycleScope.launch { active.hangUp() } },
+            // A live call back where the build takes one, else a mesh call; a group session is joined, never called back.
+            onCallBack = {
+                peerId?.takeIf { group == null }?.let { peer -> lifecycleScope.launch { calls.start(peer, callBackKind(calls)) } }
+            },
             onClose = ::finish,
-            onMute = { on -> lifecycleScope.launch { calls.setMuted(on) } },
+            onMute = { on -> lifecycleScope.launch { active.setMuted(on) } },
+            speaking = speaking,
             routing = routing,
             onRoute = { route -> lifecycleScope.launch { system.request(route) } },
             talk = talk,
@@ -435,6 +455,7 @@ private val TalkSize = 120.dp
 private val NO_TALK = MutableStateFlow<Talk>(Talk.Idle())
 private val NO_HANDS_FREE = MutableStateFlow(false)
 private val NO_LINK = MutableStateFlow<TalkLink?>(null)
+private val NO_SPEAKER = MutableStateFlow<String?>(null)
 private val NO_LINES = MutableStateFlow<List<TranscriptLine>>(emptyList())
 private val NO_MODEL = MutableStateFlow<SttModelState>(SttModelState.Absent)
 private val NO_SWITCH = emptyFlow<Boolean>()
@@ -503,6 +524,8 @@ internal fun CallScreen(
     captions: CaptionsUi? = null,
     captionsOn: Boolean = false,
     onCaptions: (Boolean) -> Unit = {},
+    // In a group walkie session, who is talking now (the group mesh call's Phase 1); [name] is then the group's.
+    speaking: String? = null,
 ) {
     val phase = state?.phase
     var showStats by rememberSaveable { mutableStateOf(statsShown) }
@@ -589,6 +612,7 @@ internal fun CallScreen(
                     WalkieControls(
                         state,
                         name,
+                        speaking,
                         talk,
                         link,
                         routing,
@@ -981,6 +1005,7 @@ private fun Controls(
 private fun WalkieControls(
     state: CallState,
     name: String,
+    speaking: String?,
     talk: Talk,
     link: TalkLink?,
     routing: CallRouting?,
@@ -1007,7 +1032,7 @@ private fun WalkieControls(
             )
             Spacer(Modifier.height(8.dp))
         }
-        Text(talkLine(talk, name), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(talkLine(talk, speaking ?: name), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
         HandsFreeChip(handsFree, onHandsFree)
         Spacer(Modifier.height(12.dp))

@@ -4,7 +4,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import app.getknit.knit.call.CallManager
+import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.SystemCallSync
 import app.getknit.knit.di.isKoinStarted
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +26,8 @@ class CallActionReceiver :
     ) {
         // A tap that lands in a process with no graph has nothing to act on (NotificationActionReceiver's guard).
         if (!isKoinStarted()) return
-        val calls = get<CallManager>()
+        // The call or the group walkie session the notification shows (`ActiveCalls`, where the group walkie is wired).
+        val calls = get<CallControl>()
         val pending = goAsync()
         get<CoroutineScope>().launch {
             try {

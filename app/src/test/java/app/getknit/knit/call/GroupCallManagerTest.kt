@@ -71,6 +71,33 @@ class GroupCallManagerTest {
     }
 
     @Test
+    fun theLatestSessionStaysDrawnAsLeftUntilTheNextIsJoined() {
+        val groups = manager()
+        assertNull(groups.latest.value)
+        groups.join("s1", "g1", listOf("bob"))
+        assertEquals(groups.state.value, groups.latest.value)
+        now += 500
+        groups.leave()
+        assertEquals("s1", groups.latest.value?.id)
+        assertEquals(now, groups.latest.value?.endedAt)
+        groups.join("s2", "g1", listOf("bob"))
+        assertEquals("s2", groups.latest.value?.id)
+        assertNull(groups.latest.value?.endedAt)
+    }
+
+    @Test
+    fun muteHoldsOnlyInASession() {
+        val groups = manager()
+        assertFalse(groups.setMuted(true))
+        groups.join("s1", "g1", listOf("bob"))
+        assertTrue(groups.setMuted(true))
+        assertEquals(true, groups.state.value?.muted)
+        assertEquals(true, groups.latest.value?.muted)
+        assertTrue(groups.setMuted(false))
+        assertEquals(false, groups.state.value?.muted)
+    }
+
+    @Test
     fun aChunkBelongsToTheSessionOnlyFromAMemberUnderItsTag() {
         val groups = manager()
         groups.join("s1", "g1", listOf("bob", "carol"))

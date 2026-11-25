@@ -38,10 +38,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.getknit.knit.R
-import app.getknit.knit.call.CallManager
+import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallState
+import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.PeerRepository
+import app.getknit.knit.identity.Identity
 import app.getknit.knit.ui.components.Avatar
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.preview.PREVIEW_NOW
@@ -62,8 +64,8 @@ private val OngoingGreen = Color(0xFF137333)
 @Composable
 fun CallBarHost(content: @Composable () -> Unit) {
     val koin = getKoin()
-    // Absent outside the debug graph (a test's Koin): no calls, so never a bar.
-    val calls = remember(koin) { koin.getOrNull<CallManager>() }
+    // Absent outside the debug graph (a test's Koin): no calls, so never a bar. The group walkie's session where wired.
+    val calls = remember(koin) { koin.getOrNull<CallControl>() }
     val live =
         calls
             ?.state
@@ -93,7 +95,7 @@ fun CallBarHost(content: @Composable () -> Unit) {
 @Composable
 private fun LiveCallBar(
     state: CallState,
-    calls: CallManager,
+    calls: CallControl,
 ) {
     val koin = getKoin()
     val context = LocalContext.current
@@ -101,8 +103,15 @@ private fun LiveCallBar(
     var avatarHash by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(state.peerId) {
         val peers = koin.getOrNull<PeerRepository>() ?: return@LaunchedEffect
-        name = callerName(peers, state.peerId)
-        avatarHash = peers.find(state.peerId)?.avatarHash
+        val group = state.group?.let { id -> koin.getOrNull<GroupRepository>()?.let { it to id } }
+        if (group != null) {
+            val (groups, id) = group
+            name = groupCallTitle(context, peers, groups, id, koin.getOrNull<Identity>()?.nodeId())
+            avatarHash = groups.find(id)?.photoShownHash
+        } else {
+            name = callerName(peers, state.peerId)
+            avatarHash = peers.find(state.peerId)?.avatarHash
+        }
     }
     CallBar(
         state = state,

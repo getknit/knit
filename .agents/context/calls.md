@@ -141,9 +141,15 @@ lines.
   is written out only on the person's tap, kept on the row, never during a call, and never on the wire (ADR 2026-10.am8d).
   **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupJoin`,
   `SpeakerBursts`), `TalkSession` and `WalkieTalk.speaking` / `sendToAll` in `ui/call/WalkieTalk.kt`, `TalkIn.speaker`,
-  `CallManager`'s `busyElsewhere` / `groupTalk`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
+  `CallManager`'s `busyElsewhere` / `groupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`,
+  `SystemCallRequest.group`, `CallFaces.ofCall` / `groupCallTitle`, `GROUP_WALKIE_WIRED` or
+  `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
   READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike with nothing new on the
   wire (a group chunk is one ordinary pairwise `talk` frame per member, so C-3.11-6's rules hold for each), joined only
   through the bridge; one call at a time across the two managers; the members' bursts play one after another in
   arrival order, and a group session takes no reports (C-3.11-10), casts beyond the pairwise ones or transcript. The
+  call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow `CallControl`,
+  which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing walkie call whose
+  `peerId` is its group, ended once left; answering, declining, ringing and calling back stay the 1:1 call's
+  (`CallController` still follows `CallManager` alone). The
   maintainer's decisions for Phase 2 (notify, never ring; signed chunks; at least one relay hop) are there too.

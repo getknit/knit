@@ -9,7 +9,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * The group walkie session this phone is in (experimental, Phase 1 of the group mesh call: debug builds only, nothing
  * new on the wire): session [id] on group [groupId], heard by the group's other [members]. Each of their chunks is
  * tagged [tag] like a 1:1 session's ([TalkWire.tagOf]), and [heard] is when each member's last chunk came, on this
- * phone's clock, to within [GroupCallManager.HEARD_STEP_MS].
+ * phone's clock, to within [GroupCallManager.HEARD_STEP_MS]. [muted] holds the hands-free microphone shut, as a call's
+ * Mute does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone.
  */
 data class GroupCallState(
     val id: String,
@@ -17,6 +18,8 @@ data class GroupCallState(
     val members: List<String>,
     val joinedAt: Long,
     val heard: Map<String, Long> = emptyMap(),
+    val muted: Boolean = false,
+    val endedAt: Long? = null,
 ) {
     val tag: Int get() = TalkWire.tagOf(id)
 }
@@ -56,9 +59,22 @@ class GroupCallManager(
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow<GroupCallState?>(null)
+    private val _latest = MutableStateFlow<GroupCallState?>(null)
 
     /** The session this phone is in, or null. */
     val state: StateFlow<GroupCallState?> = _state.asStateFlow()
+
+    /**
+     * The session this phone is in, or the last it left (its [GroupCallState.endedAt] set), for the call surfaces to draw
+     * its end as they draw a call's; null before the first.
+     */
+    val latest: StateFlow<GroupCallState?> = _latest.asStateFlow()
+
+    // Every change of the session, under [lock]: the joined one, and the latest with it.
+    private fun publish(s: GroupCallState?) {
+        _state.value = s
+        if (s != null) _latest.value = s
+    }
 
     /** Opens a new session on [groupId] with its other [members]: its id once joined, else why not. */
     fun start(
@@ -83,7 +99,7 @@ class GroupCallManager(
             val current = _state.value
             if (current?.id == id) return GroupJoin.ALREADY
             if (current != null || busyElsewhere()) return GroupJoin.BUSY
-            _state.value = GroupCallState(id = id, groupId = groupId, members = others, joinedAt = clock())
+            publish(GroupCallState(id = id, groupId = groupId, members = others, joinedAt = clock()))
         }
         log("group walkie: joined $id on $groupId with ${others.size} member(s)")
         return GroupJoin.JOINED
@@ -93,8 +109,11 @@ class GroupCallManager(
     fun leave(): Boolean {
         val left =
             synchronized(lock) {
-                _state.value.also { _state.value = null }
-            } ?: return false
+                val s = _state.value ?: return false
+                publish(null)
+                _latest.value = s.copy(endedAt = clock())
+                s
+            }
         log("group walkie: left ${left.id}")
         return true
     }
@@ -112,10 +131,18 @@ class GroupCallManager(
             val s = _state.value ?: return null
             if (s.tag != tag || senderId !in s.members) return null
             val last = s.heard[senderId]
-            if (last == null || now - last >= HEARD_STEP_MS) _state.value = s.copy(heard = s.heard + (senderId to now))
+            if (last == null || now - last >= HEARD_STEP_MS) publish(s.copy(heard = s.heard + (senderId to now)))
             return s.id
         }
     }
+
+    /** Mutes the session's hands-free microphone, or unmutes it; false outside a session. */
+    fun setMuted(muted: Boolean): Boolean =
+        synchronized(lock) {
+            val s = _state.value ?: return false
+            if (s.muted != muted) publish(s.copy(muted = muted))
+            true
+        }
 
     companion object {
         /** How finely [GroupCallState.heard] follows a member's chunks. */

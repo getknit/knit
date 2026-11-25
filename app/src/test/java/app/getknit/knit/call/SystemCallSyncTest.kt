@@ -145,6 +145,21 @@ class SystemCallSyncTest {
         }
 
     @Test
+    fun aGroupWalkieSessionIsAnOutgoingWalkieNamedByItsGroupAndEndsLocally() =
+        runTest {
+            sync()
+            val session = GroupCallState(id = "s1", groupId = "g1", members = listOf("bob"), joinedAt = 0L)
+            set(session.asCallState())
+            val request = system.calls.single().request
+            assertEquals("g1", request.group)
+            assertEquals("g1", request.peerId)
+            assertTrue(request.outgoing && request.walkie)
+            set(session.copy(endedAt = 5L).asCallState())
+            // Heard aloud, as every walkie is: off the earpiece the fake system starts it on.
+            assertEquals(listOf("system add outgoing walkie", "system active", "system route s", "system disconnect LOCAL"), events)
+        }
+
+    @Test
     fun aPeersHangUpIsRemote() =
         runTest {
             sync()

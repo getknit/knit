@@ -246,10 +246,11 @@ doc). **Don't start a deferred item without explicit direction.**
   - **Phase 1, the spike** (debug builds only, `di/CallWiring.GROUP_WALKIE_WIRED`, nothing new on the wire): built.
     `call/GroupWalkie.kt` (`GroupCallManager`, beside a still-1:1 `CallManager`; `SpeakerBursts`, which numbers several
     speakers' bursts in arrival order for one `TalkQueue`), `WalkieTalk` serving a `TalkSession` of either kind, each
-    group chunk fanned out as one pairwise `talk` frame per member, joined by `…debug.CALL --es op groupjoin`. Still
-    owed: the call surfaces in group mode (`CallActivity`, `CallService`, `CallBar`, `SystemCallSync`), and the
-    three-to-four-phone trial (loss and delay for a neighbour and a relayed member, sender bytes/s, battery) whose
-    numbers set Phase 2's beacon period and link holds.
+    group chunk fanned out as one pairwise `talk` frame per member, joined by `…debug.CALL --es op groupjoin`, which
+    opens the call screen. The call surfaces draw a session through `call/ActiveCalls`: the group's name and photo,
+    who is talking, a self-managed Telecom call on the loudspeaker, Hang up leaving and Mute holding the hands-free
+    microphone. Still owed: the three-to-four-phone trial (loss and delay for a neighbour and a relayed member, sender
+    bytes/s, battery) whose numbers set Phase 2's beacon period and link holds.
   - **Phase 2, the wire:** an ADR and `docs/VOICE_CALLS.md` §3.15 after a crypto and security design pass; a
     `CAP_GROUP_WALKIE` bit; a non-custodial, signed `gcall` beacon at ttl 1 on the group seal carrying each speaker's
     per-session talk key (the sender-key chain's `MAX_EPOCH_MESSAGES` cannot carry a chunk stream); a signed `gtalk`
