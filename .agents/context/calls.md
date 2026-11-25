@@ -139,3 +139,11 @@ lines.
   fetched with `Network.openConnection` on the gate's network, not okhttp; each burst is one stream fed as the audio
   comes, looked at on `PassGate`'s cadence, one model call at a time, and every stream call holds the lease. A chat voice note
   is written out only on the person's tap, kept on the row, never during a call, and never on the wire (ADR 2026-10.am8d).
+  **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupJoin`,
+  `SpeakerBursts`), `TalkSession` and `WalkieTalk.speaking` / `sendToAll` in `ui/call/WalkieTalk.kt`, `TalkIn.speaker`,
+  `CallManager`'s `busyElsewhere` / `groupTalk`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
+  READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike with nothing new on the
+  wire (a group chunk is one ordinary pairwise `talk` frame per member, so C-3.11-6's rules hold for each), joined only
+  through the bridge; one call at a time across the two managers; the members' bursts play one after another in
+  arrival order, and a group session takes no reports (C-3.11-10), casts beyond the pairwise ones or transcript. The
+  maintainer's decisions for Phase 2 (notify, never ring; signed chunks; at least one relay hop) are there too.

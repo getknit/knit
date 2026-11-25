@@ -326,6 +326,10 @@ class CallManagerTest {
         // C-3.3-8: whether this side holds any network a live call could gather on.
         var networked = true
 
+        // The group walkie (GroupCallManager): whether a session of it holds this phone, and the session a chunk is for.
+        var inGroup = false
+        var groupTalk: (String, Int) -> String? = { _, _ -> null }
+
         val state: CallState? get() = manager.state.value
 
         fun phases(): List<Int> = synchronized(sent) { sent.map { it.ph } }
@@ -393,6 +397,8 @@ class CallManagerTest {
                 field = FieldRecorder { field += it },
                 ranking = ranking,
                 log = { side.logs += it },
+                busyElsewhere = { side.inGroup },
+                groupTalk = { sender, tag -> side.groupTalk(sender, tag) },
             )
         side = Side(name, manager, media, sent, missed, logged, turnAsks, direct, walkie, field, ranking)
         net.nodes[name] = manager
@@ -2384,6 +2390,49 @@ class CallManagerTest {
         }
 
     @Test
+    fun aGroupWalkieSessionHoldsThePhoneLikeACall() =
+        runTest {
+            val (_, alice, bob) = pair()
+            alice.inGroup = true
+            assertEquals(CallRefusal.BUSY, alice.manager.start(BOB))
+            assertNull(alice.state)
+            bob.inGroup = true
+            alice.inGroup = false
+            assertNull(alice.manager.start(BOB))
+            runCurrent()
+            // C-3.3-2: Bob, in a group session, answers DECLINE busy without alerting.
+            assertNull(bob.state)
+            assertEquals(CallPayload.REASON_BUSY, alice.state!!.reason)
+            assertEquals(CallPhase.Ended, alice.state!!.phase)
+            assertTrue(bob.missed.isEmpty())
+            assertTrue(bob.logged.isEmpty())
+        }
+
+    @Test
+    fun aChunkForTheGroupSessionGoesOnUnderItsIdNamingItsSpeaker() =
+        runTest {
+            val (_, _, bob) = pair()
+            val heard = Collections.synchronizedList(mutableListOf<TalkIn>())
+            val reports = Collections.synchronizedList(mutableListOf<TalkReportIn>())
+            backgroundScope.launch { bob.manager.talk.collect { heard += it } }
+            backgroundScope.launch { bob.manager.talkReports.collect { reports += it } }
+            val tag = TalkWire.tagOf("group-session")
+            bob.groupTalk = { sender, t -> "group-session".takeIf { sender == CAROL && t == tag } }
+
+            bob.manager.onTalk(CAROL, TalkWire.encode(tag, TalkChunk(b = 3, q = 1, a = byteArrayOf(1))))
+            // Chunks the seam names no session for (another sender, another tag), and a report: none of them goes on.
+            bob.manager.onTalk(ALICE, TalkWire.encode(tag, TalkChunk(b = 3, q = 2, a = byteArrayOf(2))))
+            bob.manager.onTalk(CAROL, TalkWire.encode(tag xor 1, TalkChunk(b = 3, q = 3, a = byteArrayOf(3))))
+            bob.manager.onTalk(CAROL, TalkWire.encodeReport(tag, TalkReport(b = 0, radio = 1, relay = 0)))
+            runCurrent()
+            assertEquals(1, heard.size)
+            assertEquals("group-session", heard[0].callId)
+            assertEquals(CAROL, heard[0].speaker)
+            assertEquals(1, heard[0].chunk.q)
+            assertTrue(reports.isEmpty())
+        }
+
+    @Test
     fun aConnectedWalkiePassesOnEveryChunkOfItsPeersBurstAndNothingElse() =
         runTest {
             val (_, alice, bob) = walkies(live = false)
@@ -2412,6 +2461,8 @@ class CallManagerTest {
             runCurrent()
             assertEquals(listOf(1, 2, 3), heard.map { it.chunk.q })
             assertTrue(heard.all { it.callId == bob.state!!.id })
+            // A 1:1 session's chunk names no speaker: it is the peer's.
+            assertTrue(heard.all { it.speaker == null })
             // A chunk is not a signal: nothing answers it.
             assertEquals(listOf(CallPayload.PHASE_RINGING, CallPayload.PHASE_ANSWER), bob.phases())
 

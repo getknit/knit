@@ -15,8 +15,10 @@ import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.BadgeKeys
 import app.getknit.knit.badge.PeerBadges
 import app.getknit.knit.call.CallManager
+import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.CallWalkie
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.TurnSource
 import app.getknit.knit.clampToUtf16
@@ -2155,6 +2157,14 @@ class LabNode internal constructor(
         private set
 
     /**
+     * The group walkie's session (the group mesh call's Phase 1), rebuilt by boot() beside [calls] as the debug build's
+     * DI builds it: one call at a time between the two, and a member's chunk tagged for the session reaching [calls]'
+     * `talk` under the session's id, naming its speaker.
+     */
+    lateinit var groupCalls: GroupCallManager
+        private set
+
+    /**
      * Whether this node's call layer runs the walkie (§3.11), every peer taken to run one too and a live call to look
      * possible (C-3.11-3), and whether it holds any network a live call could gather on (C-3.3-8). Off and on by
      * default, so a scenario that sets neither calls as before. Read at each call, so a scenario sets them after boot.
@@ -2406,7 +2416,11 @@ class LabNode internal constructor(
                 badgePins = listOf(BadgeKeys.RFC8032_TEST1),
                 onCallSignal = { sender, payload, sentAt -> calls.onSignal(sender, payload, sentAt) },
                 onAppUpdateSignal = { sender, payload, fromOwnLink -> peerUpdates.onSignal(sender, payload, fromOwnLink) },
-                onCallTalk = { _, chunk, _, _, viaRelay -> heardTalk(chunk, viaRelay) },
+                // As di/MeshModule wires it: the call layer takes every opened chunk, and the lab keeps its plaintext.
+                onCallTalk = { sender, chunk, sentAt, frameBytes, viaRelay ->
+                    heardTalk(chunk, viaRelay)
+                    calls.onTalk(sender, chunk, sentAt, frameBytes, viaRelay)
+                },
                 // A node on the lab's Internet takes links as `di/DirectLinkWiring` wires them: the bit in its profile, and
                 // each opened signal handed to its links, resolved late.
                 onLinkSignal = { sender, signal, sentAt -> links?.onSignal(sender, signal, sentAt) },
@@ -2436,6 +2450,7 @@ class LabNode internal constructor(
         buildLinks(scope, meshTransport)
         bindBoard()
         val callLines = CopyOnWriteArrayList<String>().also { callLog = it }
+        groupCalls = groupCallsOver(callLines)
         calls =
             CallManager(
                 signals = CallSignals { peerId, payload -> manager.sendCallSignal(peerId, payload) },
@@ -2460,6 +2475,8 @@ class LabNode internal constructor(
                     },
                 tombs = CallTombStore(dataStore),
                 networked = { networked },
+                busyElsewhere = { groupCalls.state.value != null },
+                groupTalk = { sender, tag -> groupCalls.onTalk(sender, tag) },
             )
         peerUpdates = peerUpdatesOver(scope)
         peerUpdates.start()
@@ -2478,6 +2495,19 @@ class LabNode internal constructor(
         }
         awaitMeshcoreReady()
     }
+
+    /** This boot's group walkie, as `di/CallWiring` builds it: busy while [calls] holds a call that has not ended. */
+    private fun groupCallsOver(log: MutableList<String>): GroupCallManager =
+        GroupCallManager(
+            enabled = true,
+            busyElsewhere = {
+                calls.state.value
+                    ?.phase
+                    .let { it != null && it != CallPhase.Ended }
+            },
+            clock = now,
+            log = { log += it },
+        )
 
     /** This boot's peer-update coordinator over its manager, as `di/MeshModule` builds it, with lab-short timings. */
     private fun peerUpdatesOver(scope: CoroutineScope): PeerUpdates =

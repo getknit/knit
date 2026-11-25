@@ -23,6 +23,7 @@ import app.getknit.knit.call.CaptureHealth
 import app.getknit.knit.call.CaptureJournal
 import app.getknit.knit.call.CustomIce
 import app.getknit.knit.call.DirectCallPath
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.IceProbe
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.SystemCallSync
@@ -167,6 +168,14 @@ val WALKIE_OWN_LINES: Boolean = STT_WIRED && BuildConfig.DEBUG
  */
 val OWN_ICE_WIRED: Boolean = LIVE_CALLS_WIRED && BuildConfig.DEBUG
 
+/**
+ * The group walkie (the group mesh call's Phase 1 spike): a walkie session every member of a group who joins hears, each
+ * burst going to every member as an ordinary pairwise `talk` frame, so nothing about it is on the wire. Debug builds only,
+ * with the walkie: a session is joined through the debug bridge (`…debug.CALL --es op groupjoin`). Off, no
+ * [GroupCallManager] is built and [CallManager] and [WalkieTalk] serve 1:1 calls alone. Not `const`, as [OWN_ICE_WIRED].
+ */
+val GROUP_WALKIE_WIRED: Boolean = WALKIE_WIRED && BuildConfig.DEBUG
+
 /** The Calls screen's route and Settings row: which incoming calls it takes, then its live rows and speech section. */
 const val CALL_SETTINGS_WIRED: Boolean = CALLS_WIRED
 
@@ -256,6 +265,8 @@ private fun Scope.callManager(): CallManager {
         networked = { get<AndroidInternetGate>().hasAnyNetwork() },
         field = fieldLog(),
         ranking = if (LIVE_CALLS_WIRED) get<TurnRanking>() else TurnRanking(),
+        busyElsewhere = if (GROUP_WALKIE_WIRED) ({ get<GroupCallManager>().state.value != null }) else ({ false }),
+        groupTalk = if (GROUP_WALKIE_WIRED) ({ sender, tag -> get<GroupCallManager>().onTalk(sender, tag) }) else ({ _, _ -> null }),
     )
 }
 
@@ -544,6 +555,21 @@ private fun Module.speechGraph() {
 
 /** The walkie's audio and its streaming over the mesh (§3.11); each tap feeds the transcript where speech is wired. */
 private fun Module.walkieGraph() {
+    if (GROUP_WALKIE_WIRED) {
+        single {
+            GroupCallManager(
+                enabled = true,
+                // One call at a time: a 1:1 call that has not ended holds the phone.
+                busyElsewhere = {
+                    get<CallManager>()
+                        .state.value
+                        ?.phase
+                        ?.let { it != CallPhase.Ended } == true
+                },
+                log = { line -> Log.i(TAG, line) },
+            )
+        }
+    }
     single { TalkPlayer(tap = if (STT_WIRED) get<WalkieTranscriber>() else null) }
     single {
         TalkRecorder(
@@ -579,6 +605,7 @@ private fun Module.walkieGraph() {
             field = fieldLog(),
             cue = walkieCue(ToneGeneratorPlayer(get<CoroutineScope>(), log = { line -> Log.w(TAG, line) })),
             sensitivity = voxSensitivity.let { flow -> { flow.value } },
+            groups = if (GROUP_WALKIE_WIRED) get<GroupCallManager>() else null,
         )
     }
 }

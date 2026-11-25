@@ -3,8 +3,11 @@ package app.getknit.knit.ui.call
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallState
+import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.GroupCallState
 import app.getknit.knit.call.HeardLedger
 import app.getknit.knit.call.OpusPackets
+import app.getknit.knit.call.SpeakerBursts
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkChunker
 import app.getknit.knit.call.TalkCue
@@ -37,8 +40,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.launch
@@ -125,6 +130,51 @@ internal enum class TalkPath(
 }
 
 /**
+ * The walkie session [WalkieTalk] serves: a connected 1:1 walkie call's ([group] null, its one peer in [peers], [reports]
+ * its `hr`, C-3.11-10), or a group walkie session's ([GroupCallManager]: the group's other members, each sent every
+ * burst, and no reports). [id] is the call's or the session's, whose [tag] every chunk carries.
+ */
+internal data class TalkSession(
+    val id: String,
+    val peers: List<String>,
+    val group: String? = null,
+    val reports: Boolean = false,
+    val degraded: Boolean = false,
+) {
+    val tag: Int get() = TalkWire.tagOf(id)
+
+    /**
+     * Who spoke burst [b]: a group's member by its [numbering] ([SpeakerBursts]), null where it is forgotten; or the 1:1
+     * call's peer.
+     */
+    fun speakerOf(
+        b: Int,
+        numbering: SpeakerBursts?,
+    ): String? = if (numbering != null) numbering.speakerOf(b) else peers.first()
+
+    /** [t]'s chunk in a group's one [numbering] of its speakers' bursts, as is in a 1:1 call; null when its burst is late. */
+    fun numbered(
+        t: TalkIn,
+        numbering: SpeakerBursts?,
+    ): TalkChunk? {
+        if (numbering == null) return t.chunk
+        val local = numbering.number(t.speaker ?: peers.first(), t.chunk.b, t.at) ?: return null
+        return TalkChunk(b = local, q = t.chunk.q, a = t.chunk.a, e = t.chunk.e)
+    }
+
+    companion object {
+        /** The session served now: a connected 1:1 walkie call's, else the group's; one call at a time, so never both. */
+        fun serving(
+            call: CallState?,
+            group: GroupCallState?,
+        ): TalkSession? =
+            call?.takeIf { it.walkie && it.phase == CallPhase.Connected }?.let {
+                TalkSession(it.id, listOf(it.peerId), reports = it.peerReportsHeard, degraded = it.degraded)
+            } ?: group?.let { TalkSession(it.id, it.members, group = it.groupId) }
+    }
+}
+
+/**
  * The walkie-talkie's half of a call (docs/VOICE_CALLS.md §3.11, ADR 2026-10.79yb): while [CallManager]'s call is a
  * connected walkie session, a held button streams a burst to the peer as it is spoken — a chunk of Opus packets every
  * [WalkiePolicy.CHUNK_MS] ([TalkWire]), each a sealed `talk` frame nobody custodies — and the peer's bursts play as their chunks
@@ -148,6 +198,10 @@ internal enum class TalkPath(
  *
  * Each burst each way, and each session's totals as it ends, go into the field log ([field], ADR 2026-10.a239's
  * amendment): counts, times and the way to the peer, never a sound.
+ *
+ * **A group walkie session** ([groups], the group mesh call's Phase 1, debug builds only) is served the same way: each
+ * burst goes to every member, one `talk` frame each ([send]), and the members' bursts play one after another in the
+ * order each began to arrive ([SpeakerBursts]); [speaking] names whose plays. It takes no reports and no transcript.
  */
 internal class WalkieTalk(
     private val calls: CallManager,
@@ -170,6 +224,8 @@ internal class WalkieTalk(
     private val cue: (TalkCue) -> Unit = {},
     // The Calls screen's "Hands-free sensitivity" (C-3.11-11), read at every frame the armed microphone hears.
     private val sensitivity: () -> VoxSensitivity = { VoxSensitivity.DEFAULT },
+    // The group walkie's session, where this build runs one (the group mesh call's Phase 1).
+    private val groups: GroupCallManager? = null,
 ) {
     private val _talk = MutableStateFlow<Talk>(Talk.Idle())
     val talk: StateFlow<Talk> = _talk.asStateFlow()
@@ -184,6 +240,15 @@ internal class WalkieTalk(
 
     // The session's numbers for the diagnostics card ([stats]).
     private val meter = WalkieMeter()
+
+    // The transcript this session writes to: none in a group session (C-3.11-9 names one peer's lines).
+    @Volatile
+    private var tx: WalkieTranscriber? = transcript
+
+    private val _speaking = MutableStateFlow<String?>(null)
+
+    /** Who spoke the burst playing now, in a 1:1 or a group session; null while none plays. */
+    val speaking: StateFlow<String?> = _speaking.asStateFlow()
 
     // Whether the Wi-Fi Aware link to the walkie call's peer is held now (`TalkLinks.raise`).
     @Volatile
@@ -267,20 +332,40 @@ internal class WalkieTalk(
 
     fun start() {
         scope.launch {
-            calls.state
-                .map { it?.takeIf(::isSession) }
+            combine(calls.state, groups?.state ?: flowOf(null)) { call, group -> TalkSession.serving(call, group) }
                 .distinctUntilChanged { a, b -> a?.id == b?.id }
-                .collectLatest { state ->
-                    if (state != null) session(state) else idle()
+                .collectLatest { session ->
+                    if (session != null) session(session) else idle()
                 }
         }
         scope.launch {
             calls.state
                 .map { it?.takeIf { s -> s.walkie && s.phase != CallPhase.Ended } }
                 .distinctUntilChanged { a, b -> a?.id == b?.id }
-                .collectLatest { call -> if (call != null) linking(call) else _link.value = null }
+                .collectLatest { call ->
+                    if (call != null) {
+                        linking(call)
+                    } else if (groups?.state?.value == null) {
+                        _link.value = null
+                    }
+                }
+        }
+        groups?.let { g ->
+            scope.launch {
+                g.state
+                    .distinctUntilChanged { a, b -> a?.id == b?.id }
+                    .collectLatest { group ->
+                        if (group != null) {
+                            linking(group)
+                        } else if (calls.state.value?.walkie != true) {
+                            _link.value = null
+                        }
+                    }
+            }
         }
     }
+
+    private fun current(): TalkSession? = TalkSession.serving(calls.state.value, groups?.state?.value)
 
     /**
      * From the ring to the hang-up of a walkie call: track the link to its peer, and keep holding a Wi-Fi Aware one
@@ -303,20 +388,42 @@ internal class WalkieTalk(
         }
     }
 
+    /**
+     * A group session's links (the group mesh call's Phase 1): the best link any member's chunk would take, and a hold
+     * on a Wi-Fi Aware link to the first [MAX_HELD] members, all the radio keeps (`NanLinkHolds`); Bluetooth carries
+     * the rest.
+     */
+    private suspend fun linking(group: GroupCallState) {
+        val mesh = links ?: return
+        coroutineScope {
+            launch {
+                val each = group.members.map { m -> mesh.linkTo(m) { false } }
+                combine(each) { links -> links.minBy { it.ordinal } }.collect { _link.value = it }
+            }
+            while (true) {
+                holding =
+                    group.members
+                        .take(MAX_HELD)
+                        .map { mesh.raise(it) }
+                        .any { it }
+                delay(WalkiePolicy.LINK_ASK_MS)
+            }
+        }
+    }
+
     /** The session's numbers now, for the call screen's diagnostics card; read once a second while it shows. */
     fun stats(): WalkieStats {
-        val peerId =
-            calls.state.value
-                ?.takeIf { it.walkie }
-                ?.peerId
+        val peerId = current()?.peers?.firstOrNull()
         return meter.snapshot().copy(path = peerId?.let(::pathTo))
     }
 
-    // Whether the walkie call's peer said it holds a cast ticket (§2.7): then a relay that sells casts carries ours.
+    // Whether the walkie call's peer said it holds a cast ticket (§2.7): then a relay that sells casts carries ours. A
+    // group session's members say nothing of theirs.
     private fun peerTicketed(): Boolean =
-        calls.state.value
-            ?.takeIf { it.walkie }
-            ?.peerCastTicketed == true
+        groups?.state?.value == null &&
+            calls.state.value
+                ?.takeIf { it.walkie }
+                ?.peerCastTicketed == true
 
     // Where a chunk to the peer goes now ("Wi-Fi Aware · direct · held"), and whether the call holds that link.
     private fun pathTo(peerId: String): String? {
@@ -336,15 +443,15 @@ internal class WalkieTalk(
                 log("walkie: a press took hands-free burst ${o.burst} over")
                 return@withLock true
             }
-            val call = calls.state.value?.takeIf(::isSession) ?: return@withLock false
+            val call = current() ?: return@withLock false
             // Half duplex: what plays waits for the release.
             hold(true)
             val b = burst
             // Open before the microphone, whose first read comes on its own thread.
-            transcript?.begin(b, mine = true)
+            tx?.begin(b, mine = true)
             val take = recorder.start(headset())
             if (take == null) {
-                transcript?.abandon(mine = true)
+                tx?.abandon(mine = true)
                 hold(false)
                 _talk.value = rest(Talk.Note.NO_MIC)
                 return@withLock false
@@ -370,10 +477,7 @@ internal class WalkieTalk(
         val armed =
             armLock.withLock {
                 if (_handsFree.value) return@withLock true
-                if (calls.state.value
-                        ?.takeIf(::isSession)
-                        ?.id != callId
-                ) {
+                if (current()?.id != callId) {
                     return@withLock false
                 }
                 // Not while a burst holds the microphone: the press, and its loop, come first.
@@ -409,12 +513,12 @@ internal class WalkieTalk(
         if (!lock.tryLock()) return TalkRecorder.Take.LATER
         try {
             if (!_handsFree.value) return TalkRecorder.Take.REFUSED
-            val call = calls.state.value?.takeIf(::isSession) ?: return TalkRecorder.Take.REFUSED
+            val call = current() ?: return TalkRecorder.Take.REFUSED
             if (outgoing != null) return TalkRecorder.Take.LATER
             hold(true)
             val b = burst++
             // Open before the recorder hands the held audio to the tap, right after this returns.
-            transcript?.begin(b, mine = true)
+            tx?.begin(b, mine = true)
             val o = begin(call, b, take)
             scope.launch {
                 take.ended.await()
@@ -426,9 +530,9 @@ internal class WalkieTalk(
         }
     }
 
-    // A burst [take] numbered [b] begins streaming to [call]'s peer; under the talk lock, without waiting.
+    // A burst [take] numbered [b] begins streaming to [call]'s peers; under the talk lock, without waiting.
     private fun begin(
-        call: CallState,
+        call: TalkSession,
         b: Int,
         take: TalkRecorder.Burst,
     ): Outgoing {
@@ -476,7 +580,7 @@ internal class WalkieTalk(
                 // Joins the drain, so every byte recorded has reached the streamer before its channel closes.
                 recorder.stop(o.take)
                 // Every sample spoken has been through the tap: sent or not, the model hears it.
-                transcript?.end(o.burst, mine = true)
+                tx?.end(o.burst, mine = true)
                 o
             }
         // After the stop: the microphone never takes the tone into the burst, and an armed one is still open.
@@ -498,7 +602,7 @@ internal class WalkieTalk(
                 outgoing = null
                 o.ticker.cancel()
                 recorder.cancel(o.take)
-                transcript?.abandon(mine = true)
+                tx?.abandon(mine = true)
                 o
             }
         if (o != null) {
@@ -529,12 +633,11 @@ internal class WalkieTalk(
         meter.held(on, clock())
     }
 
-    private fun isSession(state: CallState): Boolean = state.walkie && state.phase == CallPhase.Connected
-
     private suspend fun idle() {
         disarm()
         drop(force = true)
         _talk.value = Talk.Idle()
+        _speaking.value = null
     }
 
     /**
@@ -542,14 +645,14 @@ internal class WalkieTalk(
      * and the rest with the end mark. Ended before its first chunk, it was a slipped thumb, and nothing goes at all.
      */
     private suspend fun stream(
-        call: CallState,
+        call: TalkSession,
         b: Int,
         packets: ReceiveChannel<ByteArray>,
         kept: Deferred<Boolean>,
         vox: Boolean,
     ): Talk.Note {
         val chunker = TalkChunker()
-        val tag = TalkWire.tagOf(call.id)
+        val tag = call.tag
         var q = 0
         var delivered = 0
         var bytesOut = 0
@@ -566,10 +669,11 @@ internal class WalkieTalk(
             val chunk = TalkWire.encode(tag, TalkChunk(b = b, q = q++, a = audio, e = end))
             bytesOut += chunk.size
             // No link at this instant (a held link coming round again, say) is worth a moment's wait; the chunks
-            // behind it queue meanwhile and go in order.
+            // behind it queue meanwhile and go in order. A group's chunk waits only while no member took it: one
+            // member out of reach must not hold the rest back.
             var frame: Int? = null
             for (attempt in 0 until SEND_TRIES) {
-                frame = send(call.peerId, chunk, peerTicketed(), castToo())
+                frame = sendToAll(call, chunk)
                 if (frame != null || attempt == SEND_TRIES - 1) break
                 delay(SEND_RETRY_MS)
             }
@@ -586,11 +690,12 @@ internal class WalkieTalk(
         if (q == 0) return Talk.Note.TOO_SHORT
         out(if (keep) chunker.flush() else ByteArray(0), end = true)
         awaitReport(b, chunks = q, delivered = delivered)
-        recordOut(call.peerId, chunks = q, audioMs = chunker.totalMs, sent = delivered)
+        val first = call.peers.first()
+        recordOut(first, chunks = q, audioMs = chunker.totalMs, sent = delivered)
         log(
-            "walkie: ${burstWord(vox)} $b of ${chunker.totalMs}ms to ${call.peerId} in $q chunks " +
+            "walkie: ${burstWord(vox)} $b of ${chunker.totalMs}ms to ${call.peers.joinToString(",")} in $q chunks " +
                 "($bytesOut B before the seal), $delivered sealed, " +
-                "via ${pathTo(call.peerId) ?: "?"}; " +
+                "via ${pathTo(first) ?: "?"}; " +
                 "cut>sent ms ${timings.joinToString(
                     " ",
                 )}",
@@ -599,6 +704,19 @@ internal class WalkieTalk(
         sent.incrementAndGet()
         meter.burstSent()
         return Talk.Note.SENT
+    }
+
+    // One chunk to every peer of [call]: the frame bytes that left in all, or null when no peer's send took it.
+    private suspend fun sendToAll(
+        call: TalkSession,
+        chunk: ByteArray,
+    ): Int? {
+        var total: Int? = null
+        for (peer in call.peers) {
+            val frame = send(peer, chunk, peerTicketed(), castToo()) ?: continue
+            total = (total ?: 0) + frame
+        }
+        return total
     }
 
     // A burst's log name: a hands-free one says so (C-3.11-11).
@@ -633,24 +751,26 @@ internal class WalkieTalk(
         )
     }
 
-    /** One connected session with [call]'s peer: play what it streams, hang up when it goes quiet. */
-    private suspend fun session(call: CallState) {
+    /** One connected session with [call]'s peers: play what they stream, hang up when it goes quiet. */
+    private suspend fun session(call: TalkSession) {
         // Hands-free is armed per call (C-3.11-11), never carried into the next.
         disarm()
         burst = 0
         lastActivity = clock()
         meter.reset()
         transcript?.reset()
+        tx = if (call.group != null) null else transcript
         // C-3.11-10: reports go only to a peer that said it reads them, and only its reports judge our path.
-        val reports = call.peerReportsHeard
+        val reports = call.reports && call.group == null
         route = if (reports) TalkRoute(judged = meter::judged) else null
         val ledger = if (reports) HeardLedger() else null
-        log("walkie: session ${call.id} with ${call.peerId}${if (call.degraded) " (degraded from a live call)" else ""}")
+        val with = call.group?.let { "group $it (${call.peers.size} members)" } ?: call.peers.single()
+        log("walkie: session ${call.id} with $with${if (call.degraded) " (degraded from a live call)" else ""}")
         try {
             coroutineScope {
-                launch { hangUpWhenIdle() }
+                launch { hangUpWhenIdle(call) }
                 if (ledger != null) launch { reporting(call, ledger) }
-                hear(call.id, ledger)
+                hear(call, ledger)
             }
         } finally {
             route = null
@@ -663,11 +783,13 @@ internal class WalkieTalk(
     /** Plays the peer's bursts as their chunks land, in order, until the session ends. */
     @Suppress("CyclomaticComplexMethod") // one loop over every way a chunk can land: first, in order, late, last
     private suspend fun hear(
-        callId: String,
+        call: TalkSession,
         ledger: HeardLedger?,
     ) = coroutineScope {
-        val inbox = calls.talk.filter { it.callId == callId }.produceIn(this)
+        val inbox = calls.talk.filter { it.callId == call.id }.produceIn(this)
         val queue = TalkQueue()
+        // A group's speakers' bursts in one numbering, in the order each began to arrive; a 1:1 session's keep their own.
+        val numbering = if (call.group != null) SpeakerBursts() else null
         var skipped = 0
         var cutShort = 0
         // Per burst, for its log line: when each chunk came, the chunks skipped, and when the burst began to play.
@@ -678,10 +800,11 @@ internal class WalkieTalk(
         fun take(t: TalkIn) {
             // Counted before the queue, which drops the second copy of a chunk that came both ways.
             ledger?.note(t.chunk, t.viaRelay, t.at)
-            if (queue.offer(t.chunk, t.at)) {
+            val chunk = call.numbered(t, numbering)
+            if (chunk != null && queue.offer(chunk, t.at)) {
                 chunksIn.incrementAndGet()
-                arrivals.getOrPut(t.chunk.b) { mutableListOf() } += t.at
-                meter.chunkIn(t.chunk, t.at, t.sentAt, t.frameBytes)
+                arrivals.getOrPut(chunk.b) { mutableListOf() } += t.at
+                meter.chunkIn(chunk, t.at, t.sentAt, t.frameBytes)
             }
             lastActivity = clock()
         }
@@ -694,11 +817,8 @@ internal class WalkieTalk(
                         skipped = queue.skipped
                         burstSkipped = if (step.first) skippedNow else burstSkipped + skippedNow
                         if (step.first) {
-                            playing = true
-                            playedAt = clock()
-                            arrivals[step.burst]?.minOrNull()?.let { meter.started(it, playedAt) }
-                            if (_talk.value.let { it is Talk.Idle || it is Talk.Listening }) _talk.value = Talk.Hearing
-                            transcript?.begin(step.burst)
+                            playedAt =
+                                opened(step.burst, arrivals[step.burst]?.minOrNull(), call.speakerOf(step.burst, numbering))
                         }
                         meter.played(step.audio, step.first, clock())
                         withContext(Dispatchers.IO) { player.play(OpusPackets.split(step.audio), step.first, step.last) }
@@ -706,9 +826,11 @@ internal class WalkieTalk(
                             // Played out: the armed gate's guard runs from here.
                             playedOutAt = clock()
                             playing = false
+                            _speaking.value = null
                             // Played out: every sample has been through the tap, so the burst is whole.
-                            transcript?.end(step.burst)
-                            logHeard(step.burst, arrivals.remove(step.burst).orEmpty(), playedAt, burstSkipped, step.cutShort)
+                            tx?.end(step.burst)
+                            val from = numbering?.let { " from ${call.speakerOf(step.burst, it) ?: "?"}" }.orEmpty()
+                            logHeard(step.burst, arrivals.remove(step.burst).orEmpty(), playedAt, burstSkipped, step.cutShort, from)
                             heard.incrementAndGet()
                             meter.burstHeard()
                             if (_talk.value == Talk.Hearing) _talk.value = rest()
@@ -736,10 +858,27 @@ internal class WalkieTalk(
             }
         } finally {
             playing = false
+            _speaking.value = null
             player.close()
-            transcript?.abandon()
+            tx?.abandon()
             if (_talk.value == Talk.Hearing) _talk.value = rest()
         }
+    }
+
+    // Burst [b] begins to play, spoken by [speaker]: the screen, the meter and the transcript hear of it. When it began,
+    // for its log line; [firstArrival] is when its first chunk came.
+    private fun opened(
+        b: Int,
+        firstArrival: Long?,
+        speaker: String?,
+    ): Long {
+        playing = true
+        val at = clock()
+        _speaking.value = speaker
+        firstArrival?.let { meter.started(it, at) }
+        if (_talk.value.let { it is Talk.Idle || it is Talk.Listening }) _talk.value = Talk.Hearing
+        tx?.begin(b)
+        return at
     }
 
     // One line per burst heard, in the log and the field log: when each chunk came after the first, whether its last
@@ -750,11 +889,12 @@ internal class WalkieTalk(
         playedAt: Long,
         skipped: Int,
         cutShort: Boolean,
+        from: String,
     ) {
         val first = at.minOrNull() ?: return
         val offsets = at.joinToString("/") { "${it - first}" }
         val cut = if (cutShort) ", cut short" else ""
-        log("walkie: heard burst $b: ${at.size} chunks, $skipped skipped$cut, arrivals +$offsets ms, began +${playedAt - first} ms")
+        log("walkie: heard burst $b$from: ${at.size} chunks, $skipped skipped$cut, arrivals +$offsets ms, began +${playedAt - first} ms")
         field.record(
             FieldEvent.Talk(
                 TalkDirection.IN,
@@ -772,16 +912,17 @@ internal class WalkieTalk(
      * chunk out goes by.
      */
     private suspend fun reporting(
-        call: CallState,
+        call: TalkSession,
         ledger: HeardLedger,
     ) = coroutineScope {
-        val tag = TalkWire.tagOf(call.id)
+        val tag = call.tag
+        val peerId = call.peers.single()
         launch {
-            calls.talkReports.filter { it.callId == call.id }.collect { judge(call.peerId) { report(it.report) } }
+            calls.talkReports.filter { it.callId == call.id }.collect { judge(peerId) { report(it.report) } }
         }
         while (true) {
-            for (report in ledger.due(clock())) report(call.peerId, tag, report)
-            judge(call.peerId) { expire(clock()) }
+            for (report in ledger.due(clock())) report(peerId, tag, report)
+            judge(peerId) { expire(clock()) }
             delay(REPORT_TICK_MS)
         }
     }
@@ -810,12 +951,12 @@ internal class WalkieTalk(
         log("walkie: $verdict")
     }
 
-    private suspend fun hangUpWhenIdle() {
+    private suspend fun hangUpWhenIdle(call: TalkSession) {
         while (true) {
             val left = lastActivity + WalkiePolicy.IDLE_END_MS - clock()
             if (left <= 0) {
                 log("walkie: no burst either way for ${WalkiePolicy.IDLE_END_MS / MS_PER_MIN} min; hanging up")
-                calls.hangUp()
+                if (call.group != null) groups?.leave() else calls.hangUp()
                 return
             }
             delay(left)
@@ -833,5 +974,8 @@ internal class WalkieTalk(
         // How often the session looks for reports due out and reports overdue in (C-3.11-10).
         const val REPORT_TICK_MS = 250L
         const val MS_PER_MIN = 60_000L
+
+        // Wi-Fi Aware links a group session holds at once: all `NanLinkHolds` keeps.
+        const val MAX_HELD = 2
     }
 }

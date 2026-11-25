@@ -69,7 +69,8 @@ data class CallState(
 /**
  * One chunk of the peer's walkie burst in the connected session [callId] (§3.11), stamped [at] on this phone's clock:
  * its frame was [frameBytes] and stamped [sentAt] by its sender (0: unknown), for the walkie's diagnostics, and a relay
- * cast it rather than a radio when [viaRelay] (C-3.11-10).
+ * cast it rather than a radio when [viaRelay] (C-3.11-10). [speaker] is who spoke it in a group session
+ * ([GroupCallManager]); null in a 1:1 session, whose peer it is.
  */
 class TalkIn(
     val callId: String,
@@ -78,6 +79,7 @@ class TalkIn(
     val sentAt: Long = 0L,
     val frameBytes: Int = 0,
     val viaRelay: Boolean = false,
+    val speaker: String? = null,
 )
 
 /** The peer's [report] of a burst of ours in the connected walkie session [callId] (C-3.11-10). */
@@ -204,6 +206,10 @@ data class CallTimings(
  * [FieldEvent.CallStart] as it begins and one [FieldEvent.CallEnd] as it ends — an offer refused or never rung
  * included — written beside the thread's record, never instead of it, and never on anything slower than a queue.
  *
+ * **One call at a time, a group walkie's session included** ([busyElsewhere], the group mesh call's Phase 1): while
+ * this phone is in a group session, [start] refuses [CallRefusal.BUSY] and an offer is declined busy; a chunk from a
+ * member of that session, tagged for it, goes to [talk] under its id ([groupTalk]).
+ *
  * **A call relays through one TURN server, the nearest** ([ranking], docs/SPOOL_PROTOCOL.md C-7.6-51 to C-7.6-54):
  * each spool that names its servers is asked for the one [TurnRanking] ranks best, and of the credentials that come
  * back from such spools the media is handed one. Where that server refuses the allocation (486 or 508) before this
@@ -238,6 +244,10 @@ class CallManager(
     private val networked: () -> Boolean = { true },
     private val field: FieldRecorder = FieldRecorder.NONE,
     private val ranking: TurnRanking = TurnRanking(),
+    // Whether a group walkie session holds the phone (GroupCallManager): then this is busy.
+    private val busyElsewhere: () -> Boolean = { false },
+    // The group walkie session a chunk tagged [tag] from [senderId] belongs to (GroupCallManager.onTalk), or null.
+    private val groupTalk: (senderId: String, tag: Int) -> String? = { _, _ -> null },
 ) : CallControl {
     private class Live(
         val id: String,
@@ -420,7 +430,7 @@ class CallManager(
         val instead = mayBecomeWalkie(peerId, kind, asWalkie)
         val l =
             mutex.withLock {
-                if (live?.phase?.let { it != CallPhase.Ended } == true) return CallRefusal.BUSY
+                if (holdsThePhone()) return CallRefusal.BUSY
                 Live(id = newId(), peerId = peerId, outgoing = true, startedAt = clock(), phase = CallPhase.Calling).also {
                     it.walkie = asWalkie
                     it.walkieInstead = instead
@@ -560,7 +570,9 @@ class CallManager(
      * while this phone's call is a connected walkie session with that peer and the chunk names it. Returns at once; a
      * talk frame is never re-served, and the player orders and dedups by burst and chunk. [sentAt] and [frameBytes]
      * are the frame's, measured for the diagnostics only; [viaRelay] is whether a spool cast it (C-3.11-10). A report of
-     * one of our bursts ([TalkWire.decodeReport]) goes to [talkReports] under the same rule instead.
+     * one of our bursts ([TalkWire.decodeReport]) goes to [talkReports] under the same rule instead. A chunk from a
+     * member of this phone's group walkie session, tagged for it ([groupTalk]), goes to [talk] under that session's id,
+     * naming its speaker; a group session takes no reports.
      */
     suspend fun onTalk(
         senderId: String,
@@ -574,8 +586,12 @@ class CallManager(
             return
         }
         val (tag, chunk) = TalkWire.decode(bytes) ?: return
-        val id = sessionWith(senderId, tag) ?: return
-        talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay))
+        sessionWith(senderId, tag)?.let { id ->
+            talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay))
+            return
+        }
+        val group = groupTalk(senderId, tag) ?: return
+        talkIn.trySend(TalkIn(group, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId))
     }
 
     // The connected walkie session with [senderId] that a chunk or report tagged [tag] names, if there is one.
@@ -634,15 +650,27 @@ class CallManager(
     }
 
     /**
-     * An offer this phone declines without ringing — a kind switched off, nothing to relay through, or no live path at
-     * all — or null.
+     * An offer this phone declines without ringing — a kind switched off, nothing to relay through, no live path at
+     * all, or a group walkie session holding the phone — or null.
      */
     private fun declinedUnrung(
         sender: String,
         p: CallPayload,
         current: Live?,
         now: Long,
-    ): List<Send>? = switchedOff(sender, p, current) ?: relayRefused(sender, p, current, now) ?: noLivePath(sender, p, current)
+    ): List<Send>? =
+        switchedOff(sender, p, current) ?: relayRefused(sender, p, current, now) ?: noLivePath(sender, p, current)
+            ?: busyInGroup(sender, p, current)
+
+    // A call, or a group walkie session ([busyElsewhere]), holds the phone.
+    private fun holdsThePhone(): Boolean = live?.phase?.let { it != CallPhase.Ended } == true || busyElsewhere()
+
+    /** C-3.3-2 for a group walkie session: busy, unrung; null while a call is live, which answers busy or glare itself. */
+    private fun busyInGroup(
+        sender: String,
+        p: CallPayload,
+        current: Live?,
+    ): List<Send>? = if (current == null && busyElsewhere()) busy(sender, p) else null
 
     /**
      * C-3.3-7: the no-answer DECLINE for an offer of a kind the person switched off, or null to go on. Busy or not, so
@@ -790,6 +818,16 @@ class CallManager(
         return true
     }
 
+    /** C-3.3-2: [sender]'s offer declined busy, unrung. */
+    private fun busy(
+        sender: String,
+        p: CallPayload,
+    ): List<Send> {
+        bury(p.id, CallPayload.PHASE_DECLINE, CallPayload.REASON_BUSY)
+        refused(sender, p, CallEndReason.BUSY)
+        return listOf(Send(sender, CallPayload(id = p.id, ph = CallPayload.PHASE_DECLINE, rsn = CallPayload.REASON_BUSY)))
+    }
+
     /** C-3.5-1: [current] is our own unanswered call to [sender], whose offer crossed it. */
     private fun isGlare(
         current: Live,
@@ -807,11 +845,7 @@ class CallManager(
         me: String,
         now: Long,
     ): List<Send> {
-        if (!isGlare(current, sender)) {
-            bury(p.id, CallPayload.PHASE_DECLINE, CallPayload.REASON_BUSY)
-            refused(sender, p, CallEndReason.BUSY)
-            return listOf(Send(sender, CallPayload(id = p.id, ph = CallPayload.PHASE_DECLINE, rsn = CallPayload.REASON_BUSY)))
-        }
+        if (!isGlare(current, sender)) return busy(sender, p)
         if (me < sender) {
             // Ours survives: the peer drops its own offer and answers ours.
             bury(p.id, CallPayload.PHASE_OFFER, null)

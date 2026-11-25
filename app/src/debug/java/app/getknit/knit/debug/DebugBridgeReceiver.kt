@@ -30,6 +30,9 @@ import app.getknit.knit.call.CaptureHealth
 import app.getknit.knit.call.CaptureProfile
 import app.getknit.knit.call.DirectCallPath
 import app.getknit.knit.call.DirectMode
+import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.GroupCallState
+import app.getknit.knit.call.GroupJoin
 import app.getknit.knit.call.NoteStt
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.PassGate
@@ -92,12 +95,14 @@ import app.getknit.knit.data.settings.TranscriptStore
 import app.getknit.knit.data.sticker.Sticker
 import app.getknit.knit.data.webp.WebpTranscode
 import app.getknit.knit.demo.DemoCalls
+import app.getknit.knit.di.GROUP_WALKIE_WIRED
 import app.getknit.knit.di.LIVE_CALLS_WIRED
 import app.getknit.knit.di.WALKIE_WIRED
 import app.getknit.knit.di.demoGoRequested
 import app.getknit.knit.di.loraPlane
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.displayNameFor
+import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.FastPathDrop
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.MeshController
@@ -3607,6 +3612,41 @@ class DebugBridgeReceiver :
         }
     }
 
+    /** `CALL`'s `groupstart` (a new session) and `groupjoin` (`--es session`): on `--es group`, with its other members. */
+    private suspend fun groupJoin(intent: Intent): JSONObject {
+        if (!GROUP_WALKIE_WIRED) return reply("error", "this build wires no group walkie")
+        val groups = getKoin().get<GroupCallManager>()
+        val groupId = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
+        val group = getKoin().get<GroupRepository>().find(groupId)?.takeIf { !it.left } ?: return reply("error", "no group $groupId")
+        val me = getKoin().get<Identity>().nodeId()
+        // Our voice goes only where the receiving side would take theirs (`InboundPipeline.handleTalk`): never to a blocked
+        // member, nor one whose DM this phone has not accepted.
+        val settings = getKoin().get<SettingsStore>()
+        val blocked = settings.blockedNodeIds.first()
+        val accepted = AcceptanceSnapshot.of(settings, getKoin().get<PeerRepository>(), getKoin().get<MessageRepository>(), me)
+        val members =
+            GroupMembersStore.decode(group.members).filter { it != me && it !in blocked && accepted.isAccepted(it) }
+        val (joined, id) =
+            when (val session = intent.getStringExtra("session")) {
+                null -> groups.start(groupId, members)
+                else -> groups.join(session, groupId, members) to session
+            }
+        val ok = joined == GroupJoin.JOINED || joined == GroupJoin.ALREADY
+        return reply(if (ok) "ok" else "refused", joined.name).put("session", id ?: JSONObject.NULL)
+    }
+
+    private fun groupCallJson(
+        s: GroupCallState,
+        speaking: String?,
+    ): JSONObject =
+        JSONObject()
+            .put("session", s.id)
+            .put("groupId", s.groupId)
+            .put("members", JSONArray(s.members))
+            .put("joinedAt", s.joinedAt)
+            .put("heard", JSONObject().apply { s.heard.forEach { (member, at) -> put(member, at) } })
+            .put("speaking", speaking ?: JSONObject.NULL)
+
     /**
      * Drives the experimental voice calls (docs/VOICE_CALLS.md): `--es op` is `state` (the default: the call, its
      * selected candidate pair as `route`, the relay-only toggle and the Wi-Fi Direct leg), `start --es peer <id>`,
@@ -3656,6 +3696,12 @@ class DebugBridgeReceiver :
      * zeroes what the standard path records, a dead microphone for a trial on a phone whose works. `state` carries
      * `capture`: the profile the next call opens on and why, and the open call's microphone (`profile`, `switched`,
      * `health`: WATCHING, LIVE, SILENCED, SWITCHED or DEAD). Hosting (ADR 2026-10.w3dw): `directHost`.
+     *
+     * The group walkie (the group mesh call's Phase 1, debug builds only): `groupstart --es group <id>` opens a session
+     * on that group and replies its `session` id; `groupjoin --es group <id> --es session <id>` joins it on another
+     * member's phone (nothing on the wire announces it in this phase); `groupleave` leaves. In a session, `talk` and
+     * `vox` send to every member, and `state`'s `group` block names the session, its `members`, when each was last
+     * `heard`, and who is `speaking` now.
      */
 
     @Suppress("CyclomaticComplexMethod", "ReturnCount", "LongMethod") // a flat dispatch over the ops
@@ -3711,6 +3757,15 @@ class DebugBridgeReceiver :
                 val on = intent.getBooleanExtra("on", true)
                 calls.setMuted(on)
                 return reply("ok", if (on) "muted" else "unmuted")
+            }
+
+            "groupstart", "groupjoin" -> {
+                return groupJoin(intent)
+            }
+
+            "groupleave" -> {
+                val groups = getKoin().getOrNull<GroupCallManager>() ?: return reply("error", "this build wires no group walkie")
+                return reply(if (groups.leave()) "ok" else "error", "left")
             }
 
             "talk" -> {
@@ -4004,6 +4059,13 @@ class DebugBridgeReceiver :
                         .put("degraded", it.degraded)
                         .put("peerCastTicketed", it.peerCastTicketed)
                 } ?: JSONObject.NULL,
+            ).put(
+                "group",
+                getKoin()
+                    .getOrNull<GroupCallManager>()
+                    ?.state
+                    ?.value
+                    ?.let { groupCallJson(it, getKoin().getOrNull<WalkieTalk>()?.speaking?.value) } ?: JSONObject.NULL,
             ).put(
                 "walkie",
                 getKoin().getOrNull<WalkieTalk>()?.let {

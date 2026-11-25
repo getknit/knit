@@ -240,6 +240,24 @@ doc). **Don't start a deferred item without explicit direction.**
     - The thread's names as key terms (`sttKeyterms`, as a call gets).
     - Transcribing a staged note before it is sent.
 
+- **Group mesh calls: a group walkie** (planned 2026-11-25, branch `feat/group-mesh-calls`). Members of a group in
+  range hear each other's walkie bursts. Decided with the maintainer: starting one **notifies** members and never
+  rings; every group chunk is **signed**; chunks travel **at least one relay hop** and are never custodied.
+  - **Phase 1, the spike** (debug builds only, `di/CallWiring.GROUP_WALKIE_WIRED`, nothing new on the wire): built.
+    `call/GroupWalkie.kt` (`GroupCallManager`, beside a still-1:1 `CallManager`; `SpeakerBursts`, which numbers several
+    speakers' bursts in arrival order for one `TalkQueue`), `WalkieTalk` serving a `TalkSession` of either kind, each
+    group chunk fanned out as one pairwise `talk` frame per member, joined by `…debug.CALL --es op groupjoin`. Still
+    owed: the call surfaces in group mode (`CallActivity`, `CallService`, `CallBar`, `SystemCallSync`), and the
+    three-to-four-phone trial (loss and delay for a neighbour and a relayed member, sender bytes/s, battery) whose
+    numbers set Phase 2's beacon period and link holds.
+  - **Phase 2, the wire:** an ADR and `docs/VOICE_CALLS.md` §3.15 after a crypto and security design pass; a
+    `CAP_GROUP_WALKIE` bit; a non-custodial, signed `gcall` beacon at ttl 1 on the group seal carrying each speaker's
+    per-session talk key (the sender-key chain's `MAX_EPOCH_MESSAGES` cannot carry a chunk stream); a signed `gtalk`
+    chunk under that key at ttl 1 (the router's suppressed flood is the relay hop); the heads-up on the groups channel,
+    a thread banner, a record line, per-speaker transcripts and a build flag.
+  - **Phase 3:** group casts through a spool (C-7.7-13 forbids them now), more than one hop, aggregated loss reports,
+    and a full-duplex live conference on a Wi-Fi Direct group among neighbours.
+
 - **Enforcing the mesh-lab chaos job** (`mesh-lab-chaos` in `.github/workflows/ci.yml`, 2026-09-24). The first
   whole-package heavy-tail sweep failed nine scenarios on main; triaged 2026-09-24. Four are mesh bugs, filed as
   work items: **#83** a both-initiate loser's late opening DM fails AEAD and is never recovered (fixed by ADR
