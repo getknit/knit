@@ -461,9 +461,11 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     `webrtc: pairs …`: every answered candidate pair, fastest first, with its round trip and the selected one starred —
     what a switch to a relay pair was chosen on.
   - **The group walkie** (the group mesh call's Phase 1 spike, debug builds only, `GROUP_WALKIE_WIRED`;
-    `.agents/memory/roadmap.md`): `--es op groupstart --es group <groupId>` opens a session on a group this phone is
-    in and replies its `session` id; `--es op groupjoin --es group <groupId> --es session <id>` joins it on each other
-    member's phone (nothing on the wire announces a session in this phase); `groupleave` leaves. A join with Knit in
+    `.agents/memory/roadmap.md`): `--es op groupstart --es group <groupId|name>` joins the channel of a group this phone
+    is in (named by its id, or by its shared name when that names one group), the same `gw-<groupId>` session its chat's
+    Mesh call button joins, and replies its `session` id, `groupId` and the `members` it sends to; `--es op groupjoin
+    --es group <groupId> --es session <id>` joins another session by its id (nothing on the wire announces a session in
+    this phase); `groupleave` leaves. A join with Knit in
     the foreground opens the call screen (`screen: true`), which starts the microphone's service once RECORD_AUDIO is
     granted. Members this phone blocked, or whose DM it never accepted, are left out of the session. In a session, `talk`
     (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk to every member as its own

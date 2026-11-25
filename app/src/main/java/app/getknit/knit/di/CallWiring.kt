@@ -79,6 +79,7 @@ import app.getknit.knit.ui.call.CallBarHost
 import app.getknit.knit.ui.call.CallController
 import app.getknit.knit.ui.call.CallFaces
 import app.getknit.knit.ui.call.CallService
+import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.call.TalkLinks
 import app.getknit.knit.ui.call.TalkPath
 import app.getknit.knit.ui.call.TalkPlayer
@@ -584,6 +585,8 @@ private fun Module.walkieGraph() {
                 log = { line -> Log.i(TAG, line) },
             )
         }
+        // The group chat's Mesh call button and the debug bridge join a group's channel through it.
+        single { GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get()) }
     }
     single { TalkPlayer(tap = if (STT_WIRED) get<WalkieTranscriber>() else null) }
     single {

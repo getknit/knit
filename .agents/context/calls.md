@@ -142,11 +142,14 @@ lines.
   **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupJoin`,
   `SpeakerBursts`), `TalkSession` and `WalkieTalk.speaking` / `sendToAll` in `ui/call/WalkieTalk.kt`, `TalkIn.speaker`,
   `CallManager`'s `busyElsewhere` / `groupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`,
-  `SystemCallRequest.group`, `CallFaces.ofCall` / `groupCallTitle`, `GROUP_WALKIE_WIRED` or
+  `SystemCallRequest.group`, `CallFaces.ofCall` / `groupCallTitle`, `ui/call/GroupWalkieEntry` (`channelOf`), the group
+  chat's Mesh call button (`ChatViewModel.startMeshCall`'s group branch, `groupWalkie`), `GROUP_WALKIE_WIRED` or
   `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
   READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike with nothing new on the
   wire (a group chunk is one ordinary pairwise `talk` frame per member, so C-3.11-6's rules hold for each), joined only
-  through the bridge; one call at a time across the two managers; the members' bursts play one after another in
+  through `GroupWalkieEntry`: each group has one channel (`gw-<groupId>`) its chat's Mesh call button and the bridge's
+  `groupstart` both join, with no announcement, and blocked or unaccepted members left out; one call at a time across
+  the two managers; the members' bursts play one after another in
   arrival order, and a group session takes no reports (C-3.11-10), casts beyond the pairwise ones or transcript. The
   call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow `CallControl`,
   which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing walkie call whose

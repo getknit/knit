@@ -32,7 +32,6 @@ import app.getknit.knit.call.DirectCallPath
 import app.getknit.knit.call.DirectMode
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallState
-import app.getknit.knit.call.GroupJoin
 import app.getknit.knit.call.NoteStt
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.PassGate
@@ -102,7 +101,6 @@ import app.getknit.knit.di.demoGoRequested
 import app.getknit.knit.di.loraPlane
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.displayNameFor
-import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.FastPathDrop
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.MeshController
@@ -186,6 +184,7 @@ import app.getknit.knit.translate.TranslateDirection
 import app.getknit.knit.ui.call.CallActivity
 import app.getknit.knit.ui.call.DefaultPath
 import app.getknit.knit.ui.call.DirectNetworkDetector
+import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.call.MicFeed
 import app.getknit.knit.ui.call.TalkPlayer
 import app.getknit.knit.ui.call.TalkRecorder
@@ -3614,33 +3613,28 @@ class DebugBridgeReceiver :
 
     /** `CALL`'s `groupstart` (a new session) and `groupjoin` (`--es session`): on `--es group`, with its other members. */
     private suspend fun groupJoin(
-        context: Context,
         intent: Intent,
         foreground: Boolean,
     ): JSONObject {
         if (!GROUP_WALKIE_WIRED) return reply("error", "this build wires no group walkie")
-        val groups = getKoin().get<GroupCallManager>()
-        val groupId = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
-        val group = getKoin().get<GroupRepository>().find(groupId)?.takeIf { !it.left } ?: return reply("error", "no group $groupId")
-        val me = getKoin().get<Identity>().nodeId()
-        // Our voice goes only where the receiving side would take theirs (`InboundPipeline.handleTalk`): never to a blocked
-        // member, nor one whose DM this phone has not accepted.
-        val settings = getKoin().get<SettingsStore>()
-        val blocked = settings.blockedNodeIds.first()
-        val accepted = AcceptanceSnapshot.of(settings, getKoin().get<PeerRepository>(), getKoin().get<MessageRepository>(), me)
-        val members =
-            GroupMembersStore.decode(group.members).filter { it != me && it !in blocked && accepted.isAccepted(it) }
-        val (joined, id) =
-            when (val session = intent.getStringExtra("session")) {
-                null -> groups.start(groupId, members)
-                else -> groups.join(session, groupId, members) to session
-            }
-        val ok = joined == GroupJoin.JOINED || joined == GroupJoin.ALREADY
-        // The call screen, as a call's: it starts the microphone's service once RECORD_AUDIO is granted.
-        if (ok && foreground && id != null) {
-            context.startActivity(CallActivity.intent(context, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-        return reply(if (ok) "ok" else "refused", joined.name).put("session", id ?: JSONObject.NULL).put("screen", ok && foreground)
+        val asked = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
+        // By its id, or by the name it was given (a renamed group's shared name), which must name one group this phone is in.
+        val repository = getKoin().get<GroupRepository>()
+        val joinable = repository.observeGroups().first().filterNot { it.left }
+        val named = joinable.filter { it.name.equals(asked, ignoreCase = true) }
+        if (named.size > 1) return reply("error", "'$asked' names ${named.size} groups: ${named.joinToString(",") { it.groupId }}")
+        val group = joinable.firstOrNull { it.groupId == asked } ?: named.singleOrNull() ?: return reply("error", "no group $asked")
+        val groupId = group.groupId
+        // The group's one channel, as its chat's Mesh call button joins it, unless `--es session` names another; the call
+        // screen opens as a call's, and it starts the microphone's service once RECORD_AUDIO is granted.
+        val entry = getKoin().get<GroupWalkieEntry>()
+        val session = intent.getStringExtra("session") ?: GroupWalkieEntry.channelOf(groupId)
+        val joined = entry.join(groupId, session, open = foreground) ?: return reply("error", "no group $asked")
+        return reply(if (joined.joined) "ok" else "refused", joined.join.name)
+            .put("session", session)
+            .put("groupId", groupId)
+            .put("members", JSONArray(joined.members))
+            .put("screen", joined.joined && foreground)
     }
 
     private fun groupCallJson(
@@ -3705,9 +3699,10 @@ class DebugBridgeReceiver :
      * `capture`: the profile the next call opens on and why, and the open call's microphone (`profile`, `switched`,
      * `health`: WATCHING, LIVE, SILENCED, SWITCHED or DEAD). Hosting (ADR 2026-10.w3dw): `directHost`.
      *
-     * The group walkie (the group mesh call's Phase 1, debug builds only): `groupstart --es group <id>` opens a session
-     * on that group and replies its `session` id; `groupjoin --es group <id> --es session <id>` joins it on another
-     * member's phone (nothing on the wire announces it in this phase); `groupleave` leaves. In a session, `talk` and
+     * The group walkie (the group mesh call's Phase 1, debug builds only): `groupstart --es group <id|name>` joins that
+     * group's channel (`GroupWalkieEntry.channelOf`, the id its chat's Mesh call button joins) and replies its `session`
+     * id; `groupjoin --es group <id> --es session <id>` joins another session by its id (nothing on the wire announces a
+     * session in this phase); `groupleave` leaves. In a session, `talk` and
      * `vox` send to every member, and `state`'s `group` block names the session, its `members`, when each was last
      * `heard`, and who is `speaking` now.
      */
@@ -3768,7 +3763,7 @@ class DebugBridgeReceiver :
             }
 
             "groupstart", "groupjoin" -> {
-                return groupJoin(context, intent, foreground)
+                return groupJoin(intent, foreground)
             }
 
             "groupleave" -> {

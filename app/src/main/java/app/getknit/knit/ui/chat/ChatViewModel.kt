@@ -12,6 +12,7 @@ import app.getknit.knit.TextLimits
 import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallRefusal
+import app.getknit.knit.call.GroupJoin
 import app.getknit.knit.call.NoteStt
 import app.getknit.knit.call.SttModelState
 import app.getknit.knit.call.VoiceNoteSpeech
@@ -145,6 +146,7 @@ import app.getknit.knit.translate.TranslateDirection
 import app.getknit.knit.translate.TranslateLang
 import app.getknit.knit.translate.TranslateOutcome
 import app.getknit.knit.translate.TranslateTarget
+import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.meshcoreAuthorLine
 import app.getknit.knit.ui.meshcoreNameClashes
 import app.getknit.knit.ui.meshcoreRoomClashKeys
@@ -867,6 +869,9 @@ class ChatViewModel(
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
+    // A group's Mesh call button (the group mesh call's Phase 1, debug builds only, `GROUP_WALKIE_WIRED`): it joins the
+    // group's walkie channel. Null everywhere else, which offers a group no call.
+    private val groupWalkie: GroupWalkieEntry? = null,
     // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s
     // initializer alone; a test hands in its own, since the real one opens the microphone.
     newRecorder: (CoroutineScope) -> VoiceRecorder = { scope -> VoiceRecorder(context, scope) },
@@ -2162,7 +2167,9 @@ class ChatViewModel(
                 meshcoreSharesPosition = publicId.sharesPosition.takeIf { isMeshcoreRoom },
                 isBlocked = isPeerThread && conversationId in blocked,
                 canCall = calls?.liveEnabled == true && callable && offers(Protocol.CAP_CALL),
-                canMeshCall = calls?.walkieEnabled == true && callable && offers(Protocol.CAP_WALKIE),
+                canMeshCall =
+                    (calls?.walkieEnabled == true && callable && offers(Protocol.CAP_WALKIE)) ||
+                        (groupWalkie != null && isGroup && members.size > 1),
                 verified = isPeerThread && peersByNode[conversationId]?.verified == true,
                 isGroup = isGroup,
                 memberCount = members.size,
@@ -4187,8 +4194,22 @@ class ChatViewModel(
     /** Calls this thread's peer (experimental). The call screen opens from the call layer; a refusal is a toast. */
     fun startCall() = placeCall(CallKind.LIVE)
 
-    /** Calls this thread's peer as a walkie-talkie over the mesh (§3.11); a peer without one is a toast. */
-    fun startMeshCall() = placeCall(CallKind.WALKIE)
+    /**
+     * Calls this thread's peer as a walkie-talkie over the mesh (§3.11); a peer without one is a toast. In a group, joins
+     * the group's walkie channel instead (the group mesh call's Phase 1), and the call screen opens on the join.
+     */
+    fun startMeshCall() {
+        val entry = groupWalkie?.takeIf { Conversations.kindFor(conversationId) == ConversationKind.GROUP }
+        if (entry == null) {
+            placeCall(CallKind.WALKIE)
+            return
+        }
+        // A group joins its walkie channel (the group mesh call's Phase 1): each member who taps hears the rest.
+        viewModelScope.launch {
+            val joined = entry.join(conversationId) ?: return@launch
+            if (joined.join == GroupJoin.BUSY) _events.tryEmit(R.string.chat_call_busy)
+        }
+    }
 
     private fun placeCall(kind: CallKind) {
         val calls = calls ?: return

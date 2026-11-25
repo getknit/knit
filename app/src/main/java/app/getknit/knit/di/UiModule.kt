@@ -51,6 +51,7 @@ import app.getknit.knit.ui.StorageGate
 import app.getknit.knit.ui.addcontact.AddContactViewModel
 import app.getknit.knit.ui.backup.BackupViewModel
 import app.getknit.knit.ui.blocked.BlockedUsersViewModel
+import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.chat.ChatViewModel
 import app.getknit.knit.ui.chat.MeshcoreNaming
 import app.getknit.knit.ui.chat.MessageDetailsViewModel
@@ -133,6 +134,8 @@ val uiModule =
                 if (CALLS_WIRED) get<CallManager>() else null,
                 freeUploads = if (ANYWHERE_WIRED) get<FreeUploads>() else null,
                 preferMeshCalls = if (LIVE_CALLS_WIRED && WALKIE_WIRED) get<CallPreferenceStore>().preferMesh else flowOf(false),
+                // The group chat's Mesh call button (the group mesh call's Phase 1, debug builds only).
+                groupWalkie = if (GROUP_WALKIE_WIRED) get<GroupWalkieEntry>() else null,
                 directLinksOn = if (DIRECT_LINKS_WIRED) get<SettingsStore>().directLinksEnabled else flowOf(false),
                 noteSpeech = if (STT_WIRED) get<VoiceNoteSpeech>() else null,
                 translation = if (TRANSLATE_WIRED) get<ChatTranslation>() else null,
