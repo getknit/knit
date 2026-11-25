@@ -8,12 +8,14 @@ import app.getknit.knit.mesh.LORA_DIRECT_PLAINTEXT_BYTES
 import app.getknit.knit.mesh.LORA_DIRECT_TICK_ACKS
 import app.getknit.knit.mesh.MAX_INLINE_ACKS
 import app.getknit.knit.mesh.bluetooth.BleSideChannel
+import app.getknit.knit.mesh.compactCopyOf
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.MessageContentV2
 import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.TinkInit
+import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.sealBytes
@@ -43,6 +45,8 @@ import app.getknit.knit.mesh.protocol.ReactionPayload
 import app.getknit.knit.mesh.protocol.ReceiptContent
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.ReplyRef
+import app.getknit.knit.mesh.protocol.TestThumbs
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TypingContent
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
@@ -137,6 +141,8 @@ class CoordinationPlaneSizeBudgetTest {
             pr: ProfilePayload? = null,
             /** Seal crypto scheme v3 — derived nonce, compact plaintext (ADR 059) — instead of v2. */
             v3: Boolean = false,
+            /** A picture's ThumbHash beside the attachment (ADR 2026-11.sv25). */
+            thumb: Thumb? = null,
         ): RelayEnvelope {
             val aad = MessageCrypto.header(id, party.nodeId, SENT_AT, to.nodeId)
             val (plain, scheme) =
@@ -151,6 +157,7 @@ class CoordinationPlaneSizeBudgetTest {
                     acks = acks,
                     replyTo = replyTo,
                     pr = pr,
+                    thumb = thumb,
                 ).sealBytes(v3)
             check(!v3 || scheme == EncEnvelope.VERSION_DM_V3) { "fixture asked for v3 but the content has no compact form" }
             val sealed = checkNotNull(engine.seal(session, plain, aad, toSpk.pub, now = SESSION_AT, v3 = v3))
@@ -828,6 +835,108 @@ class CoordinationPlaneSizeBudgetTest {
     }
 
     /**
+     * ADR 2026-11.sv25: a picture carries its ThumbHash on every plane, so the two signed frames that carry one must still
+     * ride the Wi-Fi Aware coordination plane within [FastFrameCodec.MAX_PARTS] messages with the largest hash (25 B): a
+     * v3-sealed photo DM, session-initial and steady, and a room photo post, bare and captioned. The headroom printed is
+     * what the three-part ceiling leaves over the compact form the plane would fall back to.
+     */
+    @Test
+    fun aPictureWithItsLargestThumbStillRidesTheWifiAwarePlane() {
+        val alice = party()
+        val bob = party()
+        val sealer = V2Sealer(alice, bob, RatchetCrypto.generateKeyPair())
+        val thumb = TestThumbs.LARGEST
+        assertEquals(25, thumb.bytes.size)
+        val ceiling = FastFrameCodec.MAX_PARTS * (WifiAwareTransport.COORD_MSG_MAX - FastFrameCodec.FRAG_HEADER_BYTES)
+        val caption = "Look at the view from the north ridge, worth the climb after all"
+
+        fun fits(
+            label: String,
+            wire: WireEnvelope,
+        ) {
+            val sizes = report(label, wire, alice)
+            println("size-budget: $label headroom=${ceiling - sizes.compact}B of ${ceiling}B (transcoded ${ceiling - sizes.transcoded}B)")
+            assertTrue("$label within ${FastFrameCodec.MAX_PARTS} Wi-Fi Aware messages", sizes.parts <= FastFrameCodec.MAX_PARTS)
+            assertTrue("$label transcoded within the same", sizes.transcodedParts <= FastFrameCodec.MAX_PARTS)
+        }
+
+        fun photoDm(body: String) =
+            alice.sign(
+                sealer.dm(FrameId.new(), body = body, attachmentHash = PICTURE_HASH, attachmentKey = PICTURE_KEY, v3 = true, thumb = thumb),
+            )
+        fits("photo-dm-thumb-init-v3", photoDm(""))
+        fits("photo-dm-thumb-caption-init-v3", photoDm(caption))
+        sealer.confirm()
+        fits("photo-dm-thumb-steady-v3", photoDm(""))
+        fits("photo-dm-thumb-caption-steady-v3", photoDm(caption))
+
+        fun roomPhoto(body: String) =
+            alice.sign(
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = FrameId.new(),
+                    senderId = alice.nodeId,
+                    sentAt = SENT_AT,
+                    payload =
+                        WireCodec.encodePayload(
+                            ChatContent(body = body, attachmentHash = PICTURE_HASH, attachmentMime = "image/jpeg", thumb = thumb),
+                        ),
+                ),
+            )
+        fits("room-photo-thumb", roomPhoto(""))
+        fits("room-photo-thumb-caption", roomPhoto(caption))
+    }
+
+    /**
+     * ADR 2026-11.sv25 on the compact LoRa copy ([LORA_DIRECT_PLAINTEXT_BYTES], 168 B at the MTU floor): a bare picture DM
+     * and a reply to a picture keep their thumb whole; a reply quoting a short line of text (a 25-character snippet) is
+     * past the cap with it and fits without it, which is the copy [compactCopyOf] sends — the thumb rides the signed copy
+     * instead. Measured: the shed is what puts a picture reply on the board for snippets of roughly 10 to 37 bytes; past
+     * that the copy is too long thumbless too, as any DM reply that long always was.
+     */
+    @Test
+    fun theCompactCopyOfAPictureKeepsItsThumbWhereItFits() {
+        val cap = LORA_DIRECT_PLAINTEXT_BYTES
+        val picture =
+            MessageContent(
+                body = "",
+                attachmentHash = PICTURE_HASH,
+                attachmentMime = "image/jpeg",
+                attachmentKey = PICTURE_KEY,
+                thumb = TestThumbs.LARGEST,
+            )
+
+        fun reply(snippet: String) =
+            ReplyRef(
+                messageId = FrameId.new(),
+                authorId = NodeId.fromBytes(ByteArray(16)),
+                author = "Alice",
+                snippet = snippet,
+                hasAttachment = snippet.isEmpty(),
+            )
+
+        fun size(content: MessageContent) = checkNotNull(MessageContentV2.encodeOrNull(content)).size
+        val bare = size(picture)
+        val toPicture = size(picture.copy(replyTo = reply("")))
+        val quotingText = picture.copy(replyTo = reply("See you at the north gate"))
+        val withThumb = size(quotingText)
+        val shed = size(quotingText.copy(thumb = null))
+        println(
+            "lora-direct: picture bare=${bare}B reply-to-picture=${toPicture}B reply-quoting-text=${withThumb}B " +
+                "(thumbless ${shed}B) cap=${cap}B",
+        )
+        assertTrue("a bare picture DM keeps its thumb ($bare > $cap)", bare <= cap)
+        assertTrue("a reply to a picture keeps its thumb ($toPicture > $cap)", toPicture <= cap)
+        assertTrue("a reply quoting text is past the cap with its thumb", withThumb > cap)
+        assertTrue("…and fits without it", shed <= cap)
+        assertArrayEquals(
+            "the copy sheds the thumb alone",
+            MessageContentV2.encodeOrNull(quotingText.copy(thumb = null)),
+            checkNotNull(compactCopyOf(quotingText, cap)).plaintext,
+        )
+    }
+
+    /**
      * ADR 040: the composer's "long message" hint is sized by [LoraSizeHint]'s body budgets, which must be
      * *under* the real ceilings — a draft at the budget must still fit in ≤ 3 packets in every form the hint
      * covers: a room post (deflate-hostile body, the honest upper bound — real text compresses better), a
@@ -1454,6 +1563,10 @@ class CoordinationPlaneSizeBudgetTest {
     }
 
     private companion object {
+        /** A sealed picture's ciphertext hash and key, in their canonical forms so the v3 layout takes them raw. */
+        val PICTURE_HASH = "ab".repeat(32)
+        val PICTURE_KEY = b64(ByteArray(32) { it.toByte() })
+
         /** A full compact ✓✓ (nine ids) with its read mask: 158 B of ids and header plus 4 B of mask (ADR 2026-11.z6jw). */
         const val READ_MASKED_TICK_BYTES = 162
 

@@ -290,6 +290,14 @@ data class ChatContent(
     val lang: Int? = null,
     @SerialName("r")
     val reads: Int? = null,
+    // A room or commons picture's ThumbHash (additive; ADR 2026-11.sv25): one CBOR byte string under "th", left off while
+    // null, so a post without one is the bytes it was before the field; signed with the rest of the post. A byte string
+    // forever. Room and commons only, as [styles]: a sealed frame's shell never sets it (it rides sealed in
+    // `MessageContent.thumb`), and `plaintextContent` never reads it off one. Any length decodes ([Thumb] wraps what
+    // came); delivery keeps it only when it is a well-formed hash beside an image the room admits.
+    @SerialName("th")
+    @ByteString
+    val thumb: Thumb? = null,
 )
 
 /**

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import app.getknit.knit.data.image.ThumbFrom
 import app.getknit.knit.data.video.TranscodeResult
 import app.getknit.knit.data.video.VideoEncodePolicy
 import app.getknit.knit.data.video.VideoEncoder
@@ -15,6 +16,7 @@ import app.getknit.knit.data.webp.WebpTranscode
 import app.getknit.knit.mesh.protocol.AttachmentName
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.VideoInfo
 import app.getknit.knit.moderation.ImageScreeningService
 import kotlinx.coroutines.Dispatchers
@@ -111,6 +113,7 @@ class AttachmentStore(
         val sourceHash: String? = null,
         val reuse: AttachmentIdentities.Held? = null,
         val video: VideoInfo? = null,
+        val thumb: Thumb? = null,
     )
 
     /**
@@ -243,6 +246,7 @@ class AttachmentStore(
                 sticker = image && StickerShape.isSticker(plain),
                 sourceHash = bytesHash.takeIf { it != held.plainHash },
                 reuse = held,
+                thumb = if (image) ThumbFrom.picture(plain) else null,
             ),
             flagged = screen && image && imageScreening.isImageExplicit(plain),
         )
@@ -625,6 +629,7 @@ class AttachmentStore(
                 sizeBytes = bytes.size,
                 animated = AnimatedImage.isAnimated(bytes),
                 sticker = StickerShape.isSticker(bytes),
+                thumb = ThumbFrom.picture(bytes),
             ),
             flagged,
         )

@@ -225,6 +225,14 @@ object ThirdPartyNotices {
                 license = License.APACHE_2_0,
                 artifacts = setOf("com.android.tools.build:"),
             ),
+            // Ported into the app's own source (data/image/ThumbHash.kt, ADR 2026-11.sv25), so no coordinate claims it.
+            ThirdPartyNotice(
+                key = "thumbhash",
+                name = "ThumbHash",
+                project = "Evan Wallace — evanw/thumbhash",
+                url = "https://github.com/evanw/thumbhash",
+                license = License.MIT,
+            ),
             ThirdPartyNotice(
                 key = "webrtc",
                 name = "WebRTC",

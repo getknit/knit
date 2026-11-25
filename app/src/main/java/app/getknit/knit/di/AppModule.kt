@@ -52,6 +52,7 @@ import app.getknit.knit.data.emoji.AndroidGlyphCheck
 import app.getknit.knit.data.emoji.EmojiCatalogLoader
 import app.getknit.knit.data.emoji.EmojiLocales
 import app.getknit.knit.data.forward.ForwardRepository
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.ratchet.GroupRatchetRepository
@@ -190,6 +191,8 @@ val appModule =
         // One plaintext, one identity (ADR 2026-10.mptm): what a pick goes out as when the phone already holds it,
         // and the room copy a want takes from a sealed one instead of the mesh.
         single { AttachmentIdentities(get(), get()) }
+        // The ThumbHashes messages carried (exp/super-upscaler): in memory only, keyed by sender and id.
+        single { PreviewThumbs() }
         single { AttachmentStore(androidContext(), get(), get(), get()) }
         // Link previews (sender-fetched cards, off by default). The decoded-card store is app-scoped like the
         // blobs it opens; the gate is the one ConnectivityManager user outside the NAN data path; the fetcher
@@ -399,7 +402,7 @@ val appModule =
         single { PinRepository(get(), get()) }
         // Delete-for-me: one message's row, reactions, pin, receipt rows and unreferenced blob. The chat and the debug
         // bridge's PURGE share it, so what a deleted message leaves behind cannot differ between them.
-        single { LocalMessageDelete(get(), get(), get(), get(), get()) }
+        single { LocalMessageDelete(get(), get(), get(), get(), get(), get()) }
         // Who has acked each message — the message-details screen's per-recipient delivery split. Owns the
         // delivery write (tick + acker row in one transaction), so it wraps MessageRepository.
         single { MessageReceiptRepository(get(), get(), get()) }

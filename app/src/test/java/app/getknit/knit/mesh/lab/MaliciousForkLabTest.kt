@@ -26,6 +26,7 @@ import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.ReactionContent
 import app.getknit.knit.mesh.protocol.ReceiptContent
 import app.getknit.knit.mesh.protocol.RelayEnvelope
+import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.sha256Hex
@@ -159,6 +160,63 @@ class MaliciousForkLabTest : StrandedLabBase() {
             assertEquals("the row stays mallory's", mallory.nodeId, bob.row(dm)?.senderId)
             assertEquals(1L, bob.drops(DropReason.ROW_HELD_BY_OTHER_SENDER))
             lab.assertConverged(listOf(alice, bob), atLeast = 0, carriers = listOf(mallory)) { Conversations.NEARBY }
+        }
+
+    /**
+     * A picture's placeholder belongs to its author and id together (ADR 2026-11.sv25): Alice's photo DM lands at Bob
+     * with her ThumbHash while its bytes are still held back, then Mallory seals Bob a photo DM of her own under the same
+     * id, with a different thumb. Bob's entry for Alice's DM stays hers, nothing is kept under Mallory for that id, and
+     * once the bytes land the pair converges with Alice's row intact.
+     */
+    @Test
+    fun aSybilsPhotoDmUnderAliceIdLeavesHerThumbAlone() =
+        runBlocking {
+            val alice = lab.node("alice").apply { setDisplayName("Alice") }
+            val mallory = lab.node("mallory").apply { setDisplayName("Mallory") }
+            val bob = lab.node("bob").apply { setDisplayName("Bob") }
+            lab.linkAll(alice to bob, mallory to bob)
+            lab.awaitAcquainted(alice, mallory, bob)
+            for (a in listOf(alice, mallory)) {
+                assertTrue(a.sendDm(bob, "hello"))
+                lab.await(1) { if (bob.session(a)?.confirmed == true) 1 else 0 }
+                assertTrue(bob.sendDm(a, "hi"))
+                lab.await(1) { if (a.session(bob)?.confirmed == true) 1 else 0 }
+            }
+
+            alice.transport.holdFiles(bob.transport)
+            val hers = TestThumbs.LANDSCAPE
+            assertTrue(alice.sendPicked(alice.pickImage(Random(347).nextBytes(2_048)).copy(thumb = hers), "", to = bob))
+            val dm = alice.decrypted(alice.dmWith(bob)).first { it.second.isEmpty() }.first
+            lab.await(1) { if (bob.row(dm)?.senderId == alice.nodeId) 1 else 0 }
+            // Kept just after the row's commit, so awaited rather than read beside it.
+            lab.await(1) { if (bob.manager.previewThumbs.get(alice.nodeId, dm) == hers) 1 else 0 }
+            assertFalse("her bytes are still held back", bob.attachmentHeld(bob.dmWith(alice), dm))
+
+            // Past every seen window, so the fork's frame reaches Bob's pipeline rather than his router's dedup. Then
+            // Mallory's client seals an honest-looking photo DM under the id it saw on the air.
+            lab.clock.advance(SeenSet.DEFAULT_TTL_MS + 1)
+            assertTrue(
+                mallory.manager.sendChat(
+                    text = "",
+                    attachment = mallory.pickImage(Random(301).nextBytes(2_048)).copy(thumb = TestThumbs.LARGEST),
+                    recipientId = bob.nodeId,
+                    frameId = dm,
+                ),
+            )
+            lab.await(1) { bob.drops(DropReason.ROW_HELD_BY_OTHER_SENDER).toInt() }
+            // A later DM from mallory is the barrier: bob handled the forked copy before it, over the same line.
+            assertTrue(mallory.sendDm(bob, "later"))
+            lab.await(1) { bob.decrypted(bob.dmWith(mallory)).count { it.second == "later" } }
+
+            assertEquals("the row stays alice's", alice.nodeId, bob.row(dm)?.senderId)
+            assertEquals("bob's entry for alice's DM is hers", hers, bob.manager.previewThumbs.get(alice.nodeId, dm))
+            assertNull("nothing kept under mallory for that id", bob.manager.previewThumbs.get(mallory.nodeId, dm))
+
+            alice.transport.releaseFiles(bob.transport)
+            lab.await(1) { if (bob.attachmentHeld(bob.dmWith(alice), dm)) 1 else 0 }
+            assertEquals(hers, bob.manager.previewThumbs.get(alice.nodeId, dm))
+            val thread = { n: LabNode -> if (n === alice) n.dmWith(bob) else n.dmWith(alice) }
+            lab.assertConverged(listOf(alice, bob), atLeast = 2, carriers = listOf(mallory), conversation = thread)
         }
 
     /**

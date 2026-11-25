@@ -2,6 +2,7 @@ MIT License
 
 Copyright (c) 2020 The nsfw_model Developers
 Copyright (c) 2021 David Sojevic
+Copyright (c) 2023 Evan Wallace
 Copyright (c) 2025 Useful Sensors, Inc. (dba Moonshine AI)
 Copyright (c) 2026 Useful Sensors, Inc. (dba Moonshine AI)
 Copyright (c) 2013-2022 Niels Lohmann

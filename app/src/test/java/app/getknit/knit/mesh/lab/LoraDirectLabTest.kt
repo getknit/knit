@@ -6,8 +6,11 @@ import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.lora.FakeMeshtasticAir
 import app.getknit.knit.mesh.lora.LoraReprobe
 import app.getknit.knit.mesh.lora.MeshtasticProto
+import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.Protocol
+import app.getknit.knit.mesh.protocol.ReplyRef
+import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.WireCodec
 import io.mockk.clearMocks
 import io.mockk.coVerify
@@ -422,7 +425,8 @@ class LoraDirectLabTest {
 
     /**
      * (f) A DM with a picture, small enough to ride compact: whichever copy wins, the row carries the sealed reference
-     * and the bytes come by the link — a board carries a frame, never its bytes.
+     * and the bytes come by the link — a board carries a frame, never its bytes. Its ThumbHash (ADR 2026-11.sv25, the
+     * largest an encoder writes) fits the compact copy whole, so bob holds it before any byte of the picture.
      */
     @Test
     fun aDmWithAPictureArrivesWithItsPictureWhicheverCopyWins() =
@@ -434,15 +438,61 @@ class LoraDirectLabTest {
             lab.befriend(alice, bob)
 
             val picture = Random(11).nextBytes(2_048)
-            assertTrue(alice.sendImage(picture, "", to = bob))
+            assertTrue(alice.sendPicked(alice.pickImage(picture).copy(thumb = TestThumbs.LARGEST), "", to = bob))
             val dm = alice.decrypted(alice.dmWith(bob)).single().first
             lab.await(1) { holds(bob, alice, dm) }
             assertEquals("the compact copy won", DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm))
             assertFalse("a board carries no bytes", bob.attachmentHeld(bob.dmWith(alice), dm))
+            // Kept just after the row's commit, so awaited rather than read beside it.
+            assertTrue(
+                "the compact copy never kept the thumb",
+                lab.tryAwait(1) { if (bob.manager.previewThumbs.get(alice.nodeId, dm) == TestThumbs.LARGEST) 1 else 0 },
+            )
 
             lab.link(alice, bob)
             assertTrue("the picture never came by the link", lab.tryAwait(1) { if (bob.attachmentHeld(bob.dmWith(alice), dm)) 1 else 0 })
             assertTrue(picture.contentEquals(bob.attachmentPlain(bob.dmWith(alice), dm)))
+            lab.assertConverged(listOf(alice, bob), atLeast = 1) { it.dmWith(if (it === alice) bob else alice) }
+        }
+
+    /**
+     * (f2) The same picture as a reply quoting text: with its thumb the compact copy is past the 168-B plaintext cap, so
+     * the copy sheds the thumb alone (ADR 2026-11.sv25) and still wins over the board, thumbless. The signed copy, landing
+     * once the pair links, opens through the ratchet alone and back-fills the thumb from its own plaintext.
+     */
+    @Test
+    fun aPictureReplyTooLongForItsThumbOverLoraGetsItFromTheSignedCopy() =
+        runBlocking {
+            val air = MeshLab.quickAir()
+            val alice = lab.node("alice", quick, air = air).apply { setDisplayName("Alice") }
+            val bob = lab.node("bob", quick, air = air).apply { setDisplayName("Bob") }
+            meetThenPart(alice, bob)
+            lab.befriend(alice, bob)
+
+            val picture = Random(12).nextBytes(2_048)
+            val quoted =
+                ReplyRef(messageId = FrameId.new(), authorId = bob.nodeId, author = "Bob", snippet = "See you at the north gate")
+            assertTrue(
+                alice.manager.sendChat(
+                    text = "",
+                    attachment = alice.pickImage(picture).copy(thumb = TestThumbs.LARGEST),
+                    recipientId = bob.nodeId,
+                    replyTo = quoted,
+                ),
+            )
+            val dm = alice.decrypted(alice.dmWith(bob)).single().first
+            lab.await(1) { holds(bob, alice, dm) }
+            assertEquals("the compact copy won", DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm))
+            assertNull("the compact copy shed the thumb to fit", bob.manager.previewThumbs.get(alice.nodeId, dm))
+            assertEquals("alice keeps her own", TestThumbs.LARGEST, alice.manager.previewThumbs.get(alice.nodeId, dm))
+
+            lab.link(alice, bob)
+            assertTrue(
+                "the signed copy never back-filled the thumb",
+                lab.tryAwait(1) { if (bob.manager.previewThumbs.get(alice.nodeId, dm) == TestThumbs.LARGEST) 1 else 0 },
+            )
+            assertEquals("the compact copy's row stands", DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm))
+            assertTrue("the picture never came by the link", lab.tryAwait(1) { if (bob.attachmentHeld(bob.dmWith(alice), dm)) 1 else 0 })
             lab.assertConverged(listOf(alice, bob), atLeast = 1) { it.dmWith(if (it === alice) bob else alice) }
         }
 

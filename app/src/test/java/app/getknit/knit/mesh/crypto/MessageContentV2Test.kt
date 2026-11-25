@@ -16,6 +16,7 @@ import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.StyleKey
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.VideoInfo
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -371,6 +372,19 @@ class MessageContentV2Test {
         assertNull(back.attachmentSize)
     }
 
+    /** Label 21 is additive like 14/15: a thumbless image is still map(3), and a thumb adds label 21 alone, raw. */
+    @Test
+    fun aThumbTakesLabelTwentyOneAsItsRawBytes() {
+        val image = MessageContent(body = "", attachmentHash = hash, attachmentMime = "image/jpeg", attachmentKey = key)
+        val thumbed = image.copy(thumb = TestThumbs.LARGEST)
+        val bytes = checkNotNull(MessageContentV2.encodeOrNull(thumbed))
+        assertEquals(0xA4, bytes[0].toInt() and 0xFF)
+        val tail = byteArrayOf(0x15, 0x58, 0x19) + TestThumbs.LARGEST.bytes
+        assertArrayEquals(tail, bytes.copyOfRange(bytes.size - tail.size, bytes.size))
+        assertEquals(28, bytes.size - checkNotNull(MessageContentV2.encodeOrNull(image)).size)
+        assertEquals(thumbed, roundTrip(thumbed))
+    }
+
     /** A name is normalized on the way out of the codec, not trusted from whoever encoded it. */
     @Test
     fun aHostileNameIsRepairedOnDecode() {
@@ -418,7 +432,8 @@ class MessageContentV2Test {
                 body = "hello",
                 mentions = listOf(Mention(nodeId, "Alice")),
                 attachmentHash = hash,
-                attachmentMime = "application/pdf",
+                // An image, so the thumb survives `normalized`: every field set, not a message a composer writes.
+                attachmentMime = "image/png",
                 attachmentKey = key,
                 attachmentName = "a.pdf",
                 attachmentSize = 1_400_000L,
@@ -434,6 +449,7 @@ class MessageContentV2Test {
                 reads = 24,
                 rm = -2L,
                 pad = 3,
+                thumb = TestThumbs.LANDSCAPE,
             )
         val set = JSON.encodeToJsonElement(MessageContent.serializer(), full).jsonObject.keys
         val fields =

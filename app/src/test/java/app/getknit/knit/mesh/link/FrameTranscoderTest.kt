@@ -24,6 +24,7 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.TypingContent
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
@@ -384,6 +385,20 @@ class FrameTranscoderTest {
             "the styles travel as text key + bstr",
             contains(compact, tstr("s") + byteArrayOf((0x40 + packed.size).toByte()) + packed),
         )
+    }
+
+    /**
+     * A room post's ThumbHash (ADR 2026-11.sv25) is outside the frozen label map like its styles: `"th"` rides as its text
+     * key plus its byte string, exact on rebuild, so the signature over the post still verifies after the hop.
+     */
+    @Test
+    fun aRoomPictureWithAThumbRidesAsTextKeyPlusByteStringAndRebuildsExact() {
+        val thumb = TestThumbs.LARGEST
+        val signed = chat(ChatContent(body = "look", attachmentHash = "ab".repeat(32), attachmentMime = "image/jpeg", thumb = thumb))
+        val compact = checkNotNull(FrameTranscoder.transcode(signed))
+        assertArrayEquals(signed, FrameTranscoder.rebuild(compact))
+        // 25 bytes is past CBOR's one-byte byte-string header: `58 19` then the hash.
+        assertTrue("the thumb travels as text key + bstr", contains(compact, tstr("th") + byteArrayOf(0x58, 0x19) + thumb.bytes))
     }
 
     @Test

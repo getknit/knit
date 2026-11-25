@@ -21,6 +21,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -134,6 +135,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -152,6 +154,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
@@ -258,6 +262,7 @@ import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleKey
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.notifications.MuteFor
 import app.getknit.knit.translate.InputLanguageTally
 import app.getknit.knit.translate.TranslateDirection
@@ -278,6 +283,8 @@ import app.getknit.knit.ui.components.skeletonPulseAlpha
 import app.getknit.knit.ui.components.verticalScrollIndicator
 import app.getknit.knit.ui.icons.KnitIcons
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.image.thumbBitmap
+import app.getknit.knit.ui.image.thumbRatio
 import app.getknit.knit.ui.launchOrSay
 import app.getknit.knit.ui.openLocation
 import app.getknit.knit.ui.openLocationSettings
@@ -3645,6 +3652,8 @@ internal fun MessageBubble(
                                         )
                                     },
                                     onLongClick = { showPicker = true },
+                                    thumb = row.thumb,
+                                    rowId = row.id,
                                 )
                             }
                             val drewAttachment = row.attachmentMime != LinkPreviewBlob.MIME || row.linkCard != null
@@ -4520,6 +4529,10 @@ private fun AttachmentImage(
     imageRatios: MutableMap<String, Float>,
     onImageClick: (BlobImage) -> Unit,
     onLongClick: () -> Unit,
+    // The ThumbHash the message carried (ADR 2026-11.sv25), drawn while the bytes are on their way.
+    thumb: Thumb? = null,
+    // The row's id: the thumb's shape seeds the ready slot under it, never under the hash another row may also name.
+    rowId: String? = null,
 ) {
     // A flagged image stays hidden behind a placeholder until the user taps to view it.
     var revealed by remember(hash) { mutableStateOf(false) }
@@ -4528,6 +4541,8 @@ private fun AttachmentImage(
     // know (a newer peer's). Say so instead of spinning forever over the slot.
     var failed by remember(hash) { mutableStateOf(false) }
     val image = if (ready && hash != null && !failed) BlobImage(hash, mime, key) else null
+    // Decoded once per thumb, at most 32 px a side; null (and the arriving card) when it will not decode.
+    val placeholder = remember(thumb) { thumb?.let(::thumbBitmap) }
     Box(
         modifier =
             Modifier
@@ -4592,7 +4607,7 @@ private fun AttachmentImage(
                 // and snaps back, making the list "skip" when flinging past several GIFs. First view (ratio
                 // unknown) falls back to the width-anchored slot — floored at ATTACHMENT_MIN_HEIGHT so it can't
                 // collapse to a sliver during the decode window — and records the ratio on load for next time.
-                val ratio = hash?.let { imageRatios[it] }
+                val ratio = hash?.let { imageRatios[it] } ?: rowId?.let { imageRatios[thumbSeedKey(it)] }
                 val sizeModifier =
                     if (ratio != null && ratio > 0f) {
                         val h = (ATTACHMENT_WIDTH / ratio).coerceAtMost(ATTACHMENT_MAX_HEIGHT)
@@ -4655,6 +4670,10 @@ private fun AttachmentImage(
                 }
             }
 
+            placeholder != null -> {
+                ThumbPlaceholder(placeholder, ratio = thumb?.let(::thumbRatio), rowId, hash, arrival, wait, imageRatios)
+            }
+
             else -> {
                 Column(
                     modifier =
@@ -4684,6 +4703,68 @@ private fun AttachmentImage(
                             modifier = Modifier.padding(horizontal = 12.dp).testTag("chat_attachment_wait"),
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/** Where a row's thumb seeds its picture's shape in the ratio cache: under the row, never the hash (ADR 2026-11.sv25). */
+private fun thumbSeedKey(rowId: String): String = "thumb:$rowId"
+
+/**
+ * A picture still on its way, drawn from the ThumbHash its message carried (ADR 2026-11.sv25): the blur at the
+ * picture's approximate shape, sized as the picture will be so the bubble does not jump when the bytes land, with the
+ * arriving pill over it. The thumb's shape seeds [imageRatios] under the row's own id ([thumbSeedKey]), so a row naming
+ * another's hash never shapes that one, until the decoded picture measures its own under its hash.
+ */
+@Composable
+private fun ThumbPlaceholder(
+    placeholder: ImageBitmap,
+    ratio: Float?,
+    rowId: String?,
+    hash: String?,
+    arrival: ArrivingFile?,
+    wait: AttachmentWait,
+    imageRatios: MutableMap<String, Float>,
+) {
+    val shape = ratio?.takeIf { it > 0f } ?: 1f
+    if (rowId != null && ratio != null) SideEffect { imageRatios.putIfAbsent(thumbSeedKey(rowId), ratio) }
+    val h = (ATTACHMENT_WIDTH / shape).coerceIn(ATTACHMENT_MIN_HEIGHT, ATTACHMENT_MAX_HEIGHT)
+    Box(
+        modifier = Modifier.size(width = (h * shape).coerceAtMost(ATTACHMENT_WIDTH), height = h).testTag("chat_attachment_thumb"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            bitmap = placeholder,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.Low,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Surface(shape = RoundedCornerShape(16.dp), color = Color.Black.copy(alpha = 0.6f)) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                ArrivalIndicator(key = hash, arrival = arrival, size = 24.dp, color = Color.White, stopped = wait.stopped)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    arrival?.let { arrivalText(it) } ?: attachmentWaitTitle(wait) ?: stringResource(R.string.chat_loading_photo),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                )
+                attachmentWaitHint(wait, arrival)?.let { hint ->
+                    Text(
+                        hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.8f),
+                        textAlign = TextAlign.Center,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("chat_attachment_wait"),
+                    )
                 }
             }
         }
@@ -6699,6 +6780,81 @@ fun MessageBubblePhotoArrivingPreview() =
             arrival = ArrivingFile("preview", bytes = 84_000, total = 204_028),
         )
     }
+
+/**
+ * A photo on its way that carried its ThumbHash (ADR 2026-11.sv25): the blur at the photo's shape, the ring over it. The
+ * thumb is the demo summit photo's.
+ */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoArrivingThumbPreview() =
+    KnitPreview {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m5",
+                    body = "From the summit",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 2 * 60_000L,
+                    received = false,
+                    attachmentHash = "preview",
+                    attachmentMime = "image/jpeg",
+                    thumb = PREVIEW_PHOTO_THUMB,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = true,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+            arrival = ArrivingFile("preview", bytes = 84_000, total = 204_028),
+        )
+    }
+
+/** A sticker on its way: its thumb keeps the transparency, so the bubble shows through around the blur. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubbleStickerArrivingThumbPreview() =
+    KnitPreview {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m6",
+                    body = "",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 2 * 60_000L,
+                    received = false,
+                    attachmentHash = "h-sticker",
+                    attachmentMime = "image/webp",
+                    thumb = PREVIEW_STICKER_THUMB,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = true,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+// ThumbHashes for the previews above, computed by the reference encoder: the demo summit photo at 100 x 67, and a
+// pizza-slice sticker at 100 x 100 with transparency.
+private val PREVIEW_PHOTO_THUMB = previewThumb("90d7151d866778787f87878a787888778770730837")
+
+private val PREVIEW_STICKER_THUMB = previewThumb("e8ab820d023750ce9538d94969af7b7c0908044b9976637976")
+
+@Suppress("MagicNumber") // hex digits
+private fun previewThumb(hex: String): Thumb = Thumb(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
 
 /** A large voice note only Bluetooth could bring, waiting for the user's tap (ADR 2026-10.js2p). */
 @Preview(showBackground = true)

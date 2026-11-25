@@ -44,6 +44,7 @@ classpath. Rows read: the component, then the project it comes from, then its SP
 | ZXing core — QR generation | [ZXing](https://github.com/zxing/zxing) | Apache-2.0 |
 | ARSCLib — on-device split-APK merge | [REAndroid/ARSCLib](https://github.com/REAndroid/ARSCLib) | Apache-2.0 |
 | apksig — on-device APK re-signing | [Android Open Source Project](https://android.googlesource.com/platform/tools/apksig/) | Apache-2.0 |
+| ThumbHash — image placeholders, ported to Kotlin in `data/image/ThumbHash.kt` (© 2023 Evan Wallace) | [Evan Wallace — evanw/thumbhash](https://github.com/evanw/thumbhash) | MIT |
 
 QR *scanning* uses CameraX (an AndroidX library, above) plus ZXing core; the former ZXing Android Embedded
 dependency was dropped when the scanner moved to CameraX.

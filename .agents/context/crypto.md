@@ -289,6 +289,21 @@ LoRa plane (2026-09.ggq4).
   cleartext shell; `sealedContent` is their only builder, so a re-seal carries them and a ctl never does. The value is a
   CBOR byte string forever: a wrong-typed `"s"` or label 17 fails the plaintext decode (`DECRYPT_FAILED`, nothing
   committed), malformed bytes inside it never throw. An unformatted message seals to the bytes it did before the field.
+- **When touching `MessageContent.thumb` / `ChatContent.thumb` (`"th"`) / `MessageContentV2` label 21, `admittedThumb`,
+  `MessageEntity.sealedContent(thumb)`, `compactCopyOf`'s thumb shed, `InboundPipeline.keepThumb` / `backFillThumb` /
+  `plaintextContent`'s thumb, `MeshManager.keepOwnThumb`, or `PreviewThumbs`:** READ ADR 2026-11.sv25 (experimental, `exp/super-upscaler`) and
+  `docs/WIRE_COMPAT.md`'s ThumbHash precedent. A byte string forever in all three layouts; any length decodes and
+  `admittedThumb` (well formed, beside an `image/*` attachment) is the one bound, applied by both content decoders, room
+  and commons delivery and the sender's own seal, never a throw. `sealedContent` takes the thumb as a required argument
+  (the row holds none): the send passes ingest's, a re-seal or compact offer `PreviewThumbs.get(us, id)`, and a restart's
+  re-seal goes without. A sealed message's thumb comes from its plaintext alone, never the shell. The store is keyed by
+  (sender, id) and written only after the row this delivery wrote is committed as that sender's (read back), never inside
+  a transaction, never for a held id (`heldId`, `heldByOtherSender`), and for a DM or group only in an accepted thread.
+  The compact copy sheds the thumb before any ack, alone when that fits; the signed copy's ratchet-only open, and the
+  commit race a compact copy wins, back-fill it. Regression: `MessageContentTest` / `MessageContentV2Test`'s thumb cases,
+  `CompactCopyTest`, `InboundPipelineTest`'s thumb cases, `GoldenVectorTest`, `CoordinationPlaneSizeBudgetTest`,
+  `LoraDirectLabTest.aPictureReplyTooLongForItsThumbOverLoraGetsItFromTheSignedCopy`,
+  `MaliciousForkLabTest.aSybilsPhotoDmUnderAliceIdLeavesHerThumbAlone`.
 - **When touching `MessageContent.lang` / `reads` / `MessageContentV2` labels 18 / 19, `MessageEntity.sealedContent`'s
   `DeclaredLangs.of` mapping, or `InboundPipeline.plaintextContent`'s `lang` / `reads`:** READ ADR 2026-10.t2h6's
   2026-10-29 amendment and `docs/WIRE_COMPAT.md`'s declared-languages precedent. A sealed message's declaration comes

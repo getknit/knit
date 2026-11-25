@@ -1074,6 +1074,30 @@ cost:* two bytes on the compact layout (sixteen named) on the marked intro alone
 the X3DH init its header carries, so the two bytes tell a carrier only that the intro was a user's add rather than a commons
 member's, which it is accepted to learn.
 
+**Precedent — a picture's ThumbHash (`ChatContent.thumb` / `MessageContent.thumb` under `"th"`, `MessageContentV2`
+label 21, ADR 2026-11.sv25).** A photo, GIF or sticker message carries the picture's ThumbHash (at most 25 B: a blurred
+placeholder, an approximate aspect ratio and an alpha flag) so a receiver draws something of the picture's shape before
+its bytes land. It rides as one CBOR byte string of the hash's own bytes in all three layouts — sealed in a DM or group
+(`MessageContent`, `MessageContentV2`), cleartext and signed in a room or commons post (`ChatContent`). Rule 1: nullable
+and absent unless set, so a message without one is the bytes it was in every layout, pinned by hand-written hex in
+`MessageContentTest` and by no vector moving. It is a bare byte string, not a nested map and not a defaulted
+`ByteArray` (the `Thumb` wrapper keeps content equality, as `styles`' serializer does), so rules 1 and 6 hold as written.
+**The value's type is frozen as a byte string, forever:** a value of another CBOR type fails the typed decode, as a
+wrong-typed `"s"` does (a sealed message is dropped `DECRYPT_FAILED`, a room post is not carried by new builds). Any
+length decodes: the serializer wraps whatever byte string came, and only `MessageContent.normalized` (both content
+decoders) and room delivery drop a thumb, alone, unless `ThumbHash.isWellFormed` keeps it (the header's exact length,
+25 B at most) beside an `image/*` attachment — so a malformed cosmetic field never costs the message around it. A
+video keeps its poster (ADR 2026-10.hmfe); a file, a voice note or a link card carries none. A receiver never reads
+one off a sealed frame's cleartext shell (`InboundPipeline.plaintextContent`). The compact LoRa copy sheds the thumb
+first when the copy is over its board's budget, alone when that is enough (`compactCopyOf`), and the signed copy
+back-fills it. An older reader skips the key and the label and draws the arriving card it always did, so there is no
+capability bit, no `EncEnvelope.v` or `MessageContent.v` bump; `FrameTranscoder` passes `"th"` through as an unknown
+text key and `FastFrameCodec` carries `signed` verbatim. `vectors/wire-v1.json` gained `messageContentThumb`,
+`messageContentV2Thumb` and `chatContentThumb`, and nothing moved. *Metadata cost:* 28 B in the compact layout and
+30 B under a named key for the largest hash; in the room the placeholder is as public as the post. Sealed, the content
+stays private, but the seal does not pad, so a picture DM is about 30 B longer than another attachment DM and its
+length tells a carrier "picture". The iOS port reading `th`, then emitting it, is owed.
+
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that
 tests the version (`InboundPipeline.decryptAndDeliver`, `MeshManager`'s inline-ack give-back,

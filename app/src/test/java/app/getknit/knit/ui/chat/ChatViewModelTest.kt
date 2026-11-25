@@ -41,6 +41,7 @@ import app.getknit.knit.data.draft.DraftRepository
 import app.getknit.knit.data.emoji.RecentReactions
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.GroupFace
@@ -97,6 +98,7 @@ import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpan
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.VideoInfo
 import app.getknit.knit.mesh.sha256Hex
 import app.getknit.knit.mesh.spool.FreeKeyJournal
@@ -379,6 +381,7 @@ class ChatViewModelTest {
         stickers: StickerRepository? = null,
         recorder: VoiceRecorder? = null,
         translation: ChatTranslation? = null,
+        previewThumbs: PreviewThumbs? = null,
     ) = ChatViewModel(
         conversationId,
         messages,
@@ -422,7 +425,100 @@ class ChatViewModelTest {
         stickers = stickers,
         newRecorder = { scope -> recorder ?: VoiceRecorder(context, scope) },
         translation = translation,
+        previewThumbs = previewThumbs,
     )
+
+    // --- Picture previews (ADR 2026-11.sv25) --------------------------------------------------------------------------
+
+    private val photoThumb = Thumb(byteArrayOf(1, 2, 3))
+
+    private fun TestScope.thumbOf(
+        vm: ChatViewModel,
+        id: String,
+    ): Thumb? {
+        advanceUntilIdle()
+        return vm.state.value.rows
+            .single { it.id == id }
+            .thumb
+    }
+
+    @Test
+    fun anArrivingPictureCarriesTheThumbItsOwnSenderSentUntilTheBytesLand() =
+        runTest {
+            stubDm(BOB)
+            val thumbs = PreviewThumbs()
+            val vm = vm(conversationId = BOB, previewThumbs = thumbs)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            messagesFlow.value = listOf(msg(senderId = BOB, id = "m1", conversationId = BOB, attachmentHash = "h1"))
+            assertNull("no thumb came", thumbOf(vm, "m1"))
+
+            thumbs.putIfAbsent(BOB, "m1", photoThumb, PreviewThumbs.Partition.PRIVATE)
+            assertEquals("drawn while the bytes are on their way", photoThumb, thumbOf(vm, "m1"))
+
+            sizesFlow.value = mapOf("h1" to 1_024)
+            assertNull("the picture itself, once held", thumbOf(vm, "m1"))
+        }
+
+    @Test
+    fun aThumbHeldUnderAnotherSenderForTheSameIdIsNeverDrawnOnThisRow() =
+        runTest {
+            stubDm(BOB)
+            val thumbs = PreviewThumbs()
+            val vm = vm(conversationId = BOB, previewThumbs = thumbs)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            messagesFlow.value = listOf(msg(senderId = BOB, id = "m1", conversationId = BOB, attachmentHash = "h1"))
+            thumbs.putIfAbsent("mallory", "m1", photoThumb, PreviewThumbs.Partition.PRIVATE)
+            assertNull(thumbOf(vm, "m1"))
+        }
+
+    @Test
+    fun ourOwnPictureDrawsNoThumb() =
+        runTest {
+            stubDm(BOB)
+            val thumbs = PreviewThumbs()
+            val vm = vm(conversationId = BOB, previewThumbs = thumbs)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            messagesFlow.value = listOf(msg(senderId = "me", id = "m1", conversationId = BOB, attachmentHash = "h1"))
+            thumbs.putIfAbsent("me", "m1", photoThumb, PreviewThumbs.Partition.PRIVATE)
+            assertNull(thumbOf(vm, "m1"))
+        }
+
+    @Test
+    fun aRoomPictureDrawsItsThumbOnlyWhileTheContentFilterIsOff() =
+        runTest {
+            val thumbs = PreviewThumbs()
+            val vm = vm(previewThumbs = thumbs)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            messagesFlow.value = listOf(msg(senderId = BOB, id = "m1", attachmentHash = "h1"))
+            thumbs.putIfAbsent(BOB, "m1", photoThumb, PreviewThumbs.Partition.PUBLIC)
+            filteringFlow.value = true
+            assertNull("nothing can screen a thumb (ADR 2026-10.79j9)", thumbOf(vm, "m1"))
+
+            filteringFlow.value = false
+            assertEquals(photoThumb, thumbOf(vm, "m1"))
+        }
+
+    @Test
+    fun aRowTheFilterHidesDrawsNoThumb() =
+        runTest {
+            stubDm(BOB)
+            val thumbs = PreviewThumbs()
+            val vm = vm(conversationId = BOB, previewThumbs = thumbs)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            messagesFlow.value =
+                listOf(
+                    msg(
+                        senderId = BOB,
+                        id = "m1",
+                        conversationId = BOB,
+                        attachmentHash = "h1",
+                        moderation = MessageEntity.MODERATION_TEXT_FLAGGED,
+                    ),
+                )
+            thumbs.putIfAbsent(BOB, "m1", photoThumb, PreviewThumbs.Partition.PRIVATE)
+            filteringFlow.value = true
+            assertNull(thumbOf(vm, "m1"))
+        }
 
     // --- Per-chat mute (ADR 2026-11.sp7k) --------------------------------------------------------------------------------
 

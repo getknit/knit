@@ -12,6 +12,7 @@ import app.getknit.knit.mesh.protocol.ProfilePayload
 import app.getknit.knit.mesh.protocol.ReactionPayload
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.VideoInfo
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -111,6 +112,7 @@ internal object MessageContentV2 {
             reads = content.reads,
             rm = content.rm,
             pad = content.pad?.let { ByteArray(it.coerceAtLeast(0)) },
+            thumb = content.thumb?.bytes,
         )
 
     private fun replyRefOf(ref: ReplyRef): ReplyRefV2 =
@@ -180,6 +182,8 @@ internal object MessageContentV2 {
                 reads = w.reads,
                 rm = w.rm,
                 pad = w.pad?.size,
+                // Any length decodes; `MessageContent.normalized` drops all but a well-formed hash beside an image.
+                thumb = w.thumb?.let(::Thumb),
             )
         }.getOrNull()?.normalized()
 
@@ -204,7 +208,9 @@ internal object MessageContentV2 {
      * filler a reader discards, that keeps every copy of one sealed profile version one length. `20` is the read mask
      * (`MessageContent.rm`, ADR 2026-11.z6jw) over the receipt's id list as sent: a CBOR integer whose bits at or past the
      * list's end mean nothing, spelt so its width depends on the list's length alone (`ReadMask.encode`) — never confuse it
-     * with `19`, the language the author reads. Never recycle a label.
+     * with `19`, the language the author reads. `21` is a picture's ThumbHash (`MessageContent.thumb`, ADR 2026-11.sv25), the
+     * named layouts' `"th"`: its raw bytes, absent while there is none, and a byte string forever; any length decodes and
+     * [MessageContent.normalized] keeps only a well-formed hash beside an image. Never recycle a label.
      * The nested layouts are append-only too: `ProfileV2`'s label 5 is the open-to-chat flag (defaulted, so
      * elided while off — a profile without it decodes as before), label 6 the bound LoRa board's node
      * number (nullable, elided while unbound) and label 7 that board's signing key (32 raw bytes here, base64
@@ -263,6 +269,8 @@ internal object MessageContentV2 {
         val reads: Int? = null,
         @CborLabel(20)
         val rm: Long? = null,
+        @CborLabel(21)
+        val thumb: ByteArray? = null,
     )
 
     /** [VideoInfo] (label 16, ADR 2026-10.hmfe): its own layout, like every nested type here. */

@@ -1,5 +1,7 @@
 package app.getknit.knit.data
 
+import app.getknit.knit.data.image.PreviewThumbs
+
 /**
  * Removes one message from this phone only: its row, its reactions, its pin, its per-recipient delivery rows, and its
  * attachment blob once nothing else references it. Sends nothing over the mesh and leaves custody alone.
@@ -19,6 +21,8 @@ class LocalMessageDelete(
     private val blobs: BlobRepository,
     // Null only in a test rig that wires no pins, as `ChatViewModel`'s own `pins` is.
     private val pins: PinRepository?,
+    // The in-memory thumbs (ADR 2026-11.sv25): a deleted message's goes with it. Null in a rig that wires none.
+    private val thumbs: PreviewThumbs? = null,
 ) {
     /**
      * Deletes [messageId] and what hangs off it. [attachmentHash] is the message's blob, read by the caller from the
@@ -32,6 +36,7 @@ class LocalMessageDelete(
         reactions.deleteForMessage(messageId)
         pins?.deleteForMessage(messageId)
         receipts.deleteForMessage(messageId)
+        thumbs?.forget(listOf(messageId))
         blobs.deleteIfUnreferenced(attachmentHash)
     }
 }

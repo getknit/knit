@@ -25,6 +25,7 @@ import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.group.toGroupInfo
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
@@ -118,6 +119,8 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.StyleSpan
+import app.getknit.knit.mesh.protocol.TestThumbs
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TranscriptJson
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.TypingContent
@@ -547,6 +550,9 @@ class InboundPipelineTest {
         /** When set, hears each classified text first — and may suspend there, as the real moderator's inference does. */
         var onClassifyText: (suspend (String) -> Unit)? = null
 
+        /** The ThumbHashes the pipeline kept (ADR 2026-11.sv25), keyed by sender and id. */
+        val previewThumbs = PreviewThumbs()
+
         /** `(name, body)` for every post the pipeline handed to the foreign public channel. */
         val pipeline: InboundPipeline
 
@@ -760,6 +766,7 @@ class InboundPipelineTest {
                     onSelfProfile = { selfProfileStamps += it },
                     linkClaims = linkClaims,
                     contactRequests = contactRequests,
+                    previewThumbs = previewThumbs,
                 )
         }
 
@@ -9091,6 +9098,7 @@ class InboundPipelineTest {
             session = initiation.session
         }
 
+        @Suppress("LongMethod") // one parameter per field a fixture may seal; the body is one constructor call
         fun dm(
             id: String,
             body: String,
@@ -9120,6 +9128,13 @@ class InboundPipelineTest {
             /** Declarations put on the cleartext shell — what no honest sender does, and no receiver reads. */
             shellLang: Int? = null,
             shellReads: Int? = null,
+            /** A sealed picture (ADR 2026-11.sv25): its hash, MIME, key and thumb, inside the plaintext. */
+            attachmentHash: String? = null,
+            attachmentMime: String? = null,
+            attachmentKey: String? = null,
+            thumb: Thumb? = null,
+            /** A thumb put on the cleartext shell — what no honest sender does, and no receiver reads. */
+            shellThumb: Thumb? = null,
             /** Seals these bytes, in the layout [v3] names, in place of the content's: a hostile sender's plaintext. */
             plaintextOverride: ByteArray? = null,
             /** Overrides the envelope's nonce field after sealing — the malformed-shape tests. */
@@ -9145,6 +9160,10 @@ class InboundPipelineTest {
                     lang = lang,
                     reads = reads,
                     rm = rm,
+                    attachmentHash = attachmentHash,
+                    attachmentMime = attachmentMime,
+                    attachmentKey = attachmentKey,
+                    thumb = thumb,
                 ).sealBytes(v3)
             check(!v3 || scheme == EncEnvelope.VERSION_DM_V3) { "fixture asked for v3 but the content has no compact form" }
             val sealed = checkNotNull(engine.seal(session, plaintextOverride ?: plain, aad, rig.selfSpk.pub, now = 5L, v3 = v3))
@@ -9181,6 +9200,7 @@ class InboundPipelineTest {
                             styles = shellStyles,
                             lang = shellLang,
                             reads = shellReads,
+                            thumb = shellThumb,
                         ),
                     ),
             )
@@ -9683,6 +9703,280 @@ class InboundPipelineTest {
         }
 
     // --- a frame id another sender holds (the receive gates ask which sender holds the id) ---
+
+    // --- A picture's ThumbHash (ADR 2026-11.sv25): kept after the commit, by sender and id, from the plaintext alone ---
+
+    private val pictureHash = "ab".repeat(32)
+    private val pictureKey = b64(ByteArray(32) { it.toByte() })
+
+    /** A room post naming [mime] under [id], carrying [thumb] (cleartext and signed, as a room post's is). */
+    private fun roomPicture(
+        author: Party,
+        id: String,
+        thumb: Thumb?,
+        mime: String = "image/jpeg",
+        body: String = "",
+    ): RelayEnvelope =
+        RelayEnvelope(
+            type = FrameType.CHAT,
+            id = id,
+            senderId = author.nodeId,
+            sentAt = 5L,
+            payload = WireCodec.encodePayload(ChatContent(body = body, attachmentHash = pictureHash, attachmentMime = mime, thumb = thumb)),
+        )
+
+    /** A sealed photo DM's thumb is kept under its sender and id, in both layouts, and only once its row is committed. */
+    @Test
+    fun aSealedPicturesThumbIsKeptAfterItsRowCommits() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            coEvery { rig.messages.save(any()) } answers {
+                assertNull("nothing kept ahead of the commit", rig.previewThumbs.get(alice.nodeId, firstArg<MessageEntity>().id))
+                rig.msgMap[firstArg<MessageEntity>().id] = firstArg()
+            }
+            for (v3 in listOf(false, true)) {
+                val id = FrameId.new()
+                rig.deliver(
+                    alice,
+                    author.dm(
+                        id,
+                        "",
+                        attachmentHash = pictureHash,
+                        attachmentMime = "image/jpeg",
+                        attachmentKey = pictureKey,
+                        thumb = TestThumbs.LARGEST,
+                        v3 = v3,
+                    ),
+                )
+                assertEquals("v3=$v3", alice.nodeId, rig.msgMap[id]?.senderId)
+                assertEquals("v3=$v3", TestThumbs.LARGEST, rig.previewThumbs.get(alice.nodeId, id))
+            }
+        }
+
+    /** A sealed frame's shell is a carrier's to write: a thumb on it never reaches the store, nor does a malformed one. */
+    @Test
+    fun aSealedFramesShellThumbAndAMalformedThumbAreNeverKept() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            val (shell, malformed) = FrameId.new() to FrameId.new()
+            rig.deliver(
+                alice,
+                author.dm(
+                    shell,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    shellThumb = TestThumbs.LARGEST,
+                ),
+            )
+            rig.deliver(
+                alice,
+                author.dm(
+                    malformed,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = Thumb(ByteArray(1024)),
+                ),
+            )
+            assertNotNull("the message landed", rig.msgMap[shell])
+            assertNotNull("the message around a bad thumb landed", rig.msgMap[malformed])
+            assertTrue(
+                rig.previewThumbs.thumbs.value
+                    .isEmpty(),
+            )
+        }
+
+    /** A stranger's request thread draws no thumb (the plan's hidden surfaces): the row lands, the store stays empty. */
+    @Test
+    fun aStrangersPhotoDmIntoAnUnacceptedThreadKeepsNoThumb() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val stranger = party()
+            rig.pinRatchetCapable(stranger, RatchetCrypto.generateKeyPair().pub)
+            val id = FrameId.new()
+            rig.deliver(
+                stranger,
+                V2Author(stranger, rig).dm(
+                    id,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = TestThumbs.LARGEST,
+                    v3 = true,
+                ),
+            )
+            assertEquals(stranger.nodeId, rig.msgMap[id]?.senderId)
+            assertNull(rig.previewThumbs.get(stranger.nodeId, id))
+        }
+
+    /**
+     * A room post keeps a well-formed picture thumb (no acceptance gate: the room's own filter is the UI's), and drops
+     * one beside an attachment the room refuses, a video, or bytes no encoder writes; the post itself lands every time.
+     */
+    @Test
+    fun aRoomPostKeepsAPicturesThumbAndDropsEveryOther() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val picture = FrameId.new()
+            rig.deliver(alice, roomPicture(alice, picture, TestThumbs.LANDSCAPE))
+            assertEquals(TestThumbs.LANDSCAPE, rig.previewThumbs.get(alice.nodeId, picture))
+            val refused = FrameId.new()
+            rig.deliver(alice, roomPicture(alice, refused, TestThumbs.LANDSCAPE, mime = "audio/ogg", body = "listen"))
+            assertNull("the room refused the attachment, and its thumb with it", rig.msgMap[refused]?.attachmentHash)
+            val video = FrameId.new()
+            rig.deliver(alice, roomPicture(alice, video, TestThumbs.LANDSCAPE, mime = "video/mp4"))
+            val malformed = FrameId.new()
+            rig.deliver(alice, roomPicture(alice, malformed, Thumb(ByteArray(0))))
+            for (id in listOf(refused, video, malformed)) {
+                assertNotNull("the post landed", rig.msgMap[id])
+                assertNull(rig.previewThumbs.get(alice.nodeId, id))
+            }
+        }
+
+    /** A compact copy that shed its thumb to fit one packet: the signed copy's ratchet-only open back-fills it. */
+    @Test
+    fun theSignedCopyBackFillsAThumbItsCompactCopyShed() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinLoraPeer(alice)
+            val id = FrameId.new()
+            val bare = MessageContent(body = "", attachmentHash = pictureHash, attachmentMime = "image/jpeg", attachmentKey = pictureKey)
+            rig.pipeline.deliverLoraDirect(openedFrom(alice, id, bare))
+            assertEquals(alice.nodeId, rig.msgMap[id]?.senderId)
+            assertNull("the compact copy carried none", rig.previewThumbs.get(alice.nodeId, id))
+
+            rig.deliver(
+                alice,
+                V2Author(alice, rig).dm(
+                    id,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = TestThumbs.LARGEST,
+                    v3 = true,
+                ),
+            )
+            assertTrue("the ratchet-only open ran", checkNotNull(rig.seen(id)).ratchetDone)
+            assertEquals(TestThumbs.LARGEST, rig.previewThumbs.get(alice.nodeId, id))
+        }
+
+    /** The compact copy's commit landing inside the signed copy's (persistWithInlineAcks' marked branch) back-fills too. */
+    @Test
+    fun aSignedCopyLosingTheRaceToItsCompactCopyBackFillsTheThumb() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinLoraPeer(alice)
+            val id = FrameId.new()
+            // The gate's read sees nothing; the compact copy's row and mark land just after deliverChat's read.
+            var reads = 0
+            coEvery { rig.messages.senderOf(id) } coAnswers {
+                reads++
+                if (reads == 2) {
+                    rig.rowFrom(alice, id)
+                    rig.db.loraDirectSeenDao().insertIfAbsent(LoraDirectSeenEntity(id, alice.nodeId, 1L, ratchetDone = false))
+                    null
+                } else {
+                    rig.msgMap[id]?.senderId
+                }
+            }
+            rig.deliver(
+                alice,
+                V2Author(alice, rig).dm(
+                    id,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = TestThumbs.LARGEST,
+                    v3 = true,
+                ),
+            )
+            assertEquals("the compact copy's row stands", "held", rig.msgMap.getValue(id).body)
+            assertTrue(checkNotNull(rig.seen(id)).ratchetDone)
+            assertEquals(TestThumbs.LARGEST, rig.previewThumbs.get(alice.nodeId, id))
+        }
+
+    /**
+     * A second sender under alice's id, on every door a frame takes past alice's row: the default persist (a room post),
+     * the DM commit that decides (her row landing inside it), the held-id ratchet step, and the compact door. Alice's
+     * entry stays as it was, and nothing is kept under the second sender for her row to read.
+     */
+    @Test
+    fun aSecondSenderUnderAlicesIdNeverTouchesHerThumb() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val carol = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.pinLoraPeer(carol)
+            rig.settings.accepted.value = setOf(alice.nodeId, carol.nodeId)
+            val sybil = V2Author(carol, rig)
+
+            fun sealed(id: String) =
+                sybil.dm(
+                    id,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = TestThumbs.LARGEST,
+                    v3 = true,
+                )
+
+            // The default persist: a room post under alice's room post's id.
+            val room = FrameId.new()
+            rig.rowFrom(alice, room, conversationId = Conversations.NEARBY, recipientId = null)
+            rig.previewThumbs.putIfAbsent(alice.nodeId, room, TestThumbs.LANDSCAPE, PreviewThumbs.Partition.PUBLIC)
+            rig.deliver(carol, roomPicture(carol, room, TestThumbs.LARGEST))
+
+            // The deciding DM commit: alice's row lands between deliverChat's read and the commit.
+            val raced = FrameId.new()
+            rig.landRowAfterRead(raced, nth = 2, sender = alice)
+            rig.deliver(carol, sealed(raced))
+
+            // The held-id step: alice's row and her thumb are there first.
+            val held = FrameId.new()
+            rig.rowFrom(alice, held)
+            rig.previewThumbs.putIfAbsent(alice.nodeId, held, TestThumbs.LANDSCAPE, PreviewThumbs.Partition.PRIVATE)
+            rig.deliver(carol, sealed(held))
+
+            // The compact door under the same held id.
+            val compact =
+                MessageContent(
+                    body = "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    thumb = TestThumbs.LARGEST,
+                )
+            rig.pipeline.deliverLoraDirect(openedFrom(carol, held, compact))
+
+            for (id in listOf(room, raced, held)) {
+                assertEquals("alice's row", alice.nodeId, rig.msgMap.getValue(id).senderId)
+                assertNull("nothing under carol", rig.previewThumbs.get(carol.nodeId, id))
+            }
+            assertEquals(TestThumbs.LANDSCAPE, rig.previewThumbs.get(alice.nodeId, room))
+            assertEquals(TestThumbs.LANDSCAPE, rig.previewThumbs.get(alice.nodeId, held))
+            assertNull("alice never sent one under the raced id", rig.previewThumbs.get(alice.nodeId, raced))
+            assertEquals(2, rig.previewThumbs.thumbs.value.size)
+        }
 
     /** A message row [sender] holds under [id], addressed to us, as its own delivery would have written it. */
     private fun Rig.rowFrom(

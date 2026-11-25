@@ -1,6 +1,10 @@
 package app.getknit.knit
 
 import app.getknit.knit.mesh.crypto.MessageContent
+import app.getknit.knit.mesh.crypto.MessageContentV2
+import app.getknit.knit.mesh.crypto.b64
+import app.getknit.knit.mesh.crypto.compactCbor
+import app.getknit.knit.mesh.crypto.cryptoCbor
 import app.getknit.knit.mesh.protocol.BlobReqContent
 import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.DEFAULT_TTL
@@ -22,13 +26,16 @@ import app.getknit.knit.mesh.protocol.ReactionContent
 import app.getknit.knit.mesh.protocol.ReceiptContent
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.ReplyRef
+import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.TypingContent
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.protocol.WrappedKey
 import app.getknit.knit.mesh.protocol.isStorable
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.cbor.ByteString
+import kotlinx.serialization.cbor.CborLabel
 import kotlinx.serialization.descriptors.elementNames
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -499,6 +506,55 @@ class WireSerializationTest {
         assertNull(older?.until)
         assertEquals(OlderBlobReq("h"), WireCodec.decodePayload<OlderBlobReq>(WireCodec.encodePayload(ask)))
     }
+
+    /**
+     * ADR 2026-11.sv25: a picture's thumb is additive in all three layouts it rides. A build before it reads a thumbed DM's
+     * named and compact plaintext and a thumbed room post the way it always did — the attachment it names, the key skipped —
+     * so neither the message nor its relay depends on the reader knowing the field.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun aBuildBeforeTheThumbReadsAThumbedPictureInEveryLayout() {
+        val hash = "ab".repeat(32)
+        val content =
+            MessageContent(
+                body = "look",
+                attachmentHash = hash,
+                attachmentMime = "image/jpeg",
+                attachmentKey = b64(ByteArray(32)),
+                thumb = TestThumbs.LARGEST,
+            )
+        val named = cryptoCbor.decodeFromByteArray(PreThumbContent.serializer(), content.encode())
+        assertEquals(PreThumbContent("look", hash, "image/jpeg"), named)
+        val compact = compactCbor.decodeFromByteArray(PreThumbWire.serializer(), checkNotNull(MessageContentV2.encodeOrNull(content)))
+        assertEquals("look", compact.body)
+        assertEquals("image/jpeg", compact.attachmentMime)
+        val post = ChatContent(body = "look", attachmentHash = hash, attachmentMime = "image/jpeg", thumb = TestThumbs.LARGEST)
+        assertEquals(PreThumbContent("look", hash, "image/jpeg"), WireCodec.decodePayload<PreThumbContent>(WireCodec.encodePayload(post)))
+        // And a post without one is the bytes a build before it wrote.
+        assertArrayEquals(
+            WireCodec.encodePayload(PreThumbContent("look", hash, "image/jpeg")),
+            WireCodec.encodePayload(post.copy(thumb = null)),
+        )
+    }
+
+    /** The named plaintext and the room post as a build before the thumb decoded them, up to the fields the test sets. */
+    @Serializable
+    private data class PreThumbContent(
+        val body: String,
+        val attachmentHash: String? = null,
+        val attachmentMime: String? = null,
+    )
+
+    /** The compact plaintext as a build before label 21 decoded it, up to the fields the test reads. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private class PreThumbWire(
+        @CborLabel(1)
+        val body: String = "",
+        @CborLabel(4)
+        val attachmentMime: String? = null,
+    )
 
     /** `BlobReqContent` as builds before ADR 2026-10.wtyc encoded it: the hash alone. */
     @Serializable

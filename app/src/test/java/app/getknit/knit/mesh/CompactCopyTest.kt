@@ -2,7 +2,9 @@ package app.getknit.knit.mesh
 
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.MessageContentV2
+import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.protocol.FrameId
+import app.getknit.knit.mesh.protocol.TestThumbs
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -63,5 +65,53 @@ class CompactCopyTest {
     fun aShedCopyWithNoLoraHeldAcksGivesNothingBack() {
         val content = MessageContent(body = "x".repeat(LORA_DIRECT_PLAINTEXT_BYTES - 40), acks = held)
         assertTrue(checkNotNull(compactCopyOf(content, LORA_DIRECT_PLAINTEXT_BYTES)).giveBack.isEmpty())
+    }
+
+    // --- A picture's thumb (ADR 2026-11.sv25): shed first, alone when that is enough, before any ack ---
+
+    private val picture =
+        MessageContent(
+            body = "",
+            attachmentHash = "ab".repeat(32),
+            attachmentMime = "image/jpeg",
+            attachmentKey = b64(ByteArray(32) { it.toByte() }),
+            thumb = TestThumbs.LARGEST,
+        )
+
+    @Test
+    fun aPictureThatFitsKeepsItsThumbByteForByte() {
+        val content = picture.copy(acks = held.take(2))
+        val copy = checkNotNull(compactCopyOf(content, LORA_DIRECT_PLAINTEXT_BYTES, loraHeld = held))
+        assertArrayEquals(MessageContentV2.encodeOrNull(content), copy.plaintext)
+        assertTrue(copy.giveBack.isEmpty())
+    }
+
+    @Test
+    fun theThumbIsShedAloneWhenThatIsEnoughAndTheAcksStay() {
+        val content = picture.copy(acks = held.take(2))
+        val whole = checkNotNull(MessageContentV2.encodeOrNull(content)).size
+        val thumbless = checkNotNull(MessageContentV2.encodeOrNull(content.copy(thumb = null)))
+        val copy = checkNotNull(compactCopyOf(content, whole - 1, loraHeld = held))
+        assertArrayEquals("the thumb went, the acks rode", thumbless, copy.plaintext)
+        assertTrue("nothing to give back", copy.giveBack.isEmpty())
+        // The thumbless copy's own size is still a fit.
+        assertArrayEquals(thumbless, checkNotNull(compactCopyOf(content, thumbless.size, loraHeld = held)).plaintext)
+    }
+
+    @Test
+    fun aThumbAndTheAcksAreBothShedWhenTheThumbAloneIsNotEnough() {
+        val content = picture.copy(acks = held.take(2))
+        val thumbless = checkNotNull(MessageContentV2.encodeOrNull(content.copy(thumb = null))).size
+        val copy = checkNotNull(compactCopyOf(content, thumbless - 1, loraHeld = held))
+        assertArrayEquals(MessageContentV2.encodeOrNull(content.copy(thumb = null, acks = null)), copy.plaintext)
+        assertEquals(held.take(2), copy.giveBack)
+    }
+
+    @Test
+    fun aThumbedCopyWithNoAcksTooLongEvenBareGoesWithoutItsThumb() {
+        val content = picture.copy(body = "y".repeat(LORA_DIRECT_PLAINTEXT_BYTES))
+        val copy = checkNotNull(compactCopyOf(content, LORA_DIRECT_PLAINTEXT_BYTES))
+        assertArrayEquals("the plane counts it, at its smallest", MessageContentV2.encodeOrNull(content.copy(thumb = null)), copy.plaintext)
+        assertTrue(copy.giveBack.isEmpty())
     }
 }

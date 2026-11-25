@@ -975,6 +975,36 @@ class GoldenVectorTest {
                         plain = TalkWire.encode(TalkWire.tagOf(frameId(22)), TalkChunk(b = 3, q = 7, a = bytes(6, 25))),
                     ),
                 ),
+            // A picture's ThumbHash (ADR 2026-11.sv25): one byte string under "th" in the named layout and a room post, label
+            // 21 in the compact one, the largest hash an encoder writes (25 B, a sticker with alpha). Every fixture above
+            // stays byte-identical: the field is absent unless set.
+            "messageContentThumb" to
+                MessageContent(
+                    body = "",
+                    attachmentHash = hex(bytes(32, 4)),
+                    attachmentMime = "image/webp",
+                    attachmentKey = b64(bytes(32, 5)),
+                    thumb = TestThumbs.LARGEST,
+                ).encode(),
+            "messageContentV2Thumb" to
+                compact(
+                    MessageContent(
+                        body = "",
+                        attachmentHash = hex(bytes(32, 4)),
+                        attachmentMime = "image/webp",
+                        attachmentKey = b64(bytes(32, 5)),
+                        thumb = TestThumbs.LARGEST,
+                    ),
+                ),
+            "chatContentThumb" to
+                WireCodec.encodePayload(
+                    ChatContent(
+                        body = "look",
+                        attachmentHash = hex(bytes(32, 4)),
+                        attachmentMime = "image/jpeg",
+                        thumb = TestThumbs.LARGEST,
+                    ),
+                ),
         )
 
     private fun compact(content: MessageContent): ByteArray =

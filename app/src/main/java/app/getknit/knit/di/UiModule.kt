@@ -18,6 +18,7 @@ import app.getknit.knit.data.StickerRepository
 import app.getknit.knit.data.commons.CommonsRepository
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.forward.ForwardRepository
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.meshcore.MeshcoreSetupStore
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.relay.FreeUploads
@@ -173,6 +174,7 @@ val uiModule =
                 faces = if (FACE_REDACTION_WIRED) get<FaceDetector>() else null,
                 mutes = get<ChatMutes>(),
                 stickers = get<StickerRepository>(),
+                previewThumbs = get<PreviewThumbs>(),
             )
         }
         viewModel {

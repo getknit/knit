@@ -11,7 +11,7 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
  * side screens — a picture, a link-preview card, a short video (`docs/CONTENT_MODERATION.md` §7, ADR 2026-10.79j9).
  * The mic and the paperclip are hidden only in the sender's composer, and a room attachment is key-less, so its MIME
  * is the author's claim: a modified client could name a voice note or a file, and nothing classifies either. Anything
- * else is dropped whole — from the row (hash, MIME, size, description), and from custody's carrier column — so it is
+ * else is dropped whole — from the row (hash, MIME, size, description, thumb), and from custody's carrier column — so it is
  * never pulled, carried, described or drawn. The frame itself is untouched: custody and the relay carry the signed
  * bytes as they came, and every node decides this from the frame alone.
  */
@@ -59,6 +59,8 @@ object RoomAttachments {
                 video = null,
                 attachmentName = null,
                 attachmentKey = null,
+                // A picture's placeholder goes with the attachment it stood in for (ADR 2026-11.sv25).
+                thumb = null,
             )
         }
 }

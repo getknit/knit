@@ -26,6 +26,7 @@ import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
@@ -70,6 +71,7 @@ import app.getknit.knit.mesh.crypto.PresenceKeyPolicy
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.XeddsaVerify
+import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
@@ -118,6 +120,7 @@ import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.StyleSpans
 import app.getknit.knit.mesh.protocol.TalkSeal
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.TypingContent
 import app.getknit.knit.mesh.protocol.VideoInfo
@@ -394,6 +397,9 @@ class InboundPipeline(
     // The requests to add someone back (ADR 2026-11.sc3w): a marked intro from a sender whose DM is not accepted records
     // one, post-commit. Null in a rig that keeps none, which records nothing.
     private val contactRequests: ContactRequests? = null,
+    // The ThumbHashes delivered messages carried (ADR 2026-11.sv25), keyed by sender and id, written only after the row
+    // they decorate is committed as that sender's ([keepThumb]). MeshManager hands the app's one store; a rig's own.
+    private val previewThumbs: PreviewThumbs = PreviewThumbs(),
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -2372,6 +2378,7 @@ class InboundPipeline(
         if (committed) {
             settleOpened(env)
             onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
+            if (!heldId) backFillThumb(env, me, plain)
         }
         return true
     }
@@ -2412,6 +2419,9 @@ class InboundPipeline(
             // plaintext, or not at all.
             lang = plain.lang,
             reads = plain.reads,
+            // Nor a shell's thumb (ADR 2026-11.sv25): a sealed message's rides in its plaintext ([deliverChat] reads
+            // `sealed.thumb`), and the cleartext half is a carrier's to write.
+            thumb = null,
         )
 
     /**
@@ -2544,6 +2554,8 @@ class InboundPipeline(
                             ours = false
                         }
 
+                        // A compact copy's row (or a deleted one's mark): the step only. Its thumb, if the compact copy shed
+                        // it, is back-filled by deliverChat after this commit, from this copy's plaintext.
                         mark != null -> {
                             loraSeen.markRatchetDone(env.id)
                         }
@@ -5128,6 +5140,11 @@ class InboundPipeline(
             return
         }
         screenPoster(stored, fresh = isNew, own = env.senderId == me)
+        // After the commit, as this sender's row: a sealed message's thumb from its plaintext alone, a room post's from the
+        // post (ADR 2026-11.sv25). A compact LoRa copy reaches here with its v3 plaintext as [sealed]; a signed copy that
+        // lost the commit race to one (persistWithInlineAcks' marked branch) back-fills a thumb that copy shed.
+        val thumb = if (sealed != null) sealed.thumb else content.thumb
+        keepThumb(env, conversationId, me, thumb, content.attachmentHash, content.attachmentMime)
         val hidden = stored.hiddenByFilter(settings.contentFilteringEnabled.first())
         if (hash != null) pullOrDescribe(hash, attachmentKey, content.attachmentMime, env, via, fetch, radio = !commons)
         // A message that @-mentions us notifies on the dedicated Mentions channel only; everything else
@@ -5143,6 +5160,44 @@ class InboundPipeline(
         // vaccine that purges this DM from any carrier that missed the first ack; a sealed one purges nothing
         // (ADR 018), and sealDmReceipt files it in the re-ack ledger for the exists-gate to read.
         if (ack) acknowledge(env, me, plane)
+    }
+
+    /**
+     * Holds [thumb] for [env]'s sender under its id (ADR 2026-11.sv25), when a picture's bubble can draw it
+     * ([admittedThumb]) and the row under that id is that sender's as committed: read back here, after every persist,
+     * so a hook that answered "ours" without writing (a mark beside a deleted row) holds nothing, and a frame under
+     * another sender's id never reaches that sender's entry. A DM or group thumb is kept only in an accepted
+     * conversation, by the rule the notification reads: a stranger's request thread draws none. Never inside a
+     * transaction, never a null, and first-write-wins like the row ([PreviewThumbs.putIfAbsent]).
+     */
+    private suspend fun keepThumb(
+        env: RelayEnvelope,
+        conversationId: String,
+        me: String,
+        thumb: Thumb?,
+        attachmentHash: String?,
+        attachmentMime: String?,
+    ) {
+        val kept = admittedThumb(thumb, attachmentHash, attachmentMime) ?: return
+        val public = Conversations.isPublicRoom(conversationId)
+        if (!public && !isAccepted(conversationId, me)) return
+        if (messages.senderOf(env.id) != env.senderId) return
+        val partition = if (public) PreviewThumbs.Partition.PUBLIC else PreviewThumbs.Partition.PRIVATE
+        previewThumbs.putIfAbsent(env.senderId, env.id, kept, partition)
+    }
+
+    /**
+     * [ratchetOnly]'s back-fill (ADR 2026-11.sv25): the thumb a compact copy shed to fit one packet rides the signed copy,
+     * and is kept once its step committed. Never called for a held id: the row under it is another sender's, and that
+     * frame writes nothing for it. A ctl carries none.
+     */
+    private suspend fun backFillThumb(
+        env: RelayEnvelope,
+        me: String,
+        plain: MessageContent?,
+    ) {
+        if (plain == null || plain.ctl != null) return
+        keepThumb(env, Conversations.idFor(env.senderId, me, me), me, plain.thumb, plain.attachmentHash, plain.attachmentMime)
     }
 
     /** Whether [holder], the sender of the row under a frame's id, is somebody other than the frame's [senderId]. */

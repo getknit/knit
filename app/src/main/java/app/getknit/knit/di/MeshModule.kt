@@ -760,6 +760,8 @@ val meshModule =
                 identities = get(),
                 quotes = get(),
                 notificationLabels = { notificationLabels(androidContext()) },
+                // The ThumbHashes messages carried (ADR 2026-11.sv25): the one store the chat UI reads too (di/AppModule).
+                previewThumbs = get(),
                 // Ask the best holder of a blob rather than the likeliest (ADR 2026-10.6e5t).
                 blobHolderQuery = BlobExchange.HolderQuery(enabled = BuildConfig.BLOB_QUERY),
                 fieldLog = get(),

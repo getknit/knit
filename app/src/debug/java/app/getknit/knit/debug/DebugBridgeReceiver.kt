@@ -67,6 +67,7 @@ import app.getknit.knit.data.forward.ForwardDao
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.group.toGroupInfo
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageDao
@@ -486,6 +487,7 @@ class DebugBridgeReceiver :
     KoinComponent {
     private val mesh: MeshController by inject()
     private val attachments: AttachmentStore by inject()
+    private val previewThumbs: PreviewThumbs by inject()
     private val messages: MessageRepository by inject()
     private val receiptRows: MessageReceiptDao by inject()
     private val readMarks: ReadMarkRepository by inject()
@@ -1602,6 +1604,10 @@ class DebugBridgeReceiver :
                     .put("attachmentAnimated", m.attachmentAnimated)
                     // Read off the bytes as a sticker's shape (ADR 2026-11.rk6d): drawn without a bubble when alone.
                     .put("attachmentSticker", m.attachmentSticker)
+                    // The ThumbHash the message carried, by its length (ADR 2026-11.sv25): held in memory under the row's
+                    // own sender, null when none came or the process has restarted since. A preview trial reads it
+                    // non-null while attachmentHeld is false.
+                    .put("attachmentThumb", previewThumbs.get(m.senderId, m.id)?.bytes?.size ?: JSONObject.NULL)
                     // This phone's NSFW screen (ADR 2026-10.hmfe): the attachment's verdict, null until it is screened,
                     // with its score (a video's highest frame), and a video poster's own verdict, kept on the row.
                     .put("attachmentFlagged", verdict?.flagged ?: JSONObject.NULL)

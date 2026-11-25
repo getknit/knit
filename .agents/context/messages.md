@@ -253,6 +253,16 @@ lines.
   gets a light outline (`stickerOutline`, the ADR's 2026-11-23 amendment): two layers, never one tint toggled. Tests: `StickerShapeTest`,
   `StickerRepositoryTest`, `AttachmentStoreIngestTest`'s sticker cases, `InboundPipelineTest`'s, `ChatViewModelTest`'s
   tray cases, `ChatScreenContentTest`'s sticker cases.
+- **When touching picture previews — `data/image/ThumbHash.kt` / `ThumbFrom.kt` / `PreviewThumbs.kt`,
+  `mesh/protocol/Thumb.kt` (`Thumb`, `ThumbSerializer`), `Ingested.thumb`, `MessageContent.thumb` / `ChatContent.thumb`
+  (`th`, `MessageContentV2` label 21), `MessageEntity.sealedContent(thumb)`, `compactCopyOf`'s thumb shed,
+  `ChatRow.thumb`, `ui/image/ThumbImage.kt` or `ChatScreen`'s `ThumbPlaceholder`:** READ ADR 2026-11.sv25
+  (experimental, `exp/super-upscaler`). A picture's message carries the ThumbHash of the exact bytes sent (≤ 25 B, one
+  byte string forever); the receiver keeps it in memory only, keyed by **sender and message id** and read under the
+  row's own sender, written after its row commits, and draws it until the bytes land. None is drawn in an unaccepted
+  request thread, a filtered row, a room or commons while the content filter is on, or on the tap-to-download card.
+  Tests: `ThumbHashTest` (known answers from the upstream reference), `MessageContentV2Test`, `CompactCopyTest`,
+  `InboundPipelineTest`'s thumb cases, `ChatViewModelTest`'s, the `*Thumb` wire vectors.
 - **When touching `redact/` (`YuNetFaceDetector`, `YuNetDecoder`, `FaceBox`, `FaceDetector`, `Redaction`, `Cover`,
   `FaceRedaction`), `ui/redact/` (`RedactReviewScreenContent`, `ViewTransform`, `FaceSearch`, `PhotoReview`),
   `SettingsStore.coverFacesEnabled`, `AttachmentStore.pictureOf` / `displayName`, `ChatViewModel.pendingReview` / `review` /

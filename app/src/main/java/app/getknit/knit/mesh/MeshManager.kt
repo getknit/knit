@@ -36,6 +36,7 @@ import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.group.toFoundingInfo
 import app.getknit.knit.data.group.toGroupInfo
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
@@ -77,6 +78,7 @@ import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.PresenceKeyPolicy
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
+import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
@@ -133,6 +135,7 @@ import app.getknit.knit.mesh.protocol.StyleKey
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
 import app.getknit.knit.mesh.protocol.TalkSeal
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.TypingContent
 import app.getknit.knit.mesh.protocol.WireCodec
@@ -266,10 +269,11 @@ internal class CompactCopy(
 )
 
 /**
- * [content] in the v3 compact layout within [budgetBytes], its inline acks shed when that is what it takes (Crypto 4:
- * they are idempotent and ride the signed copy), or null when the layout has no canonical form for it. Still too long,
- * it goes as it is, and the plane counts it `loraDirectTooLong` against its own cap. A shed copy names the ids of
- * [loraHeld] — the receipts the coalescer gave this DM to carry — that it dropped, for [CompactCopy.giveBack].
+ * [content] in the v3 compact layout within [budgetBytes] — its picture's thumb shed first when that is what it takes,
+ * then its inline acks too (Crypto 4: they are idempotent and ride the signed copy) — or null when the layout has no
+ * canonical form for it. Still too long, it goes at its smallest, and the plane counts it `loraDirectTooLong` against
+ * its own cap. A shed copy names the ids of [loraHeld] — the receipts the coalescer gave this DM to carry — that it
+ * dropped, for [CompactCopy.giveBack].
  */
 internal fun compactCopyOf(
     content: MessageContent,
@@ -277,10 +281,20 @@ internal fun compactCopyOf(
     loraHeld: List<String> = emptyList(),
 ): CompactCopy? {
     val whole = MessageContentV2.encodeOrNull(content) ?: return null
+    if (whole.size <= budgetBytes || content.ctl != null) return CompactCopy(whole)
+    // A picture's thumb goes first, and alone when that is enough (ADR 2026-11.sv25): a placeholder never costs an ack, a
+    // packet or a copy that fits without it, and it rides the signed copy, whose delivery back-fills it.
+    val thumbless =
+        if (content.thumb == null) {
+            whole
+        } else {
+            MessageContentV2.encodeOrNull(content.copy(thumb = null)) ?: return null
+        }
+    if (thumbless.size <= budgetBytes) return CompactCopy(thumbless)
     val acks = content.acks
-    if (whole.size <= budgetBytes || content.ctl != null || acks.isNullOrEmpty()) return CompactCopy(whole)
+    if (acks.isNullOrEmpty()) return CompactCopy(thumbless)
     // The read mask indexes the acks, so it goes with them.
-    val shed = MessageContentV2.encodeOrNull(content.copy(acks = null, rm = null)) ?: return null
+    val shed = MessageContentV2.encodeOrNull(content.copy(thumb = null, acks = null, rm = null)) ?: return null
     return CompactCopy(shed, acks.filter { it in loraHeld })
 }
 
@@ -574,6 +588,10 @@ class MeshManager(
     // How long after a read the quick copy goes to a near author ([ReadSync.QUICK_DELAY_MS]). Injectable for `mesh/lab`,
     // whose scenarios about the other routes set it out of reach.
     readQuickDelayMs: Long = ReadSync.QUICK_DELAY_MS,
+    // The ThumbHashes messages carried (ADR 2026-11.sv25), in memory only and keyed by sender and id: what our own picture
+    // DMs' re-seals and compact copies read back, and what the pipeline writes for a delivered one. Production hands the
+    // Koin single the chat UI reads; a rig gets its own.
+    internal val previewThumbs: PreviewThumbs = PreviewThumbs(),
 ) : MeshController,
     TransferSignals,
     UpdateSignals,
@@ -1132,6 +1150,7 @@ class MeshManager(
             onProfileCapabilities = ::onProfileCapabilities,
             reads = readSync,
             contactRequests = settings.contactRequests,
+            previewThumbs = previewThumbs,
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -2680,6 +2699,7 @@ class MeshManager(
                     ?.takeIf { BluetoothFetchGate.declaresSize(it.sizeBytes.toLong(), named = false) }
                     ?.sizeBytes
                     ?.toLong()
+            val roomThumb = admittedThumb(attachment?.thumb, attachment?.hash, attachment?.mime)
             messages.save(
                 MessageEntity(
                     id = id,
@@ -2710,6 +2730,8 @@ class MeshManager(
                 ).withReply(replyTo)
                     .withVideo(attachment?.video),
             )
+            // After the row, as a receiver's is (ADR 2026-11.sv25): our own bubble and nothing else reads it.
+            keepOwnThumb(me, id, roomThumb, PreviewThumbs.Partition.PUBLIC)
             val content =
                 ChatContent(
                     body = text,
@@ -2726,6 +2748,8 @@ class MeshManager(
                     // Cleartext in the room too (ADR 2026-10.t2h6's 2026-10-29 amendment); absent while implied.
                     lang = langs.langIndex,
                     reads = langs.readsIndex,
+                    // Cleartext and signed like the rest of the post (ADR 2026-11.sv25); absent unless it is a picture's.
+                    thumb = roomThumb,
                 )
             originateSigned(chatEnvelope(id, me, sentAt, recipientId = null, group = null, content))
             return true
@@ -2796,7 +2820,10 @@ class MeshManager(
         // Read receipts (ADR 2026-11.z6jw): owed reads toward this recipient ride the signed copy as more inline acks, the
         // mask over the whole list; the compact copy keeps only the LoRa-held acks, with a mask of its own.
         val inline = inlineReadsFor(recipientId, group, inlineIds)
-        val sealing = sealEnvelopeFor(id, me, sentAt, recipientId, group, row.sealedContent(), inline.signedAcks, inline.signedMask)
+        // The picture's thumb ingest computed (ADR 2026-11.sv25); the row holds none, so the store below is what every later
+        // seal of this DM reads it back from.
+        val thumb = admittedThumb(attachment?.thumb, sealedAttachment?.hash, attachment?.mime)
+        val sealing = sealEnvelopeFor(id, me, sentAt, recipientId, group, row.sealedContent(thumb), inline.signedAcks, inline.signedMask)
         val seal = (sealing as? ChatSealing.Sealed)?.seal
         releaseUncarriedReads(inline, seal?.envelope)
         if (inlineIds.isNotEmpty() && recipientId != null) {
@@ -2818,9 +2845,14 @@ class MeshManager(
         }
         // Persist our own plaintext copy regardless, so the sender always sees their message ([saveUnsealed] for one that
         // did not seal). A DM sealed inside a session its recipient already confirmed says so on its row (#301): that peer
-        // answers it sealed.
-        if (seal == null) return saveUnsealed(row, sealing, group)
+        // answers it sealed. The thumb is kept beside any saved row, a parked one too, so its later seal carries it.
+        if (seal == null) {
+            val saved = saveUnsealed(row, sealing, group)
+            if (saved) keepOwnThumb(me, id, thumb, PreviewThumbs.Partition.PRIVATE)
+            return saved
+        }
         messages.save(row.copy(pendingKey = false, sealedConfirmed = seal.confirmed))
+        keepOwnThumb(me, id, thumb, PreviewThumbs.Partition.PRIVATE)
         val envelope = seal.envelope
         if (recipientId != null && group == null) {
             wantCommonsIntro(recipientId)
@@ -2861,6 +2893,19 @@ class MeshManager(
             loraRiding = inlineAcks.dmRiding,
         )
         return true
+    }
+
+    /**
+     * Holds our own message's [thumb] under [id] once its row is saved (ADR 2026-11.sv25): what our bubble draws, and what
+     * every later seal of a DM reads back (`sealedContent`), since the row holds none. Nothing for a message without one.
+     */
+    private fun keepOwnThumb(
+        me: String,
+        id: String,
+        thumb: Thumb?,
+        partition: PreviewThumbs.Partition,
+    ) {
+        if (thumb != null) previewThumbs.putIfAbsent(me, id, thumb, partition)
     }
 
     /**
@@ -2955,7 +3000,7 @@ class MeshManager(
         if (recipientId == null || group != null) return
         val carried = EncEnvelope.isDmRatchetVersion(envelope.v) && inlineIds.isNotEmpty()
         val rm = if (carried) read?.let { ReadMask.encode(inlineIds, it) } else null
-        val content = row.sealedContent().copy(acks = inlineIds.takeIf { carried }, rm = rm)
+        val content = row.sealedContent(previewThumbs.get(row.senderId, row.id)).copy(acks = inlineIds.takeIf { carried }, rm = rm)
         offerLoraDirect(
             recipientId,
             row.id,
@@ -7885,6 +7930,8 @@ class MeshManager(
                 ?.takeIf { BluetoothFetchGate.declaresSize(it.sizeBytes.toLong(), named = it.name != null) }
                 ?.sizeBytes
                 ?.toLong()
+        // Cleartext inside the room's seal, signed with the post (ADR 2026-11.sv25); absent unless it is a picture's.
+        val commonsThumb = admittedThumb(attachment?.thumb, sealedAttachment?.hash, attachment?.mime)
         val env =
             RelayEnvelope(
                 type = FrameType.COMMONS,
@@ -7909,6 +7956,7 @@ class MeshManager(
                                     styles = spans,
                                     lang = langs.langIndex,
                                     reads = langs.readsIndex,
+                                    thumb = commonsThumb,
                                 ),
                         ),
                     ),
@@ -7947,6 +7995,8 @@ class MeshManager(
             sig = wire.sig,
             signed = wire.signed,
         )
+        // After the row, as a member's is (ADR 2026-11.sv25).
+        keepOwnThumb(me, id, commonsThumb, PreviewThumbs.Partition.PUBLIC)
         scopeSync?.onCustodyChanged()
         return true
     }
@@ -8114,7 +8164,7 @@ class MeshManager(
                     .filter { it.sentAt > since && !(untakenOnly && it.id in tookBoard) }
                     .sortedByDescending { it.sentAt }
                     .mapNotNull { row ->
-                        compactCopyOf(row.sealedContent(), maxBytes)
+                        compactCopyOf(row.sealedContent(previewThumbs.get(row.senderId, row.id)), maxBytes)
                             ?.plaintext
                             ?.takeIf { it.size <= maxBytes }
                             ?.let { DirectDm(row.id, row.sentAt, it, boardTook = row.id in tookBoard) }
@@ -8343,7 +8393,7 @@ class MeshManager(
             // it waited past the window the far phone takes one in.
             if (resealAndFlood(row, recipientId, me)) {
                 messages.clearPending(row.id)
-                offerLoraDirect(recipientId, row.id, row.sentAt, row.sealedContent(), DirectKind.MESSAGE)
+                offerLoraDirect(recipientId, row.id, row.sentAt, row.sealedContent(previewThumbs.get(me, row.id)), DirectKind.MESSAGE)
             }
         }
     }
@@ -8526,9 +8576,11 @@ class MeshManager(
         me: String,
     ): Boolean {
         // The one builder sendChat seals through too, so a re-seal carries every sealed field the first send did
-        // (a file's name and size were dropped here once — #131).
+        // (a file's name and size were dropped here once — #131). A re-seal after a restart finds no thumb (ADR 2026-11.sv25:
+        // the store is in memory) and goes without one.
+        val content = row.sealedContent(previewThumbs.get(me, row.id))
         val seal =
-            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = row.sealedContent()) as? ChatSealing.Sealed)
+            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = content) as? ChatSealing.Sealed)
                 ?.seal
                 ?: return false
         val envelope = seal.envelope

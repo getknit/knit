@@ -8,6 +8,7 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.data.AttachmentStore.IngestResult
+import app.getknit.knit.data.image.ThumbHash
 import app.getknit.knit.data.webp.AnimatedWebpMuxer
 import app.getknit.knit.mesh.sha256Hex
 import app.getknit.knit.moderation.ImageScreeningService
@@ -271,6 +272,38 @@ class AttachmentStoreIngestTest {
 
             assertTrue(again.ingested.reuse != null)
             assertTrue(again.ingested.sticker)
+        }
+
+    // --- The ThumbHash a picture carries (ADR 2026-11.sv25) ---
+
+    @Test
+    fun aPictureCarriesTheThumbOfTheBytesItSends() =
+        runTest {
+            val result = success(store.ingest(encoded(picture(800, 400)), "image/jpeg"))
+            val thumb = checkNotNull(result.ingested.thumb) { "a picture carries a thumb" }
+            assertTrue(ThumbHash.isWellFormed(thumb.bytes))
+            assertEquals(false, ThumbHash.hasAlpha(thumb.bytes))
+            assertTrue("a landscape picture's thumb is landscape", checkNotNull(ThumbHash.aspectRatio(thumb.bytes)) > 1f)
+        }
+
+    @Test
+    fun aStickersThumbKeepsItsTransparencyOnTheFreshAndTheReusedPath() =
+        runTest {
+            val first = success(store.ingest(stickerPng(512), "image/png"))
+            assertEquals(true, first.ingested.thumb?.let { ThumbHash.hasAlpha(it.bytes) })
+
+            val bytes = stored.getValue(first.ingested.hash).second
+            coEvery { identities.find(sha256Hex(bytes)) } returns held(plainHash = sha256Hex(bytes), mime = "image/webp")
+            val again = success(store.ingestPicked(bytes, "image/webp"))
+            assertTrue(again.ingested.reuse != null)
+            assertEquals("the reused identity carries the same thumb", first.ingested.thumb, again.ingested.thumb)
+        }
+
+    @Test
+    fun aFileCarriesNoThumb() =
+        runTest {
+            val pdf = "%PDF-1.7\n".toByteArray() + ByteArray(256) { it.toByte() }
+            assertNull(success(store.ingestFile(fileUri("report.pdf", pdf))).ingested.thumb)
         }
 
     @Test

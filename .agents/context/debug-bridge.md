@@ -82,8 +82,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   carries `via`, the plane it arrived over (our own message: the plane its delivery tick came over; `DirectLink` is a
   contact's direct Internet link). Each row
   with an attachment carries `attachmentHash` (the hash the frame names), `attachmentKeyed` (sealed or not),
-  `attachmentPlainHash`, `attachmentHeld` (the bytes are here), `attachmentAnimated` and `attachmentSticker` (ADR
-  2026-11.rk6d) — a forward trial compares
+  `attachmentPlainHash`, `attachmentHeld` (the bytes are here), `attachmentAnimated`, `attachmentSticker` (ADR
+  2026-11.rk6d) and `attachmentThumb` (the length of the ThumbHash the message carried, from memory under the row's
+  sender, null when none came or since a restart; ADR 2026-11.sv25) — a forward trial compares
   the first across rows and reads the fourth instead of the blob store (ADR 2026-10.mptm). `attachmentFlagged` and
   `attachmentScore` are this phone's NSFW verdict on the attachment (null until it is screened; a video's score is its
   highest frame's), and `videoPosterFlagged` the verdict on a video's inline poster, judged on arrival (ADR

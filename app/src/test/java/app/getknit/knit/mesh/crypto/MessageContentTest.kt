@@ -27,6 +27,8 @@ import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.StyleKey
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.TestThumbs
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.VideoInfo
 import app.getknit.knit.mesh.protocol.WireCodec
@@ -47,6 +49,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The plaintext content schema: CBOR round-trip and the delivery-time version gate (unknown → dropped). */
+@Suppress("LargeClass") // one class per schema: it grows by a case per additive field, by design
 class MessageContentTest {
     @Test
     fun encodeThenDecodeRoundTripsEveryField() {
@@ -84,7 +87,8 @@ class MessageContentTest {
                 sentAt = 1_000L,
                 mentions = MentionStore.encode(listOf(Mention("bob00000", "Bob"))),
                 attachmentHash = "cipher-hash",
-                attachmentMime = "application/pdf",
+                // An image, so the thumb is kept: the row is fully populated, not one a composer writes.
+                attachmentMime = "image/webp",
                 attachmentKey = "key",
                 attachmentName = "quarterly-report.pdf",
                 attachmentSize = 1_400_000L,
@@ -94,7 +98,7 @@ class MessageContentTest {
             ).withReply(ReplyRef(messageId = "m0", authorId = "bob00000", author = "Bob", snippet = "send it?"))
                 .withVideo(VideoInfo(durationMs = 30_000L, width = 480, height = 854, poster = byteArrayOf(1, 2, 3)))
 
-        val content = row.sealedContent()
+        val content = row.sealedContent(TestThumbs.LANDSCAPE)
         val emitted =
             JSON
                 .encodeToJsonElement(MessageContent.serializer(), content)
@@ -118,6 +122,11 @@ class MessageContentTest {
         assertEquals(listOf(StyleSpan(4, 10, BodyStyle.BOLD)), content.styles)
         assertEquals(LanguageRegistry.indexOf("es"), content.lang)
         assertEquals(LanguageRegistry.indexOf("en"), content.reads)
+        assertEquals(TestThumbs.LANDSCAPE, content.thumb)
+        // The seal's own bound (ADR 2026-11.sv25): no thumb beside anything but an image.
+        assertNull(row.copy(attachmentMime = "video/mp4").sealedContent(TestThumbs.LANDSCAPE).thumb)
+        assertNull(row.copy(attachmentMime = "application/pdf").sealedContent(TestThumbs.LANDSCAPE).thumb)
+        assertNull(row.sealedContent(Thumb(ByteArray(3))).thumb)
     }
 
     // --- Declared languages (ADR 2026-10.t2h6's 2026-10-29 amendment): "l" / "r", labels 18 / 19 ---
@@ -139,14 +148,14 @@ class MessageContentTest {
             row.copy(bodyLang = "en"),
             row.copy(authorReads = "en"),
         )) {
-            val content = declared.sealedContent()
+            val content = declared.sealedContent(null)
             assertEquals("${declared.bodyLang}/${declared.authorReads}", named, hex(content.encode()))
             assertEquals("${declared.bodyLang}/${declared.authorReads}", compact, hex(checkNotNull(MessageContentV2.encodeOrNull(content))))
         }
         // A row written un-normalised still seals only what the wire does not imply: Spanish by a Spanish reader is "l" alone.
-        assertNull(row.copy(bodyLang = "es", authorReads = "es").sealedContent().reads)
+        assertNull(row.copy(bodyLang = "es", authorReads = "es").sealedContent(null).reads)
         // A code the registry does not name is never declared.
-        assertNull(row.copy(bodyLang = "tlh").sealedContent().lang)
+        assertNull(row.copy(bodyLang = "tlh").sealedContent(null).lang)
     }
 
     /** Both fields round-trip both layouts, cost what [DeclaredLangs.wireCost] says, and read back as codes. */
@@ -287,6 +296,70 @@ class MessageContentTest {
         // {"body": "hi", "s": h'00 10 80'}: one span, then a truncated uvarint.
         val truncated = unhex("a2" + "64626f6479" + "626869" + "6173" + "43001080")
         assertEquals(listOf(StyleSpan(0, 2, BodyStyle.BOLD)), MessageContent.decode(truncated)?.styles)
+    }
+
+    // --- A picture's ThumbHash (ADR 2026-11.sv25): "th", label 21 ---
+
+    /**
+     * An image message without a thumb is the bytes it was in both layouts, and one with the largest hash adds one byte
+     * string: 30 B named (`"th"` and a two-byte header), 28 B compact (label 21 and the same header). Hand-written hex.
+     */
+    @Test
+    fun anImageWithoutAThumbIsItsOldBytesAndAThumbAddsOneByteString() {
+        val image = MessageContent(body = "", attachmentHash = HASH, attachmentMime = "image/jpeg", attachmentKey = KEY)
+        // {"body": "", "attachmentHash": h, "attachmentMime": "image/jpeg", "attachmentKey": k}
+        val named =
+            "a4" + "64626f6479" + "60" + "6e6174746163686d656e7448617368" + "7840" + hex(HASH.encodeToByteArray()) +
+                "6e6174746163686d656e744d696d65" + "6a696d6167652f6a706567" + "6d6174746163686d656e744b6579" + "782c" +
+                KEY.encodeToByteArray().joinToString("") { "%02x".format(it) }
+        // {3: h'ab…', 4: "image/jpeg", 5: h'00…1f'}: an empty body is elided in the compact layout.
+        val compact =
+            "a3" + "03" + "5820" + "ab".repeat(32) + "04" + "6a696d6167652f6a706567" + "05" + "5820" + hex(ByteArray(32) { it.toByte() })
+        assertEquals(named, hex(image.encode()))
+        assertEquals(compact, hex(checkNotNull(MessageContentV2.encodeOrNull(image))))
+        val thumb = TestThumbs.LARGEST
+        val thumbed = image.copy(thumb = thumb)
+        assertEquals("a5" + named.drop(2) + "627468" + "5819" + hex(thumb.bytes), hex(thumbed.encode()))
+        assertEquals("a4" + compact.drop(2) + "15" + "5819" + hex(thumb.bytes), hex(checkNotNull(MessageContentV2.encodeOrNull(thumbed))))
+        assertEquals(30, thumbed.encode().size - image.encode().size)
+        assertEquals(thumbed, MessageContent.decode(thumbed.encode()))
+        assertEquals(thumbed, MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(thumbed))))
+    }
+
+    /**
+     * The serializer wraps any byte string, so a thumb no encoder writes costs only itself: an empty one and a kilobyte
+     * decode, in both layouts, to the same content without the thumb — never a failed decode (the DM around it lands).
+     * So does a well-formed one beside a video, a file or no attachment at all.
+     */
+    @Test
+    fun aMalformedOrMisplacedThumbIsDroppedAloneInBothLayouts() {
+        val image = MessageContent(body = "look", attachmentHash = HASH, attachmentMime = "image/jpeg", attachmentKey = KEY)
+        val cases =
+            listOf(
+                image to Thumb(ByteArray(0)),
+                image to Thumb(ByteArray(1024) { it.toByte() }),
+                image to Thumb(TestThumbs.LARGEST.bytes.copyOf(24)),
+                image.copy(attachmentMime = "video/mp4") to TestThumbs.LANDSCAPE,
+                image.copy(attachmentMime = "application/pdf") to TestThumbs.LANDSCAPE,
+                MessageContent(body = "no attachment") to TestThumbs.LANDSCAPE,
+            )
+        for ((content, thumb) in cases) {
+            val sent = content.copy(thumb = thumb)
+            assertEquals("named $thumb ${content.attachmentMime}", content, MessageContent.decode(sent.encode()))
+            assertEquals(
+                "compact $thumb ${content.attachmentMime}",
+                content,
+                MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(sent))),
+            )
+        }
+    }
+
+    /** The value's type is frozen: `"th"` holding anything but a byte string fails the typed decode, as `"s"` does. */
+    @Test
+    fun aWrongTypedThumbFailsTheDecode() {
+        // {"body": "hi", "th": "x"} and {1: "hi", 21: "x"}
+        assertNull(MessageContent.decode(unhex("a2" + "64626f6479" + "626869" + "627468" + "6178")))
+        assertNull(MessageContentV2.decode(unhex("a2" + "01" + "626869" + "15" + "6178")))
     }
 
     @Test
@@ -812,6 +885,9 @@ class MessageContentTest {
     private fun unhex(text: String): ByteArray = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     private companion object {
+        val HASH = "ab".repeat(32)
+        val KEY = b64(ByteArray(32) { it.toByte() })
+
         /**
          * The [MessageContent] fields a stored message row never carries: the schema version (elided while it equals
          * [MessageContent.VERSION]), the ctl machinery and the profile pad (`p`). A new conversational field must be

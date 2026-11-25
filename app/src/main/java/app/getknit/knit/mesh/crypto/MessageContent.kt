@@ -2,6 +2,7 @@
 
 package app.getknit.knit.mesh.crypto
 
+import app.getknit.knit.data.image.ThumbHash
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.StyleStore
@@ -21,6 +22,7 @@ import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.StyleRunsSerializer
 import app.getknit.knit.mesh.protocol.StyleSpan
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.mesh.protocol.VideoInfo
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -160,6 +162,16 @@ data class MessageContent(
     @ByteString
     @Serializable(with = PadSerializer::class)
     val pad: Int? = null,
+    // A picture's ThumbHash (additive; ADR 2026-11.sv25): one CBOR byte string under "th", label 21 in the compact
+    // layout, absent while null, so a message without one seals to the bytes it did before the field. A byte string
+    // forever: a wrong-typed "th" fails this whole content's decode, as "s" does. Any length decodes ([Thumb] wraps
+    // what came); [normalized] keeps it only when it is a well-formed hash beside an image attachment. Conversational:
+    // mapped by [sealedContent] (from the caller, the row holds none), never set on a ctl. Read only off the plaintext,
+    // never a sealed frame's shell. A placeholder the receiver draws, the sender's word: never a trust, routing or
+    // download input.
+    @SerialName("th")
+    @ByteString
+    val thumb: Thumb? = null,
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     fun encode(): ByteArray = cryptoCbor.encodeToByteArray(this)
@@ -169,19 +181,17 @@ data class MessageContent(
 
     /**
      * This content with every open sender-supplied string brought inside its own rules — [attachmentName], the transfer
-     * offer's `xf.name` and the sealed profile's `meshcoreSig` ([strictMeshcoreSig]). Applied by **both** decoders ([decode]
-     * and [MessageContentV2.decode]) so the repair happens once, at the boundary, and no call site downstream has to
-     * remember it.
+     * offer's `xf.name` and the sealed profile's `meshcoreSig` ([strictMeshcoreSig]) — and its [thumb] dropped unless it is
+     * one a picture's bubble can draw ([admittedThumb]). Applied by **both** decoders ([decode] and
+     * [MessageContentV2.decode]) so the repair happens once, at the boundary, and no call site downstream has to remember it.
      */
     internal fun normalized(): MessageContent {
         val name = attachmentName?.let(AttachmentName::sanitize)
         val transfer = xf?.let { it.copy(name = AttachmentName.sanitize(it.name)) }
         val profile = pr?.let(::strictMeshcoreSig)
-        return if (name == attachmentName && transfer == xf && profile === pr) {
-            this
-        } else {
-            copy(attachmentName = name, xf = transfer, pr = profile)
-        }
+        val kept = admittedThumb(thumb, attachmentHash, attachmentMime)
+        val repaired = copy(attachmentName = name, xf = transfer, pr = profile, thumb = kept)
+        return if (repaired == this) this else repaired
     }
 
     /**
@@ -297,7 +307,12 @@ data class MessageContent(
  * (ADR 2026-09.qq2r), so the first copy a reset peer could open was a file with no name (#131).
  * `MessageContentTest` fails when a new field is neither mapped here nor named as machinery.
  */
-internal fun MessageEntity.sealedContent(): MessageContent {
+internal fun MessageEntity.sealedContent(
+    // The picture's ThumbHash (ADR 2026-11.sv25), which the row does not hold: the send passes what ingest computed, and
+    // a re-seal what `PreviewThumbs` still has for (us, this id) — none after a restart, and the copy then goes without.
+    // Required, so every seal site decides; one that is not an image's is dropped here, as a receiver would drop it.
+    thumb: Thumb?,
+): MessageContent {
     // Re-normalised here, not trusted off the row: an English message by an English reader seals to its old bytes
     // whoever wrote the row (ADR 2026-10.t2h6's 2026-10-29 amendment).
     val declared = DeclaredLangs.of(bodyLang, authorReads)
@@ -314,8 +329,25 @@ internal fun MessageEntity.sealedContent(): MessageContent {
         styles = StyleStore.decode(styles),
         lang = declared.langIndex,
         reads = declared.readsIndex,
+        thumb = admittedThumb(thumb, attachmentHash, attachmentMime),
     )
 }
+
+/**
+ * [thumb] when a picture's bubble can draw it (ADR 2026-11.sv25), else null: a well-formed ThumbHash
+ * ([ThumbHash.isWellFormed], which bounds its length) beside an attachment whose MIME is an image. A video keeps its
+ * poster, and a file, a voice note or a link card has no picture to stand in for. The one bound every door applies —
+ * both content decoders ([MessageContent.normalized]), the room and commons delivery, and the sender's own seal — so a
+ * malformed cosmetic field is dropped alone and never costs the message around it. Never throws.
+ */
+internal fun admittedThumb(
+    thumb: Thumb?,
+    attachmentHash: String?,
+    attachmentMime: String?,
+): Thumb? =
+    thumb?.takeIf {
+        attachmentHash != null && attachmentMime?.startsWith("image/") == true && ThumbHash.isWellFormed(it.bytes)
+    }
 
 /**
  * [MessageContent.pad] on the wire: a byte string of that many zero bytes, read back as its length. The domain keeps the

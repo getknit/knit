@@ -47,6 +47,7 @@ import app.getknit.knit.data.emoji.RecentReactions
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.group.toGroupInfo
+import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.CallRecord
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
@@ -126,6 +127,7 @@ import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
+import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.moderation.ImageScreeningService
 import app.getknit.knit.notifications.ChatMuteHandle
 import app.getknit.knit.notifications.MuteFor
@@ -410,6 +412,9 @@ data class ChatRow(
     val videoHeight: Int? = null,
     val videoPoster: String? = null,
     val posterFlagged: Boolean = false,
+    // The ThumbHash the picture's message carried (ADR 2026-11.sv25), drawn until its bytes land: set only for a
+    // received picture not yet held, under the row's own sender, and never where the picture itself would be hidden.
+    val thumb: Thumb? = null,
     // The position this message carries as a `geo:` token in its body ([app.getknit.knit.location.GeoUri]),
     // parsed once here so the bubble draws a card in the token's place and the token itself stays out of
     // the text it shows. Null for every body without one — including a token that fails the grammar, which
@@ -901,6 +906,8 @@ class ChatViewModel(
     // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s
     // initializer alone; a test hands in its own, since the real one opens the microphone.
     newRecorder: (CoroutineScope) -> VoiceRecorder = { scope -> VoiceRecorder(context, scope) },
+    // The thumbs messages carried, in memory (ADR 2026-11.sv25); null shows every arriving picture as before.
+    previewThumbs: PreviewThumbs? = null,
 ) : ViewModel() {
     // Null by a constant in a build without translation (TRANSLATE_WIRED), so R8 drops every path that reads it.
     private val translation: ChatTranslation? = if (TRANSLATE_WIRED) translation else null
@@ -1448,15 +1455,15 @@ class ChatViewModel(
             imageScreening.observeFlaggedHashes(),
             // The download limit rides with the filter: both are settings that change how a received attachment shows.
             combine(settings.contentFilteringEnabled, settings.bluetoothDownloadLimitBytes) { hide, limit -> hide to limit },
-            linkCards.cards,
+            combine(linkCards.cards, previewThumbs?.thumbs ?: flowOf(emptyMap())) { cards, thumbs -> cards to thumbs },
             combine(transfers.states, retrySources) { live, readable -> live to readable },
-        ) { (sizes, held), flagged, (hideSensitive, limit), cards, (live, readable) ->
+        ) { (sizes, held), flagged, (hideSensitive, limit), (cards, thumbs), (live, readable) ->
             val link =
                 held
                     .mapValues { (_, by) -> by.filterValues { it == DeliveryPlane.DirectLink.code }.keys }
                     .filterValues { it.isNotEmpty() }
             val proven = held.mapValues { (_, by) -> by.keys }
-            BlobState(sizes, link, proven, flagged.toSet(), hideSensitive, limit, cards, live, readable)
+            BlobState(sizes, link, proven, flagged.toSet(), hideSensitive, limit, cards, live, readable, thumbs)
         }
 
     init {
@@ -1532,6 +1539,8 @@ class ChatViewModel(
         val transfers: Map<String, TransferState>,
         // transfer id -> whether the file its Retry would send can still be read ([retrySources]).
         val retrySources: Map<String, Boolean>,
+        // (sender, message id) -> the ThumbHash that message carried ([PreviewThumbs], ADR 2026-11.sv25).
+        val thumbs: Map<PreviewThumbs.Key, Thumb>,
         val group: GroupEntity?,
         // messageId -> how many current roster members have acked it. Empty outside a group.
         val deliveredCounts: Map<String, Int>,
@@ -1556,6 +1565,7 @@ class ChatViewModel(
         val linkCards: Map<String, LinkCard>,
         val transfers: Map<String, TransferState>,
         val retrySources: Map<String, Boolean>,
+        val thumbs: Map<PreviewThumbs.Key, Thumb>,
     )
 
     // The group row with "how many members have acked / read each message".
@@ -1654,6 +1664,7 @@ class ChatViewModel(
                 blob.linkCards,
                 blob.transfers,
                 blob.retrySources,
+                blob.thumbs,
                 group,
                 delivered,
                 read,
@@ -2029,6 +2040,14 @@ class ChatViewModel(
                         videoHeight = m.videoHeight,
                         videoPoster = m.videoPoster,
                         posterFlagged = hideSensitive && m.videoPosterFlagged,
+                        // Only while the picture is on its way, and only where it would be drawn: never over a row the filter
+                        // hides, and never in a room or commons while the filter is on, since nothing can screen a thumb
+                        // (ADR 2026-10.79j9). Read under the row's own sender, so a frame under another author's id never
+                        // paints this one (ADR 2026-11.sv25).
+                        thumb =
+                            bundle.thumbs[PreviewThumbs.Key(m.senderId, m.id)]?.takeIf {
+                                !mine && heldBytes == null && !m.hiddenByFilter(hideSensitive) && !(hideSensitive && (isRoom || isCommons))
+                            },
                         // Outbound reach only: a received attachment has already arrived, so telling its
                         // reader no relay carries it would describe a journey that is over. Unknown size
                         // (bytes reclaimed by retention) falls through to Silent rather than guessing. A
