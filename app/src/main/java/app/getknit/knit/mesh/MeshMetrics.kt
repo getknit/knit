@@ -309,6 +309,38 @@ enum class DropReason {
 
     /** A claimed name's older reaction evicted for a newer one by the per-post or per-phone bound on MeshCore reactions. */
     MESHCORE_REACTION_EVICTED,
+
+    /**
+     * A group walkie key beacon (`gcall`, the group mesh call's Phase 1) for a group this phone holds whose sender is not
+     * one of its current members, is departed, blocked or not accepted (`InboundPipeline.handleGroupCall`). A beacon for
+     * a group this phone does not hold is carrier traffic and is not counted. Never reset-triggering: the beacon has its
+     * own path and touches no ratchet before the gate.
+     */
+    GROUP_CALL_REFUSED,
+
+    /**
+     * A group walkie key beacon for a group this phone holds, from a member it accepts, that did not open: not the group
+     * form, a group seal that failed (no seed yet, a duplicate, a bad header, an AEAD failure) or content this build
+     * cannot read. Never reset-triggering and never a key request (#218): the beacon is re-sent verbatim every 20 s, and
+     * the group's own frames, not this one, carry the evidence the seed path reads.
+     */
+    GROUP_CALL_UNOPENED,
+
+    /**
+     * A group walkie chunk (`gtalk`) under a talk key the call layer holds that failed to open, or whose clear burst and
+     * chunk numbers differ from its plaintext's, or whose plaintext is not a walkie chunk. A chunk under a key this phone
+     * does not hold is dropped uncounted: a relay that is not a member sees every one. Never reset-triggering: no ratchet
+     * takes part.
+     */
+    GROUP_TALK_UNOPENED,
+
+    /**
+     * A group walkie key beacon for a group this phone holds, from a member it takes beacons from, or a chunk under a
+     * talk key the call layer holds, whose signed `sentAt` is more than `GroupCallManager.FRESH_MS` (a minute) from this
+     * phone's clock, either way (`InboundPipeline.groupWalkieFresh`): a recorded frame re-aired past that minute, or a
+     * speaker whose clock is that far off. Dropped before any open. Never reset-triggering: no ratchet takes part.
+     */
+    GROUP_WALKIE_STALE,
 }
 
 /**

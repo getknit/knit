@@ -243,21 +243,22 @@ doc). **Don't start a deferred item without explicit direction.**
 - **Group mesh calls: a group walkie** (planned 2026-11-25, branch `feat/group-mesh-calls`). Members of a group in
   range hear each other's walkie bursts. Decided with the maintainer: starting one **notifies** members and never
   rings; every group chunk is **signed**; chunks travel **at least one relay hop** and are never custodied.
-  - **Phase 1, the spike** (debug builds only, `di/CallWiring.GROUP_WALKIE_WIRED`, nothing new on the wire): built.
+  - **Phase 1, the spike** (debug builds only, `di/CallWiring.GROUP_WALKIE_WIRED`): built.
     `call/GroupWalkie.kt` (`GroupCallManager`, beside a still-1:1 `CallManager`; `SpeakerBursts`, which numbers several
-    speakers' bursts in arrival order for one `TalkQueue`), `WalkieTalk` serving a `TalkSession` of either kind, each
-    group chunk fanned out as one pairwise `talk` frame per member. Each group has one channel (`gw-<groupId>`), joined
+    speakers' bursts in arrival order for one `TalkQueue`, and drops any over `GROUP_MAX_LAG_MS` behind), `WalkieTalk`
+    serving a `TalkSession` of either kind. The first field test (2026-11-25) overloaded Coded PHY links with a
+    pairwise `talk` frame per member, so the group frame was pulled forward from Phase 2: one signed `gtalk` chunk per
+    link at ttl 1 under the speaker's per-join talk key, which a signed, non-custodial `gcall` beacon carries on the
+    group seal (sealed once per join, re-sent every 20 s); `crypto.md`'s group walkie entry has the rules. Each group has one channel (`gw-<groupId>`), joined
     by the group chat's Mesh call button or `…debug.CALL --es op groupstart`; joining opens the call screen. The call surfaces draw a session through `call/ActiveCalls`: the group's name and photo,
     who is talking, a self-managed Telecom call on the loudspeaker, Hang up leaving and Mute holding the hands-free
     microphone. Still owed: the three-to-four-phone trial (loss and delay for a neighbour and a relayed member, sender
     bytes/s, battery) whose numbers set Phase 2's beacon period and link holds. The first lab trial (2026-11-25) found a
     phone whose call audio is on a Bluetooth headset (SCO) stalls its Bluetooth links for seconds, a pre-existing walkie
     issue filed as #362.
-  - **Phase 2, the wire:** an ADR and `docs/VOICE_CALLS.md` §3.15 after a crypto and security design pass; a
-    `CAP_GROUP_WALKIE` bit; a non-custodial, signed `gcall` beacon at ttl 1 on the group seal carrying each speaker's
-    per-session talk key (the sender-key chain's `MAX_EPOCH_MESSAGES` cannot carry a chunk stream); a signed `gtalk`
-    chunk under that key at ttl 1 (the router's suppressed flood is the relay hop); the heads-up on the groups channel,
-    a thread banner, a record line, per-speaker transcripts and a build flag.
+  - **Phase 2, the wire:** an ADR and `docs/VOICE_CALLS.md` §3.15 recording `gcall`/`gtalk`; a `CAP_GROUP_WALKIE` bit;
+    rekeying when a member departs; IngressBudget metering of both types; the heads-up on the groups channel, a thread
+    banner, glare, a record line, per-speaker transcripts and a build flag.
   - **Phase 3:** group casts through a spool (C-7.7-13 forbids them now), more than one hop, aggregated loss reports,
     and a full-duplex live conference on a Wi-Fi Direct group among neighbours.
 

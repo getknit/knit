@@ -277,6 +277,38 @@ class MeshRouterTest {
             assertEquals(0, transport.sent.size)
         }
 
+    /**
+     * The group walkie's beacon and chunk go one relay hop, whatever ttl the wrapper claims (the group mesh call's Phase
+     * 1): the ttl is unsigned, so a relay that rewrote it to 8 must not carry live audio past its own neighbours. The
+     * originator's neighbour relays a fresh frame once; a copy that already took that hop goes no further.
+     */
+    @Test
+    fun aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays() =
+        runTest {
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val transport = RecordingTransport(setOf("b", "c"))
+                val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+
+                val (fresh, freshEnv) = frame("$type-fresh", ttl = 8, hops = 0, type = type)
+                router.handleInbound(fresh, freshEnv, fromNodeId = "b")
+                advanceUntilIdle()
+                val (relayed, _) = transport.sent.single()
+                assertEquals(type, 1, relayed.hops)
+
+                val (rewritten, rewrittenEnv) = frame("$type-hop", ttl = 8, hops = 1, type = type)
+                router.handleInbound(rewritten, rewrittenEnv, fromNodeId = "b")
+                advanceUntilIdle()
+                assertEquals("$type relayed past one hop", 1, transport.sent.size)
+            }
+            // Any other type keeps the mesh's own cap.
+            val transport = RecordingTransport(setOf("b", "c"))
+            val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+            val (chat, chatEnv) = frame("chat-hop", ttl = 8, hops = 1)
+            router.handleInbound(chat, chatEnv, fromNodeId = "b")
+            advanceUntilIdle()
+            assertEquals(1, transport.sent.size)
+        }
+
     @Test
     fun deliversButDoesNotRelayNonRelayableControlFrame() =
         runTest {

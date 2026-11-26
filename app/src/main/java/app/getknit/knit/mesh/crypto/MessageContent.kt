@@ -12,6 +12,7 @@ import app.getknit.knit.mesh.protocol.AttachmentName
 import app.getknit.knit.mesh.protocol.CallPayload
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.PresenceKeyPayload
 import app.getknit.knit.mesh.protocol.ProfilePayload
@@ -82,7 +83,8 @@ data class MessageContent(
     val replyTo: ReplyRef? = null,
     // Control marker for ratchet session management and sealed metadata (additive;
     // [CTL_SESSION_RESET], [CTL_GROUP_KEY], [CTL_GROUP_KEY_REQ], [CTL_GROUP_KEY_ACK], [CTL_RECEIPT],
-    // [CTL_REACTION], [CTL_SCOPE_CONFIG], [CTL_PROFILE], [CTL_TRANSFER], [CTL_CALL], [CTL_PRESENCE_KEY]). A non-null value
+    // [CTL_REACTION], [CTL_SCOPE_CONFIG], [CTL_PROFILE], [CTL_TRANSFER], [CTL_CALL], [CTL_PRESENCE_KEY], [CTL_APP_UPDATE],
+    // [CTL_GROUP_TALK_KEY]). A non-null value
     // means this frame is machinery, not conversation: it is never persisted as a message, never
     // acked-as-a-message, and notifies only as a reaction to a message we wrote, post-commit (ADR
     // 2026-10.59fu) — see docs/FORWARD_SECRECY_RATCHET.md §7. Inside the ciphertext deliberately: a relay cannot
@@ -115,6 +117,9 @@ data class MessageContent(
     // This app's own build, or the ask for it, for [CTL_APP_UPDATE] (additive; ADR 2026-11.29m7). Named layout only,
     // like `pk`: the compact v3 codec refuses it.
     val au: AppUpdatePayload? = null,
+    // A group walkie speaker's talk key for [CTL_GROUP_TALK_KEY] (additive; experimental, the group mesh call's Phase 1).
+    // Named layout only, like `au`: the compact v3 codec refuses it. Acted on inside a `gcall` beacon alone.
+    val gt: GroupTalkKeyPayload? = null,
     // The body's formatting as ranges (additive; ADR 2026-10.p95v): one CBOR byte string under "s", absent while
     // empty, so an unformatted message seals to the bytes it did before styles existed. Conversational: mapped by
     // [sealedContent], never set on a ctl. Label 17 in the compact layout ([MessageContentV2]). Normalised against
@@ -266,6 +271,15 @@ data class MessageContent(
          * [CTL_PRESENCE_KEY]. A build without the feature consumes it as the usual silent no-op.
          */
         const val CTL_APP_UPDATE = 12
+
+        /**
+         * [ctl]: [gt] is a group walkie speaker's talk key (experimental, the group mesh call's Phase 1, debug builds
+         * only): sealed once per join on the group's sender-key ratchet and re-sent verbatim in a signed, non-custodial
+         * `gcall` beacon (`MeshManager.sendGroupTalkKey`). Acted on only in that beacon (`GroupCallInbound`); inside a
+         * `chat` it is the usual chain-advancing silent no-op (`InboundPipeline.commitGroupCtl`), as it is on a build
+         * without the feature.
+         */
+        const val CTL_GROUP_TALK_KEY = 13
 
         @OptIn(ExperimentalSerializationApi::class)
         fun decode(bytes: ByteArray): MessageContent? =

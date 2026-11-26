@@ -8,7 +8,7 @@ package app.getknit.knit.mesh
  * has elapsed. [clock] is injectable for deterministic tests.
  */
 class SeenSet(
-    maxSize: Int = 4096,
+    maxSize: Int = DEFAULT_MAX_SIZE,
     private val ttlMillis: Long = DEFAULT_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
     // How many reopened ids the guard table holds ([REOPENED_MAX]); injectable so `mesh/lab` can fill it with a small flood.
@@ -202,6 +202,9 @@ class SeenSet(
     companion object {
         /** Default flood-suppression window: an id counts as new again after 10 minutes. */
         const val DEFAULT_TTL_MS = 10 * 60_000L
+
+        /** How many ids a seen set keeps by default before it evicts the oldest. */
+        const val DEFAULT_MAX_SIZE = 4096
 
         /**
          * Reopened ids remembered, so none is reopened twice in a window and each keeps its guard. Sized for a restore's

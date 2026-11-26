@@ -66,10 +66,10 @@ internal object MessageContentV2 {
 
     /**
      * The rare control payloads the compact layout does not model: the group key, a transfer, a call, a scope config, a
-     * presence key, an app update.
+     * presence key, an app update, a group walkie's talk key.
      */
     private fun MessageContent.hasNamedOnlyPayload(): Boolean =
-        gk != null || xf != null || cl != null || sc != null || pk != null || au != null
+        gk != null || xf != null || cl != null || sc != null || pk != null || au != null || gt != null
 
     /** Signals one non-canonical id/hash/key inside [wireOf]: the whole content falls back to the named form. */
     private class NonCanonical : RuntimeException()

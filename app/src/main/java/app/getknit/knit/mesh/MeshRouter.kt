@@ -316,7 +316,9 @@ class MeshRouter(
         // [ttl] is attacker-controlled; cap it to the local default so a forged oversized value can't
         // keep a frame alive past the dedup window and flood the mesh. Every relayer caps independently,
         // so the hop count alone bounds propagation regardless of what ttl a peer claims.
-        val effectiveTtl = minOf(wire.ttl, DEFAULT_TTL)
+        // A group walkie's beacon and chunks go one relay hop at most, by type (the group mesh call's Phase 1): the ttl is
+        // unsigned, so a relay that rewrote it to 8 would otherwise carry live audio across the whole mesh.
+        val effectiveTtl = minOf(wire.ttl, if (envelope.type in ONE_HOP_TYPES) ONE_HOP_TTL else DEFAULT_TTL)
         if (wire.hops >= effectiveTtl) return
         val entry =
             PendingRelay(
@@ -418,6 +420,12 @@ class MeshRouter(
     private companion object {
         /** A copy's signature, the key [SeenSet.spendTry] counts tries under. */
         fun sigKey(wire: WireEnvelope): String = wire.sig.joinToString("") { "%02x".format(Locale.ROOT, it) }
+
+        /** The types a relay hands on one hop at most, whatever ttl their wrapper claims: the group walkie's. */
+        val ONE_HOP_TYPES = setOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)
+
+        /** The ttl [ONE_HOP_TYPES] are capped to: the originator's neighbours relay once, their neighbours never. */
+        const val ONE_HOP_TTL = 1
 
         /** Max jitter before a first-seen relayable frame is forwarded. */
         const val DEFAULT_JITTER_WINDOW_MS = 150L

@@ -5,6 +5,9 @@ import androidx.annotation.VisibleForTesting
 import androidx.room3.withWriteTransaction
 import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.Badges
+import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.SessionKey
+import app.getknit.knit.call.TalkWire
 import app.getknit.knit.clampToUtf16
 import app.getknit.knit.data.AnimatedImage
 import app.getknit.knit.data.AttachmentIdentities
@@ -56,6 +59,7 @@ import app.getknit.knit.isValidReactionEmoji
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.crypto.AesGcm
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
+import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.LinkSignals
 import app.getknit.knit.mesh.crypto.MeshcoreBind
 import app.getknit.knit.mesh.crypto.MessageContent
@@ -95,6 +99,7 @@ import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.KeyReqContent
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
@@ -322,6 +327,31 @@ class InboundPipeline(
         kind: TransportKind,
     ) -> Unit =
         { _, _, _, _, _, _ -> },
+    // Whether this build runs the group walkie (`GROUP_WALKIE_WIRED`, debug builds only): without it a `gcall` or `gtalk`
+    // is dropped before anything reads it, so a release build never peeks a beacon. False by default, so every rig chooses.
+    private val groupWalkieWired: Boolean = false,
+    // A group walkie speaker's talk key, opened from its `gcall` beacon ([handleGroupCall]) once every gate passed, with the
+    // beacon envelope's signed `sentAt` (the sender's clock) as its stamp: the call layer takes it only for the session it
+    // has joined, orders a member's keys by the stamp (`GroupCallManager.onTalkKey`) and says whether it took it. It
+    // returns at once, like the hooks above. The default takes nothing: every rig, and every build without the walkie.
+    private val onGroupTalkKey: suspend (senderId: String, groupId: String, sid: String, kid: Int, k: ByteArray, stamp: Long) -> Boolean =
+        { _, _, _, _, _, _ -> false },
+    // The talk key [senderId]'s `gtalk` chunks under `kid` open with and the joined session it is for ([handleGroupTalk]):
+    // a copy, which the pipeline zeroes once used, or null when the call layer holds none (`GroupCallManager.talkKey`).
+    private val groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
+    // A group walkie chunk's plaintext ([handleGroupTalk]), opened under its speaker's talk key `kid`. The hop is the radio
+    // link it came over, null off a long-range plane; kind is that link's transport. The call layer applies its session,
+    // member and replay rules (`CallManager.onGroupTalk`) and returns at once.
+    private val onGroupCallTalk: suspend (
+        senderId: String,
+        kid: Int,
+        chunk: ByteArray,
+        sentAt: Long,
+        frameBytes: Int,
+        hop: String?,
+        kind: TransportKind,
+    ) -> Unit =
+        { _, _, _, _, _, _, _ -> },
     // Whether this build takes direct links (ADR 2026-10.a5yj; `di/DirectLinkWiring`, `BuildConfig.DIRECT_LINKS`):
     // without it a `link` frame is dropped before it is opened. False by default, so every rig chooses.
     private val linksWired: Boolean = false,
@@ -563,7 +593,7 @@ class InboundPipeline(
             // for types nobody has minted yet.
             FrameType.COMMONS -> {}
 
-            FrameType.TALK, FrameType.LINK -> {
+            FrameType.TALK, FrameType.LINK, FrameType.GROUP_CALL, FrameType.GROUP_TALK -> {
                 handleRawSealed(env, wire, fromNodeId, plane, kind)
             }
 
@@ -572,8 +602,8 @@ class InboundPipeline(
     }
 
     /**
-     * The two types sealed raw on the DM ratchet and never custodied: a walkie chunk ([handleTalk]) and a direct link's
-     * signal ([handleLink]).
+     * The types sealed raw and never custodied: a walkie chunk ([handleTalk]) and a direct link's signal ([handleLink]), on
+     * the DM ratchet, and the group walkie's key beacon ([handleGroupCall]) and chunk ([handleGroupTalk]).
      */
     private suspend fun handleRawSealed(
         env: RelayEnvelope,
@@ -582,10 +612,12 @@ class InboundPipeline(
         plane: DeliveryPlane,
         kind: TransportKind,
     ) {
-        if (env.type == FrameType.LINK) {
-            handleLink(env, fromNodeId)
-        } else {
-            handleTalk(env, frameBytes = wire.signed.size, hop = fromNodeId.takeIf { plane.shortRange }, kind = kind)
+        val hop = fromNodeId.takeIf { plane.shortRange }
+        when (env.type) {
+            FrameType.LINK -> handleLink(env, fromNodeId)
+            FrameType.GROUP_CALL -> if (groupWalkieWired) handleGroupCall(env, wire)
+            FrameType.GROUP_TALK -> if (groupWalkieWired) handleGroupTalk(env, wire, hop, kind)
+            else -> handleTalk(env, frameBytes = wire.signed.size, hop = hop, kind = kind)
         }
     }
 
@@ -641,6 +673,146 @@ class InboundPipeline(
                 ?.takeIf { EncEnvelope.isDmRatchetVersion(it.v) && it.g == null && nonceShapeValid(it) }
         val r = enc?.r ?: return null
         return TalkSealed(r, enc.nonce.takeIf { enc.v != EncEnvelope.VERSION_DM_V3 }, enc.ct)
+    }
+
+    /**
+     * A group walkie speaker's key beacon (`gcall`, the group mesh call's Phase 1): its own path, never
+     * [decryptAndDeliverGroup]'s, so no failure here feeds [onGroupRatchetFailure], a key request or a reset (#218), and no
+     * row, roster, request or seed is ever written. Acted on only when this phone holds the group (a row not left), the
+     * sender is one of its current members — never a departed one — not blocked, accepted and not us. The envelope's
+     * [GroupInfo] names the group alone (its members are empty by design) and is never read as a roster. A beacon whose
+     * signed `sentAt` is more than [GroupCallManager.FRESH_MS] (a minute) from this phone's clock, either way, is refused
+     * before the peek ([groupWalkieFresh]): the stamp orders the speaker's keys in the call layer and sets the first stamp
+     * its replay floor counts from, so a re-aired beacon older than a minute must never reach it.
+     *
+     * The seal is the group's sender-key ratchet under [GroupTalkSeal.beaconAad], sealed once per join and re-sent
+     * verbatim, so the same ciphertext arrives every 20 s under fresh envelopes. A `CTL_GROUP_TALK_KEY` is decided on the
+     * lock-free peek and **never committed**: the call layer takes the key only once this phone has joined the session,
+     * and a beacon that opened and committed while it had not (or before it left and joined again) would read as
+     * `DUPLICATE` for the rest of the speaker's join, so the phone would never hear them. Left uncommitted, every copy
+     * opens and the call layer keeps the key once (`GroupCallManager.onTalkKey` is idempotent by kid). Anything else
+     * sealed in a beacon commits its chain step inside the transaction (transaction outer, ratchet mutex inner) and
+     * delivers nothing. Every failure is a bare drop, counted only for a group this phone holds.
+     */
+    @Suppress("ReturnCount") // a ladder of refusals ahead of the one hand-off
+    private suspend fun handleGroupCall(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ) {
+        val groupId = beaconGroupOf(env, wire) ?: return
+        val now = clock()
+        if (!groupWalkieFresh(env, now)) return
+        val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
+        val header = enc?.g
+        if (enc == null || header == null || enc.v != EncEnvelope.VERSION_RATCHET) {
+            metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
+            return
+        }
+        val aad = GroupTalkSeal.beaconAad(env.senderId, groupId)
+        val peek = groupRatchet.peekOpen(groupId, env.senderId, header, enc.nonce, enc.ct, aad, now)
+        // The plaintext holds the key: zeroed once decoded, the decoded copy in the finally below.
+        val plain =
+            (peek as? GroupRatchetEngine.OpenOutcome.Opened)?.let { o ->
+                MessageContent.decode(o.plaintext).also { o.plaintext.fill(0) }
+            }
+        if (plain == null || !plain.isSupported()) {
+            metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
+            Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: ${if (plain == null) peek else "unsupported content"}")
+            return
+        }
+        val key = plain.gt
+        if (plain.ctl != MessageContent.CTL_GROUP_TALK_KEY || key == null) {
+            // Not the beacon's one content: the chain step commits, nothing is delivered and no row is written.
+            db.withWriteTransaction { groupRatchet.commitOpen(groupId, env.senderId, header, enc.nonce, enc.ct, aad, now) {} }
+            return
+        }
+        try {
+            if (key.k.size == GroupTalkKeyPayload.KEY_BYTES) onGroupTalkKey(env.senderId, groupId, key.sid, key.kid, key.k, env.sentAt)
+        } finally {
+            key.k.fill(0)
+        }
+    }
+
+    /**
+     * [handleGroupCall]'s gate: the group [env] names, when it is one this phone holds (a row, not left) and the beacon's
+     * signed sender is someone else, a current member (never a departed one), not blocked and accepted; else null. A
+     * beacon for a group this phone does not hold is carrier traffic and goes uncounted; a refusal for one it holds is
+     * counted.
+     */
+    @Suppress("ReturnCount") // a ladder of refusals
+    private suspend fun beaconGroupOf(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ): String? {
+        val me = identity.nodeId()
+        val groupId = env.group?.id ?: return null
+        if (env.senderId == me || env.recipientId != null || wire.sig.isEmpty()) return null
+        val group = groups.find(groupId)?.takeIf { !it.left } ?: return null
+        val current = env.senderId in GroupMembersStore.decode(group.members) && env.senderId !in GroupMembersStore.decode(group.departed)
+        if (!current || env.senderId in settings.blockedNodeIds.first() || !isAccepted(env.senderId, me)) {
+            metrics.onDropped(DropReason.GROUP_CALL_REFUSED)
+            return null
+        }
+        return groupId
+    }
+
+    /**
+     * Whether a group walkie frame's signed `sentAt` (the sender's clock) is within [GroupCallManager.FRESH_MS] of this
+     * phone's clock, either way: one window for beacons and chunks alike, and for a kid already held as for a first take,
+     * since a beacon re-sends every 20 s and a refused late copy costs nothing. A frame outside it is counted as
+     * [DropReason.GROUP_WALKIE_STALE] and dropped before any open. The window is the whole of what a recording is good
+     * for: an attacker who flushes a listener's seen set (#233) and so chooses which beacon it takes a key from first can
+     * replay at most a minute of chunks to a phone that joined late, was away or restarted (the security follow-ups of
+     * 2026-11-25; the maintainer chose this bound over a Phase 2 redesign). Residuals, accepted for the debug spike and
+     * gated in Phase 2: a speaker whose clock is more than a minute off is not heard (the count shows it), and one whose
+     * clock runs far ahead cannot be heard live, yet its frames, recorded and re-aired once our clock catches up with
+     * their stamps, pass.
+     */
+    private fun groupWalkieFresh(
+        env: RelayEnvelope,
+        now: Long,
+    ): Boolean {
+        val fresh = env.sentAt in now - GroupCallManager.FRESH_MS..now + GroupCallManager.FRESH_MS
+        if (!fresh) metrics.onDropped(DropReason.GROUP_WALKIE_STALE)
+        return fresh
+    }
+
+    /**
+     * One group walkie chunk (`gtalk`, the group mesh call's Phase 1): a signed frame addressed to nobody, its payload a
+     * [GroupTalkSeal] under the speaker's talk key. Taken only from someone else, signed (the unsigned door never admits
+     * this type), with no group and no recipient, and not from a blocked sender; opened under the key the call layer
+     * holds for (sender, kid), in the joined session it names, its clear burst and chunk numbers equal to
+     * the plaintext's, and handed to the call layer, which applies the session, member and replay rules. A chunk with no
+     * key here (a relay that is not a member, a member not in the session, a chunk ahead of its beacon) is dropped
+     * quietly: it asks for no key and is never reset evidence, as no ratchet is touched. Never custodied, never a message.
+     */
+    @Suppress("ReturnCount") // a ladder of refusals ahead of the one hand-off
+    private suspend fun handleGroupTalk(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+        hop: String?,
+        kind: TransportKind,
+    ) {
+        if (env.senderId == identity.nodeId() || wire.sig.isEmpty()) return
+        if (env.group != null || env.recipientId != null) return
+        if (env.senderId in settings.blockedNodeIds.first()) return
+        val header = GroupTalkSeal.header(env.payload) ?: return
+        val key = groupTalkKey(env.senderId, header.kid) ?: return
+        val opened =
+            try {
+                // Counted only now that a key of ours names it: a relay that is not a member sees every chunk.
+                if (!groupWalkieFresh(env, clock())) return
+                GroupTalkSeal.open(key.k, key.sid, env.id, env.senderId, env.sentAt, env.payload)
+            } finally {
+                key.k.fill(0)
+            }
+        // The plaintext's own numbers must be the clear ones the call layer's replay floor reads.
+        val chunk = opened?.let { o -> TalkWire.decode(o.plain)?.second?.takeIf { it.b == o.b && it.q == o.q } }
+        if (opened == null || chunk == null) {
+            metrics.onDropped(DropReason.GROUP_TALK_UNOPENED)
+            return
+        }
+        onGroupCallTalk(env.senderId, opened.kid, opened.plain, env.sentAt, wire.signed.size, hop, kind)
     }
 
     /**
@@ -3059,7 +3231,8 @@ class InboundPipeline(
      * delta inside [commit]: `CTL_REACTION` (a sealed group reaction, and the one that may notify — a reaction to a
      * message we wrote, only once the commit has landed, ADR 2026-10.59fu) and `CTL_SCOPE_CONFIG` (the group's relays,
      * docs/SPOOL_PROTOCOL.md §5, through [applyScopeConfig]). Everything else here — group-key machinery on pairwise
-     * DMs, an unknown future value — commits the advance and does nothing.
+     * DMs, an unknown future value — commits the advance and does nothing. That includes `CTL_GROUP_TALK_KEY`: a talk key
+     * is taken from a `gcall` beacon alone ([handleGroupCall]), so one sealed into a custodied `chat` does nothing.
      */
     private suspend fun commitGroupCtl(
         env: RelayEnvelope,
@@ -6507,6 +6680,8 @@ class InboundPipeline(
                 FrameType.COMMONS,
                 FrameType.TALK,
                 FrameType.LINK,
+                FrameType.GROUP_CALL,
+                FrameType.GROUP_TALK,
                 FrameType.BLOB_HAVE,
                 FrameType.BLOB_HAS,
                 FrameType.BLOB_PROGRESS,

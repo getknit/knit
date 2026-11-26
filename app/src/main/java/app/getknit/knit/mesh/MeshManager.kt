@@ -11,6 +11,9 @@ import app.getknit.knit.badge.PinnedBadgeKey
 import app.getknit.knit.badge.hexOf
 import app.getknit.knit.badge.sha256
 import app.getknit.knit.call.CallSignals
+import app.getknit.knit.call.SessionKey
+import app.getknit.knit.call.TalkKey
+import app.getknit.knit.call.TalkWire
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.TurnSource
 import app.getknit.knit.clampToUtf16
@@ -61,6 +64,7 @@ import app.getknit.knit.isValidReactionEmoji
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.bluetooth.FormKeys
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
+import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.LinkSignals
 import app.getknit.knit.mesh.crypto.LoraDirectSeal
 import app.getknit.knit.mesh.crypto.MeshcoreBind
@@ -111,6 +115,7 @@ import app.getknit.knit.mesh.protocol.GroupKeyPayload
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupRootPayload
 import app.getknit.knit.mesh.protocol.GroupSeed
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.PrekeyInfo
@@ -411,6 +416,9 @@ class MeshManager(
     // How many reopened DM ids the router's seen set guards ([SeenSet.REOPENED_MAX], #347). Injectable for `mesh/lab`,
     // whose scenario about a full guard table fills a small one.
     private val reopenedMax: Int = SeenSet.REOPENED_MAX,
+    // How many ids the router's seen set keeps ([SeenSet.DEFAULT_MAX_SIZE]). Injectable for `mesh/lab`, whose scenarios
+    // about a seen set a busy mesh has turned over (#233) flush a small one rather than four thousand ids.
+    private val seenMax: Int = SeenSet.DEFAULT_MAX_SIZE,
     // Whether this build queries neighbours for a blob's holders before it asks (ADR 2026-10.6e5t;
     // `BuildConfig.BLOB_QUERY`, on in every build by default), and how long it waits for their answers.
     // Off, every neighbour gets ADR 2026-10.f7gg's blind round; answering a query is never gated.
@@ -456,6 +464,18 @@ class MeshManager(
     // bound to return at once the same way; viaRelay is whether a spool cast it. The default drops it.
     onCallTalk: suspend (senderId: String, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
         { _, _, _, _, _ -> },
+    // The group walkie's three seams (experimental, the group mesh call's Phase 1, `GROUP_WALKIE_WIRED`), late-bound and
+    // bound to return at once like onCallTalk: a member's talk key opened from its `gcall` beacon, taken only for the
+    // joined session and ordered by the beacon's signed stamp (`GroupCallManager.onTalkKey`, true when taken); the key a
+    // `gtalk` chunk under a kid opens with and its session, a copy (`GroupCallManager.talkKey`); and an opened chunk's
+    // plaintext (`CallManager.onGroupTalk`), viaRelay as for onCallTalk. [groupWalkieWired] gates both frame types before
+    // anything reads them. The defaults take nothing: every test, and every build without the group walkie.
+    groupWalkieWired: Boolean = false,
+    onGroupTalkKey: suspend (senderId: String, groupId: String, sid: String, kid: Int, k: ByteArray, stamp: Long) -> Boolean =
+        { _, _, _, _, _, _ -> false },
+    groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
+    onGroupCallTalk: suspend (senderId: String, kid: Int, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
+        { _, _, _, _, _, _ -> },
     // A direct link's OFFER or ANSWER from an accepted contact over a confirmed session (a `link` frame cast through a
     // spool, ADR 2026-10.a5yj), late-bound and bound to return at once the same way. Taken only where
     // [extraCapabilities] carries [Protocol.CAP_INET_LINK]; the default drops it.
@@ -1085,6 +1105,14 @@ class MeshManager(
                 // One over the contact's direct link came the speaker's own way, not cast: it counts with the radios'
                 // in the listener's report (C-3.11-10), so the speaker never casts beside a link that delivers.
                 onCallTalk(senderId, chunk, sentAt, frameBytes, hop == null && kind != TransportKind.DirectLink)
+            },
+            groupWalkieWired = groupWalkieWired,
+            onGroupTalkKey = onGroupTalkKey,
+            groupTalkKey = groupTalkKey,
+            // A group chunk names no hop off the phone radios, as a `talk` does; it is never cast and never crosses a
+            // direct link (LinkPairFilter admits nothing addressed to nobody), so the radios are its only way here.
+            onGroupCallTalk = { senderId, kid, chunk, sentAt, frameBytes, hop, kind ->
+                onGroupCallTalk(senderId, kid, chunk, sentAt, frameBytes, hop == null && kind != TransportKind.DirectLink)
             },
             linksWired = extraCapabilities and Protocol.CAP_INET_LINK != 0L,
             onLinkSignal = onLinkSignal,
@@ -2186,7 +2214,7 @@ class MeshManager(
             routerScope,
             // The dedup window on the same clock as everything else here, so a test that moves the calendar
             // (the mesh-in-a-box lab) sees the window lapse; production's clock is the wall clock either way.
-            seen = SeenSet(clock = clock, reopenedMax = reopenedMax),
+            seen = SeenSet(maxSize = seenMax, clock = clock, reopenedMax = reopenedMax),
             metrics = metrics,
             budget = ingressBudget,
             onRelayed = { env, to -> ledger.onHandedOff(env, to.filterTo(HashSet(), ::radioLinked)) },
@@ -6684,6 +6712,124 @@ class MeshManager(
     }
 
     /**
+     * The one beacon payload sealed for the group walkie's current join ([sendGroupTalkKey]), with the join it belongs to;
+     * null before the first, or once the seal failed ([sealedAt] then is when). Under [talkKeySealLock]. Holds ciphertext
+     * only: the key itself rides inside the group seal.
+     */
+    private class TalkKeySeal(
+        val groupId: String,
+        val sid: String,
+        val kid: Int,
+        val payload: ByteArray?,
+        val sealedAt: Long,
+    )
+
+    private var talkKeySeal: TalkKeySeal? = null
+    private val talkKeySealLock = Mutex()
+
+    /**
+     * Sends this phone's group walkie talk [key] for session [sid] on group [groupId] (experimental, the group mesh
+     * call's Phase 1): a signed, non-custodial [FrameType.GROUP_CALL] beacon at ttl [GROUP_CALL_TTL]. The call layer calls
+     * it on join and every 20 s.
+     *
+     * The payload — a `CTL_GROUP_TALK_KEY` sealed on the group's sender-key ratchet ([sealGroupRatchet]) under
+     * [GroupTalkSeal.beaconAad], which binds no frame id and no `sentAt` — is sealed **once per (join, kid)** and every
+     * call wraps that same ciphertext in a fresh signed envelope (a new id, a new `sentAt`). A seal per beacon would burn
+     * a chain step every 20 s, mint an epoch every ~67 minutes and run each receiver into `MAX_ADOPTIONS_PER_DAY` within
+     * hours (the crypto design pass of 2026-11-25). A seal that failed is tried again no sooner than
+     * [TALK_KEY_RESEAL_FLOOR_MS], since a failed distribution can still have spent a step.
+     *
+     * The envelope's [GroupInfo] names the group with no members, so the cleartext roster never rides a beacon. Sent by
+     * [MeshRouter.originate] alone: no custody, no fast fan-out, no cast; a direct link refuses a frame addressed to
+     * nobody ([app.getknit.knit.mesh.inet.LinkPairFilter]) and LoRa carries no flood. When the group seal is out of
+     * reach — eligibility is all-or-nothing, so one member without the ratchet silences the group — nothing is sent, never
+     * a v1 seal. False when nothing was sent: no such group, the seal out of reach, or no radio link.
+     */
+    suspend fun sendGroupTalkKey(
+        groupId: String,
+        sid: String,
+        key: TalkKey,
+    ): Boolean {
+        val me = identity.nodeId()
+        val group = groups.find(groupId)?.takeIf { !it.left }?.toGroupInfo() ?: return false
+        if (me !in group.members) return false
+        val payload = talkKeyPayload(group, sid, key, me) ?: return false
+        if (radioLinks().isEmpty()) return false
+        val env =
+            RelayEnvelope(
+                type = FrameType.GROUP_CALL,
+                id = FrameId.new(),
+                senderId = me,
+                sentAt = clock(),
+                group = GroupInfo(id = groupId, members = emptyList(), createdBy = me),
+                payload = payload,
+            )
+        router.originate(signedOneHop(env), env.id)
+        return true
+    }
+
+    // [sendGroupTalkKey]'s payload for this join: the cached seal, or a new one when the join or the kid changed.
+    private suspend fun talkKeyPayload(
+        group: GroupInfo,
+        sid: String,
+        key: TalkKey,
+        me: String,
+    ): ByteArray? =
+        talkKeySealLock.withLock {
+            val held = talkKeySeal?.takeIf { it.groupId == group.id && it.sid == sid && it.kid == key.kid }
+            if (held?.payload != null) return@withLock held.payload
+            val now = clock()
+            if (held != null && now - held.sealedAt < TALK_KEY_RESEAL_FLOOR_MS) return@withLock null
+            val gt = GroupTalkKeyPayload(sid = sid, kid = key.kid, k = key.k.copyOf())
+            val sealed =
+                try {
+                    val content = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt)
+                    sealGroupRatchet(group, me, content, GroupTalkSeal.beaconAad(me, group.id))
+                } finally {
+                    gt.k.fill(0)
+                }
+            if (sealed == null) {
+                Log.w(
+                    TAG,
+                    "group talk key for ${group.id.take(GROUP_LOG_CHARS)} not sealed: a member cannot take the group seal; sending nothing",
+                )
+            }
+            val payload = sealed?.let { WireCodec.encodePayload(ChatContent(enc = it)) }
+            talkKeySeal = TalkKeySeal(group.id, sid, key.kid, payload, now)
+            payload
+        }
+
+    /**
+     * One group walkie chunk (experimental, the group mesh call's Phase 1): [chunk], a `TalkWire` chunk of session [sid],
+     * sealed under this phone's talk [key] into a signed [FrameType.GROUP_TALK] frame ([GroupTalkSeal]) addressed to
+     * nobody, at ttl [GROUP_CALL_TTL]: one frame for the whole group, sent to every radio neighbour by
+     * [MeshRouter.originate], relayed one hop by each and custodied by none. Its nonce is its own fresh id's randomness.
+     * Never cast, and never over a direct link or LoRa. The frame's size (its envelope's bytes), or null when there is no
+     * radio link to hand it to (nothing is sealed then) or [chunk] is not a walkie chunk.
+     */
+    suspend fun sendGroupTalk(
+        sid: String,
+        key: TalkKey,
+        chunk: ByteArray,
+    ): Int? {
+        if (radioLinks().isEmpty()) return null
+        val (_, numbered) = TalkWire.decode(chunk) ?: return null
+        val me = identity.nodeId()
+        val id = FrameId.new()
+        val now = clock()
+        val payload = GroupTalkSeal.seal(key.k, sid, id, me, now, key.kid, numbered.b, numbered.q, chunk) ?: return null
+        val wire = signedOneHop(RelayEnvelope(type = FrameType.GROUP_TALK, id = id, senderId = me, sentAt = now, payload = payload))
+        router.originate(wire, id)
+        return wire.signed.size
+    }
+
+    // A group walkie frame signed at ttl [GROUP_CALL_TTL]: its sender's neighbours relay it once (the router caps it there too).
+    private fun signedOneHop(env: RelayEnvelope): WireEnvelope {
+        val signed = WireCodec.encodeEnvelope(env)
+        return WireEnvelope(ttl = GROUP_CALL_TTL, sig = messageCrypto.signRaw(signed), signed = signed)
+    }
+
+    /**
      * Whether a chunk to [peerId] is cast too: it is not a neighbour over any of [links] (a radio's or a contact's direct
      * link) and the radios have no path to it ([talkRadioPath]), or its own live link is near its floor
      * ([MeshTransport.liveLinkFading]), or the walkie asked ([castToo]); and a connected spool would carry the cast.
@@ -8263,6 +8409,15 @@ class MeshManager(
 
         /** Relays a walkie chunk to a peer that is not a neighbour may take: reach of four hops, not the mesh's whole. */
         const val TALK_TTL = 3
+
+        /** The group walkie's beacon and chunk ttl: one relay hop, the router's `ONE_HOP_TTL`. */
+        const val GROUP_CALL_TTL = 1
+
+        /** How soon a group walkie beacon whose seal failed is sealed again: a failed distribution may have spent a step. */
+        const val TALK_KEY_RESEAL_FLOOR_MS = 5 * 60_000L
+
+        // How much of a group id a log line names.
+        private const val GROUP_LOG_CHARS = 8
 
         /** Payload for a frame whose content lives entirely in the routing envelope (e.g. a group update). */
         val EMPTY_PAYLOAD = ByteArray(0)

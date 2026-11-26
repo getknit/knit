@@ -272,10 +272,40 @@ private fun Scope.callManager(): CallManager {
         networked = { get<AndroidInternetGate>().hasAnyNetwork() },
         field = fieldLog(),
         ranking = if (LIVE_CALLS_WIRED) get<TurnRanking>() else TurnRanking(),
-        busyElsewhere = if (GROUP_WALKIE_WIRED) ({ get<GroupCallManager>().state.value != null }) else ({ false }),
-        groupTalk = if (GROUP_WALKIE_WIRED) ({ sender, tag -> get<GroupCallManager>().onTalk(sender, tag) }) else ({ _, _ -> null }),
+        busyElsewhere = groupBusy(),
+        groupTalk = groupTalk(),
+        groupAdmit = groupAdmit(),
     )
 }
+
+// The group walkie's group frame and key beacon (GROUP_WALKIE_WIRED), under this phone's talk key for the session.
+private fun Scope.groupSend(): suspend (String, ByteArray) -> Int? =
+    if (GROUP_WALKIE_WIRED) {
+        { sid, chunk -> get<GroupCallManager>().ownKey()?.let { get<MeshManager>().sendGroupTalk(sid, it, chunk) } }
+    } else {
+        { _, _ -> null }
+    }
+
+private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
+    if (GROUP_WALKIE_WIRED) {
+        { groupId, sid -> get<GroupCallManager>().ownKey()?.let { get<MeshManager>().sendGroupTalkKey(groupId, sid, it) } == true }
+    } else {
+        { _, _ -> false }
+    }
+
+// The group walkie's seams into CallManager (GROUP_WALKIE_WIRED): a session holds the phone, and a member's chunks reach
+// it, pairwise or by the group frame. Each a no-op in a build without it, so R8 drops the group walkie.
+private fun Scope.groupBusy(): () -> Boolean = if (GROUP_WALKIE_WIRED) ({ get<GroupCallManager>().state.value != null }) else ({ false })
+
+private fun Scope.groupTalk(): (String, Int) -> String? =
+    if (GROUP_WALKIE_WIRED) ({ sender, tag -> get<GroupCallManager>().onTalk(sender, tag) }) else ({ _, _ -> null })
+
+private fun Scope.groupAdmit(): (String, Int, Int, Int, Int, Long) -> String? =
+    if (GROUP_WALKIE_WIRED) {
+        { sender, kid, tag, b, q, sentAt -> get<GroupCallManager>().admit(sender, kid, tag, b, q, sentAt) }
+    } else {
+        { _, _, _, _, _, _ -> null }
+    }
 
 /** What every call leaves behind and rings with, of either kind: its line in the thread, its faces, its alerting. */
 private fun Module.recordGraph() {
@@ -586,7 +616,7 @@ private fun Module.walkieGraph() {
             )
         }
         // The group chat's Mesh call button and the debug bridge join a group's channel through it.
-        single { GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get()) }
+        single { GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get(), get<CoroutineScope>()) }
     }
     single { TalkPlayer(tap = if (STT_WIRED) get<WalkieTranscriber>() else null) }
     single {
@@ -624,6 +654,8 @@ private fun Module.walkieGraph() {
             cue = walkieCue(ToneGeneratorPlayer(get<CoroutineScope>(), log = { line -> Log.w(TAG, line) })),
             sensitivity = voxSensitivity.let { flow -> { flow.value } },
             groups = if (GROUP_WALKIE_WIRED) get<GroupCallManager>() else null,
+            groupSend = groupSend(),
+            beacon = groupBeacon(),
         )
     }
 }

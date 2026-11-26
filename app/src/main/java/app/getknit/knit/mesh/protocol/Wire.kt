@@ -104,6 +104,27 @@ object FrameType {
     const val LINK = "link"
 
     /**
+     * A group walkie speaker's key beacon (experimental, the group mesh call's Phase 1, debug builds only): a
+     * [ChatContent] sealed once per join on the group's sender-key ratchet, whose `MessageContent` is a
+     * `CTL_GROUP_TALK_KEY` carrying the speaker's per-join talk key ([GroupTalkKeyPayload]). Signed, flooded one relay
+     * hop at most (`MeshRouter.scheduleRelay` caps its ttl at 1, whatever the wire says) and re-sent verbatim every
+     * 20 s in a fresh envelope. [RelayEnvelope.group] names the group with an empty member list, so a beacon never
+     * carries the roster in cleartext and is never a roster input. Not custodial, replayable, fanned out, cast or
+     * carried by a direct link or LoRa: audio keys are live or useless, so an older build relays it like any unknown
+     * type and delivers nothing.
+     */
+    const val GROUP_CALL = "gcall"
+
+    /**
+     * One chunk of a group walkie burst (experimental, the group mesh call's Phase 1, debug builds only): a walkie
+     * chunk sealed under its speaker's talk key (`mesh/crypto/GroupTalkSeal`), named in clear by the key's id. Signed,
+     * addressed to nobody and flooded one relay hop at most, like [GROUP_CALL]: one frame per chunk for the whole
+     * group instead of a pairwise [TALK] per member. Never in the unsigned door (`isTalkShape` stays `talk` alone).
+     * Not custodial, replayable, fanned out, cast or carried by a direct link or LoRa.
+     */
+    const val GROUP_TALK = "gtalk"
+
+    /**
      * Whether a frame of [type] is worth parking for replay when it's dropped for a missing sender key
      * (see `app.getknit.knit.mesh.PendingInbound`): the locally-delivered types only. PROFILE and KEY_REQ
      * are excluded (they bootstrap keys, never wait on one), as are the point-to-point BLOB_REQ and any
@@ -845,6 +866,33 @@ class PresenceKeyPayload(
 
     // Never a key in a log line (ADR 2026-11.xp6d, "Logging").
     override fun toString(): String = "PresenceKeyPayload(g=$generation, next=${nextGeneration ?: "-"})"
+}
+
+/**
+ * The `gt` payload for a `CTL_GROUP_TALK_KEY` ctl (experimental, the group mesh call's Phase 1; additive): a group
+ * walkie speaker's talk key for one join of session [sid] — [kid] names it on every `gtalk` chunk, [k] is its
+ * [KEY_BYTES] bytes. Sealed only in a [FrameType.GROUP_CALL] beacon, on the group's sender-key ratchet; a receiver
+ * acts on it there alone, and a copy inside a `chat` is the usual chain-advancing no-op. Named form only
+ * (`MessageContentV2` refuses it). A plain class equal by its bytes, like [PresenceKeyPayload], and never a key in a
+ * log line: [toString] names the session and the kid alone.
+ */
+@Serializable
+class GroupTalkKeyPayload(
+    @SerialName("s") val sid: String,
+    @SerialName("i") val kid: Int,
+    @SerialName("k") @ByteString val k: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is GroupTalkKeyPayload && sid == other.sid && kid == other.kid && k.contentEquals(other.k)
+
+    override fun hashCode(): Int = (sid.hashCode() * 31 + kid) * 31 + k.contentHashCode()
+
+    override fun toString(): String = "GroupTalkKeyPayload(sid=$sid, kid=${Integer.toHexString(kid)})"
+
+    companion object {
+        /** A talk key's bytes (AES-256 input keying material). */
+        const val KEY_BYTES = 32
+    }
 }
 
 /**

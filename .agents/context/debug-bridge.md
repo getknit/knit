@@ -468,9 +468,12 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     this phase); `groupleave` leaves. A join with Knit in
     the foreground opens the call screen (`screen: true`), which starts the microphone's service once RECORD_AUDIO is
     granted. Members this phone blocked, or whose DM it never accepted, are left out of the session. In a session, `talk`
-    (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk to every member as its own
-    `talk` frame, and `state`'s `group` block names the `session`, its `members`, when each was last `heard` and who is
-    `speaking`. A phone in a session answers a 1:1 call busy. The oracle is logcat under `KnitCall`: `walkie: heard
+    (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk once, as one signed `gtalk`
+    frame every member in range opens under this phone's talk key (its `gcall` beacon goes out on joining and every 20 s),
+    and `state`'s `group` block names the `session`, its `members`, when each was last `heard` and who is `speaking`.
+    `STATE`'s `metrics.dropsByReason` counts the group frames refused: `GROUP_WALKIE_STALE` (a stamp more than
+    `GroupCallManager.FRESH_MS` from this phone's clock), `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` (beacons) and
+    `GROUP_TALK_UNOPENED` (chunks). A phone in a session answers a 1:1 call busy. The oracle is logcat under `KnitCall`: `walkie: heard
     burst <n> from <member>: …` per burst heard, and `walkie: burst <b> of <ms>ms to <members> …` per burst sent.
   - **The Wi-Fi Direct leg** (§3.10, ADR 2026-10.kxnw): `state` adds `directMode` and `direct` (the radio's owner,
     each leg as `<id>:host|join:Starting|Up|Over`, and the group interface), and a `route` ending `/wifi-direct` is a

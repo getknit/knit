@@ -11,6 +11,7 @@ import app.getknit.knit.badge.BadgeIssuer
 import app.getknit.knit.badge.BadgeKeys
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.TurnTargets
 import app.getknit.knit.crash.ProcessExitReasons
 import app.getknit.knit.data.KnitDatabase
@@ -701,6 +702,33 @@ val meshModule =
                     if (WALKIE_WIRED) {
                         runCatching { getKoin().getOrNull<CallManager>()?.onTalk(sender, chunk, sentAt, frameBytes, viaRelay) }
                             .onFailure { Log.w("KnitCall", "walkie chunk dropped: ${it.javaClass.simpleName}") }
+                    }
+                },
+                // The group walkie's beacon keys and chunks (the group mesh call's Phase 1, `GROUP_WALKIE_WIRED`) go the
+                // same late-bound, never-throwing way, to the group session and the call layer; nothing without it.
+                groupWalkieWired = GROUP_WALKIE_WIRED,
+                onGroupTalkKey = { sender, groupId, sid, kid, k, stamp ->
+                    GROUP_WALKIE_WIRED &&
+                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onTalkKey(sender, groupId, sid, kid, k, stamp) == true }
+                            .onFailure { Log.w("KnitCall", "group talk key dropped: ${it.javaClass.simpleName}") }
+                            .getOrDefault(false)
+                },
+                groupTalkKey = { sender, kid ->
+                    if (GROUP_WALKIE_WIRED) {
+                        runCatching {
+                            getKoin().getOrNull<GroupCallManager>()?.talkKey(
+                                sender,
+                                kid,
+                            )
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                },
+                onGroupCallTalk = { sender, kid, chunk, sentAt, frameBytes, viaRelay ->
+                    if (GROUP_WALKIE_WIRED) {
+                        runCatching { getKoin().getOrNull<CallManager>()?.onGroupTalk(sender, kid, chunk, sentAt, frameBytes, viaRelay) }
+                            .onFailure { Log.w("KnitCall", "group walkie chunk dropped: ${it.javaClass.simpleName}") }
                     }
                 },
                 // A direct link's offer or answer (ADR 2026-10.a5yj) goes the same late-bound, never-throwing way.

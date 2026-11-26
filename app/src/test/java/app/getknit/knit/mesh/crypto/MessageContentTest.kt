@@ -17,6 +17,7 @@ import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
 import app.getknit.knit.mesh.protocol.GroupRootPayload
 import app.getknit.knit.mesh.protocol.GroupSeed
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.LanguageRegistry
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.ProfilePayload
@@ -685,6 +686,24 @@ class MessageContentTest {
     }
 
     @Test
+    fun theGroupTalkKeyRoundTripsOnTheNamedLayoutAloneAndNeverPrintsItsKey() {
+        val key = GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(GroupTalkKeyPayload.KEY_BYTES) { 9 })
+        val content = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = key)
+        val decoded = MessageContent.decode(content.encode())!!
+        assertEquals(13, MessageContent.CTL_GROUP_TALK_KEY)
+        assertEquals(MessageContent.CTL_GROUP_TALK_KEY, decoded.ctl)
+        assertEquals(key, decoded.gt)
+        // 56 bytes: the "gt" key (3), a map header (1), "s" and a 6-char sid (2 + 7), "i" and a uint32 (2 + 5), "k" and a
+        // 32-byte string (2 + 34).
+        assertEquals(56, content.encode().size - MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY).encode().size)
+        // The compact layout does not model it; a key never reaches a log line through either class.
+        assertNull(MessageContentV2.encodeOrNull(content))
+        assertFalse(key.toString().contains("9, 9") || key.toString().contains("0909"))
+        assertFalse(decoded.toString().contains("[9"))
+        assertNull(MessageContent.decode(MessageContent(body = "hi").encode())!!.gt)
+    }
+
+    @Test
     fun aJoinersChannelsCostAtMostTwelveBytesAndNothingWhenUnsaid() {
         // ADR 2026-11.8zm5: one packed uint beside the ACCEPT's or the RINGING's other fields.
         val every = DirectChannels.mask((2412..2472 step 5).toSet() + (5180..5320 step 20) + (5500..5720 step 20) + (5745..5885 step 20))
@@ -780,7 +799,7 @@ class MessageContentTest {
          * [MessageContent.VERSION]), the ctl machinery and the profile pad (`p`). A new conversational field must be
          * mapped in [sealedContent]; only a new machinery field belongs here.
          */
-        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "rm", "p")
+        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "gt", "rm", "p")
 
         /** Omits what equals its default, as the CBOR codec does, so the keys left are the fields the row filled. */
         val JSON = Json { encodeDefaults = false }

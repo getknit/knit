@@ -11,7 +11,10 @@ import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.mesh.AcceptanceSnapshot
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /** What [GroupWalkieEntry.join] came to: the manager's answer, the session's id and the members it sends to. */
 class GroupWalkieJoined(
@@ -28,7 +31,8 @@ class GroupWalkieJoined(
  * one channel ([channelOf]) every member joins by the same id, and a member who taps later hears the rest.
  *
  * A member this phone blocked, or whose DM it never accepted, is left out: our voice goes only where the receiving side
- * would take theirs (`InboundPipeline.handleTalk`). Joining opens the call screen, which asks for nothing more than a
+ * would take theirs (`InboundPipeline.handleTalk`), and one who leaves the group or is blocked mid-session drops out of
+ * it, keys and all ([GroupCallManager.keepMembers]). Joining opens the call screen, which asks for nothing more than a
  * 1:1 call's does.
  */
 class GroupWalkieEntry(
@@ -39,6 +43,7 @@ class GroupWalkieEntry(
     private val peers: PeerRepository,
     private val messages: MessageRepository,
     private val identity: Identity,
+    private val scope: CoroutineScope,
 ) {
     /**
      * Joins [groupId]'s channel, or session [session] where the bridge names another; null when this phone is in no
@@ -55,10 +60,32 @@ class GroupWalkieEntry(
         val accepted = AcceptanceSnapshot.of(settings, peers, messages, me)
         val members = GroupMembersStore.decode(group.members).filter { it != me && it !in blocked && accepted.isAccepted(it) }
         val joined = GroupWalkieJoined(calls.join(session, groupId, members), session, members)
+        if (joined.join == GroupJoin.JOINED) watchMembers(groupId, session, me)
         if (joined.joined && open) {
             context.startActivity(CallActivity.intent(context, session).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         return joined
+    }
+
+    // While [session] lasts, the group's roster and the block list as they move: a member gone from either is dropped.
+    private fun watchMembers(
+        groupId: String,
+        session: String,
+        me: String,
+    ) {
+        val watch =
+            scope.launch {
+                combine(groups.observeGroup(groupId), settings.blockedNodeIds) { group, blocked ->
+                    group
+                        ?.takeIf { !it.left }
+                        ?.let { g -> GroupMembersStore.decode(g.members).filter { it != me && it !in blocked } }
+                        .orEmpty()
+                }.collect { calls.keepMembers(it) }
+            }
+        scope.launch {
+            calls.state.first { it?.id != session }
+            watch.cancel()
+        }
     }
 
     companion object {

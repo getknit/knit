@@ -251,6 +251,9 @@ class CallManager(
     private val busyElsewhere: () -> Boolean = { false },
     // The group walkie session a chunk tagged [tag] from [senderId] belongs to (GroupCallManager.onTalk), or null.
     private val groupTalk: (senderId: String, tag: Int) -> String? = { _, _ -> null },
+    // The same for a group frame's chunk under key [kid], with its replay floor (GroupCallManager.admit).
+    private val groupAdmit: (senderId: String, kid: Int, tag: Int, b: Int, q: Int, sentAt: Long) -> String? =
+        { _, _, _, _, _, _ -> null },
 ) : CallControl {
     private class Live(
         val id: String,
@@ -595,6 +598,24 @@ class CallManager(
         }
         val group = groupTalk(senderId, tag) ?: return
         talkIn.trySend(TalkIn(group, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId))
+    }
+
+    /**
+     * One chunk of a group frame (`gtalk`) from [senderId], opened under its talk key [kid] by the mesh: passed on under
+     * the group session's id, naming its speaker, when [groupAdmit] takes it (a member of the joined session, a key it
+     * holds, a chunk new under it). A group frame carries chunks only, never a report. Returns at once.
+     */
+    fun onGroupTalk(
+        senderId: String,
+        kid: Int,
+        bytes: ByteArray,
+        sentAt: Long = 0L,
+        frameBytes: Int = 0,
+        viaRelay: Boolean = false,
+    ) {
+        val (tag, chunk) = TalkWire.decode(bytes) ?: return
+        val id = groupAdmit(senderId, kid, tag, chunk.b, chunk.q, sentAt) ?: return
+        talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId))
     }
 
     // The connected walkie session with [senderId] that a chunk or report tagged [tag] names, if there is one.

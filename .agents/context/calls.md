@@ -145,14 +145,22 @@ lines.
   `SystemCallRequest.group`, `CallFaces.ofCall` / `groupCallTitle`, `ui/call/GroupWalkieEntry` (`channelOf`), the group
   chat's Mesh call button (`ChatViewModel.startMeshCall`'s group branch, `groupWalkie`), `GROUP_WALKIE_WIRED` or
   `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike with nothing new on the
-  wire (a group chunk is one ordinary pairwise `talk` frame per member, so C-3.11-6's rules hold for each), joined only
+  READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike: a group session's chunk
+  is one signed `gtalk` frame for the whole group at ttl 1 under the speaker's per-join talk key, which a `gcall` beacon
+  carries on joining and every `WalkieTalk.GROUP_BEACON_MS` (both additive types, no capability bit yet), and the members
+  still joined are tracked from the group's roster and the block list (`GroupCallManager.keepMembers`); joined only
   through `GroupWalkieEntry`: each group has one channel (`gw-<groupId>`) its chat's Mesh call button and the bridge's
   `groupstart` both join, with no announcement, and blocked or unaccepted members left out; one call at a time across
   the two managers; the members' bursts play one after another in
-  arrival order, and a group session takes no reports (C-3.11-10), casts beyond the pairwise ones or transcript. The
+  arrival order, no burst heard more than `WalkiePolicy.GROUP_MAX_LAG_MS` behind (`TalkQueue.maxLagMs`), and a group
+  session takes no reports (C-3.11-10), casts or transcript. The
   call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow `CallControl`,
   which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing walkie call whose
   `peerId` is its group, ended once left; answering, declining, ringing and calling back stay the 1:1 call's
   (`CallController` still follows `CallManager` alone). The
-  maintainer's decisions for Phase 2 (notify, never ring; signed chunks; at least one relay hop) are there too.
+  maintainer's decisions for Phase 2 (notify, never ring; signed chunks; at least one relay hop) are there too. The
+  group frame pulled into Phase 1 (the `gcall` key beacon and the `gtalk` chunk; `MeshManager.sendGroupTalkKey` /
+  `sendGroupTalk`, `GroupCallManager.ownKey` / `onTalkKey` / `talkKey` / `admit`, `CallManager.onGroupTalk`) is the crypto
+  plane's: READ `crypto.md`'s group walkie entry. Its replay window is the call layer's `GroupCallManager.FRESH_MS`
+  (60 s either way of this phone's clock, the maintainer's call of 2026-11-25), and `KEEP_AFTER_LEAVE_MS` (twice it)
+  keeps a left session's floors and retired kids, a dropped member's kids among them, for a join soon after.

@@ -109,6 +109,12 @@ object WalkiePolicy {
      */
     const val MAX_HEARD_BURST_MS = 60_000L
 
+    /**
+     * The furthest a group session's playback falls behind a burst's arrival before the burst is dropped or cut
+     * (`TalkQueue.maxLagMs`): a slow link or a long queue costs speech, never a conversation half a minute late.
+     */
+    const val GROUP_MAX_LAG_MS = 8_000L
+
     /** A session with no burst either way for this long hangs up on its own. */
     const val IDLE_END_MS = 10 * 60_000L
 
@@ -370,11 +376,17 @@ class TalkChunker(
  * spoken, each in chunk order once it holds two chunks (or its last, or [prebufferMs] has passed since its first came).
  * A missing chunk is waited for [gapMs] while a later one is held, then skipped; a burst ends on its last chunk, or
  * after [endMs] with nothing held and nothing new. Pure and clocked by the caller (`WalkieStreamTest`); not thread-safe.
+ *
+ * With [maxLagMs] (a group session's, [WalkiePolicy.GROUP_MAX_LAG_MS]), no burst is heard more than that far behind
+ * its arrival: a burst's lag is the time since its first chunk came less the audio of it already played, and one past
+ * the limit is dropped while it waits ([dropped]) or cut while it plays ([cutShort]). A slow link or a long queue then
+ * costs speech instead of piling up delay. Null, as in a 1:1 session, never drops one.
  */
 class TalkQueue(
     private val prebufferMs: Long = WalkiePolicy.PREBUFFER_MS,
     private val gapMs: Long = WalkiePolicy.GAP_MS,
     private val endMs: Long = WalkiePolicy.END_MS,
+    private val maxLagMs: Long? = null,
 ) {
     sealed interface Step {
         /**
@@ -403,9 +415,15 @@ class TalkQueue(
     ) {
         val chunks = TreeMap<Int, TalkChunk>()
         var lastAt = firstAt
+
+        // The audio of this burst handed to the player so far, for its lag ([maxLagMs]).
+        var playedUs = 0L
     }
 
     private val bursts = TreeMap<Int, Burst>()
+
+    // Bursts dropped for their lag before they played: their later chunks are refused, as a finished burst's are.
+    private val droppedIds = LinkedHashSet<Int>()
 
     // The newest burst played to its end or given up on; nothing at or below it plays again.
     private var done = -1
@@ -422,12 +440,16 @@ class TalkQueue(
     var cutShort = 0
         private set
 
+    /** Bursts dropped unplayed, or cut while playing, for falling more than [maxLagMs] behind (counted in [cutShort] too when cut). */
+    var dropped = 0
+        private set
+
     /** Takes a chunk that came at [at]; false when it is too late (its burst is over or past it) or a duplicate. */
     fun offer(
         chunk: TalkChunk,
         at: Long,
     ): Boolean {
-        if (chunk.b <= done || (chunk.b == playing && chunk.q < next)) return false
+        if (late(chunk)) return false
         val burst = bursts.getOrPut(chunk.b) { Burst(at) }
         if (burst.chunks.putIfAbsent(chunk.q, chunk) != null) return false
         burst.lastAt = maxOf(burst.lastAt, at)
@@ -436,9 +458,13 @@ class TalkQueue(
         return true
     }
 
+    // A chunk of a burst over, given up on or dropped, or one behind the play position.
+    private fun late(chunk: TalkChunk): Boolean = chunk.b <= done || chunk.b in droppedIds || (chunk.b == playing && chunk.q < next)
+
     /** What to do at [now]. */
     @Suppress("ReturnCount") // a ladder: start a burst, play, skip a gap, give the burst up, wait
     fun poll(now: Long): Step {
+        lagged(now)?.let { return it }
         while (true) {
             val id = playing ?: (startable(now) ?: return waitToStart(now))
             val burst = bursts.getValue(id)
@@ -448,6 +474,7 @@ class TalkQueue(
                 stalledAt = null
                 val first = !started
                 started = true
+                burst.playedUs += OpusPackets.split(chunk.a).sumOf(OpusPackets::durationUs)
                 if (chunk.e) finish(id)
                 return Step.Play(id, chunk.a, first, chunk.e)
             }
@@ -467,6 +494,30 @@ class TalkQueue(
             finish(id)
             if (opened) return Step.Play(id, ByteArray(0), first = false, last = true, cutShort = true)
         }
+    }
+
+    /**
+     * [maxLagMs]: drops every waiting burst past it, and cuts the playing one past it; the cut's closing step, if it had
+     * begun to play, else null.
+     */
+    private fun lagged(now: Long): Step? {
+        val limit = maxLagMs ?: return null
+
+        fun lag(b: Burst) = now - b.firstAt - b.playedUs / US_PER_MS
+        val stale = bursts.entries.filter { (id, b) -> id != playing && lag(b) > limit }.map { it.key }
+        for (id in stale) {
+            bursts.remove(id)
+            droppedIds += id
+            dropped++
+        }
+        while (droppedIds.size > MAX_DROPPED) droppedIds.remove(droppedIds.first())
+        val id = playing ?: return null
+        if (lag(bursts.getValue(id)) <= limit) return null
+        val opened = started
+        dropped++
+        cutShort++
+        finish(id)
+        return if (opened) Step.Play(id, ByteArray(0), first = false, last = true, cutShort = true) else null
     }
 
     // The oldest held burst, made the playing one, when it may start now.
@@ -494,6 +545,8 @@ class TalkQueue(
 
     private companion object {
         const val MAX_BURSTS = 8
+        const val MAX_DROPPED = 32
+        const val US_PER_MS = 1_000L
     }
 }
 

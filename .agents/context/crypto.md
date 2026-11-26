@@ -488,6 +488,35 @@ LoRa plane (2026-09.ggq4).
   `DirectContactsObserveFoldTest` and `MeshManagerTest`'s `aRemovalTheContactsFlowNeverSawStillRunsAPassThatRotates` (the
   contacts trigger).
 
+- **When touching the group walkie's frames — `FrameType.GROUP_CALL` (`gcall`) / `GROUP_TALK` (`gtalk`),
+  `MessageContent.CTL_GROUP_TALK_KEY` / `gt` (`GroupTalkKeyPayload`), `mesh/crypto/GroupTalkSeal`, `MeshManager.sendGroupTalkKey`
+  / `sendGroupTalk` / `talkKeyPayload`, `InboundPipeline.handleGroupCall` / `handleGroupTalk` / `groupWalkieFresh` / `groupWalkieWired`,
+  `MeshRouter.ONE_HOP_TYPES`, `GroupCallManager.FRESH_MS`, or the `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` / `GROUP_TALK_UNOPENED` /
+  `GROUP_WALKIE_STALE` drops:** READ
+  `.agents/memory/roadmap.md`'s "Group mesh calls" entry and `GroupTalkSeal`'s KDoc; no ADR yet (Phase 2 owes it, with
+  `docs/VOICE_CALLS.md` §3.15). Debug builds only (`GROUP_WALKIE_WIRED`). The beacon is a `CTL_GROUP_TALK_KEY` sealed
+  **once per (join, kid)** on the group sender-key ratchet under `GroupTalkSeal.beaconAad` (no frame id, no `sentAt`) and
+  re-sent verbatim in fresh signed envelopes at ttl 1; a seal per beacon would mint an epoch every ~67 minutes and run
+  receivers into `MAX_ADOPTIONS_PER_DAY`. A failed seal is retried no sooner than `TALK_KEY_RESEAL_FLOOR_MS`; a null group
+  seal sends nothing, never v1. The receiver takes it on its own path (never `decryptAndDeliverGroup`'s failure branch, a
+  key request or a reset, #218), only from a current, accepted, unblocked member of a group it holds, and **never
+  commits** a talk key: decided on the peek, so a phone that joins (or rejoins) after the first copy still opens a later
+  one; any other content in a beacon commits and delivers nothing, and a talk key inside a `chat` is
+  `commitGroupCtl`'s no-op. Both types are dropped unread where `GROUP_WALKIE_WIRED` is off, and refused before any open
+  when their signed `sentAt` is more than `GroupCallManager.FRESH_MS` (60 s) from our clock either way
+  (`GROUP_WALKIE_STALE`): the beacon's stamp orders a speaker's keys and sets the first stamp the call layer's replay floor
+  counts from (`GroupCallManager.onTalkKey` / `admit`), so a recording is good for a minute at most, whoever flushes a
+  listener's seen set (the security follow-ups of 2026-11-25; the maintainer's bound). A speaker whose clock is more than
+  a minute off is not heard, and frames of one far ahead pass when re-aired once our clock catches up: accepted for the
+  spike, gated in Phase 2. A chunk opens under
+  the `SessionKey` the call layer hands for (sender, kid): its key and the joined session's id. The chunk is AES-256-GCM under `HKDF(k, sid, "knit/gtalk/v1/chunk")`, its nonce the frame id's
+  first 12 random bytes, its AAD `header(id, sender, sentAt, sid)`, its clear `b`/`q` equal to the plaintext's; the
+  call layer's replay floor (`GroupCallManager.admit`) owns replays. Both types are one relay hop by type in
+  `scheduleRelay`, never custodial, cast, fanned out, carried by a direct link or LoRa, and in `NO_KEY_REQUEST_TYPES`.
+  Never a key in a log line or a `toString`. Regression: `GroupTalkSealTest` (the pins), `MessageContentTest`'s talk-key
+  case, `InboundPipelineTest`'s beacon and chunk cases, `MeshRouterTest.aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays`,
+  `GroupTalkLabTest`.
+
 ## Adding an entry
 
 A new decision about this plane gets a bullet here — the symbols that trigger it, the ADR, and the invariant in a

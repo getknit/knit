@@ -1323,6 +1323,12 @@ data class LabLimits(
      */
     val reopenedMax: Int = SeenSet.REOPENED_MAX,
     /**
+     * How many ids the router's seen set keeps ([SeenSet.DEFAULT_MAX_SIZE], the field value by default). A scenario that
+     * flushes it (#233) shrinks it, so a burst of hundreds turns it over rather than four thousand frames, each one a
+     * chaos-delayed dispatch.
+     */
+    val seenMax: Int = SeenSet.DEFAULT_MAX_SIZE,
+    /**
      * The one-minute floor on a peer's flagged reset ([RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS], ADR 023), as the
      * node applies it and as it models its peer's before it sends a reset (ADR 2026-09.qerd). The field value by default.
      * The open path stamps it on the wall clock, which a lab clock jump never moves, so a scenario that must outwait it
@@ -2149,6 +2155,12 @@ class LabNode internal constructor(
     }
 
     /**
+     * Every group walkie chunk (`gtalk`) this node's pipeline opened under a member's talk key and handed the call layer,
+     * as (speaker, plaintext): whether the call layer then played it is [calls]' `talk`.
+     */
+    val groupTalksOpened = CopyOnWriteArrayList<Pair<String, ByteArray>>()
+
+    /**
      * The call layer (docs/VOICE_CALLS.md §3), rebuilt by boot() as the debug build's DI builds it, minus the media
      * ([LabCallMedia]), TURN and the Wi-Fi Direct leg. The walkie runs only where [walkieCalls] says so. Its tombstones
      * go to the settings file, so a restart() carries them as a process death does (C-3.4-3).
@@ -2395,6 +2407,7 @@ class LabNode internal constructor(
                 custodyPace = limits.custodyPace,
                 custodyReofferBackoff = limits.custodyReofferBackoff,
                 reopenedMax = limits.reopenedMax,
+                seenMax = limits.seenMax,
                 blobHolderQuery =
                     BlobExchange.HolderQuery(
                         enabled = limits.blobQuery,
@@ -2420,6 +2433,15 @@ class LabNode internal constructor(
                 onCallTalk = { sender, chunk, sentAt, frameBytes, viaRelay ->
                     heardTalk(chunk, viaRelay)
                     calls.onTalk(sender, chunk, sentAt, frameBytes, viaRelay)
+                },
+                // The group walkie's three seams, as di/MeshModule wires them where `GROUP_WALKIE_WIRED`: a beacon's key to the
+                // group session, the key a chunk opens with, and each opened chunk to the call layer.
+                groupWalkieWired = true,
+                onGroupTalkKey = { sender, groupId, sid, kid, k, stamp -> groupCalls.onTalkKey(sender, groupId, sid, kid, k, stamp) },
+                groupTalkKey = { sender, kid -> groupCalls.talkKey(sender, kid) },
+                onGroupCallTalk = { sender, kid, chunk, sentAt, frameBytes, viaRelay ->
+                    groupTalksOpened += sender to chunk
+                    calls.onGroupTalk(sender, kid, chunk, sentAt, frameBytes, viaRelay)
                 },
                 // A node on the lab's Internet takes links as `di/DirectLinkWiring` wires them: the bit in its profile, and
                 // each opened signal handed to its links, resolved late.
@@ -2477,6 +2499,7 @@ class LabNode internal constructor(
                 networked = { networked },
                 busyElsewhere = { groupCalls.state.value != null },
                 groupTalk = { sender, tag -> groupCalls.onTalk(sender, tag) },
+                groupAdmit = { sender, kid, tag, b, q, sentAt -> groupCalls.admit(sender, kid, tag, b, q, sentAt) },
             )
         peerUpdates = peerUpdatesOver(scope)
         peerUpdates.start()
@@ -3277,6 +3300,23 @@ class LabNode internal constructor(
         chunk: ByteArray,
         castToo: Boolean = false,
     ): Boolean = spaced { manager.sendCallTalk(to.nodeId, chunk, castToo = castToo) != null }
+
+    /**
+     * Sends this node's talk key for the group walkie session it joined ([groupCalls]) as a `gcall` beacon on [groupId],
+     * as the walkie does on join and every 20 s; false when nothing went (no session, no seal, no link).
+     */
+    suspend fun sendGroupTalkKey(groupId: String): Boolean {
+        val session = groupCalls.state.value ?: return false
+        val key = groupCalls.ownKey() ?: return false
+        return manager.sendGroupTalkKey(groupId, session.id, key)
+    }
+
+    /** Sends one chunk of a group walkie burst as a `gtalk` frame under this node's talk key; false when nothing took it. */
+    suspend fun sendGroupTalk(chunk: ByteArray): Boolean {
+        val session = groupCalls.state.value ?: return false
+        val key = groupCalls.ownKey() ?: return false
+        return manager.sendGroupTalk(session.id, key, chunk) != null
+    }
 
     /**
      * Sends a DM, formatted by [styles], declaring [declared], with [draftTranslatedFrom] as the composer passes it for a

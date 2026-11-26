@@ -226,6 +226,12 @@ internal class WalkieTalk(
     private val sensitivity: () -> VoxSensitivity = { VoxSensitivity.DEFAULT },
     // The group walkie's session, where this build runs one (the group mesh call's Phase 1).
     private val groups: GroupCallManager? = null,
+    // A group session's chunk as one group frame (`gtalk`, `MeshManager.sendGroupTalk`) under this phone's talk key, for
+    // every member in range at once: the frame's bytes, or null when no link took it.
+    private val groupSend: suspend (sid: String, chunk: ByteArray) -> Int? = { _, _ -> null },
+    // This phone's talk key, beaconed to the group (`gcall`, `MeshManager.sendGroupTalkKey`) on joining and every
+    // [GROUP_BEACON_MS] while joined, so a member who joins later can open its chunks.
+    private val beacon: suspend (groupId: String, sid: String) -> Boolean = { _, _ -> false },
 ) {
     private val _talk = MutableStateFlow<Talk>(Talk.Idle())
     val talk: StateFlow<Talk> = _talk.asStateFlow()
@@ -388,27 +394,9 @@ internal class WalkieTalk(
         }
     }
 
-    /**
-     * A group session's links (the group mesh call's Phase 1): the best link any member's chunk would take, and a hold
-     * on a Wi-Fi Aware link to the first [MAX_HELD] members, all the radio keeps (`NanLinkHolds`); Bluetooth carries
-     * the rest.
-     */
+    // A group session's links: the best one any member's chunk would take, and the Wi-Fi Aware holds (groupLinking).
     private suspend fun linking(group: GroupCallState) {
-        val mesh = links ?: return
-        coroutineScope {
-            launch {
-                val each = group.members.map { m -> mesh.linkTo(m) { false } }
-                combine(each) { links -> links.minBy { it.ordinal } }.collect { _link.value = it }
-            }
-            while (true) {
-                holding =
-                    group.members
-                        .take(MAX_HELD)
-                        .map { mesh.raise(it) }
-                        .any { it }
-                delay(WalkiePolicy.LINK_ASK_MS)
-            }
-        }
+        groupLinking(links ?: return, group.members, { _link.value = it }) { holding = it }
     }
 
     /** The session's numbers now, for the call screen's diagnostics card; read once a second while it shows. */
@@ -711,6 +699,8 @@ internal class WalkieTalk(
         call: TalkSession,
         chunk: ByteArray,
     ): Int? {
+        // A group's chunk is one group frame every member in range opens.
+        if (call.group != null) return groupSend(call.id, chunk)
         var total: Int? = null
         for (peer in call.peers) {
             val frame = send(peer, chunk, peerTicketed(), castToo()) ?: continue
@@ -769,6 +759,7 @@ internal class WalkieTalk(
         try {
             coroutineScope {
                 launch { hangUpWhenIdle(call) }
+                call.group?.let { group -> launch { beaconing(group, call.id, beacon, log) } }
                 if (ledger != null) launch { reporting(call, ledger) }
                 hear(call, ledger)
             }
@@ -787,11 +778,13 @@ internal class WalkieTalk(
         ledger: HeardLedger?,
     ) = coroutineScope {
         val inbox = calls.talk.filter { it.callId == call.id }.produceIn(this)
-        val queue = TalkQueue()
+        // A group's playback never falls more than GROUP_MAX_LAG_MS behind (a 1:1 session's keeps every burst).
+        val queue = TalkQueue(maxLagMs = WalkiePolicy.GROUP_MAX_LAG_MS.takeIf { call.group != null })
         // A group's speakers' bursts in one numbering, in the order each began to arrive; a 1:1 session's keep their own.
         val numbering = if (call.group != null) SpeakerBursts() else null
         var skipped = 0
         var cutShort = 0
+        var dropped = 0
         // Per burst, for its log line: when each chunk came, the chunks skipped, and when the burst began to play.
         val arrivals = mutableMapOf<Int, MutableList<Long>>()
         var burstSkipped = 0
@@ -848,11 +841,11 @@ internal class WalkieTalk(
                         take(inbox.receive())
                     }
                 }
-                // A burst given up on before it played anything is cut short too, with no step of its own.
-                if (queue.cutShort > cutShort) {
-                    meter.cutShort(queue.cutShort - cutShort)
-                    cutShort = queue.cutShort
-                }
+                // A burst given up on before it played anything is cut short too, with no step of its own; a group's
+                // dropped for their lag are logged.
+                if (queue.cutShort > cutShort) meter.cutShort(queue.cutShort - cutShort).also { cutShort = queue.cutShort }
+                if (queue.dropped > dropped) log("walkie: ${queue.dropped - dropped} burst(s) dropped or cut, over the lag limit")
+                dropped = queue.dropped
                 // Whatever else came meanwhile goes into the queue before it is asked again.
                 while (true) take(inbox.tryReceive().getOrNull() ?: break)
             }
@@ -951,6 +944,7 @@ internal class WalkieTalk(
         log("walkie: $verdict")
     }
 
+    // A group session's talk key, beaconed from the join until the session ends.
     private suspend fun hangUpWhenIdle(call: TalkSession) {
         while (true) {
             val left = lastActivity + WalkiePolicy.IDLE_END_MS - clock()
@@ -977,5 +971,45 @@ internal class WalkieTalk(
 
         // Wi-Fi Aware links a group session holds at once: all `NanLinkHolds` keeps.
         const val MAX_HELD = 2
+    }
+}
+
+// How often a group session beacons its talk key.
+private const val GROUP_BEACON_MS = 20_000L
+
+// Wi-Fi Aware links a group session holds at once: all `NanLinkHolds` keeps.
+private const val GROUP_LINKS_HELD = 2
+
+/** A group session's talk key, beaconed from the join until the session ends ([beacon], `MeshManager.sendGroupTalkKey`). */
+private suspend fun beaconing(
+    groupId: String,
+    sid: String,
+    beacon: suspend (groupId: String, sid: String) -> Boolean,
+    log: (String) -> Unit,
+) {
+    while (true) {
+        if (!beacon(groupId, sid)) log("walkie: no beacon for $sid went out")
+        delay(GROUP_BEACON_MS)
+    }
+}
+
+/**
+ * A group session's links (the group mesh call's Phase 1): [link] the best one any of [members]' chunks would take, and
+ * [held] whether a Wi-Fi Aware link to any of the first [GROUP_LINKS_HELD], all the radio keeps (`NanLinkHolds`), is held;
+ * Bluetooth carries the rest. Until cancelled.
+ */
+private suspend fun groupLinking(
+    mesh: TalkLinks,
+    members: List<String>,
+    link: (TalkLink) -> Unit,
+    held: (Boolean) -> Unit,
+) = coroutineScope {
+    launch {
+        val each = members.map { m -> mesh.linkTo(m) { false } }
+        combine(each) { links -> links.minBy { it.ordinal } }.collect(link)
+    }
+    while (true) {
+        held(members.take(GROUP_LINKS_HELD).map { mesh.raise(it) }.any { it })
+        delay(WalkiePolicy.LINK_ASK_MS)
     }
 }

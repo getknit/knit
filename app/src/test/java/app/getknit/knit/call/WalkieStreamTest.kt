@@ -233,6 +233,73 @@ class WalkieStreamTest {
         assertEquals(last, step.last)
     }
 
+    // ---- TalkQueue's lag limit (a group session's) ----
+
+    @Test
+    fun aGroupBurstWaitingPastTheLagLimitIsDroppedWhileTheOneAheadPlaysOn() {
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000)
+        val played = mutableListOf<Int>()
+
+        fun drain(now: Long) {
+            while (true) {
+                val step = queue.poll(now) as? Step.Play ?: return
+                played += step.burst
+            }
+        }
+        // Bob's burst streams in real time, 480 ms of speech per chunk; Carol's first chunk lands behind it.
+        for (q in 0 until 20) {
+            val at = q * 480L
+            queue.offer(TalkChunk(b = 0, q = q, a = speech(), e = q == 19), at)
+            if (q == 1) queue.offer(TalkChunk(b = 1, q = 0, a = speech()), at = 500)
+            drain(at)
+        }
+        // Carol's burst waited past the limit and went; Bob's played whole, never past it.
+        assertEquals(1, queue.dropped)
+        assertEquals(0, queue.cutShort)
+        assertEquals(20, played.count { it == 0 })
+        assertFalse(played.contains(1))
+        assertFalse(queue.offer(TalkChunk(b = 1, q = 1, a = speech()), at = 9_700))
+    }
+
+    @Test
+    fun aGroupBurstThatTricklesPastTheLagLimitIsCutAndItsStragglersRefused() {
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000)
+        queue.offer(TalkChunk(b = 0, q = 0, a = speech()), at = 0)
+        assertTrue(queue.poll(400) is Step.Play)
+        // A chunk of 480 ms every 3 s: the burst falls 2.5 s further behind with each.
+        for (q in 1..3) {
+            queue.offer(TalkChunk(b = 0, q = q, a = speech()), at = q * 3_000L)
+            assertTrue(queue.poll(q * 3_000L) is Step.Play)
+        }
+        // 1.92 s of it has played: at 9.92 s it is exactly at the limit and still plays.
+        queue.offer(TalkChunk(b = 0, q = 4, a = speech()), at = 9_920)
+        val atLimit = queue.poll(9_920) as Step.Play
+        assertFalse(atLimit.cutShort)
+        // 2.4 s played: a millisecond past the limit at 10.401 s, so it closes as cut short.
+        queue.offer(TalkChunk(b = 0, q = 5, a = speech()), at = 10_401)
+        val cut = queue.poll(10_401) as Step.Play
+        assertTrue(cut.last && cut.cutShort && cut.audio.isEmpty())
+        assertEquals(1, queue.dropped)
+        assertEquals(1, queue.cutShort)
+        assertFalse(queue.offer(TalkChunk(b = 0, q = 6, a = speech()), at = 13_000))
+    }
+
+    @Test
+    fun aOneToOneBurstHasNoLagLimit() {
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000)
+        queue.offer(TalkChunk(b = 0, q = 0, a = speech()), at = 0)
+        queue.poll(400)
+        for (q in 1..4) {
+            queue.offer(TalkChunk(b = 0, q = q, a = speech()), at = q * 3_000L)
+            val step = queue.poll(q * 3_000L) as Step.Play
+            assertFalse(step.cutShort)
+        }
+        assertEquals(0, queue.dropped)
+    }
+
+    // 480 ms of speech: 24 SILK wideband 20 ms packets, one chunk's worth.
+    private fun speech() = OpusPackets.join(List(24) { packet() })
+
     private fun chunk(
         b: Int = 0,
         q: Int,
