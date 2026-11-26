@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh
 
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 
 /**
@@ -42,7 +43,35 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
 internal fun isPresenceEvidence(
     env: RelayEnvelope,
     now: Long,
-): Boolean = now - env.sentAt <= if (env.type == FrameType.PROFILE) PRESENCE_PROFILE_MS else PRESENCE_FRESH_MS
+): Boolean =
+    !futureDated(env, now) &&
+        now - env.sentAt <= if (env.type == FrameType.PROFILE) PRESENCE_PROFILE_MS else PRESENCE_FRESH_MS
+
+/**
+ * Whether a frame pulled from or fanned out by a spool says its author is on that spool **now**, closely enough to
+ * route by (ADR 2026-11.b9q8): the LoRa plane's Internet cover, `AckSync`'s spool route and `ReadSync`'s quick spool push
+ * all spend air or chain keys on the answer. Stricter than [isPresenceEvidence], which the presence dot keeps:
+ *  - a [live] frame — a spool `event` for a blob that is new to us, which the spool fans out to every subscriber but its
+ *    uploader (§7.2), so its author pushed it this moment — counts inside [isPresenceEvidence]'s windows;
+ *  - anything else must itself be under [PRESENCE_FRESH_MS] old, a profile included. A pulled profile 12 h old proves
+ *    its author was on the relay once in those 12 h, which is a fine thing to tell a reader and a wrong one to hold a
+ *    DM off the air for.
+ * The caller has already excluded blobs this device uploaded itself; nothing here can tell those apart.
+ */
+internal fun isRouteEvidence(
+    env: RelayEnvelope,
+    now: Long,
+    live: Boolean,
+): Boolean = isPresenceEvidence(env, now) && (live || now - env.sentAt <= PRESENCE_FRESH_MS)
+
+/**
+ * A `sentAt` further ahead of our clock than custody would take ([Protocol.MAX_FUTURE_SKEW_MS]). Without the bound any
+ * future stamp reads as fresh for as long as a store keeps re-serving the frame.
+ */
+private fun futureDated(
+    env: RelayEnvelope,
+    now: Long,
+): Boolean = env.sentAt > now + Protocol.MAX_FUTURE_SKEW_MS
 
 /** How recent live traffic must be to say its author is here: LoRa's fan-out freshness window. */
 internal const val PRESENCE_FRESH_MS = 15 * 60_000L
@@ -66,9 +95,11 @@ internal const val PRESENCE_LINGER_MS = 15 * 60_000L
 
 /**
  * How recently a peer must have pushed into a scope on a connected spool for the mesh to treat the spool
- * as that peer's path (ADR 2026-09.y5f3): `AckSync` sends a room tick there first, and the LoRa plane keeps
- * every DM-form frame to such a peer off the air. The same window as [PRESENCE_FRESH_MS], the evidence rule it
- * rests on, and now as [PRESENCE_LINGER_MS] too; kept a constant of its own because this one spends chain keys and
- * airtime and that one is a statement to a reader, so either may move without the other.
+ * as that peer's path (ADR 2026-09.y5f3): `AckSync` sends a room tick there first, `ReadSync` pushes a read there, and
+ * the LoRa plane keeps every DM-form frame to such a peer off the air. Read against `ScopeStatus.peerLiveAt`, the stamp
+ * [isRouteEvidence] writes, never the presence dot's `peerSeenAt` (ADR 2026-11.b9q8). The same window as
+ * [PRESENCE_FRESH_MS], the evidence rule it rests on, and now as [PRESENCE_LINGER_MS] too; kept a constant of its own
+ * because this one spends chain keys and airtime and that one is a statement to a reader, so either may move without
+ * the other.
  */
 internal const val SPOOL_COVER_MS = 15 * 60_000L

@@ -10,6 +10,15 @@ lines.
 
 ## Entries
 
+- **When touching spool presence or what counts as a peer being on a relay**: `ScopeSync.notePeerPresence`,
+  `ScopeStatus.peerSeenAt` / `peerLiveAt` / `ownUploads`, `spoolPresentPeers` / `spoolRoutePeers`, `presentPeers`,
+  `isPresenceEvidence` / `isRouteEvidence`, `SpoolUploadLedger` / `RoomSpoolUploadLedger`, the `spool_uploads` table,
+  `castCovers`. READ ADR 2026-09.2ajk (a scope existing, converged or connected says nothing about its peer: only the
+  peer's own recent frame does) and ADR 2026-11.b9q8. A blob this phone uploaded is never the peer's presence, because
+  we push the peer's own frames into our pair scope and pull them back after a restart or a sweep. The ledger is
+  written before the push. The routes (the LoRa cover, `AckSync`, `ReadSync`) read `peerLiveAt`: a live event new to
+  us, or a frame under 15 min old stamped at its `sentAt`. The dot and the UI keep `peerSeenAt`. Presence is never a
+  gate. The field case is `RoomTickPlanesLabTest.aContactWhoNeverDialledARelayIsNotCoveredByOurOwnUploadsOfHisFrames`.
 - **When touching how a Nearby-room post's ✓✓ gets home** — `AckSync`'s ride hold / `RIDE_HOLD_MS`,
   `MeshTransport.coveredByInternet`, `ScopeSync.pushDirect` / `presentPeers`, `MeshRouter.handOn`, or
   `MeshManager.ownProfile`:

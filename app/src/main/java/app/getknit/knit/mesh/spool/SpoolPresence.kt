@@ -11,18 +11,35 @@ import app.getknit.knit.mesh.PRESENCE_LINGER_MS
  * DM peer's node id, so a group scope's `g-…` matches no peer; a retiring scope is a drained rotation and
  * carries nothing new either way.
  *
- * One function, two windows (ADR 2026-09.y5f3): the presence dot reads it at [PRESENCE_LINGER_MS], the
- * mesh — `AckSync`'s route choice and the LoRa plane's Internet cover — at
- * [app.getknit.knit.mesh.SPOOL_COVER_MS], so the two can never disagree on what counts as evidence, only
- * on how long it is trusted.
+ * This is the presence dot's rule, at [PRESENCE_LINGER_MS]. The mesh's routes — `AckSync`'s and `ReadSync`'s spool
+ * routes and the LoRa plane's Internet cover — read [spoolRoutePeers] instead (ADR 2026-11.b9q8): a stamp a pulled
+ * 12 h old profile may set is a fine thing to tell a reader and a wrong one to hold a DM off the air for.
  */
 fun spoolPresentPeers(
     spools: List<SpoolStatus>,
     now: Long,
     lingerMs: Long = PRESENCE_LINGER_MS,
+): Set<String> = present(spools, now, lingerMs) { it.peerSeenAt }
+
+/**
+ * The DM peers a connected spool is a **route** to, at [lingerMs] of [now] (ADR 2026-11.b9q8): [ScopeStatus.peerLiveAt],
+ * set only by a frame the peer pushed this moment or one under 15 minutes old, never by a blob this device uploaded.
+ * Never more than [spoolPresentPeers] at the same window, since every live stamp is a seen one too.
+ */
+fun spoolRoutePeers(
+    spools: List<SpoolStatus>,
+    now: Long,
+    lingerMs: Long,
+): Set<String> = present(spools, now, lingerMs) { it.peerLiveAt }
+
+private inline fun present(
+    spools: List<SpoolStatus>,
+    now: Long,
+    lingerMs: Long,
+    stamp: (ScopeStatus) -> Long?,
 ): Set<String> =
     spools
         .filter { it.connected }
         .flatMap { it.scopes }
-        .filter { !it.retiring && it.peerSeenAt != null && now - it.peerSeenAt <= lingerMs }
+        .filter { scope -> !scope.retiring && stamp(scope)?.let { now - it <= lingerMs } == true }
         .mapTo(mutableSetOf()) { it.label }

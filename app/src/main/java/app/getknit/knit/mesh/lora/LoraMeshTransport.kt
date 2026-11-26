@@ -525,7 +525,8 @@ internal class LoraMeshTransport(
     internal val linkIds: Set<String> get() = linkedPeers
 
     // Peers a connected spool was recently a path to (`coveredByInternet`, ADR 2026-09.y5f3), as ScopeSync last
-    // published them: its single writer. A cover for compact DMs only — the spool carries the signed copy for free.
+    // published them off its route stamp, `peerLiveAt` (ADR 2026-11.b9q8): its single writer. A cover for compact DMs
+    // only — the spool carries the signed copy for free.
     // Guarded by [coverLock], with [liftedPeers] and [covered].
     private var internetPeers: Set<String> = emptySet()
 
@@ -929,9 +930,9 @@ internal class LoraMeshTransport(
     }
 
     /**
-     * ScopeSync's present set (ADR 2026-09.y5f3). A lift ([onDirectPacket]) survives every change but the relay losing
-     * that peer. A peer whose cover lapses gets a catch-up at once (#294): a DM the cover kept off the air has no other
-     * way back to it but the re-probe, a window or more out.
+     * ScopeSync's route set (ADR 2026-09.y5f3, read off `peerLiveAt` since ADR 2026-11.b9q8). A lift ([onDirectPacket])
+     * survives every change but the relay losing that peer. A peer whose cover lapses gets a catch-up at once (#294): a DM
+     * the cover kept off the air has no other way back to it but the re-probe, a window or more out.
      */
     override fun coveredByInternet(peers: Set<String>) {
         val lapsed =

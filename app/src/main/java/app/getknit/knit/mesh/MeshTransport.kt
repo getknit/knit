@@ -523,7 +523,8 @@ interface MeshTransport {
 
     /**
      * Hints that [peers] (by nodeId) were recently seen on a connected Internet spool (`ScopeSync`'s
-     * `peerSeenAt`, within `SPOOL_COVER_MS`), so a plane with no data path of its own need not spend air on
+     * `peerLiveAt`, within `SPOOL_COVER_MS`: a frame the peer itself pushed, never one of our own uploads, ADR
+     * 2026-11.b9q8), so a plane with no data path of its own need not spend air on
      * a DM-form frame to them — the frame is in the spool anyway, and the spool is the reliable, free path
      * (ADR 2026-09.y5f3). A **cover** hint and nothing more: it is fed from spool presence, never from a
      * link, and must never become an election input (`LoraGatewayPolicy` reads [suppressDataPath]'s link

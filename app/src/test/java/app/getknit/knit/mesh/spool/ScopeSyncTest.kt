@@ -141,6 +141,9 @@ class ScopeSyncTest {
         placement: () -> ScopePlacement? = { null },
         onRelaysChanged: (Set<String>) -> Unit = {},
         onTurnHosts: (List<String>) -> Unit = {},
+        // The peer-written blobs this phone uploaded (ADR 2026-11.b9q8); a [MemoryUploadLedger] shared by two members
+        // stands in for one phone across a restart.
+        uploads: SpoolUploadLedger = SpoolUploadLedger.None,
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -186,6 +189,7 @@ class ScopeSyncTest {
                 field = field,
                 onRelaysChanged = onRelaysChanged,
                 onTurnHosts = onTurnHosts,
+                uploads = uploads,
             )
         return Member(custody, sync, metrics, delivered, blobs, obtained, wires)
     }
@@ -727,6 +731,243 @@ class ScopeSyncTest {
                     .peerSeenAt,
             )
             sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    /**
+     * The 2026-11-25 field trial (ADR 2026-11.b9q8): the §4.4 rule lets bob push alice's own profile into their scope,
+     * so a scope whose peer never connects still fills with blobs she wrote, all of them bob's uploads. After a restart
+     * (or a custody sweep) bob pulls his own upload back; it must not put alice on the relay.
+     */
+    @Test
+    fun `a peer frame this phone uploaded and pulled back after a restart is not that peer's presence`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryUploadLedger()
+            val seen = mutableListOf<Set<String>>()
+            val before = member(spool, bob, alice, uploads = ledger)
+            // alice's profile reached bob over a radio; she has never dialled a relay.
+            before.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            before.sync.start(backgroundScope)
+            pump()
+            assertEquals("bob carried alice's profile to the relay", 1, spool.pushedTo(scopeHex(bob, alice)).size)
+            assertEquals("and remembers it is his upload", 1, ledger.count(scopeHex(bob, alice)))
+            before.sync.stop()
+
+            // The restart: a fresh process, the same database, custody without the profile (swept or evicted).
+            val after = member(spool, bob, alice, uploads = ledger, presence = { seen += it })
+            after.sync.start(backgroundScope)
+            pump()
+
+            assertEquals(
+                "the blob is still pulled and delivered: presence is never a gate",
+                listOf(
+                    FrameId.profileId(alice, now),
+                ),
+                after.delivered.map {
+                    it.id
+                },
+            )
+            val scope =
+                after.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+            assertNull("our own upload is not alice on the relay", scope.peerSeenAt)
+            assertNull(scope.peerLiveAt)
+            assertTrue("and nothing covers her", seen.none { alice in it })
+            assertEquals(emptySet<String>(), after.sync.presentPeers(now))
+            after.sync.stop()
+        }
+
+    @Test
+    fun `a scope's uploads are forgotten when it leaves the table, never because a table lacks it yet`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryUploadLedger()
+            val scope = scopeHex(bob, alice)
+            ledger.record(scope, "b1", expiresAt = Long.MAX_VALUE, keep = 8)
+            // The first tables derive before alice's root loads: carol's scope only, so the prune runs on a live set that
+            // lacks alice's. A scope this process never saw derived is not one that left.
+            var roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            val member = member(spool, bob, alice, uploads = ledger, roots = { roots })
+            member.sync.start(backgroundScope)
+            pump()
+            assertEquals("a table that lacks the scope yet forgets nothing", 1, ledger.count(scope))
+
+            roots = listOf(ScopeRoots(alice, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            assertEquals(1, ledger.count(scope))
+
+            // alice removed: her scope leaves a table this process derived, and takes its rows (removal removes).
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            assertEquals(0, ledger.count(scope))
+            member.sync.stop()
+        }
+
+    @Test
+    fun `without the uploads ledger the same re-pull reads as presence`() =
+        runTest {
+            // The negative control for the test above: the field trial's fault, reproduced, so the ledger is shown to be
+            // what keeps alice off the plane.
+            val spool = FakeSpool()
+            val before = member(spool, bob, alice)
+            before.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            before.sync.start(backgroundScope)
+            pump()
+            before.sync.stop()
+
+            val after = member(spool, bob, alice)
+            after.sync.start(backgroundScope)
+            pump()
+
+            assertEquals(
+                now,
+                after.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+                    .peerSeenAt,
+            )
+            after.sync.stop()
+        }
+
+    @Test
+    fun `a pulled profile hours old reaches the presence dot but never a route`() =
+        runTest {
+            val spool = FakeSpool()
+            val sender = member(spool, alice, bob)
+            // alice really did push her profile, two hours before bob connects: she was on the relay, once.
+            val late = now + 2 * 60 * 60_000L
+            val receiver = member(spool, bob, alice, clock = { late })
+            sender.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.stop()
+
+            receiver.sync.start(backgroundScope)
+            pump()
+
+            val scope =
+                receiver.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+            assertEquals("the dot keeps the profile's 13 h window (ADR 2026-09.2ajk)", late, scope.peerSeenAt)
+            assertNull("but a 2 h old pull holds no DM off the air", scope.peerLiveAt)
+            assertEquals(emptySet<String>(), receiver.sync.presentPeers(late))
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a peer profile pushed while this phone listens is a route whatever its publish stamp`() =
+        runTest {
+            val spool = FakeSpool()
+            val late = now + 2 * 60 * 60_000L
+            val receiver = member(spool, bob, alice, clock = { late })
+            receiver.sync.start(backgroundScope)
+            pump()
+
+            // alice connects and pushes her profile, published two hours ago: the spool fans it to bob as a live event,
+            // which only her own upload can be.
+            val sender = member(spool, alice, bob, clock = { late })
+            sender.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            pump()
+
+            val scope =
+                receiver.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+            assertEquals(late, scope.peerLiveAt)
+            assertEquals(setOf(alice), receiver.sync.presentPeers(late))
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a held frame a spool fans out again is not a live upload`() =
+        runTest {
+            // A hostile spool can re-send any blob it holds as an `event`; an honest one never fans a duplicate out
+            // (S-7.2-7). One for a frame bob already holds, and never uploaded, must not read as alice pushing it now.
+            val spool = FakeSpool()
+            val late = now + 2 * 60 * 60_000L
+            val profile = profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now)
+            // alice put it on the spool herself, so bob, who holds it too, never pushes it: the ledger stays empty.
+            val sender = member(spool, alice, bob, clock = { late })
+            sender.custody.store(profile, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.stop()
+            val receiver = member(spool, bob, alice, clock = { late })
+            receiver.custody.store(profile, ForwardStore.ORIGIN_RELAY, now)
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals(
+                "bob uploaded nothing of alice's",
+                0,
+                receiver.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+                    .ownUploads,
+            )
+
+            val sealed = ScopeFrames.seal(dmScope(), profile.sig, profile.signed)
+            spool.gossip(
+                SpoolCodec.encode(
+                    SpoolEvent(t = SpoolRecordType.EVENT, scope = unhex(scopeHex(bob, alice)), blobId = sealed.blobId, data = sealed.blob),
+                ),
+            )
+            pump()
+
+            val scope =
+                receiver.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+            assertEquals("the dot still takes a 2 h old profile", late, scope.peerSeenAt)
+            assertNull("but a copy bob already holds is no live upload", scope.peerLiveAt)
+            assertEquals(emptySet<String>(), receiver.sync.presentPeers(late))
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a pulled frame covers from its own stamp, not from the fetch`() =
+        runTest {
+            // A DM alice pushed 14 minutes before bob connects: route evidence, but only for the minute left of it.
+            val spool = FakeSpool()
+            var t = now + 14 * 60_000L
+            val sender = member(spool, alice, bob)
+            sender.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.stop()
+
+            val receiver = member(spool, bob, alice, clock = { t })
+            receiver.sync.start(backgroundScope)
+            pump()
+
+            val scope =
+                receiver.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single()
+            assertEquals("stamped with the frame's own sentAt", now, scope.peerLiveAt)
+            assertEquals(setOf(alice), receiver.sync.presentPeers(t))
+            t = now + SPOOL_COVER_MS + 1
+            assertEquals("lapsing 15 min after alice wrote it, not after bob fetched it", emptySet<String>(), receiver.sync.presentPeers(t))
             receiver.sync.stop()
         }
 
@@ -4484,4 +4725,38 @@ class ScopeSyncTest {
             member.sync.stop()
             assertEquals(emptySet<String>(), relays.last())
         }
+
+    /** A [SpoolUploadLedger] that outlives the [ScopeSync] it was handed to, as the database does a process. */
+    private class MemoryUploadLedger : SpoolUploadLedger {
+        private val rows = mutableMapOf<String, MutableMap<String, Long>>()
+
+        fun count(scopeHex: String): Int = synchronized(rows) { rows[scopeHex]?.size ?: 0 }
+
+        override suspend fun load(now: Long): Map<String, Map<String, Long>> =
+            synchronized(rows) { rows.mapValues { (_, ids) -> ids.filterValues { it > now } } }
+
+        override suspend fun record(
+            scopeHex: String,
+            blobIdHex: String,
+            expiresAt: Long,
+            keep: Int,
+        ) {
+            synchronized(rows) { rows.getOrPut(scopeHex) { linkedMapOf() }[blobIdHex] = expiresAt }
+        }
+
+        override suspend fun forget(
+            scopeHex: String,
+            blobIdHex: String,
+        ) {
+            synchronized(rows) { rows[scopeHex]?.remove(blobIdHex) }
+        }
+
+        override suspend fun expire(now: Long) {
+            synchronized(rows) { rows.values.forEach { ids -> ids.values.removeAll { it <= now } } }
+        }
+
+        override suspend fun forgetScopes(scopes: Set<String>) {
+            synchronized(rows) { rows.keys.removeAll(scopes) }
+        }
+    }
 }

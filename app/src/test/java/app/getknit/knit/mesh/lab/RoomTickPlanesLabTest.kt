@@ -7,6 +7,7 @@ import app.getknit.knit.mesh.spool.FakeSpool
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -174,6 +175,73 @@ class RoomTickPlanesLabTest {
         }
 
     /**
+     * ADR 2026-11.b9q8, the 2026-11-25 field case: bob has a board and has never dialled a relay, yet alice's board kept
+     * her DMs to him off the air as "covered by the Internet". Alice had carried bob's own frames into their scope
+     * herself (the §4.4 rule takes a peer's DM to us), then a custody sweep and a restart made her pull one back, and
+     * the pull stamped bob present. With the uploads ledger it is her own upload: bob stays uncovered and the DM airs.
+     */
+    @Test
+    fun aContactWhoNeverDialledARelayIsNotCoveredByOurOwnUploadsOfHisFrames() =
+        runBlocking {
+            val air = MeshLab.quickAir()
+            val spool = FakeSpool()
+            val limits = LabLimits(dmAckHoldMs = 1_000L)
+            val alice = lab.node("alice", limits, air = air, spool = spool).apply { setDisplayName("Alice") }
+            // No spool: bob has no Internet plane at all, so nothing bob-written on the relay can be his upload.
+            val bob = lab.node("bob", limits, air = air).apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            assertTrue(alice.sendDm(bob, "hello"))
+            lab.await(1) { bob.decrypted(bob.dmWith(alice)).size }
+            assertTrue(bob.sendDm(alice, "hi"))
+            lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+            lab.awaitDmScope(alice, bob)
+            val hi = bob.ownMessageId(bob.dmWith(alice), "hi")
+            assertTrue(
+                "alice never carried bob's DM to the relay",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { ownUploadsOf(alice, bob) },
+            )
+            lab.unlink(alice, bob)
+
+            // Custody sheds bob's DM (a quota eviction, say) while alice's process is down; the database keeps the ledger.
+            // Shed while down, so no heal round of the old process pulls it back first and leaves nothing to test.
+            alice.restart { forgetCustody { it == hi } }
+            assertTrue(
+                "alice never pulled her upload of bob's DM back",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (hi in alice.custodyIds()) 1 else 0 },
+            )
+            // The stamp, had there been one, lands before the delivery that custodied the DM: this read follows it.
+            assertFalse("our own upload put bob on the relay", alice.spoolPresent(bob))
+
+            val skippedBefore = alice.metrics.lora().loraSkippedInternet
+            lab.await(1) { alice.boardReadyFor(bob) }
+            lab.await(1) { bob.boardReadyFor(alice) }
+            assertTrue(alice.sendDm(bob, "over the board"))
+            val dm = alice.ownMessageId(alice.dmWith(bob), "over the board")
+            lab.await(1) { bob.decrypted(bob.dmWith(alice)).count { it.first == dm } }
+            assertEquals("the DM went on the air", DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm))
+            assertEquals(
+                "nothing was kept off the board for a relay bob is not on",
+                skippedBefore,
+                alice.metrics.lora().loraSkippedInternet,
+            )
+
+            lab.link(alice, bob)
+            lab.assertConverged(listOf(alice, bob), atLeast = 3) { it.dmWith(if (it === alice) bob else alice) }
+        }
+
+    /** How many of [peer]'s own frames [node] remembers uploading into their scopes, as the debug bridge reads it. */
+    private fun ownUploadsOf(
+        node: LabNode,
+        peer: LabNode,
+    ): Int =
+        node.manager
+            .spoolStatus()
+            .flatMap { it.scopes }
+            .filter { it.label == peer.nodeId }
+            .sumOf { it.ownUploads }
+
+    /**
      * #294, the 2026-11-04 field case: alice's DM is kept off the air by her relay cover a moment before her sockets
      * close, and bob, who goes on reading alice as relay-present for the 15-minute window, would keep every ✓✓ and reply
      * off it too. Here the relay swallows everything from DM 1 on (so no ✓✓ can come back that way, whichever race the
@@ -217,7 +285,13 @@ class RoomTickPlanesLabTest {
             val dm2 = alice.ownMessageId(alice.dmWith(bob), "resend test")
 
             lab.await(1) { bob.decrypted(bob.dmWith(alice)).count { it.first == dm1 } }
-            lab.await(1) { bob.decrypted(bob.dmWith(alice)).count { it.first == dm2 } }
+            val dm2Arrived = lab.tryAwait(1) { bob.decrypted(bob.dmWith(alice)).count { it.first == dm2 } }
+            // Read after the wait, so a failure names what held DM 2: a cover put back after the relay went, or the board.
+            assertTrue(
+                "DM 2 never reached bob: skipped for a relay ${alice.metrics.lora().loraSkippedInternet - skippedBefore}, " +
+                    "covered now ${alice.internetCovered()}, ${alice.loraLog}",
+                dm2Arrived,
+            )
             assertEquals("DM 1 caught up over the air", DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm1))
             assertEquals(DeliveryPlane.LoRa, bob.receivedVia(bob.dmWith(alice), dm2))
             assertEquals("DM 1's ✓✓ crossed the air", DeliveryPlane.LoRa, lab.awaitReceipt(alice, dm1, bob))

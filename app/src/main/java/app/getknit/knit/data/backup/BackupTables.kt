@@ -53,6 +53,8 @@ object BackupTables {
     val TRANSIENT: List<String> =
         listOf(
             "forward_store",
+            // The peer-written blobs this phone uploaded to a relay (ADR 2026-11.b9q8): a restored phone uploaded none.
+            "spool_uploads",
             "ratchet_sessions",
             "ratchet_local_epochs",
             "ratchet_recv_epochs",

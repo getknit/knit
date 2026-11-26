@@ -51,6 +51,7 @@ import app.getknit.knit.data.receipt.ReadMarkRepository
 import app.getknit.knit.data.scopeconfig.ScopeConfigRepository
 import app.getknit.knit.data.settings.LoraBoard
 import app.getknit.knit.data.settings.SettingsStore
+import app.getknit.knit.data.spoolledger.RoomSpoolUploadLedger
 import app.getknit.knit.fieldlog.FieldLog
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.identity.Identity
@@ -1318,6 +1319,7 @@ class MeshManager(
                 field = fieldLog ?: FieldRecorder.NONE,
                 onRelaysChanged = { workerRelays.value = it },
                 onTurnHosts = onTurnHosts,
+                uploads = RoomSpoolUploadLedger(db),
             ).also { sync -> fieldLog?.sampler(SPOOL_FIELD_SAMPLER) { sync.status().map { it.fieldSample() } } }
         }
 

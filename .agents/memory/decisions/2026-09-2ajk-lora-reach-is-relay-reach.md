@@ -103,3 +103,8 @@ share a rule), `liveTrafficProvesItsAuthorIsThereAndAReServeDoesNot`,
 `a backlog pull does not make its author present`;
 `CompositeMeshTransportTest.shortRangeKindsNamesTheProximityPlanes`; and the three
 `DiagnosticsViewModelTest` reach-classification cases.
+
+## Amended by ADR 2026-11.b9q8 (2026-11-25)
+
+A blob this phone uploaded is never its peer's presence, and the routes (the LoRa cover, `AckSync`'s and `ReadSync`'s spool
+routes) read a stricter stamp, `peerLiveAt`, than the presence dot's `peerSeenAt`.

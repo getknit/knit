@@ -1432,12 +1432,31 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 39 to 40 adds an empty uploads ledger`() =
+        runTest {
+            helper.createDatabase(39).use { }
+            helper.runMigrationsAndValidate(40, listOf(KnitMigrations.MIGRATION_39_40)).use { c ->
+                c.prepare("SELECT COUNT(*) FROM spool_uploads").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("no build before this kept one", 0L, s.getLong(0))
+                }
+                // A row of the writer's shape (ADR 2026-11.b9q8); `RoomSpoolUploadLedgerTest` runs the writer's own SQL.
+                c.execSQL("INSERT INTO spool_uploads (scopeHex, blobIdHex, expiresAt) VALUES ('s1', 'b1', 10)")
+                c.prepare("SELECT scopeHex, blobIdHex, expiresAt FROM spool_uploads").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("s1", s.getText(0))
+                    assertEquals(10L, s.getLong(2))
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 39
+        const val CURRENT_VERSION = 40
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

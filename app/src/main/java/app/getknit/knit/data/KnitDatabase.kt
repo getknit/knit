@@ -70,6 +70,8 @@ import app.getknit.knit.data.scopeanchor.DmScopeAnchorEntity
 import app.getknit.knit.data.scopeconfig.ScopeConfigDao
 import app.getknit.knit.data.scopeconfig.ScopeConfigEntity
 import app.getknit.knit.data.scopeconfig.SpoolDeclaredEntity
+import app.getknit.knit.data.spoolledger.SpoolUploadDao
+import app.getknit.knit.data.spoolledger.SpoolUploadEntity
 import app.getknit.knit.data.sticker.StickerDao
 import app.getknit.knit.data.sticker.StickerEntity
 import net.zetetic.database.sqlcipher.SQLiteGlobal
@@ -79,7 +81,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 39
+internal const val KNIT_DB_SCHEMA_VERSION = 40
 
 @Database(
     entities = [
@@ -96,7 +98,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 39
         AttachmentHolderEntity::class, ScopeConfigEntity::class, SpoolDeclaredEntity::class,
         PinEntity::class, LoraDirectSeenEntity::class, PhotoRefusalEntity::class,
         OwnPresenceKeyEntity::class, PeerPresenceKeyEntity::class, LinkOwedResetEntity::class,
-        DmScopeAnchorEntity::class, ReadMarkEntity::class,
+        DmScopeAnchorEntity::class, SpoolUploadEntity::class, ReadMarkEntity::class,
         MeshcoreSetupEntity::class, StickerEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
@@ -322,6 +324,10 @@ internal const val KNIT_DB_SCHEMA_VERSION = 39
     //     it was saved from (ADR 2026-11.rk6d). The column is local only and carried in a backup with its row; the table
     //     is carried too, as pins are. False and empty on arrival, not backfilled. Its own version because lab phones
     //     run v38; fold v33–v39 into the next release's single bump. Migrated by KnitMigrations.MIGRATION_38_39.
+    // v40: one `spool_uploads` table, the peer-written blobs this phone uploaded into a DM or pair scope, so pulling one
+    //     back is never read as that peer's presence (ADR 2026-11.b9q8). Local only, never in a backup; empty on
+    //     arrival. Its own version because lab phones run v39; fold v33–v40 into the next release's single bump. Migrated
+    //     by KnitMigrations.MIGRATION_39_40.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -377,6 +383,8 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun linkOwedResetDao(): LinkOwedResetDao
 
     abstract fun dmScopeAnchorDao(): DmScopeAnchorDao
+
+    abstract fun spoolUploadDao(): SpoolUploadDao
 
     abstract fun readMarkDao(): ReadMarkDao
 

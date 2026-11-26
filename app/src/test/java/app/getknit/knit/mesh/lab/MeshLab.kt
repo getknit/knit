@@ -194,7 +194,7 @@ import app.getknit.knit.mesh.spool.RelayInvite
 import app.getknit.knit.mesh.spool.ScopeConfig
 import app.getknit.knit.mesh.spool.ScopeStatus
 import app.getknit.knit.mesh.spool.ScopeSync
-import app.getknit.knit.mesh.spool.spoolPresentPeers
+import app.getknit.knit.mesh.spool.spoolRoutePeers
 import app.getknit.knit.moderation.ImageModerator
 import app.getknit.knit.moderation.ImageScreeningService
 import app.getknit.knit.moderation.ImageVerdict
@@ -1032,7 +1032,7 @@ class MeshLab {
         assertTrue("${node.name} never reconnected to its relay", back)
     }
 
-    /** Waits until [node]'s spool has heard from [peer] recently enough for the mesh to route on it. */
+    /** Waits until [node]'s spool has heard from [peer] recently enough for the mesh to route on it (`peerLiveAt`). */
     suspend fun awaitSpoolPresent(
         node: LabNode,
         peer: LabNode,
@@ -4186,7 +4186,7 @@ class LabNode internal constructor(
         receipts.observeForMessage(messageId).first().associate { it.ackerNodeId to DeliveryPlane.fromCode(it.via) }
 
     /** Whether a connected spool has heard from [peer] within the mesh's cover window (ADR 2026-09.y5f3). */
-    fun spoolPresent(peer: LabNode): Boolean = peer.nodeId in spoolPresentPeers(manager.spoolStatus(), now(), SPOOL_COVER_MS)
+    fun spoolPresent(peer: LabNode): Boolean = peer.nodeId in spoolRoutePeers(manager.spoolStatus(), now(), SPOOL_COVER_MS)
 
     /**
      * The DM scope this node shares with [peer] on its spool, as the relay editor would list it — the live

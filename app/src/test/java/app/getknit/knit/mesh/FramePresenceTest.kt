@@ -2,6 +2,7 @@ package app.getknit.knit.mesh
 
 import app.getknit.knit.mesh.lora.LoraFramePolicy
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -51,6 +52,38 @@ class FramePresenceTest {
         assertFalse(
             "a node that has stopped republishing is gone",
             isPresenceEvidence(env(FrameType.PROFILE, now - PRESENCE_PROFILE_MS - 1), now),
+        )
+    }
+
+    @Test
+    fun aRouteNeedsAFreshFrameOrALiveUpload() {
+        // ADR 2026-11.b9q8: a pulled profile two hours old proves its author was on the relay once, which the dot may
+        // say and a route may not act on.
+        val oldProfile = env(FrameType.PROFILE, now - 2 * 60 * 60_000L)
+        assertTrue("the dot still takes it", isPresenceEvidence(oldProfile, now))
+        assertFalse("a pull of it is no route", isRouteEvidence(oldProfile, now, live = false))
+        assertTrue("its author pushing it this moment is", isRouteEvidence(oldProfile, now, live = true))
+        assertTrue("a fresh pulled chat is", isRouteEvidence(env(FrameType.CHAT, now - PRESENCE_FRESH_MS), now, live = false))
+        assertFalse(
+            "a live upload never outruns the presence windows",
+            isRouteEvidence(env(FrameType.CHAT, now - PRESENCE_FRESH_MS - 1), now, live = true),
+        )
+        assertFalse(
+            "nor a profile past the republish window",
+            isRouteEvidence(env(FrameType.PROFILE, now - PRESENCE_PROFILE_MS - 1), now, live = true),
+        )
+    }
+
+    @Test
+    fun aFrameFromTheFutureIsNoEvidence() {
+        // `now - sentAt` is negative for any future stamp, so without the bound a far-future frame reads fresh for as
+        // long as anything keeps serving it.
+        val tomorrow = env(FrameType.CHAT, now + 24 * 60 * 60_000L)
+        assertFalse(isPresenceEvidence(tomorrow, now))
+        assertFalse(isRouteEvidence(tomorrow, now, live = true))
+        assertTrue(
+            "a clock inside custody's skew window still counts",
+            isPresenceEvidence(env(FrameType.CHAT, now + Protocol.MAX_FUTURE_SKEW_MS), now),
         )
     }
 

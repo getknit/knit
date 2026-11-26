@@ -70,6 +70,9 @@ document:
 
 ### Fixed
 
+- With a LoRa radio, a private message could sit unsent for up to 15 minutes after Knit restarted, held for a
+  relay the contact had never used. It now goes over LoRa, and that contact no longer shows as reachable
+  through your relay.
 - At a busy gathering, a message waiting for other phones to carry it could be lost before it arrived, when
   repeated copies of profiles nobody had changed filled their storage. Knit now sends a new copy of your
   profile only after you edit it (#335).

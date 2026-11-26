@@ -879,6 +879,16 @@ object KnitMigrations {
             }
         }
 
+    val MIGRATION_39_40 =
+        object : Migration(39, 40) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `spool_uploads` (`scopeHex` TEXT NOT NULL, `blobIdHex` TEXT NOT NULL, " +
+                        "`expiresAt` INTEGER NOT NULL, PRIMARY KEY(`scopeHex`, `blobIdHex`))",
+                )
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -920,5 +930,6 @@ object KnitMigrations {
             MIGRATION_36_37,
             MIGRATION_37_38,
             MIGRATION_38_39,
+            MIGRATION_39_40,
         )
 }

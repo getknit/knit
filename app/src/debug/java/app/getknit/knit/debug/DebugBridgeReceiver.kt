@@ -2514,7 +2514,12 @@ class DebugBridgeReceiver :
                         // above is equally true of a scope whose peer has been switched off for weeks,
                         // because a scope is derived from the pairwise root and stays subscribed and
                         // converged regardless (ADR 2026-09.2ajk).
-                        .put("peerSeenAgoMs", scope.peerSeenAt?.let { System.currentTimeMillis() - it } ?: -1L),
+                        .put("peerSeenAgoMs", scope.peerSeenAt?.let { System.currentTimeMillis() - it } ?: -1L)
+                        // The routes' stamp (ADR 2026-11.b9q8): a frame the peer pushed this moment or one under 15 min
+                        // old, never one of our own uploads. What the LoRa cover and AckSync read, at 15 min; -1 if never.
+                        .put("peerLiveAgoMs", scope.peerLiveAt?.let { System.currentTimeMillis() - it } ?: -1L)
+                        // Peer-written blobs this phone uploaded here and remembers: pulled back, they are not presence.
+                        .put("ownUploads", scope.ownUploads),
                 )
             }
             spools.put(

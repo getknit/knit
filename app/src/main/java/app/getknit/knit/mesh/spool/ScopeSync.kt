@@ -10,6 +10,7 @@ import app.getknit.knit.mesh.SPOOL_COVER_MS
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.scope.SpoolPow
 import app.getknit.knit.mesh.isPresenceEvidence
+import app.getknit.knit.mesh.isRouteEvidence
 import app.getknit.knit.mesh.protocol.CommonsPost
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.RelayEnvelope
@@ -143,6 +144,15 @@ class ScopeStatus(
     val retiring: Boolean,
     val accountedCount: Int = 0,
     val peerSeenAt: Long? = null,
+    /**
+     * When this scope's peer last gave **route** evidence here (ADR 2026-11.b9q8, `isRouteEvidence`): a blob it pushed
+     * this moment (a live `event` new to us) or one under 15 minutes old, never one this device uploaded. A pulled frame
+     * stamps its own `sentAt` if that is earlier than our clock, so the cover counts from the evidence, not the fetch.
+     * What the LoRa cover, `AckSync` and `ReadSync` read; never later than [peerSeenAt].
+     */
+    val peerLiveAt: Long? = null,
+    /** How many blobs the peer wrote that this device uploaded here and remembers ([SpoolUploadLedger]), for the bridge. */
+    val ownUploads: Int = 0,
     /** A pair scope (spec §3.5) — it shares its [label] with the DM scope that supersedes it. */
     val pair: Boolean = false,
     /**
@@ -379,9 +389,25 @@ class ScopeSync(
     // connected spools that would issue it TURN ([SpoolStatus.turnForUs]), each entry once. Fired from a worker's
     // session as its hello and ticket settle and as it ends, never on a timer.
     private val onTurnHosts: (List<String>) -> Unit = {},
+    // The peer-written blobs this device uploaded (ADR 2026-11.b9q8), across a restart: a blob we pull back is never the
+    // peer's presence. The default remembers nothing, which is every test that does not ask.
+    private val uploads: SpoolUploadLedger = SpoolUploadLedger.None,
 ) {
     private val workers = ConcurrentHashMap<String, Worker>()
     private val sealCache = SealCache(SEAL_CACHE_MAX)
+
+    // [uploads] in memory: scope id hex → blob id hex → expiry. Shared by every worker, since an id we pushed to one
+    // spool says nothing about the peer when another serves it. Written before the push goes out (a socket that dies
+    // after the spool stored the blob must not leave it unrecorded), read by every accept. Guarded by itself.
+    private val uploaded = HashMap<String, LinkedHashMap<String, Long>>()
+
+    // The scope ids of the last table this process derived, for [pruneUploads]: only a scope that leaves one is forgotten.
+    @Volatile
+    private var lastUploadTable: Set<String> = emptySet()
+
+    // Whether [uploaded] has been read from [uploads] this process; the supervisor loads it before its first reconcile.
+    @Volatile
+    private var uploadsLoaded = false
 
     // Relay host name → the ticket pseudonym that has spent its day's uploads there (`err ticket` `budget`, C-7.6-24).
     // Here rather than on a worker, whose per-dial state goes with every session, so the mark survives a reconnect and
@@ -420,12 +446,85 @@ class ScopeSync(
         this.session = session
         supervisor =
             session.launch {
+                loadUploads()
                 while (isActive) {
                     reconcileLock.withLock { reconcile() }
                     delay(RECONCILE_INTERVAL_MS)
                 }
             }
     }
+
+    /** Reads [uploads] once per process, before any worker can accept a blob. A store that fails reads as empty. */
+    private suspend fun loadUploads() {
+        if (uploadsLoaded) return
+        runCatching { uploads.expire(clock()) }
+        val stored =
+            runCatching { uploads.load(clock()) }.getOrElse { e ->
+                log("uploads ledger unreadable: ${e.javaClass.simpleName}")
+                emptyMap()
+            }
+        synchronized(uploaded) {
+            stored.forEach { (scopeHex, ids) -> uploaded.getOrPut(scopeHex) { LinkedHashMap() }.putAll(ids) }
+        }
+        uploadsLoaded = true
+    }
+
+    /** Whether this device uploaded [blobIdHex] into [scopeHex] itself (ADR 2026-11.b9q8). */
+    private fun uploadedByUs(
+        scopeHex: String,
+        blobIdHex: String,
+    ): Boolean = synchronized(uploaded) { uploaded[scopeHex]?.containsKey(blobIdHex) == true }
+
+    /**
+     * Records a peer-written blob as ours before it is pushed; true when it was not already recorded. Bounded per scope
+     * at [UPLOADS_BOUND], oldest first: past the bound an entry can only cost one presence signal, never a delivery.
+     */
+    private suspend fun recordUpload(
+        scopeHex: String,
+        blobIdHex: String,
+        expiresAt: Long,
+    ): Boolean {
+        val fresh =
+            synchronized(uploaded) {
+                val ids = uploaded.getOrPut(scopeHex) { LinkedHashMap() }
+                val fresh = ids.put(blobIdHex, expiresAt) == null
+                while (ids.size > UPLOADS_BOUND) ids.remove(ids.keys.first())
+                fresh
+            }
+        if (fresh) {
+            runCatching { uploads.record(scopeHex, blobIdHex, expiresAt, UPLOADS_BOUND) }
+                .onFailure { log("uploads ledger write failed: ${it.javaClass.simpleName}") }
+        }
+        return fresh
+    }
+
+    /** Forgets an entry [recordUpload] just wrote, for a push the spool definitely refused: it holds no copy of ours. */
+    private suspend fun forgetUpload(
+        scopeHex: String,
+        blobIdHex: String,
+    ) {
+        synchronized(uploaded) { uploaded[scopeHex]?.remove(blobIdHex) }
+        runCatching { uploads.forget(scopeHex, blobIdHex) }
+    }
+
+    /** Drops every expired entry of the ledger, in memory and on disk. */
+    private suspend fun expireUploads() {
+        val now = clock()
+        synchronized(uploaded) { uploaded.values.forEach { ids -> ids.values.removeAll { it <= now } } }
+        runCatching { uploads.expire(now) }
+    }
+
+    /** Drops the ledger of every scope that was in the last table this process derived and is not in [live]. */
+    private suspend fun pruneUploads(live: Set<String>) {
+        val left = lastUploadTable - live
+        lastUploadTable = live
+        if (left.isEmpty()) return
+        synchronized(uploaded) { uploaded.keys.removeAll(left) }
+        runCatching { uploads.forgetScopes(left) }
+    }
+
+    /** How many entries of the uploads ledger [scopeHex] holds, for the debug bridge. */
+    private fun uploadCount(scopeHex: String): Int = synchronized(uploaded) { uploaded[scopeHex]?.size ?: 0 }
 
     /** Stops every worker. The session scope's own cancellation stops the supervisor. */
     fun stop() {
@@ -440,14 +539,15 @@ class ScopeSync(
     }
 
     /**
-     * The DM/pair peers a connected spool is currently a path to — [spoolPresentPeers] over [status], the
-     * one rule the presence dot reads, at the mesh's shorter window (ADR 2026-09.y5f3). Synchronous and
-     * cheap: `AckSync` asks it at a ride's deadline and `MeshManager` on every change.
+     * The DM/pair peers a connected spool is currently a **route** to — [spoolRoutePeers] over [status], at the
+     * mesh's window (ADR 2026-09.y5f3), read off [ScopeStatus.peerLiveAt] rather than the presence dot's stamp (ADR
+     * 2026-11.b9q8). Synchronous and cheap: `AckSync` asks it at a ride's deadline, `ReadSync` before a quick spool
+     * push, and `MeshManager` on every change.
      */
     fun presentPeers(
         now: Long,
         lingerMs: Long = presenceLingerMs,
-    ): Set<String> = spoolPresentPeers(status(), now, lingerMs)
+    ): Set<String> = spoolRoutePeers(status(), now, lingerMs)
 
     /**
      * Pushes [wire] — a frame this device will **not** custody — straight into every non-retiring DM or pair
@@ -778,6 +878,9 @@ class ScopeSync(
      */
     private suspend fun reconcile() {
         val host = session ?: return
+        // First, before any early return: with the relays off nothing below runs, and an expired upload row still names
+        // a scope and when we relayed into it (removal removes, ADR 2026-09.adgd).
+        expireUploads()
         val base = urls().toSet()
         val table = if (base.isEmpty()) emptyList() else registry.scopes(clock())
         val wanted = base + table.flatMap { it.spools.orEmpty() }
@@ -792,6 +895,12 @@ class ScopeSync(
         }
         scopes = table
         metrics.onSpoolTableDerived()
+        // Only a scope this process saw derived and then saw leave takes its rows: a table derived before the ratchet
+        // roots load (with no DM scope, or none at all) must not forget the uploads of scopes it simply lacks yet, or the
+        // next round would read our own re-pulls as presence again. Rows of a scope removed while the app was down go
+        // with their expiry ([expireUploads]), as do those of a table that goes empty: an empty one is as likely a
+        // derivation that has not seen the roots as the last contact gone.
+        if (table.isNotEmpty()) pruneUploads(table.mapTo(mutableSetOf()) { it.idHex })
         wanted.forEach { url ->
             val worker = workers.computeIfAbsent(url) { Worker(it) }
             val changed = worker.adoptScopes(scopes)
@@ -960,6 +1069,10 @@ class ScopeSync(
         // socket is our event, not theirs. Since ADR 2026-09.y5f3 it is also what [presentPeers] reads for the
         // LoRa plane's Internet cover and `AckSync`'s spool route — still never a gate on anything inbound.
         private val peerSeenAt = ConcurrentHashMap<String, Long>()
+
+        // scopeHex → the routes' stamp ([ScopeStatus.peerLiveAt], ADR 2026-11.b9q8): what the LoRa cover, `AckSync` and
+        // `ReadSync` read. Set only beside [peerSeenAt], on stricter evidence, so it never runs ahead of it.
+        private val peerLiveAt = ConcurrentHashMap<String, Long>()
 
         // Serialises a heal round against a direct push (ADR 2026-09.y5f3): a push that lands between a
         // round's `accountedFor` read and its LIST would be pulled straight back into custody — the one
@@ -1162,7 +1275,17 @@ class ScopeSync(
          * spool's own subscription outlives this (there is no `unsub` record); [mine] keeps its events out.
          */
         fun forgetScopesNotIn(live: Set<String>) {
-            for (map in listOf(spoolDigests, spoolCounts, localDigests, localCounts, peerSeenAt, stamps, pinnedBounds, refusedUntil)) {
+            for (map in listOf(
+                spoolDigests,
+                spoolCounts,
+                localDigests,
+                localCounts,
+                peerSeenAt,
+                peerLiveAt,
+                stamps,
+                pinnedBounds,
+                refusedUntil,
+            )) {
                 map.keys.retainAll(live)
             }
             for (sets in listOf(invalid, accepted, reportedTombstones, tombstonesSeen)) {
@@ -1436,6 +1559,8 @@ class ScopeSync(
                             retiring = scope.retiring,
                             accountedCount = accountedFor(scope.idHex).size,
                             peerSeenAt = peerSeenAt[scope.idHex],
+                            peerLiveAt = peerLiveAt[scope.idHex],
+                            ownUploads = uploadCount(scope.idHex),
                             pair = scope.pair,
                             pendingReset = scope.resetInit != null,
                         )
@@ -2137,12 +2262,19 @@ class ScopeSync(
                     ScopeFrames.mayRefill(it.carried.envelope, me, scope)
                 }
             for (entry in refill) {
+                // A frame of the peer's own, pushed by us, is recorded before it goes out (ADR 2026-11.b9q8): pulled
+                // back later it is our upload, not the peer's presence. Before, not after the ok, so a socket that
+                // dies once the spool has stored it still leaves the record; only a definite refusal takes it back.
+                val idHex = hex(entry.sealed.blobId)
+                val peerFrame = scope.peerId != null && entry.carried.envelope.senderId == scope.peerId
+                val recorded = peerFrame && recordUpload(scope.idHex, idHex, clock() + boundsFor(scope).ttlMs)
                 val pow = stampFor(scope, conn.powBits)
                 val reply = conn.push(scope.id, entry.sealed.blobId, entry.sealed.blob, pow)
                 if (reply is SpoolReply.Ok) {
                     pushed.add(entry.sealed.blobId)
                     metrics.onSpoolPushed()
                 } else {
+                    if (recorded && reply is SpoolReply.Failed) forgetUpload(scope.idHex, idHex)
                     if (reply is SpoolReply.Failed && !stampDemand(scope.idHex, reply, pow)) refused(reply.code)
                     // A per-blob refusal is worth stepping over; anything else (quota, a dead socket) ends
                     // the round.
@@ -3028,7 +3160,7 @@ class ScopeSync(
             // Stamped BEFORE delivery, still never a gate (ADR 2026-09.y5f3): the receipt answering the DM
             // that reveals this peer is originated inside [deliver], and the LoRa plane's Internet cover
             // has to already know the peer is here for that receipt to stay off the air.
-            notePeerPresence(scope, opened.env)
+            notePeerPresence(scope, opened.env, idHex, source)
             deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
             metrics.onSpoolBridged()
             if (scope.commonsId != null) {
@@ -3115,26 +3247,52 @@ class ScopeSync(
         /**
          * Records that [scope]'s own peer was recently on this plane, if [env] is evidence of that.
          *
-         * Two conditions, and both matter. The frame must be authored by the peer the scope is *of* — our
-         * own frames and (in a group scope) any other member's say nothing about this one. And it must pass
+         * Three conditions, and all matter. The frame must be authored by the peer the scope is *of* — our
+         * own frames and (in a group scope) any other member's say nothing about this one. The blob must not be one
+         * this device uploaded ([uploadedByUs], ADR 2026-11.b9q8): we push the peer's own frames into our pair scope,
+         * and pulling one back after a restart or a custody sweep is our upload coming home. And it must pass
          * [isPresenceEvidence], because a spool holds blobs for 48 h and a client pulls whatever it lacks
          * whenever it next connects, so a scope yields old frames as a matter of course; without the age
          * rule, one backlog pull would mark a peer present that has not opened the app in a week.
          *
-         * The stamp is *our* clock at the moment we accepted it, not the frame's `sentAt`, so a single
-         * linger reads correctly downstream — the same shape as `LoraMeshTransport.lastHeardAt`.
+         * Two stamps. [peerSeenAt], the presence dot's, is *our* clock at the moment we accepted it, not the frame's
+         * `sentAt`, so a single linger reads correctly downstream — the same shape as `LoraMeshTransport.lastHeardAt`.
+         * [peerLiveAt], the routes', needs [isRouteEvidence]: a live `event` for a blob new to us (an honest spool
+         * never fans a duplicate out, S-7.2-7, so a replayed one is held or accounted already) stamps our clock; any
+         * other frame must be under 15 minutes old and stamps its own `sentAt`, so the cover counts from the evidence.
          */
-        private fun notePeerPresence(
+        private suspend fun notePeerPresence(
             scope: Scope,
             env: RelayEnvelope,
+            idHex: String,
+            source: Source,
         ) {
             val peer = scope.peerId ?: return
             if (env.senderId != peer) return
+            val host = SpoolUrl.host(url)
+            if (uploadedByUs(scope.idHex, idHex)) {
+                log("$host: ${peer.take(LOG_HASH_CHARS)} ${env.type} ${idHex.take(LOG_HASH_CHARS)} is our own upload, not presence")
+                return
+            }
             val now = clock()
             if (!isPresenceEvidence(env, now)) return
             peerSeenAt[scope.idHex] = now
+            val live = source == Source.EVENT && !knownHere(scope, idHex, env)
+            val route = isRouteEvidence(env, now, live)
+            if (route) peerLiveAt.merge(scope.idHex, if (live) now else minOf(now, env.sentAt), ::maxOf)
+            log(
+                "$host: ${peer.take(LOG_HASH_CHARS)} seen via ${if (source == Source.EVENT) "event" else "pull"}, " +
+                    "${env.type} age ${(now - env.sentAt) / MS_PER_S}s, ${if (route) "live" else "dot only"}",
+            )
             republishPresence()
         }
+
+        /** Whether we already held [idHex]'s frame before this copy: in custody, or accounted on this spool. */
+        private suspend fun knownHere(
+            scope: Scope,
+            idHex: String,
+            env: RelayEnvelope,
+        ): Boolean = synchronized(accounted) { accounted[scope.idHex]?.containsKey(idHex) == true } || store.has(env.id)
 
         /**
          * A blob that failed validation or the carry gate. Quarantined only when *we pulled it* (spec
@@ -3424,6 +3582,9 @@ class ScopeSync(
         /** Used when a frame names an attachment but no mime; Coil sniffs the real format anyway. */
         private const val FALLBACK_MIME = "image/jpeg"
         private const val BLOB_SET_MAX = 512
+
+        // The uploads ledger's per-scope bound: a full DM scope (`maxFrames` = 400) with room to spare.
+        private const val UPLOADS_BOUND = 512
 
         /** How much of an attachment's hash a log line names (as `MeshManager`'s blob lines do). */
         private const val LOG_HASH_CHARS = 8
