@@ -111,6 +111,11 @@ class MeshRouter(
      * Internet plane's `ScopeSync` bridge) calls the three-argument form. [onLink] is [InboundFrame.onLink], handed on to
      * [onDeliver] alone (the unsigned blob control is acted on only from its sender's own link, ADR 2026-11.264w); false
      * for every source that is not a link. [proven] is [InboundFrame.proven], handed on to [onDeliver] alone.
+     *
+     * Returns true only when this copy was admitted and [onDeliver] ran it to the end; false for a duplicate, a refusal,
+     * or a copy under a reopen guard (delivered or not, it is not this call's to vouch for). The spool reads it (ADR
+     * 2026-11.p76f): a copy the dedup dropped says nothing about whether the frame under its id was ever opened, since the
+     * copy that won may have been another sender's junk under the same cleartext id, or may still be decrypting.
      */
     suspend fun handleInbound(
         wire: WireEnvelope,
@@ -119,25 +124,25 @@ class MeshRouter(
         kind: TransportKind = TransportKind.Other,
         onLink: Boolean = false,
         proven: Boolean = false,
-    ) {
+    ): Boolean {
         // Before the dedup, the meter and the verify: Android's database drops a leading U+FEFF from every id it binds,
         // so a twin under "\uFEFF" + X would pass the in-memory SeenSet and then take X's custody and message rows
         // (#178). Not marked seen, never relayed.
         if (!FrameId.admits(envelope)) {
             metrics.onDropped(DropReason.NONCANONICAL_ID)
-            return
+            return false
         }
         // A reopened id stays unmarked until a copy of it opens (#347): ahead of the meter and the mark, a guarded copy is
         // delivered or dropped here and never marked, relayed or counted as an overhear. False when the guard ended while
         // this copy waited for its turn: it then takes the path below like any other.
-        if (seen.guardFor(envelope.id) != null && handleGuarded(wire, envelope, fromNodeId, kind, onLink, proven)) return
+        if (seen.guardFor(envelope.id) != null && handleGuarded(wire, envelope, fromNodeId, kind, onLink, proven)) return false
         // The ingress meter sits between the dedup *check* and the dedup *add*: a duplicate is never metered
         // (it is evidence of propagation, not a cost — see countOverheard), and a refused frame is never
         // marked seen, so the custody re-serve can bring it through later. The gap between the two lets the
         // same first-seen frame arriving over two links at once spend two tokens; harmless.
         if (!seen.contains(envelope.id) && budget.meters(envelope) && !budget.admit(fromNodeId)) {
             metrics.onDropped(DropReason.INGRESS_REFUSED)
-            return
+            return false
         }
         if (!seen.add(envelope.id)) {
             // Duplicate: never re-deliver or start a second relay, but it IS evidence the frame is
@@ -149,7 +154,7 @@ class MeshRouter(
             // copy came first — see scheduleRelay's seed.
             metrics.onDeduped()
             if (!ScopeSync.isSpoolSource(fromNodeId)) countOverheard(envelope.id, fromNodeId)
-            return
+            return false
         }
         metrics.onDelivered()
         // Admitted means delivered to the end, whoever handed the frame in. The id is seen from here on, and
@@ -164,6 +169,7 @@ class MeshRouter(
             onDeliver(wire, envelope, fromNodeId, kind, onLink, proven)
             scheduleRelay(wire, envelope, fromNodeId)
         }
+        return true
     }
 
     /**

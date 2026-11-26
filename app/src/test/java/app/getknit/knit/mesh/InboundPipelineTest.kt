@@ -10322,6 +10322,196 @@ class InboundPipelineTest {
             assertTrue("nothing was held", rig.pipeline.dueFlooredResets().isEmpty())
         }
 
+    // --- mayOpenLater: the failed opens later state may cure, which the spool keeps re-pullable across a restart ---
+
+    /**
+     * A group frame ahead of its seed may open later, and says so whichever hop handed it in: a radio copy that failed
+     * answers for the spool's copy the router then dedups. Once a later delivery opens it, it no longer does.
+     */
+    @Test
+    fun aGroupFrameAheadOfItsSeedMayOpenLaterUntilItOpens() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            val early = author.groupFrame(group, id = "gm-early", body = "too soon")
+
+            rig.deliver(alice, early, from = "radio-hop")
+            assertEquals(1L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
+            assertTrue(rig.pipeline.mayOpenLater("gm-early"))
+            assertTrue("reading it changes nothing", rig.pipeline.mayOpenLater("gm-early"))
+
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed-late", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+            assertFalse("a seed that opened was never curable", rig.pipeline.mayOpenLater("seed-late"))
+            // What MeshManager's custody replay does with our own copy.
+            rig.pipeline.onDeliver(alice.sign(early, relay = false), early, alice.nodeId)
+            assertEquals("too soon", rig.msgMap["gm-early"]?.body)
+            assertFalse(rig.pipeline.mayOpenLater("gm-early"))
+        }
+
+    /** A seed parked for a group we do not hold yet may open later, until the roster lands and its replay adopts it. */
+    @Test
+    fun aSeedParkedForAGroupWeDoNotHoldMayOpenLaterUntilItsReplayAdoptsIt() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.unknownRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed-early", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+            assertEquals(1L, rig.metrics.groups().groupSeedsHeld)
+            assertTrue(rig.pipeline.mayOpenLater("seed-early"))
+
+            rig.deliver(alice, author.groupFrame(group, "g-first", "stock group"))
+            assertEquals(1L, rig.metrics.groups().groupSeedsAdopted)
+            assertFalse("the replay opened it", rig.pipeline.mayOpenLater("seed-early"))
+            assertFalse(rig.pipeline.mayOpenLater("g-first"))
+        }
+
+    /**
+     * A reset our floor refused may open later, and so may the follow-up it explains (ADR 2026-11.sfms): the re-open
+     * replays only custody's copies. Each says false once it opens.
+     */
+    @Test
+    fun aFlooredResetAndTheFollowUpItExplainsMayOpenLaterUntilEachOpens() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val second = rig.adoptedOneResetFrom(alice)
+            rig.deliver(alice, second.dm("reset-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, mutateHeader = ::flagged))
+            val followUp = second.dm("after", "after the reset", sentAt = 3_000L)
+            rig.deliver(alice, followUp)
+            assertEquals(1L, rig.drops(DropReason.RATCHET_RESET_FLOORED))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_AEAD_FAIL))
+            assertTrue(rig.pipeline.mayOpenLater("reset-2"))
+            assertTrue("explained by the held reset", rig.pipeline.mayOpenLater("after"))
+            assertFalse("the first reset opened", rig.pipeline.mayOpenLater("reset-1"))
+
+            assertTrue("the floor never ended", rig.endFloor(alice))
+            val due = rig.pipeline.dueFlooredResets().single()
+            rig.pipeline.onDeliver(
+                WireEnvelope(relay = false, sig = due.frame.wire.sig, signed = due.frame.wire.signed),
+                due.frame.env,
+                due.frame.fromNodeId,
+            )
+            assertFalse(rig.pipeline.mayOpenLater("reset-2"))
+            assertTrue("not opened yet", rig.pipeline.mayOpenLater("after"))
+
+            rig.pipeline.onDeliver(alice.sign(followUp, relay = false), followUp, alice.nodeId)
+            assertEquals("after the reset", rig.msgMap["after"]?.body)
+            assertFalse(rig.pipeline.mayOpenLater("after"))
+        }
+
+    /** The flag rides outside a v2 frame's AEAD: a floored reset no signature vouches for is not one we can re-open. */
+    @Test
+    fun anUnsignedFlooredResetIsNeverCurable() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val second = rig.adoptedOneResetFrom(alice)
+            val env =
+                second.dm(
+                    "reset-2",
+                    "",
+                    ctl = MessageContent.CTL_RECEIPT,
+                    ack = FrameId.new(),
+                    sentAt = 2_000L,
+                    v3 = true,
+                    mutateHeader = ::flagged,
+                )
+            rig.pipeline.onDeliver(unsigned(env), env, alice.nodeId)
+            assertEquals(1L, rig.drops(DropReason.RATCHET_RESET_FLOORED))
+            assertFalse(rig.pipeline.mayOpenLater("reset-2"))
+        }
+
+    /**
+     * The failures no later state here cures are never recorded (ADR 062's numbers: their retries never land): a consumed
+     * index, a malformed header, and a DM sealed under state we do not hold with no floored reset to explain it, whose
+     * recovery is the sender's re-seal under a new blob, never this one.
+     */
+    @Test
+    fun failuresNoLaterStateCuresNeverMayOpenLater() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            val v2 = V2Author(alice, rig)
+            rig.deliver(
+                alice,
+                v2.dm("seed-ok", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+
+            val receipt = v2.dm("dm-dup", "", ctl = MessageContent.CTL_RECEIPT, ack = FrameId.new())
+            rig.deliver(alice, receipt)
+            rig.deliver(alice, receipt)
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DUPLICATE))
+            val groupCtl =
+                author.groupFrame(group, id = "g-dup", body = "", ctl = MessageContent.CTL_SCOPE_CONFIG, sc = scopeConfig(2, "g-other"))
+            rig.deliver(alice, groupCtl)
+            rig.deliver(alice, groupCtl)
+            assertEquals(1L, rig.drops(DropReason.GROUP_RATCHET_DUPLICATE))
+
+            // Malformed by construction: a group-addressed envelope without the group header, a DM one with only it.
+            fun malformed(
+                id: String,
+                grouped: Boolean,
+            ) = RelayEnvelope(
+                type = FrameType.CHAT,
+                id = id,
+                senderId = alice.nodeId,
+                sentAt = 5L,
+                recipientId = rig.self.nodeId.takeUnless { grouped },
+                group = group.takeIf { grouped },
+                payload =
+                    WireCodec.encodePayload(
+                        ChatContent(
+                            enc =
+                                EncEnvelope(
+                                    v = EncEnvelope.VERSION_RATCHET,
+                                    nonce = ByteArray(12),
+                                    ct = ByteArray(4),
+                                    keys = emptyList(),
+                                    g = GroupRatchetHeader(se = 1, n = 0).takeUnless { grouped },
+                                ),
+                        ),
+                    ),
+            )
+            rig.deliver(alice, malformed("g-bad", grouped = true))
+            assertEquals(1L, rig.drops(DropReason.GROUP_RATCHET_BAD_HEADER))
+            rig.deliver(alice, malformed("dm-bad", grouped = false))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_BAD_HEADER))
+
+            val bob = party()
+            rig.pinRatchetCapable(bob, RatchetCrypto.generateKeyPair().pub)
+            rig.deliverUnreadable(bob, "unreadable", sentAt = System.currentTimeMillis())
+            assertEquals(
+                RatchetSessions.RESET_DISTINCT_FRAMES.toLong(),
+                rig.drops(DropReason.RATCHET_NO_SESSION) + rig.drops(DropReason.RATCHET_EPOCH_GONE) +
+                    rig.drops(DropReason.RATCHET_AEAD_FAIL),
+            )
+
+            val ids =
+                listOf("dm-dup", "g-dup", "g-bad", "dm-bad") + (0 until RatchetSessions.RESET_DISTINCT_FRAMES).map { "unreadable-$it" }
+            ids.forEach { assertFalse(it, rig.pipeline.mayOpenLater(it)) }
+        }
+
     /**
      * Drives the rig into the INITIATOR half of the era gate — the half `establishedAt` is stamped from
      * OUR clock, and the only one `env.sentAt` cannot be compared against directly (ADR 026). [era] is

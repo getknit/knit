@@ -312,8 +312,10 @@ class ScopeSync(
     // The mesh's own carry gate — pinned sender key, signature valid. Reused rather than
     // re-implemented so a spool-delivered frame is authenticated by exactly the rule the radios use.
     private val canCarry: suspend (WireEnvelope, RelayEnvelope) -> Boolean,
-    // The mesh bridge: `MeshRouter.handleInbound`. Dedup, delivery, custody, and relay live behind it.
-    private val deliver: suspend (WireEnvelope, RelayEnvelope, String) -> Unit,
+    // The mesh bridge: `MeshRouter.handleInbound`. Dedup, delivery, custody, and relay live behind it. True when the router
+    // admitted this copy and ran it to the end, false when it was a duplicate or refused: only an admitted copy's own open
+    // says anything about the frame, which is what [accountedLedger] may record (ADR 2026-11.p76f).
+    private val deliver: suspend (WireEnvelope, RelayEnvelope, String) -> Boolean,
     // The local blob store, for attachments (§4.5/§9.5). Null switches the attachment half off
     // entirely — the frame plane is unaffected, which is what keeps this additive.
     private val blobs: ScopeBlobs? = null,
@@ -392,6 +394,14 @@ class ScopeSync(
     // The peer-written blobs this device uploaded (ADR 2026-11.b9q8), across a restart: a blob we pull back is never the
     // peer's presence. The default remembers nothing, which is every test that does not ask.
     private val uploads: SpoolUploadLedger = SpoolUploadLedger.None,
+    // §9.6's accounted set across a restart ([SpoolAccountedLedger]): a DM or pair blob handled once is not pulled and
+    // re-delivered again by the next process. The default remembers nothing, which is the in-memory set C-9.6-4 allows.
+    private val accountedLedger: SpoolAccountedLedger = SpoolAccountedLedger.None,
+    // Whether the last open of this envelope id failed in a way later state may cure (`InboundPipeline.mayOpenLater`):
+    // such a frame stays accounted in memory but is never written to [accountedLedger], so a restart re-pulls it once,
+    // its only second chance once custody refused it. Read right after [deliver] admitted the copy, so the answer is that
+    // copy's own. The default says no.
+    private val openLater: (String) -> Boolean = { false },
 ) {
     private val workers = ConcurrentHashMap<String, Worker>()
     private val sealCache = SealCache(SEAL_CACHE_MAX)
@@ -408,6 +418,15 @@ class ScopeSync(
     // Whether [uploaded] has been read from [uploads] this process; the supervisor loads it before its first reconcile.
     @Volatile
     private var uploadsLoaded = false
+
+    // [accountedLedger]'s rows as loaded at start, not yet handed to a worker: spool key → scope id hex → blob ids, oldest
+    // first. A worker takes a scope's ids the first time that scope enters its table ([Worker.adoptScopes]), not at load:
+    // a table derived before the ratchet roots load lacks the DM scopes, and seeding then would lose them. Guarded by
+    // itself.
+    private val storedAccounted = HashMap<String, MutableMap<String, List<String>>>()
+
+    @Volatile
+    private var accountedLoaded = false
 
     // Relay host name → the ticket pseudonym that has spent its day's uploads there (`err ticket` `budget`, C-7.6-24).
     // Here rather than on a worker, whose per-dial state goes with every session, so the mark survives a reconnect and
@@ -447,6 +466,7 @@ class ScopeSync(
         supervisor =
             session.launch {
                 loadUploads()
+                loadAccounted()
                 while (isActive) {
                     reconcileLock.withLock { reconcile() }
                     delay(RECONCILE_INTERVAL_MS)
@@ -468,6 +488,25 @@ class ScopeSync(
         }
         uploadsLoaded = true
     }
+
+    /** Reads [accountedLedger] once per process, before the first reconcile adopts a table. A store that fails reads as empty. */
+    private suspend fun loadAccounted() {
+        if (accountedLoaded) return
+        runCatching { accountedLedger.expire(clock()) }
+        val stored =
+            runCatching { accountedLedger.load(clock()) }.getOrElse { e ->
+                log("accounted ledger unreadable: ${e.javaClass.simpleName}")
+                emptyMap()
+            }
+        synchronized(storedAccounted) { stored.forEach { (key, scopes) -> storedAccounted[key] = scopes.toMutableMap() } }
+        accountedLoaded = true
+    }
+
+    /** Hands [scopeHex]'s stored accounted ids at [spoolKey] to the worker adopting it, once: oldest first, or none. */
+    private fun takeStoredAccounted(
+        spoolKey: String,
+        scopeHex: String,
+    ): List<String> = synchronized(storedAccounted) { storedAccounted[spoolKey]?.remove(scopeHex).orEmpty() }
 
     /** Whether this device uploaded [blobIdHex] into [scopeHex] itself (ADR 2026-11.b9q8). */
     private fun uploadedByUs(
@@ -881,6 +920,7 @@ class ScopeSync(
         // First, before any early return: with the relays off nothing below runs, and an expired upload row still names
         // a scope and when we relayed into it (removal removes, ADR 2026-09.adgd).
         expireUploads()
+        runCatching { accountedLedger.expire(clock()) }
         val base = urls().toSet()
         val table = if (base.isEmpty()) emptyList() else registry.scopes(clock())
         val wanted = base + table.flatMap { it.spools.orEmpty() }
@@ -903,7 +943,7 @@ class ScopeSync(
         if (table.isNotEmpty()) pruneUploads(table.mapTo(mutableSetOf()) { it.idHex })
         wanted.forEach { url ->
             val worker = workers.computeIfAbsent(url) { Worker(it) }
-            val changed = worker.adoptScopes(scopes)
+            val changed = worker.adoptScopes(scopes, forgetOnDisk = table.isNotEmpty())
             worker.ensureRunning(host)
             // Only a changed table wakes the heal loop — a scope that appeared needs its SUB now. An
             // unchanged one used to wake every worker on every reconcile regardless, and each wake ran a
@@ -1006,8 +1046,19 @@ class ScopeSync(
 
         // §9.6's accounted set, per scope: blob id hex → its digest contribution. Holds the fold value
         // rather than the id so a round costs no hex round-trip and a prune is a key removal. Unlike
-        // [accepted] this SURVIVES a reconnect — that is the whole point of it (ADR 062).
+        // [accepted] this SURVIVES a reconnect — that is the whole point of it (ADR 062) — and, for a DM or pair scope, a
+        // restart too, through [accountedLedger] (ADR 2026-11.p76f).
         private val accounted = ConcurrentHashMap<String, LinkedHashMap<String, Long>>()
+
+        // [accountedLedger]'s view of [accounted] for this spool: the ids written to (or queued for) the disk, per scope,
+        // so a prune or an eviction deletes only what is there; and the changes not yet written, in order. Both guarded
+        // by [accounted]. A change is queued where the set changes and written by [flushAccounted] after the delivery that
+        // made it, at the end of a round, an event or a direct push: never before `deliver` returns, and one transaction
+        // a round rather than one a blob. A write lost to a crash costs what the in-memory set always did, one re-pull.
+        private val spoolKey = SpoolAccountedLedger.spoolKey(url)
+        private val onDisk = HashMap<String, HashSet<String>>()
+        private val diskOps = ArrayList<SpoolAccountedLedger.Op>()
+        private val diskWrite = Mutex()
         private val stamps = ConcurrentHashMap<String, PowStamp>()
 
         // The scopes this spool has asked a stamp for (`err pow` on a request that carried none) and not yet
@@ -1236,10 +1287,14 @@ class ScopeSync(
          * belong here differ from the ones this worker last adopted — the only reason a reconcile wakes the heal loop.
          * A scope whose relays moved onto this one (ADR 2026-10.8kfx) is a change here as much as a new one.
          */
-        fun adoptScopes(all: List<Scope>): Boolean {
+        fun adoptScopes(
+            all: List<Scope>,
+            forgetOnDisk: Boolean = true,
+        ): Boolean {
             val table = all.filter { it.belongsAt(url) }
             val live = table.mapTo(HashSet()) { it.idHex }
             forgetScopesNotIn(live)
+            adoptAccounted(table, live, forgetOnDisk)
             dirty.retainAll(live)
             synchronized(settledAttachments) {
                 settledAttachments.keys.retainAll(live)
@@ -1258,6 +1313,60 @@ class ScopeSync(
             lastShapes = shapes
             return changed
         }
+
+        /**
+         * [accountedLedger]'s half of [adoptScopes]: a DM or pair scope new to this worker takes its stored ids, before
+         * any round can list it; a scope that left a table this worker had adopted it in takes its rows. Only a scope
+         * seen here and then seen gone is forgotten, never one a table simply lacks: one derived before the ratchet
+         * roots load has no DM scope, and an empty one ([forgetOnDisk] false) is as likely that as the last contact
+         * gone. Their rows go by expiry.
+         */
+        private fun adoptAccounted(
+            table: List<Scope>,
+            live: Set<String>,
+            forgetOnDisk: Boolean,
+        ) {
+            val entered = table.filter { it.idHex !in lastLive && it.commonsId == null }
+            val left = lastLive - live
+            synchronized(accounted) {
+                for (scope in entered) {
+                    val ids = takeStoredAccounted(spoolKey, scope.idHex)
+                    if (ids.isEmpty()) continue
+                    val fold = accounted.getOrPut(scope.idHex) { LinkedHashMap() }
+                    val disk = onDisk.getOrPut(scope.idHex) { HashSet() }
+                    for (idHex in ids) {
+                        val id = unhexOrNull(idHex) ?: continue
+                        fold.putIfAbsent(idHex, ScopeCrypto.fnv64(id))
+                        disk += idHex
+                    }
+                }
+                val gone = left.filterTo(HashSet()) { it in onDisk }
+                onDisk.keys.retainAll(live)
+                if (forgetOnDisk && gone.isNotEmpty()) diskOps += SpoolAccountedLedger.Op.ForgetScopes(gone)
+            }
+        }
+
+        /** Writes the ledger changes queued since the last call, in order, in one transaction. A store that fails is logged. */
+        private suspend fun flushAccounted() {
+            diskWrite.withLock {
+                val ops = synchronized(accounted) { diskOps.toList().also { diskOps.clear() } }
+                if (ops.isEmpty()) return
+                runCatching { accountedLedger.apply(spoolKey, ops) }
+                    .onFailure { log("${SpoolUrl.host(url)}: accounted ledger write failed: ${it.javaClass.simpleName}") }
+            }
+        }
+
+        /**
+         * Until when a blob newly accounted in [scope] may be written to disk, or null when it must stay in memory. Asked
+         * only for a copy the router admitted: one it dropped as a duplicate stays in memory whatever its frame did, since
+         * the copy that won the dedup may have been another sender's junk under the same cleartext id, or may be decrypting
+         * still (security- and crypto-reviewer, ADR 2026-11.p76f). Such a frame costs the next restart one re-pull, which
+         * the router admits, and its open then decides.
+         */
+        private fun persistUntil(
+            scope: Scope,
+            env: RelayEnvelope,
+        ): Long? = if (scope.commonsId != null || openLater(env.id)) null else clock() + boundsFor(scope).ttlMs
 
         /** What decides a scope's push set beyond its id: retiring, and the pending reset it takes. */
         private fun pushShape(scope: Scope): String = "${scope.retiring}:${scope.resetInit?.let { hex(it) }.orEmpty()}"
@@ -2017,11 +2126,15 @@ class ScopeSync(
             subscribe(conn, current.filterNot { conn.isSubscribed(it.idHex) })
             val all = allDirty.getAndSet(false) || timed
             val due = if (all) current.onEach { dirty.remove(it.idHex) } else current.filter { dirty.remove(it.idHex) }
-            if (due.isEmpty()) return
+            if (due.isEmpty()) {
+                flushAccounted() // a table change queues a scope's forget with nothing to heal
+                return
+            }
             // One custody read serves every scope in the round (it used to be one per scope per round —
             // a full table decode, four times a minute, converged or not).
             val custody = store.liveFrames(clock())
             due.forEach { heal(conn, it, custody, timed) }
+            flushAccounted()
         }
 
         /** §9.1: one scope's heal round against this spool. A no-op while the two digests agree. */
@@ -2330,6 +2443,7 @@ class ScopeSync(
                         markDirty(scope.idHex)
                     }
                 }
+                flushAccounted()
                 any
             }
 
@@ -2351,7 +2465,7 @@ class ScopeSync(
             val reply = conn.push(scope.id, sealed.blobId, sealed.blob, pow)
             if (reply is SpoolReply.Failed && !stampDemand(scope.idHex, reply, pow)) refused(reply.code)
             if (reply !is SpoolReply.Ok) return false
-            if (account(scope.idHex, hex(sealed.blobId), sealed.blobId)) metrics.onSpoolAccounted()
+            if (account(scope.idHex, hex(sealed.blobId), sealed.blobId, persistUntil(scope, env))) metrics.onSpoolAccounted()
             // Fold into the anchor only where one exists — before the SUB is answered there is nothing to
             // fold into, and inventing one would be a digest the spool never sent.
             spoolDigests.computeIfPresent(scope.idHex) { _, fold -> fold xor ScopeCrypto.fnv64(sealed.blobId) }
@@ -3048,6 +3162,7 @@ class ScopeSync(
             val scope = mine(scopes, connection).firstOrNull { it.idHex == hex(event.scope) } ?: return
             if (event.data.size > boundsFor(scope).maxBlob) return
             if (accept(scope, event.blobId, event.data, Source.EVENT) == Accept.DELIVERED) markDirty(scope.idHex)
+            flushAccounted()
         }
 
         /**
@@ -3161,7 +3276,7 @@ class ScopeSync(
             // that reveals this peer is originated inside [deliver], and the LoRa plane's Internet cover
             // has to already know the peer is here for that receipt to stay off the air.
             notePeerPresence(scope, opened.env, idHex, source)
-            deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
+            val admitted = deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
             metrics.onSpoolBridged()
             if (scope.commonsId != null) {
                 // A member's profile (the only other frame a commons carries). Custody keeps it — it is a
@@ -3176,7 +3291,10 @@ class ScopeSync(
             // work. Asking the store rather than re-deriving the rule is deliberate: "will custody hold
             // it" is the store's own dead-on-arrival + quota decision (`ForwardRepository.store`), and a
             // second copy of a convergence-critical TTL rule here is exactly how the two drift apart.
-            if (!store.has(opened.env.id) && account(scope.idHex, idHex, blobId)) metrics.onSpoolAccounted()
+            val until = if (admitted) persistUntil(scope, opened.env) else null
+            if (!store.has(opened.env.id) && account(scope.idHex, idHex, blobId, until)) {
+                metrics.onSpoolAccounted()
+            }
             return Accept.DELIVERED
         }
 
@@ -3378,11 +3496,20 @@ class ScopeSync(
             scopeHex: String,
             blobIdHex: String,
             blobId: ByteArray,
+            persistUntil: Long? = null,
         ): Boolean =
             synchronized(accounted) {
                 val fold = accounted.getOrPut(scopeHex) { LinkedHashMap() }
-                while (fold.size >= accountBound(scopeHex)) fold.remove(fold.keys.first())
-                fold.put(blobIdHex, ScopeCrypto.fnv64(blobId)) == null
+                while (fold.size >= accountBound(scopeHex)) {
+                    val evicted = fold.keys.first()
+                    fold.remove(evicted)
+                    if (onDisk[scopeHex]?.remove(evicted) == true) diskOps += SpoolAccountedLedger.Op.Delete(scopeHex, evicted)
+                }
+                val fresh = fold.put(blobIdHex, ScopeCrypto.fnv64(blobId)) == null
+                if (fresh && persistUntil != null && onDisk.getOrPut(scopeHex) { HashSet() }.add(blobIdHex)) {
+                    diskOps += SpoolAccountedLedger.Op.Put(scopeHex, blobIdHex, clock(), persistUntil)
+                }
+                fresh
             }
 
         /**
@@ -3411,7 +3538,15 @@ class ScopeSync(
             scopeHex: String,
             live: Set<String>,
             known: Set<String>,
-        ): Boolean = synchronized(accounted) { accounted[scopeHex]?.keys?.removeAll { it in known && it !in live } == true }
+        ): Boolean =
+            synchronized(accounted) {
+                val dropped = accounted[scopeHex]?.keys?.filter { it in known && it !in live }.orEmpty()
+                dropped.forEach { idHex ->
+                    accounted[scopeHex]?.remove(idHex)
+                    if (onDisk[scopeHex]?.remove(idHex) == true) diskOps += SpoolAccountedLedger.Op.Delete(scopeHex, idHex)
+                }
+                dropped.isNotEmpty()
+            }
 
         /** Drops quarantined ids the spool's listing no longer names: unlisted, they can never be re-pulled. */
         private fun pruneInvalid(

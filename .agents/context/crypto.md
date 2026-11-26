@@ -134,6 +134,15 @@ LoRa plane (2026-09.ggq4).
   an adoption anchored on its ephemeral replays the resetter's rowless custodied DMs whose header carries that init,
   oldest first. In memory: a restart loses it with the floor. Regression: `RatchetEngineTest`'s #251 cases,
   `InboundPipelineTest`'s floored-reset cases, `ResetOverRelayLabTest.aResetBobsFloorRefusedIsReOpenedWhenTheFloorEndsAndItsDmLands`.
+- **When touching `OpenableLater` or `InboundPipeline.mayOpenLater`, or adding a failed-open path:** READ ADR 062 and ADR
+  2026-11.p76f. The spool persists a §9.6 accounted id only for a copy the router admitted and `mayOpenLater` then calls
+  settled, and a 24–48 h band
+  frame custody refused has no other way back than that re-pull after a restart. Noted: group `NO_KEY` / `AEAD_FAIL`, a
+  signed `RESET_FLOORED` and any signed DM failure `FlooredResets.explains`, a seed `PendingGroupKeys` parked; never a
+  duplicate, a bad header, an unexplained DM failure (its cure is the sender's re-seal, a new blob) or an unsigned frame.
+  Cleared by that sender's commit or held row (`settleOpened`, the group commit). Keyed by id; a copy the router dedups
+  is never persisted whatever this says, since its id is anyone's to claim; in memory, 512 ids oldest first, no side effect on read. Every doubt leans true: a stale
+  true costs one re-pull. Regression: `OpenableLaterTest`, `InboundPipelineTest`'s `mayOpenLater` cases.
 - **When touching what a committed reset re-seals — `MeshManager.resealRecentDmsTo`, its second pass in
   `reofferToNeighbors`, `RESEAL_WINDOW_MS` / `ResetReseal.SECOND_PASS_MS`, or `SeenSet.reopen`:** READ ADR 2026-10.dmgw
   and FSR §7. The re-seal keeps the original id, so it reaches only what it meets live past each router's 10 min

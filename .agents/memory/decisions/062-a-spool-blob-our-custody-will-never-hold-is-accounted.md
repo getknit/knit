@@ -63,3 +63,9 @@ that is the bug. Shortening the scope TTL to match custody was rejected for the 
 regression), and the debug bridge reports `accounted` per scope beside `local`/`spool`. Three JVM tests in
 `ScopeSyncTest` pin the reconnect case, convergence on the band, and the prune; `FakeSpool` grew
 `dropSockets()` and `expire()` for them.
+
+## Amended by ADR 2026-11.p76f (2026-11-26)
+
+The set now outlives a process restart for DM and pair scopes (`SpoolAccountedLedger`, the `spool_accounted` table). A
+commons, and a frame whose open may succeed later (`InboundPipeline.mayOpenLater`), stay in memory only, so a restart
+still re-pulls them once.

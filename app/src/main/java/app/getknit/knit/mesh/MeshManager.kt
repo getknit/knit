@@ -51,6 +51,7 @@ import app.getknit.knit.data.receipt.ReadMarkRepository
 import app.getknit.knit.data.scopeconfig.ScopeConfigRepository
 import app.getknit.knit.data.settings.LoraBoard
 import app.getknit.knit.data.settings.SettingsStore
+import app.getknit.knit.data.spoolledger.RoomSpoolAccountedLedger
 import app.getknit.knit.data.spoolledger.RoomSpoolUploadLedger
 import app.getknit.knit.fieldlog.FieldLog
 import app.getknit.knit.fieldlog.FieldRecorder
@@ -1320,6 +1321,10 @@ class MeshManager(
                 onRelaysChanged = { workerRelays.value = it },
                 onTurnHosts = onTurnHosts,
                 uploads = RoomSpoolUploadLedger(db),
+                accountedLedger = RoomSpoolAccountedLedger(db),
+                // A frame whose open failed for want of a seed or a reset's end is kept out of the stored set, so a restart
+                // re-pulls it: in the 24–48 h band the spool holds its only copy (ADR 2026-11.p76f).
+                openLater = pipeline::mayOpenLater,
             ).also { sync -> fieldLog?.sampler(SPOOL_FIELD_SAMPLER) { sync.status().map { it.fieldSample() } } }
         }
 
@@ -3427,7 +3432,9 @@ class MeshManager(
      * lands" therefore needs this local half: replay is idempotent (delivered frames stop at the
      * pre-decrypt exists-gate; still-keyless ones re-count a NO_KEY drop, which is exactly what feeds
      * the key-request heuristic that was otherwise starved). Fired on seed adoption for the matching
-     * (group, sender) — the instant heal — and from heal()/startup as the backstop.
+     * (group, sender) — the instant heal — and from heal()/startup as the backstop. A frame custody refused
+     * (pulled off a spool past custody's 24 h TTL, inside the scope's 48 h) is not here to replay: its one
+     * way back is the spool's re-pull after a restart, which `InboundPipeline.mayOpenLater` keeps.
      */
     private suspend fun replayCustodiedGroupFrames(
         groupId: String?,
@@ -3471,15 +3478,17 @@ class MeshManager(
     /**
      * The DM half of [replayCustodiedGroupFrames], fired on **first sight** of a group: re-enters every
      * custodied chat DM addressed to us from the new roster that never produced a message row. A sender-key
-     * seed that outran its roster is parked in memory (`PendingGroupKeys`) and lost with the process — but it
-     * was custodied before it was parked, and once we hold it the same three doors are shut as for the group
-     * frame: no peer re-serves it (our digest folds its id), the creator's proactive re-send sits behind its
-     * [SEED_RESEND_FLOOR_MS], and the key-request heuristic wants three unreadable frames where a new group
-     * has one. So the member sat on an unreadable first message for up to the floor (found by the `mesh/lab`
+     * seed that outran its roster is parked in memory (`PendingGroupKeys`) and lost with the process — but a
+     * seed custody kept was custodied before it was parked, and once we hold it the same three doors are shut
+     * as for the group frame: no peer re-serves it (our digest folds its id), the creator's proactive re-send
+     * sits behind its [SEED_RESEND_FLOOR_MS], and the key-request heuristic wants three unreadable frames where
+     * a new group has one. So the member sat on an unreadable first message for up to the floor (found by the `mesh/lab`
      * restart-with-a-parked-seed case). Replay is idempotent: a delivered DM stops at the exists-gate, a ctl
      * DM the ratchet already consumed drops as a duplicate, and the lost seed opens because a parked frame
      * never advanced the chain. Bounded by the roster and the custody TTL; oldest first so the chain walks
-     * forward.
+     * forward. A seed custody refused (pulled off a spool past custody's 24 h TTL, inside the scope's 48 h) has
+     * no copy here: it rests on the spool's re-pull after the restart (`InboundPipeline.mayOpenLater` keeps its
+     * accounted id off disk) and on the sender's outbox ([flushPendingGroupKeysFor]).
      *
      * [except] is the frame whose roster is creating the row right now (a seed carrying `GroupKeyPayload.group`,
      * `InboundPipeline.pinRosterFromSeed`): it is already in custody by the time the pipeline dispatches it, so

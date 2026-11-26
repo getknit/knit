@@ -144,6 +144,12 @@ class ScopeSyncTest {
         // The peer-written blobs this phone uploaded (ADR 2026-11.b9q8); a [MemoryUploadLedger] shared by two members
         // stands in for one phone across a restart.
         uploads: SpoolUploadLedger = SpoolUploadLedger.None,
+        // §9.6's accounted set across a restart; a [MemoryAccountedLedger] shared by two members is one phone's database.
+        accountedLedger: SpoolAccountedLedger = SpoolAccountedLedger.None,
+        // `InboundPipeline.mayOpenLater`: whether a delivered frame's open failed in a way later state may cure.
+        openLater: (String) -> Boolean = { false },
+        // Whether the router admits a delivered copy (`MeshRouter.handleInbound`'s answer); false is its dedup dropping it.
+        admitted: (RelayEnvelope) -> Boolean = { true },
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -173,6 +179,7 @@ class ScopeSyncTest {
                     if (FrameType.isCustodial(env.type)) {
                         custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
                     }
+                    admitted(env)
                 },
                 blobs = blobs,
                 onAttachmentObtained = { obtained.add(it) },
@@ -190,6 +197,8 @@ class ScopeSyncTest {
                 onRelaysChanged = onRelaysChanged,
                 onTurnHosts = onTurnHosts,
                 uploads = uploads,
+                accountedLedger = accountedLedger,
+                openLater = openLater,
             )
         return Member(custody, sync, metrics, delivered, blobs, obtained, wires)
     }
@@ -263,7 +272,7 @@ class ScopeSyncTest {
             selfId = { alice },
             urls = { listOf(url) },
             canCarry = { _, _ -> true },
-            deliver = { _, _, _ -> },
+            deliver = { _, _, _ -> true },
             clock = { now },
             // Fixed rather than zero: the floor must not be allowed to swallow the jitter that
             // de-synchronises a population of clients one full spool refused in the same instant.
@@ -809,6 +818,169 @@ class ScopeSyncTest {
             member.sync.stop()
         }
 
+    /**
+     * C-9.6-4's permitted half (ADR 2026-11.p76f): the accounted set kept across a restart. Before it, every restart
+     * re-pulled and re-delivered the whole 24–48 h band (352 and 487 blobs on two lab phones on 2026-11-25) and flooded
+     * it back onto the radios.
+     */
+    @Test
+    fun `a band blob accounted before a restart is not pulled again after it`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val before = member(spool, alice, bob, accountedLedger = ledger)
+            before.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            before.sync.start(backgroundScope)
+            pump()
+            before.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals("pulled once after the sweep, then accounted", 1, spool.pulled.size)
+            assertEquals("and written down", 1, ledger.ids(scopeHex(alice, bob)).size)
+            before.sync.stop()
+
+            // The restart: a fresh process, the same database, custody still without the frame.
+            val after = member(spool, alice, bob, custody = before.custody, accountedLedger = ledger)
+            after.sync.start(backgroundScope)
+            pump(rounds = 120)
+
+            assertEquals("never pulled again", 1, spool.pulled.size)
+            assertEquals("nor delivered", emptyList<RelayEnvelope>(), after.delivered)
+            val scope =
+                after.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single { it.scopeHex == scopeHex(alice, bob) }
+            assertEquals("folded from the stored row", 1, scope.accountedCount)
+            assertTrue("so the scope converges with no pull", scope.converged)
+            after.sync.stop()
+
+            // The negative control: the same restart with nothing kept pulls the band again, as before.
+            val forgetful = member(spool, alice, bob, custody = before.custody)
+            forgetful.sync.start(backgroundScope)
+            pump(rounds = 120)
+            assertEquals("without the ledger the restart re-pulls it", 2, spool.pulled.size)
+            forgetful.sync.stop()
+        }
+
+    @Test
+    fun `a frame that may open later stays out of the ledger, so a restart pulls it once more`() =
+        runTest {
+            // A group frame ahead of its seed, a DM behind a floored reset: custody refused it as dead on arrival, so the
+            // restart's re-pull is the only second delivery it can get (crypto-reviewer, ADR 2026-11.p76f).
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val before = member(spool, alice, bob, accountedLedger = ledger, openLater = { it == fid("m1") })
+            before.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            before.sync.start(backgroundScope)
+            pump()
+            before.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals("pulled once in this process, as any band blob", 1, spool.pulled.size)
+            assertEquals("accounted in memory only", emptySet<String>(), ledger.ids(scopeHex(alice, bob)))
+            before.sync.stop()
+
+            val after = member(spool, alice, bob, custody = before.custody, accountedLedger = ledger)
+            after.sync.start(backgroundScope)
+            pump(rounds = 120)
+            assertEquals("delivered again after the restart", listOf(fid("m1")), after.delivered.map { it.id })
+            assertEquals("and, opened now, written down", 1, ledger.ids(scopeHex(alice, bob)).size)
+            after.sync.stop()
+        }
+
+    @Test
+    fun `a copy the router dropped as a duplicate stays out of the ledger, so a restart pulls it once more`() =
+        runTest {
+            // The copy that won the router's dedup may have been another sender's junk under the same cleartext id, or a
+            // radio twin still decrypting: a dropped copy says nothing about whether the frame was ever opened (security-
+            // and crypto-reviewer, ADR 2026-11.p76f).
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val before = member(spool, alice, bob, accountedLedger = ledger, admitted = { it.id != fid("m1") })
+            before.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            before.sync.start(backgroundScope)
+            pump()
+            before.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals("pulled once in this process, as any band blob", 1, spool.pulled.size)
+            assertEquals("accounted in memory only", emptySet<String>(), ledger.ids(scopeHex(alice, bob)))
+            before.sync.stop()
+
+            // The restart's re-pull: the router admits it now (a fresh process), and its own open decides.
+            val after = member(spool, alice, bob, custody = before.custody, accountedLedger = ledger)
+            after.sync.start(backgroundScope)
+            pump(rounds = 120)
+            assertEquals("delivered again after the restart", listOf(fid("m1")), after.delivered.map { it.id })
+            assertEquals("and, admitted now, written down", 1, ledger.ids(scopeHex(alice, bob)).size)
+            after.sync.stop()
+        }
+
+    @Test
+    fun `an accounted blob the spool expires leaves the ledger with it`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val holder = member(spool, alice, bob, accountedLedger = ledger)
+            holder.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            holder.sync.start(backgroundScope)
+            pump()
+            val blobId = spool.pushed.single()
+            holder.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals(setOf(blobId), ledger.ids(scopeHex(alice, bob)))
+
+            // C-9.6-3 on disk: a stored id the spool no longer lists would fold, after the next restart, a blob the spool
+            // does not count.
+            spool.expire(scopeHex(alice, bob), blobId)
+            pump(rounds = 120)
+            assertEquals(emptySet<String>(), ledger.ids(scopeHex(alice, bob)))
+            holder.sync.stop()
+        }
+
+    @Test
+    fun `a scope's accounted rows go when it leaves the table, never because a table lacks it yet`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val scope = scopeHex(alice, bob)
+            val first = member(spool, alice, bob, accountedLedger = ledger)
+            first.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            first.sync.start(backgroundScope)
+            pump()
+            first.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            first.sync.stop()
+            assertEquals(1, ledger.ids(scope).size)
+
+            // After the restart the first tables derive before bob's root loads: carol's scope only.
+            var roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            val second = member(spool, alice, bob, custody = first.custody, accountedLedger = ledger, roots = { roots })
+            second.sync.start(backgroundScope)
+            pump()
+            assertEquals("a table that lacks the scope yet forgets nothing", 1, ledger.ids(scope).size)
+
+            roots = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            second.sync.onScopeTableChanged()
+            pump(rounds = 120)
+            assertEquals("seeded when it arrives, so it is not pulled", 1, spool.pulled.size)
+
+            // A table gone empty is as likely a derivation that has not seen the roots as the last contact gone.
+            roots = emptyList()
+            second.sync.onScopeTableChanged()
+            pump(rounds = 120)
+            assertEquals("an empty table forgets nothing", 1, ledger.ids(scope).size)
+            roots = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            second.sync.onScopeTableChanged()
+            pump(rounds = 120)
+
+            // bob removed: his scope leaves a table this worker adopted it in, and takes its rows.
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            second.sync.onScopeTableChanged()
+            pump(rounds = 120)
+            assertEquals(0, ledger.ids(scope).size)
+            second.sync.stop()
+        }
+
     @Test
     fun `without the uploads ledger the same re-pull reads as presence`() =
         runTest {
@@ -1048,6 +1220,7 @@ class ScopeSyncTest {
                     deliver = { wire, env, _ ->
                         presentAtDelivery = receiverSync.presentPeers(now)
                         custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
+                        true
                     },
                     clock = { now },
                     jitter = { 0L },
@@ -1622,7 +1795,7 @@ class ScopeSyncTest {
                         selfId = { alice },
                         urls = { listOf(url) },
                         canCarry = { _, _ -> true },
-                        deliver = { _, _, _ -> },
+                        deliver = { _, _, _ -> true },
                         clock = { now },
                         jitter = { 0L },
                     )
@@ -1679,7 +1852,7 @@ class ScopeSyncTest {
                     selfId = { alice },
                     urls = { listOf(url) },
                     canCarry = { _, _ -> true },
-                    deliver = { _, _, _ -> },
+                    deliver = { _, _, _ -> true },
                     clock = { now },
                     jitter = { 0L },
                 )
@@ -1929,7 +2102,7 @@ class ScopeSyncTest {
             selfId = { alice },
             urls = { urls },
             canCarry = { _, _ -> true },
-            deliver = { _, _, _ -> },
+            deliver = { _, _, _ -> true },
             online = online,
             clock = { now },
             jitter = { 0L },

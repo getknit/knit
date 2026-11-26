@@ -35,6 +35,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -196,8 +197,9 @@ class MeshRouterTest {
             val router = MeshRouter(transport, this) { _, env, _, _, _, _ -> delivered += env.id }
 
             val (wire, env) = frame("m1")
-            router.handleInbound(wire, env, "b")
-            router.handleInbound(wire, env, "b")
+            // The spool keeps a frame's id on disk only for a copy the router admitted (ADR 2026-11.p76f).
+            assertTrue("the first copy is admitted", router.handleInbound(wire, env, "b"))
+            assertFalse("a duplicate is not", router.handleInbound(wire, env, "b"))
 
             assertEquals(1, delivered.size)
         }
@@ -745,7 +747,8 @@ class MeshRouterTest {
             val (w1, e1) = frame("m1")
             val (w2, e2) = frame("m2")
             router.handleInbound(w1, e1, fromNodeId = "b") // spends b's one token
-            router.handleInbound(w2, e2, fromNodeId = "b") // refused: not delivered, not relayed, not seen
+            // refused: not delivered, not relayed, not seen, and not admitted
+            assertFalse(router.handleInbound(w2, e2, fromNodeId = "b"))
             advanceUntilIdle()
 
             assertEquals(listOf(frameIdOf("m1")), delivered)
@@ -807,7 +810,7 @@ class MeshRouterTest {
             val twin = RelayEnvelope(type = env.type, id = "\uFEFF" + env.id, senderId = "a", payload = ByteArray(0))
             val twinWire = WireEnvelope(sig = ByteArray(0), signed = WireCodec.encodeEnvelope(twin))
 
-            router.handleInbound(twinWire, twin, fromNodeId = "b")
+            assertFalse("a refused twin is not admitted", router.handleInbound(twinWire, twin, fromNodeId = "b"))
             advanceUntilIdle()
             assertEquals(emptyList<String>(), delivered)
             assertTrue("a refused frame is never relayed", transport.sent.isEmpty())
@@ -907,7 +910,8 @@ class MeshRouterTest {
             assertTrue("the failure reopens it", router.reopen(env.id, "a"))
             transport.sent.clear()
 
-            router.handleInbound(original, env, "c")
+            // Delivered under the guard, yet not admitted: a guarded copy is not the router's to vouch for (ADR 2026-11.p76f).
+            assertFalse(router.handleInbound(original, env, "c"))
             advanceUntilIdle()
             assertEquals("the repeat is delivered", listOf<Byte>(1, 1), delivered)
             assertTrue("and never relayed", transport.sent.isEmpty())

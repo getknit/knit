@@ -536,6 +536,19 @@ fun hex(bytes: ByteArray): String {
     return String(out)
 }
 
+/** [hex] read back, or null for anything that is not even-length lowercase hex: a stored row, never a wire field. */
+fun unhexOrNull(text: String): ByteArray? {
+    if (text.length % 2 != 0) return null
+    val out = ByteArray(text.length / 2)
+    for (i in out.indices) {
+        val hi = HEX_DIGITS.indexOf(text[i * 2])
+        val lo = HEX_DIGITS.indexOf(text[i * 2 + 1])
+        if (hi < 0 || lo < 0) return null
+        out[i] = ((hi shl NIBBLE_BITS) or lo).toByte()
+    }
+    return out
+}
+
 private const val HEX_DIGITS = "0123456789abcdef"
 private const val BYTE_MASK = 0xFF
 private const val NIBBLE_MASK = 0x0F

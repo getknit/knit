@@ -154,3 +154,8 @@ what the two users write. That air goes to a peer that just proved LoRa reaches 
 
 A blob this phone uploaded is never its peer's presence, and the routes (the LoRa cover, `AckSync`'s and `ReadSync`'s spool
 routes) read a stricter stamp, `peerLiveAt`, than the presence dot's `peerSeenAt`.
+
+## Amended by ADR 2026-11.p76f (2026-11-26)
+
+A process restart no longer forgets the accounted set of a DM or pair scope, so the acker does not re-pull its own
+direct-pushed tick after one.

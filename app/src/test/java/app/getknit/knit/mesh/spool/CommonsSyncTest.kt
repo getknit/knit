@@ -183,6 +183,7 @@ class CommonsSyncTest {
         pinned: MutableSet<String> = mutableSetOf(self),
         refuse: Set<String> = emptySet(),
         blobs: FakeBlobs = FakeBlobs(),
+        accountedLedger: SpoolAccountedLedger = SpoolAccountedLedger.None,
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -202,6 +203,7 @@ class CommonsSyncTest {
                     delivered.add(env)
                     if (env.type == FrameType.PROFILE) pinned.add(env.senderId)
                     custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
+                    true
                 },
                 commons = commons,
                 blobs = blobs,
@@ -218,6 +220,7 @@ class CommonsSyncTest {
                 metrics = metrics,
                 clock = { now },
                 jitter = { 0L },
+                accountedLedger = accountedLedger,
             )
         return Member(custody, commons, blobs, sync, metrics, delivered, posts, reactions, pinned, reports)
     }
@@ -608,6 +611,38 @@ class CommonsSyncTest {
             assertTrue(b.status().converged)
             assertEquals(pulls, spool.pulled.size)
             assertEquals(1, b.posts.size)
+        }
+
+    @Test
+    fun `a commons is never written to the accounted ledger, so a restart pulls the room again`() =
+        runTest {
+            // A leave deletes the room's posts while every one of its blobs is accounted, so a stored row that outlived the
+            // leave would make a rejoin read converged with the history gone (blobs-reviewer, ADR 2026-11.p76f).
+            val spool = spool()
+            val ledger = MemoryAccountedLedger()
+            val a = member(spool, alice)
+            val b = member(spool, bob, accountedLedger = ledger)
+            a.seedOwnProfile(alice)
+            b.seedOwnProfile(bob)
+            a.post(commonsFrame(fid("p1"), alice, scopeId))
+            a.sync.start(backgroundScope)
+            b.sync.start(backgroundScope)
+            pump()
+            assertEquals(1, b.posts.size)
+            val room = b.status().scopeHex
+            assertTrue("the post is accounted in memory", b.status().accountedCount > 0)
+            assertEquals("and nothing of the room reaches the disk", emptySet<String>(), ledger.ids(room))
+            b.sync.stop()
+
+            // A row a build that did write one would have left, for every blob in the room: the load side must skip it too.
+            ledger.apply(
+                SpoolAccountedLedger.spoolKey(url),
+                spool.pushedTo(room).map { SpoolAccountedLedger.Op.Put(room, it, accountedAt = now, expiresAt = Long.MAX_VALUE) },
+            )
+            val restarted = member(spool, bob, custody = b.custody, accountedLedger = ledger)
+            restarted.sync.start(backgroundScope)
+            pump()
+            assertEquals("the restart pulls the room's post again", 1, restarted.posts.size)
         }
 
     @Test

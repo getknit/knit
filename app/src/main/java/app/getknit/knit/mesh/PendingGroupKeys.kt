@@ -27,9 +27,15 @@ package app.getknit.knit.mesh
  * clock on every group frame, so the hold never expired and the held/replayed metrics climbed for a seed
  * that was going nowhere.
  *
- * In-memory like [PendingInbound]: the frame is already authenticated (it passed `verifyInbound`), but a
- * process restart loses nothing that custody does not still hold — the seed frame was custodied on first
- * sight and its chain was never advanced, so a re-serve after restart takes this path again. Bounded three
+ * In-memory like [PendingInbound]: the frame is already authenticated (it passed `verifyInbound`), and its
+ * chain was never advanced, so any later delivery of the same frame takes this path again. A restart loses the
+ * park; what brings the seed back then depends on where it came from. A seed custody kept on first sight is
+ * re-entered from custody on the group's first sight (`MeshManager.replayCustodiedSeedDms`). A seed custody
+ * refused — one pulled off a spool past custody's 24 h TTL, which the scope keeps for 48 h, is dead on arrival
+ * — has no copy to replay: it comes back only by the spool re-pulling it after the restart (the pipeline marks
+ * it [InboundPipeline.mayOpenLater] while parked, so its §9.6 accounted id is not persisted) or by the sender's
+ * outbox re-sending the unacked seed (`MeshManager.flushPendingGroupKeysFor`, on a profile arrival, a neighbour
+ * join or a reset, floored per member). Bounded three
  * ways — a per-group cap (a roster is at most eight members, each owed a root gossip and a seed), a global
  * cap, and a [holdTtlMs] — all oldest-first. Pure (no Android/Room; injected clock), JVM-tested directly
  * (`PendingGroupKeysTest`).

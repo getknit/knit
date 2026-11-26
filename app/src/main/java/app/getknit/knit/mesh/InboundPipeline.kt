@@ -271,6 +271,9 @@ class InboundPipeline(
     // Peer resets our replacement floor refused for an era we never held, held whole until it ends (ADR 2026-11.sfms):
     // [onRatchetFailure] holds, MeshManager's 60 s tick re-opens ([dueFlooredResets]). The rigs' default holds for no one.
     private val flooredResets: FlooredResets = FlooredResets(),
+    // The frame ids whose last open failed in a way later state may cure, read by the spool through [mayOpenLater]. In
+    // memory and bounded; the rigs' default is their own.
+    private val openableLater: OpenableLater = OpenableLater(),
     // Adopts a gossiped shared group root (MeshManager.adoptGroupRoot, docs/SPOOL_PROTOCOL.md §3.2).
     // Called INSIDE the ctl commit so the root lands atomically with the DM chain advance that carried
     // it; returns whether anything was adopted. Lambda-mediated like redistributeGroupKey, so this
@@ -1853,7 +1856,7 @@ class InboundPipeline(
         if (holder != null && holder != env.senderId) return heldByOtherSender(env, enc, me, plane)
         val held = holder != null
         if (env.group == null && loraDirectCopyTaken(env, enc, me, plane)) {
-            settleReopened(env.id, env.senderId)
+            settleOpened(env)
             return true
         }
         if (!held) return false
@@ -1861,7 +1864,7 @@ class InboundPipeline(
         // v1 first contact), and a re-seal past the floor rides that init rather than wait on an answer (NB1).
         acknowledge(env, me, plane, reDelivery = true, rideOwnFirstContact = true)
         // The DM is held: a reopen guard on its id has nothing left to wait for (#347).
-        settleReopened(env.id, env.senderId)
+        settleOpened(env)
         return true
     }
 
@@ -1894,7 +1897,7 @@ class InboundPipeline(
         }
         metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
         // The id is taken, by the row's own sender: nothing under it can open here any more (#347).
-        settleReopened(env.id, env.senderId)
+        settleOpened(env)
         return true
     }
 
@@ -1982,7 +1985,7 @@ class InboundPipeline(
         // one exit of this step that left no trace (a KNIT_LAB_BOARDS restore pair ended with no session and none).
         if (!committed) missed("the commit refused what the peek opened")
         if (committed) {
-            settleReopened(env.id, env.senderId)
+            settleOpened(env)
             onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
         }
         return true
@@ -2089,7 +2092,7 @@ class InboundPipeline(
             // After the transaction and outside the session lock: the hook may seal an answer of its own. The id opened, so
             // a reopen guard on it ends first (#347): a copy waiting on the router's turn then dedups.
             if (committed) {
-                settleReopened(env.id, env.senderId)
+                settleOpened(env)
                 onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
             }
             committed
@@ -2109,6 +2112,15 @@ class InboundPipeline(
             persist = persistWithInlineAcks(env, plain, plane, commit, markSeen = true),
             persistDecides = true,
         )
+    }
+
+    /**
+     * A DM's ratchet step committed, or its id is settled by a row already held: a reopen guard naming its sender ends
+     * (#347), and the frame no longer waits on later state ([mayOpenLater]).
+     */
+    private fun settleOpened(env: RelayEnvelope) {
+        settleReopened(env.id, env.senderId)
+        openableLater.opened(env.id, env.senderId)
     }
 
     /**
@@ -2789,6 +2801,8 @@ class InboundPipeline(
                 else -> return false
             }
         if (!pendingGroupKeys.hold(groupId, source)) return false
+        // The park is in memory, and a seed custody refused dead on arrival has no copy for the first-sight replay to read.
+        openableLater.note(source.envelope.id, senderId)
         Log.i(TAG, "holding group key ${source.envelope.id} from $senderId: group $groupId $why")
         return true
     }
@@ -2947,9 +2961,10 @@ class InboundPipeline(
             return
         }
         val commit: suspend (suspend () -> Unit) -> Boolean = { onOpened ->
-            db.withWriteTransaction {
-                groupRatchet.commitOpen(groupId, env.senderId, wireHeader, enc.nonce, enc.ct, aad, now, onOpened)
-            }
+            db
+                .withWriteTransaction {
+                    groupRatchet.commitOpen(groupId, env.senderId, wireHeader, enc.nonce, enc.ct, aad, now, onOpened)
+                }.also { committed -> if (committed) openableLater.opened(env.id, env.senderId) }
         }
         if (plain.ctl != null) {
             commitGroupCtl(env, plain, groupId, now, commit)
@@ -3032,6 +3047,8 @@ class InboundPipeline(
         metrics.onDropped(reason)
         Log.w(TAG, "drop group ratchet chat ${env.id}: $outcome")
         if (reason == DropReason.GROUP_RATCHET_NO_KEY || reason == DropReason.GROUP_RATCHET_AEAD_FAIL) {
+            // A seed adopted later opens it, but the adoption replays only our custody's copy (replayCustodiedGroupFrames).
+            openableLater.note(env.id, env.senderId)
             maybeRequestGroupKey(env, groupId, me, now)
         }
     }
@@ -3156,6 +3173,7 @@ class InboundPipeline(
         // already rate-limited by being drops.
         val r = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc?.r
         Log.w(TAG, "drop v2 chat ${env.id}: $outcome se=${r?.se} pe=${r?.pe} n=${r?.n} init=${r?.init != null}")
+        if (authenticated && opensOnceTheFloorEnds(env, reason, r?.init?.eph, generation)) openableLater.note(env.id, env.senderId)
         if (reason == DropReason.RATCHET_RESET_FLOORED) {
             holdFlooredReset(env, r?.init?.eph, source, generation, authenticated, now)
             return
@@ -3200,6 +3218,35 @@ class InboundPipeline(
             )
         }
     }
+
+    /**
+     * Whether a signed DM that failed to open may still open here once a floor ends (ADR 2026-11.sfms): the reset the floor
+     * refused, and a follow-up the reset we hold floored explains (its init, unflagged, under a root we adopt only at the
+     * re-open). The re-open replays only custody's copies of those follow-ups, so [mayOpenLater] must keep a band frame's
+     * re-pull. Never DUPLICATE or BAD_HEADER, whose retry lands nowhere. Reads only.
+     */
+    private fun opensOnceTheFloorEnds(
+        env: RelayEnvelope,
+        reason: DropReason,
+        initEph: ByteArray?,
+        generation: Long,
+    ): Boolean =
+        when (reason) {
+            DropReason.RATCHET_RESET_FLOORED -> true
+            DropReason.RATCHET_DUPLICATE, DropReason.RATCHET_BAD_HEADER -> false
+            else -> flooredResets.explains(env.senderId, initEph, generation)
+        }
+
+    /**
+     * Whether the frame under [envelopeId] last failed to open in a way later state here may cure, and has not opened
+     * since: a group frame ahead of its seed, a peer's reset our floor refused and the follow-ups it explains, a seed
+     * parked for a group we do not hold yet ([OpenableLater]). The spool client asks it right after its own delivery
+     * returns, to decide whether a §9.6 accounted id may be persisted (docs/SPOOL_PROTOCOL.md, ADR 062): a true keeps the
+     * band frame's re-pull after a restart, its only way back once custody refused it. Keyed by id, so a radio copy that
+     * failed first answers for the spool's copy the router deduped. The decrypt runs inline under the router's
+     * `NonCancellable` delivery, so the answer is final when `MeshRouter.handleInbound` returns. In memory, no side effect.
+     */
+    fun mayOpenLater(envelopeId: String): Boolean = openableLater.contains(envelopeId)
 
     /**
      * Holds a peer's reset our floor refused (`RESET_FLOORED`, ADR 2026-11.sfms) until [MeshManager]'s tick re-opens it.
@@ -3956,8 +4003,9 @@ class InboundPipeline(
         // group opens on its first pass rather than on the custody replay.
         replayHeldGroupKeys(group.id, departed)
         // The park is in memory: a seed that arrived, was parked, and was lost to a process death before this
-        // row existed is still in our custody store, and nothing else will hand it to us again (see
-        // MeshManager.replayCustodiedSeedDms). First sight only — the park can only have held a seed for a
+        // row existed is still in our custody store unless custody refused it dead on arrival (a spool's 24-48 h
+        // band; that one rests on the spool's re-pull and the sender's outbox), and nothing else will hand it to
+        // us again (see MeshManager.replayCustodiedSeedDms). First sight only — the park can only have held a seed for a
         // group we did not hold — so a group's ordinary frames never pay for it. [replayExcept] is the seed
         // whose own roster this sight came from (pinRosterFromSeed): custodied already, still mid-flight.
         if (firstSight) replaySeedCustody(group.id, replayExcept)

@@ -70,6 +70,8 @@ import app.getknit.knit.data.scopeanchor.DmScopeAnchorEntity
 import app.getknit.knit.data.scopeconfig.ScopeConfigDao
 import app.getknit.knit.data.scopeconfig.ScopeConfigEntity
 import app.getknit.knit.data.scopeconfig.SpoolDeclaredEntity
+import app.getknit.knit.data.spoolledger.SpoolAccountedDao
+import app.getknit.knit.data.spoolledger.SpoolAccountedEntity
 import app.getknit.knit.data.spoolledger.SpoolUploadDao
 import app.getknit.knit.data.spoolledger.SpoolUploadEntity
 import app.getknit.knit.data.sticker.StickerDao
@@ -81,7 +83,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 40
+internal const val KNIT_DB_SCHEMA_VERSION = 41
 
 @Database(
     entities = [
@@ -98,7 +100,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 40
         AttachmentHolderEntity::class, ScopeConfigEntity::class, SpoolDeclaredEntity::class,
         PinEntity::class, LoraDirectSeenEntity::class, PhotoRefusalEntity::class,
         OwnPresenceKeyEntity::class, PeerPresenceKeyEntity::class, LinkOwedResetEntity::class,
-        DmScopeAnchorEntity::class, SpoolUploadEntity::class, ReadMarkEntity::class,
+        DmScopeAnchorEntity::class, SpoolUploadEntity::class, SpoolAccountedEntity::class, ReadMarkEntity::class,
         MeshcoreSetupEntity::class, StickerEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
@@ -328,6 +330,10 @@ internal const val KNIT_DB_SCHEMA_VERSION = 40
     //     back is never read as that peer's presence (ADR 2026-11.b9q8). Local only, never in a backup; empty on
     //     arrival. Its own version because lab phones run v39; fold v33–v40 into the next release's single bump. Migrated
     //     by KnitMigrations.MIGRATION_39_40.
+    // v41: one `spool_accounted` table, the spool's §9.6 accounted set for DM and pair scopes kept across a restart, so a
+    //     restart stops re-pulling and re-delivering the 24–48 h band (ADR 2026-11.p76f). Local only, never in a backup;
+    //     empty on arrival. Its own version because lab phones run v40; fold v33–v41 into the next release's single bump.
+    //     Migrated by KnitMigrations.MIGRATION_40_41.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -385,6 +391,8 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun dmScopeAnchorDao(): DmScopeAnchorDao
 
     abstract fun spoolUploadDao(): SpoolUploadDao
+
+    abstract fun spoolAccountedDao(): SpoolAccountedDao
 
     abstract fun readMarkDao(): ReadMarkDao
 

@@ -19,6 +19,16 @@ lines.
   written before the push. The routes (the LoRa cover, `AckSync`, `ReadSync`) read `peerLiveAt`: a live event new to
   us, or a frame under 15 min old stamped at its `sentAt`. The dot and the UI keep `peerSeenAt`. Presence is never a
   gate. The field case is `RoomTickPlanesLabTest.aContactWhoNeverDialledARelayIsNotCoveredByOurOwnUploadsOfHisFrames`.
+- **When touching §9.6's accounted set or what a restart re-pulls**: `ScopeSync`'s `account` / `accountedFor` /
+  `pruneAccounted` / `adoptAccounted` / `flushAccounted` / `persistUntil`, `MeshRouter.handleInbound`'s answer,
+  `SpoolAccountedLedger` /
+  `RoomSpoolAccountedLedger`, the `spool_accounted` table, `InboundPipeline.mayOpenLater`. READ ADR 062 and ADR
+  2026-11.p76f. The set is kept across a restart for DM and pair scopes, per (spool, scope), ids only, written after the
+  delivery that made them. A commons is never written (a leave deletes the posts, so a kept id would hide them on
+  rejoin), and neither is a frame `mayOpenLater` names: in the 24–48 h band the spool holds its only copy and the restart
+  re-pull is its second chance. Nor is a copy `MeshRouter.handleInbound` did not admit: a deduped copy cannot vouch for
+  a frame whose id anyone can claim, or whose twin is still decrypting. A scope's rows go only when it leaves a table
+  the worker adopted it in, never because a table lacks it yet.
 - **When touching how a Nearby-room post's ✓✓ gets home** — `AckSync`'s ride hold / `RIDE_HOLD_MS`,
   `MeshTransport.coveredByInternet`, `ScopeSync.pushDirect` / `presentPeers`, `MeshRouter.handOn`, or
   `MeshManager.ownProfile`:

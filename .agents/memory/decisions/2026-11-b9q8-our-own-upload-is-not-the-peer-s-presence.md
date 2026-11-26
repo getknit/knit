@@ -88,7 +88,7 @@ future stamp read as fresh for as long as anything served it.
   Decode, delivery, custody and the onward relay of a re-pulled blob are unchanged (2ajk's trap).
 
 The restart re-pull itself, persisting the §9.6 accounted set as C-9.6-4 permits, is left out of this decision. It
-changes what a restart re-delivers in the 24–48 h band and needs its own review.
+changes what a restart re-delivers in the 24–48 h band and needs its own review: ADR 2026-11.p76f.
 
 Kept true by `ScopeSyncTest`:
 

@@ -55,6 +55,8 @@ object BackupTables {
             "forward_store",
             // The peer-written blobs this phone uploaded to a relay (ADR 2026-11.b9q8): a restored phone uploaded none.
             "spool_uploads",
+            // §9.6's accounted set for DM and pair scopes (ADR 2026-11.p76f): a restored phone has pulled nothing.
+            "spool_accounted",
             "ratchet_sessions",
             "ratchet_local_epochs",
             "ratchet_recv_epochs",
