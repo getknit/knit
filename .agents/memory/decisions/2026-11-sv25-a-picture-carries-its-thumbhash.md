@@ -75,10 +75,10 @@ A blur is honest about being a preview.
 - **A thumb is not screened**, and a 32 px blur of at most 7 × 7 terms carries no recognisable picture. Still, none is
   drawn:
   - in an unaccepted message-request thread (the pipeline stores none there);
-  - in a room or commons while the content filter is on (ADR 2026-10.79j9 shows nothing it cannot screen);
   - on a row the filter hides.
 
-  Once the bytes land the thumb is gone, and the screen decides as before.
+  In a room or commons it is drawn whatever the content filter says (the 2026-11-25 amendment below). Once the bytes
+  land the thumb is gone, and the screen decides as before.
 - **A thumb is the sender's word, not a check on the bytes.** It never informs a download decision: the
   "Ask before large Bluetooth downloads" card draws none.
 - **iOS companion owed:** read `th` (draw it), then emit it.
@@ -93,3 +93,13 @@ A blur is honest about being a preview.
 - `InboundPipelineTest`'s cases on who may write a thumb and where none is stored.
 - The `LoraDirectLabTest` and `MaliciousForkLabTest` scenarios.
 - `CoordinationPlaneSizeBudgetTest`'s picture frames with a 25-B thumb on the Wi-Fi Aware plane.
+
+## Amendment 2026-11-25 — a room's thumb is drawn whatever the filter says
+
+The first cut hid a room's and a commons' thumb while the content filter was on, reading ADR 2026-10.79j9 (a room
+shows nothing it cannot screen) as covering the thumb too. The maintainer lifted that after field use, the thumb
+having crossed LoRa as well: a blur of at most 7 x 7 luminance terms and a few colour terms, drawn at 32 px, shows no
+explicit detail whatever the picture is. So the Nearby room and the commons draw a thumb as DMs and groups do. The
+picture's bytes are still screened when they land, and a flagged picture is hidden behind its card as before, since the
+thumb is drawn only while the bytes are on their way. 79j9 still governs the bytes. Guard:
+`ChatViewModelTest.aRoomPictureDrawsItsThumbWhateverTheContentFilterSays`.

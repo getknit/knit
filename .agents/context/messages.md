@@ -260,7 +260,8 @@ lines.
   (experimental, `exp/super-upscaler`). A picture's message carries the ThumbHash of the exact bytes sent (≤ 25 B, one
   byte string forever); the receiver keeps it in memory only, keyed by **sender and message id** and read under the
   row's own sender, written after its row commits, and draws it until the bytes land. None is drawn in an unaccepted
-  request thread, a filtered row, a room or commons while the content filter is on, or on the tap-to-download card.
+  request thread, a filtered row, or on the tap-to-download card; a room's or commons' is drawn whatever the content
+  filter says (the ADR's 2026-11-25 amendment).
   Tests: `ThumbHashTest` (known answers from the upstream reference), `MessageContentV2Test`, `CompactCopyTest`,
   `InboundPipelineTest`'s thumb cases, `ChatViewModelTest`'s, the `*Thumb` wire vectors.
 - **When touching `redact/` (`YuNetFaceDetector`, `YuNetDecoder`, `FaceBox`, `FaceDetector`, `Redaction`, `Cover`,

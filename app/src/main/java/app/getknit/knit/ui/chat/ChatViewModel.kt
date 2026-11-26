@@ -2040,13 +2040,13 @@ class ChatViewModel(
                         videoHeight = m.videoHeight,
                         videoPoster = m.videoPoster,
                         posterFlagged = hideSensitive && m.videoPosterFlagged,
-                        // Only while the picture is on its way, and only where it would be drawn: never over a row the filter
-                        // hides, and never in a room or commons while the filter is on, since nothing can screen a thumb
-                        // (ADR 2026-10.79j9). Read under the row's own sender, so a frame under another author's id never
-                        // paints this one (ADR 2026-11.sv25).
+                        // Only while the picture is on its way, and never over a row the filter hides. A room's or commons'
+                        // thumb is drawn whatever the filter says: a blur of at most 7 x 7 terms reveals nothing, and the
+                        // picture itself is screened when it lands (ADR 2026-11.sv25's 2026-11-25 amendment). Read under the
+                        // row's own sender, so a frame under another author's id never paints this one.
                         thumb =
                             bundle.thumbs[PreviewThumbs.Key(m.senderId, m.id)]?.takeIf {
-                                !mine && heldBytes == null && !m.hiddenByFilter(hideSensitive) && !(hideSensitive && (isRoom || isCommons))
+                                !mine && heldBytes == null && !m.hiddenByFilter(hideSensitive)
                             },
                         // Outbound reach only: a received attachment has already arrived, so telling its
                         // reader no relay carries it would describe a journey that is over. Unknown size

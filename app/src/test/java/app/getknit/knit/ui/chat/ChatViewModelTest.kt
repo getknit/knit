@@ -484,7 +484,7 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun aRoomPictureDrawsItsThumbOnlyWhileTheContentFilterIsOff() =
+    fun aRoomPictureDrawsItsThumbWhateverTheContentFilterSays() =
         runTest {
             val thumbs = PreviewThumbs()
             val vm = vm(previewThumbs = thumbs)
@@ -492,10 +492,22 @@ class ChatViewModelTest {
             messagesFlow.value = listOf(msg(senderId = BOB, id = "m1", attachmentHash = "h1"))
             thumbs.putIfAbsent(BOB, "m1", photoThumb, PreviewThumbs.Partition.PUBLIC)
             filteringFlow.value = true
-            assertNull("nothing can screen a thumb (ADR 2026-10.79j9)", thumbOf(vm, "m1"))
+            assertEquals("a blur reveals nothing; the picture is screened when it lands", photoThumb, thumbOf(vm, "m1"))
 
             filteringFlow.value = false
             assertEquals(photoThumb, thumbOf(vm, "m1"))
+
+            // Once the bytes land and the screen flags them, the picture's own hidden card takes over.
+            sizesFlow.value = mapOf("h1" to 1_024)
+            flaggedFlow.value = listOf("h1")
+            filteringFlow.value = true
+            assertNull(thumbOf(vm, "m1"))
+            assertTrue(
+                "the picture's own hidden card",
+                vm.state.value.rows
+                    .single()
+                    .attachmentFlagged,
+            )
         }
 
     @Test
