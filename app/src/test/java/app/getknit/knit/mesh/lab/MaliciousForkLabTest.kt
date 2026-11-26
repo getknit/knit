@@ -3,6 +3,7 @@ package app.getknit.knit.mesh.lab
 import app.getknit.knit.data.AttachmentIdentities
 import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.data.forward.ForwardRepository
+import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.toGroupInfo
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageEntity
@@ -1365,6 +1366,81 @@ class MaliciousForkLabTest : StrandedLabBase() {
             lab.assertConverged(listOf(alice, bob), atLeast = 3, carriers = listOf(carol), conversation = thread)
             assertEquals("the frame in Alice's name met the guard", 1L, bob.drops(DropReason.REOPENED_UNVERIFIED) - unverified)
         }
+
+    /**
+     * #363 (ADR 2026-11.zpdc): Alice leaves a group of three. A departed member's `groupupdate` naming a new name and
+     * photo changes neither on Bob's or Carol's phone, nobody wants the photo, and the two converge on a message sent
+     * after it.
+     */
+    @Test
+    fun aMemberWhoLeftChangesNeitherTheGroupsPhotoNorItsName() =
+        runBlocking {
+            val alice = lab.node("alice").apply { setDisplayName("Alice") }
+            val bob = lab.node("bob").apply { setDisplayName("Bob") }
+            val carol = lab.node("carol").apply { setDisplayName("Carol") }
+            lab.linkAll(alice to bob, bob to carol, alice to carol)
+            lab.awaitAcquainted(alice, bob, carol)
+            // Contacts, so a photo any of them decided on would be pulled at once (#282): the oracle below can see one.
+            lab.befriend(alice, bob, carol)
+            val groupId = bob.createGroup(alice, carol)
+            assertTrue(bob.sendGroup(groupId, "founded"))
+            lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
+            val kept = Random(3_630).nextBytes(4_096)
+            val keptHash = sha256Hex(kept)
+            bob.setGroupPhoto(groupId, kept)
+            bob.renameGroup(groupId, "Book Club")
+            for (n in listOf(alice, carol)) {
+                lab.await(1) { n.group(groupId).let { if (it?.photoShownHash == keptHash && it.name == "Book Club") 1 else 0 } }
+            }
+            alice.leaveGroup(groupId)
+            for (n in listOf(bob, carol)) lab.await(1) { if (n.groupShape(groupId)?.departed == setOf(alice.nodeId)) 1 else 0 }
+
+            val theirs = Random(3_631).nextBytes(4_096)
+            val theirsHash = sha256Hex(theirs)
+            alice.blobs.insert(theirsHash, "image/jpeg", theirs)
+            val frame = leaverUpdate(alice, checkNotNull(bob.group(groupId)), theirsHash)
+            val lines = listOf(bob, carol).associateWith { it.editLines(groupId) }
+            alice.floodSigned(frame)
+            for (n in listOf(bob, carol)) {
+                // Custody's group gate keeps the frame out of every store (ADR 2026-10.7mqm), so it is awaited at the
+                // crossing, then the drain: the router has handled it, its reconcile included.
+                lab.await(1) { alice.writesOf(n, frame.id) }
+                n.transport.awaitInboundDrained()
+                val row = checkNotNull(n.group(groupId))
+                assertEquals("${n.name} took the leaver's name", "Book Club", row.name)
+                assertEquals("${n.name} took the leaver's photo", keptHash, row.photoHash)
+                assertEquals(keptHash, row.photoShownHash)
+                assertFalse("${n.name} wants the leaver's photo", n.wants(theirsHash))
+                assertFalse("${n.name} holds the leaver's photo", n.holdsBlob(theirsHash))
+                assertEquals("${n.name} wrote a rename or photo line", lines[n], n.editLines(groupId))
+            }
+
+            assertTrue(carol.sendGroup(groupId, "after the update"))
+            lab.assertConverged(listOf(bob, carol), atLeast = 2, carriers = listOf(alice)) { groupId }
+            for (n in listOf(bob, carol)) assertEquals("Book Club" to keptHash, n.group(groupId)?.let { it.name to it.photoHash })
+        }
+
+    /** A `groupupdate` from [leaver], on [held]'s roster, naming the photo [photoHash] and the name "Renamed". */
+    private fun leaverUpdate(
+        leaver: LabNode,
+        held: GroupEntity,
+        photoHash: String,
+    ): RelayEnvelope {
+        val group = held.toGroupInfo().copy(name = "Renamed", photoHash = photoHash, photoUpdatedAt = held.photoUpdatedAt + 1)
+        assertEquals(setOf(leaver.nodeId), group.departed?.toSet())
+        return RelayEnvelope(
+            type = FrameType.GROUP_UPDATE,
+            id = FrameId.new(),
+            senderId = leaver.nodeId,
+            sentAt = lab.clock.now(),
+            group = group,
+            payload = ByteArray(0),
+        )
+    }
+
+    /** How many rename and photo lines [this] holds in [groupId]. */
+    private suspend fun LabNode.editLines(groupId: String): Int =
+        notices(groupId).count { it == MessageEntity.KIND_GROUP_RENAMED || it == MessageEntity.KIND_GROUP_PHOTO }
 
     /** Frames [this] wrote to [to] under [id], each a distinct write. */
     private fun LabNode.writesOf(

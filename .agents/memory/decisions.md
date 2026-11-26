@@ -346,3 +346,4 @@ carries; never renumber an old one.
 | [2026-11.y4pc](decisions/2026-11-y4pc-a-name-is-screened-by-the-word-lists-when-it-is-set-and-when-it-is-drawn.md) | A name is screened by the word lists when it is set and when it is drawn | moderation, identity, privacy, contacts |
 | [2026-11.z6jw](decisions/2026-11-z6jw-read-receipts-ride-the-delivery-receipt-as-a-read-mask.md) | Read receipts ride the delivery receipt as a read mask | receipts, wire, lora, custody, ui |
 | [2026-11.zmc6](decisions/2026-11-zmc6-a-release-build-fails-on-an-r8-cast-to-a-class-newer-than-minsdk.md) | a release build fails on an R8 cast to a class newer than minSdk | build, release, r8 |
+| [2026-11.zpdc](decisions/2026-11-zpdc-a-member-who-left-changes-neither-the-group-s-photo-nor-its-name-until-they-rejo.md) | A member who left changes neither the group's photo nor its name until they rejoin | groups |

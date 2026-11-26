@@ -848,12 +848,13 @@ class InboundPipelineTest {
             id: String,
             body: String,
             mentions: List<Mention> = emptyList(),
+            sentAt: Long = 5L,
         ): RelayEnvelope =
             RelayEnvelope(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = author.nodeId,
-                sentAt = 5L,
+                sentAt = sentAt,
                 group = group,
                 payload = WireCodec.encodePayload(ChatContent(body = body, mentions = mentions)),
             )
@@ -15495,6 +15496,255 @@ class InboundPipelineTest {
             coVerify(exactly = 0) { rig.groups.recordRejoin(any(), any(), any(), any()) }
         }
 
+    // --- a member who left changes neither the photo nor the name without rejoining (#363, ADR 2026-11.zpdc) ---
+
+    /** Alice, bob and us share [LEAVER_GROUP], named "Book Club" with photo "kept" (shown) at clock 5; alice left at 10. */
+    private fun Rig.leaverGroup(
+        alice: Party,
+        bob: Party,
+    ): List<String> {
+        pin(alice)
+        pin(bob)
+        // A contact's group, so a pull would be made rather than held as a request's (#282).
+        settings.accepted.value = setOf(alice.nodeId, bob.nodeId)
+        val members = listOf(self.nodeId, alice.nodeId, bob.nodeId)
+        seedGroup(
+            LEAVER_GROUP,
+            members = members,
+            createdBy = bob.nodeId,
+            name = "Book Club",
+            nameUpdatedAt = 5L,
+            photoHash = "kept",
+            photoUpdatedAt = 5L,
+        )
+        depart(group(members = members, createdBy = bob.nodeId, id = LEAVER_GROUP), alice, leftAt = 10L)
+        return members
+    }
+
+    /** The row still holds the name and the photo [leaverGroup] seeded, and no rename or photo line was written. */
+    private fun Rig.assertNameAndPhotoUnchanged() {
+        val row = checkNotNull(groupMap[LEAVER_GROUP])
+        assertEquals("Book Club", row.name)
+        assertEquals(5L, row.nameUpdatedAt)
+        assertEquals("kept", row.photoHash)
+        assertEquals(5L, row.photoUpdatedAt)
+        assertEquals("kept", row.photoShownHash)
+        assertEquals(0, msgMap.values.count { it.kind == MessageEntity.KIND_GROUP_RENAMED })
+        assertEquals(0, msgMap.values.count { it.kind == MessageEntity.KIND_GROUP_PHOTO })
+    }
+
+    /** The one status line of [kind] the rig holds. */
+    private fun Rig.lineOf(kind: Int) = msgMap.values.single { it.kind == kind }
+
+    @Test
+    fun aDepartedMembersUpdateNamingANewPhotoChangesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            // Accepted (she is a founding member), but she is not a current one, so its photo is not read.
+            val frame =
+                rig.group(
+                    members = members - alice.nodeId,
+                    departed = listOf(alice.nodeId),
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    photoHash = "theirs",
+                    photoUpdatedAt = 20L,
+                )
+            rig.deliver(alice, rig.groupUpdate(alice, frame, sentAt = 20L))
+
+            rig.assertNameAndPhotoUnchanged()
+            rig.assertNeverWanted("theirs")
+            assertEquals(setOf(alice.nodeId), rig.departed(LEAVER_GROUP))
+        }
+
+    @Test
+    fun aDepartedMembersUpdateReArmsTheHeldPhotosPullAndNotItsOwn() =
+        runTest {
+            // The decided photo is not shown yet and its bytes are not here: the frame re-arms that pull, as a frame
+            // naming no photo does (ADR 2026-09.nxcq), and never wants the photo it names.
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+            rig.groupMap[LEAVER_GROUP] = checkNotNull(rig.groupMap[LEAVER_GROUP]).copy(photoShownHash = null)
+
+            val frame =
+                rig.group(
+                    members = members - alice.nodeId,
+                    departed = listOf(alice.nodeId),
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    photoHash = "theirs",
+                    photoUpdatedAt = 20L,
+                )
+            rig.deliver(alice, rig.groupUpdate(alice, frame, sentAt = 20L))
+
+            assertEquals("kept", rig.groupMap[LEAVER_GROUP]?.photoHash)
+            assertNull(rig.groupMap[LEAVER_GROUP]?.photoShownHash)
+            coVerify(exactly = 1) {
+                rig.blobExchange.want(
+                    "kept",
+                    alice.nodeId,
+                    null,
+                    null,
+                    until = null,
+                    untilKnown = any(),
+                    ceiling = FileIntake.MAX_AVATAR_BYTES,
+                )
+            }
+            rig.assertNeverWanted("theirs")
+            assertEquals(0, rig.msgMap.values.count { it.kind == MessageEntity.KIND_GROUP_PHOTO })
+        }
+
+    @Test
+    fun aDepartedMembersUpdateNamingANewNameChangesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            val frame =
+                rig.group(
+                    members = members - alice.nodeId,
+                    departed = listOf(alice.nodeId),
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    name = "Renamed",
+                )
+            rig.deliver(alice, rig.groupUpdate(alice, frame, sentAt = 20L))
+
+            rig.assertNameAndPhotoUnchanged()
+            assertEquals(setOf(alice.nodeId), rig.departed(LEAVER_GROUP))
+        }
+
+    @Test
+    fun aDepartedMembersFrameListingThemWithoutRejoiningChangesNeither() =
+        runTest {
+            // Listing her does not make her current; only a rejoin does, and this frame is no rejoin.
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            val frame =
+                rig.group(
+                    members = members,
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    name = "Renamed",
+                    photoHash = "theirs",
+                    photoUpdatedAt = 20L,
+                )
+            rig.deliver(alice, rig.groupUpdate(alice, frame, sentAt = 8L))
+
+            rig.assertNameAndPhotoUnchanged()
+            rig.assertNeverWanted("theirs")
+            assertEquals(setOf(alice.nodeId), rig.departed(LEAVER_GROUP))
+            coVerify(exactly = 0) { rig.groups.recordRejoin(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun aDepartedMembersGroupChatIsHandledAsBeforeButChangesNeither() =
+        runTest {
+            // A chat frame's roster meets the same rule: the chat is handled as before, its name and photo unread.
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            val frame =
+                rig.group(
+                    members = members - alice.nodeId,
+                    departed = listOf(alice.nodeId),
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    name = "Renamed",
+                    photoHash = "theirs",
+                    photoUpdatedAt = 20L,
+                )
+            rig.deliver(alice, rig.groupChat(alice, frame, "g-left", "still here", sentAt = 20L))
+
+            rig.assertNameAndPhotoUnchanged()
+            rig.assertNeverWanted("theirs")
+            assertEquals("still here", rig.msgMap["g-left"]?.body)
+        }
+
+    @Test
+    fun aFrameThatRejoinsADepartedMemberTakesItsPhotoAndName() =
+        runTest {
+            // Her own newer frame listing her brings her back, and with that she is current: the frame's photo
+            // and name are decided as anyone's, and the rejoin, rename and photo lines are written.
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            val frame =
+                rig.group(
+                    members = members,
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    name = "Renamed",
+                    photoHash = "theirs",
+                    photoUpdatedAt = 20L,
+                )
+            rig.deliver(alice, rig.groupUpdate(alice, frame, sentAt = 20L))
+
+            val row = checkNotNull(rig.groupMap[LEAVER_GROUP])
+            assertEquals("Renamed", row.name)
+            assertEquals(20L, row.nameUpdatedAt)
+            assertEquals("theirs", row.photoHash)
+            assertEquals(20L, row.photoUpdatedAt)
+            assertEquals("not shown until its bytes arrive", "kept", row.photoShownHash)
+            assertTrue(rig.departed(LEAVER_GROUP).isEmpty())
+            coVerify(exactly = 1) { rig.groups.recordRejoin(LEAVER_GROUP, alice.nodeId, 20L, rekey = true) }
+            assertEquals(alice.nodeId, rig.lineOf(MessageEntity.KIND_GROUP_RENAMED).senderId)
+            assertEquals(alice.nodeId, rig.lineOf(MessageEntity.KIND_GROUP_PHOTO).senderId)
+            coVerify(exactly = 1) {
+                rig.blobExchange.want(
+                    "theirs",
+                    alice.nodeId,
+                    null,
+                    null,
+                    until = null,
+                    untilKnown = any(),
+                    ceiling = FileIntake.MAX_AVATAR_BYTES,
+                )
+            }
+        }
+
+    @Test
+    fun aCurrentMemberReAssertingTheLeaversPreLeavePhotoIsStillTaken() =
+        runTest {
+            // A photo alice set before she left, heard here only after the leave, lands with a current member's
+            // frame (ADR 2026-11.zpdc).
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            val members = rig.leaverGroup(alice, bob)
+
+            val frame =
+                rig.group(
+                    members = members,
+                    createdBy = bob.nodeId,
+                    id = LEAVER_GROUP,
+                    photoHash = "alices",
+                    photoUpdatedAt = 8L,
+                )
+            rig.deliver(bob, rig.groupUpdate(bob, frame, sentAt = 15L))
+
+            val row = checkNotNull(rig.groupMap[LEAVER_GROUP])
+            assertEquals("alices", row.photoHash)
+            assertEquals(8L, row.photoUpdatedAt)
+            assertEquals(bob.nodeId, rig.lineOf(MessageEntity.KIND_GROUP_PHOTO).senderId)
+            assertEquals(setOf(alice.nodeId), rig.departed(LEAVER_GROUP))
+        }
+
     @Test
     fun aSeedForAGroupWeHoldTakesTheOrdinaryPathUntouched() =
         runTest {
@@ -15714,6 +15964,28 @@ class InboundPipelineTest {
         }
 
     @Test
+    fun aReServedPreLeaveSeedNamingTheGroupAnewLeavesTheName() =
+        runTest {
+            // A departed sender's pre-leave seed still runs reconcileGroup (ADR 2026-09.mjaj) and carries the
+            // name (`toFoundingInfo`), but its sender is not current, so the name stands (ADR 2026-11.zpdc).
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            rig.groupMap[group.id] = checkNotNull(rig.groupMap[group.id]).copy(name = "Book Club", nameUpdatedAt = 2L)
+            rig.depart(group, alice, leftAt = 10L)
+            val author = GroupRatchetAuthor(alice, group.id)
+
+            rig.deliver(alice, rig.rosterSeed(author, group.copy(name = "Renamed"), "seed-renamed", sentAt = 8L))
+
+            assertEquals("Book Club", rig.groupMap[group.id]?.name)
+            assertEquals(2L, rig.groupMap[group.id]?.nameUpdatedAt)
+            assertEquals(0, rig.msgMap.values.count { it.kind == MessageEntity.KIND_GROUP_RENAMED })
+            assertEquals(setOf(alice.nodeId), rig.departed(group.id))
+            assertEquals(1L, rig.metrics.groups().groupSeedsHeld)
+        }
+
+    @Test
     fun aRosterCarryingSeedForAGroupWeHoldTakesTheOrdinaryPathUntouched() =
         runTest {
             // The pin runs only for the two shapes that would otherwise park. A seed for a group we hold,
@@ -15904,6 +16176,9 @@ class InboundPipelineTest {
 
         /** The prekey id the Rig's fake identity serves (mirrors IdentityKeyStore.prekeyPrivFor). */
         const val SPK_ID = 1
+
+        /** The group the leaver cases hold (`leaverGroup`); within the pin, so its id need not derive. */
+        const val LEAVER_GROUP = "g-leaver"
 
         /** The rig clock in the direct-link cases: far enough from zero that a stamp outside the skew bound is positive. */
         const val LINK_NOW = 1_700_000_000_000L

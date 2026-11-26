@@ -326,7 +326,8 @@ custody targeting is gone, and first sight has gained another route:
    sender-key plaintext of each group frame, and `vetRoster` runs on the sealed copy. Name and photo keep
    their last-writer-wins clocks (ADR 2026-09.nxcq) inside the seal; a `groupupdate` becomes a sealed group
    frame rather than a bare envelope. `groupIdFor` and its "the same people are the same group" rule stay,
-   computed inside the seal and never put on the wire.
+   computed inside the seal and never put on the wire. Sealed, the name and the photo can each carry who set them,
+   which closes the limit ADR 2026-11.zpdc records.
 2. **Decide the cleartext tag.** Something has to let custody's group queries (`ForwardStore.liveGroupChatFrames`),
    `ForwardRepository`'s `groupId` column and the spool's `ScopeFrames` / `ScopeAttachments` file a frame
    under its group. The candidates, none chosen yet:

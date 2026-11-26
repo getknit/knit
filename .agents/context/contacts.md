@@ -84,6 +84,12 @@ lines.
   and screened; every surface reads the shown one, and a frame carrying the shown one brings #108 back. A clock
   tie keeps the held photo. The want is the row (no in-memory map), and a refused photo stays decided and keeps
   its verdict so nothing pulls it again. Regression: `AttachmentLabTest`'s two group-photo-pull scenarios.
+- **When touching how a group frame's name or photo is decided — `reconcileGroup`'s `senderCurrent`,
+  `groupPhotoDecision`'s `senderCurrent`:** READ ADR 2026-11.zpdc. A sender who is not among the members the
+  frame leaves us with (in our tombstones, and not rejoined by this frame) changes neither: the frame is read as
+  carrying no name and no photo, and is otherwise handled as before. Read the standing from `acceptedRoster`'s
+  members, never the stored row (it misses this frame's rejoin) or the frame's `departed` (the sender's word).
+  Regression: `InboundPipelineTest`'s leaver cases, `MaliciousForkLabTest.aMemberWhoLeftChangesNeitherTheGroupsPhotoNorItsName`.
 - **When touching a peer's photo — `PeerEntity.advertisedAvatar` / `advertisedKnown`, `PeerDao.awaitingAvatar` /
   `facesNeedingFetch` / `clearDanglingFaces` / `advertisedUnknown`, `InboundPipeline.adoptAdvertisedAvatar` /
   `pointPeerAtAvatar` (`FaceGate`) / `onAvatarReceived` / `backfillAdvertisedAvatars` / `releasedByProfile`,

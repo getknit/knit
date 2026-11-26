@@ -109,3 +109,10 @@ Regression: `GroupMembershipLabTest.aPreLeaveFrameReServedAfterTheSweepDroppedTh
 and `anOldLeaveReServedAfterTheSweepDroppedTheRejoinLineCannotEvictAgain` (a Bob–Alice–Carol line where Bob
 trims his request thread past the line, then takes the stale frame from custody), the two clock cases in
 `GroupRepositoryTest`, and `KnitDatabaseMigrationTest`'s 21 → 22 case.
+
+## Amendment 2026-11-26 — a departed member's frames change no name or photo (ADR 2026-11.zpdc)
+
+The founding check above still accepts a departed member's frames, so their pre-leave frames still deliver. What
+such a frame no longer does, unless it rejoins its sender, is change the group's name or photo (knit-next #363): the
+reconcile reads it as carrying neither. A rejoin is the way back for that too: once this frame rejoins them, its name
+and photo are decided as anyone's, beside the rejoin line.

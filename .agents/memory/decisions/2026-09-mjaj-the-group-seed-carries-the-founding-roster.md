@@ -74,3 +74,10 @@ the eight `InboundPipelineTest` cases from `aSeedCarryingItsRosterPinsTheGroupAn
 un-ignored #47 scenario plus the two reshaped ones
 (`GroupMembershipLabTest.aRejoinersSeedThatOutrunsTheRejoinFrameRejoinsThemItself`,
 `GroupFirstMessageLabTest.firstGroupMessageLandsWhenTheMemberRestartsBetweenTheSeedAndTheFrame`).
+
+## Amendment 2026-11-26 — the seed's name is held to the sender's standing (ADR 2026-11.zpdc)
+
+A departed sender's re-served pre-leave seed still runs `reconcileGroup` within the pin, but it no longer changes the
+group's name, which `toFoundingInfo` keeps on the seed: its sender is not a current member, so the reconcile reads the
+roster as carrying no name and no photo (knit-next #363). A seed that rejoins its sender, or pins a group at first
+sight, is unchanged.

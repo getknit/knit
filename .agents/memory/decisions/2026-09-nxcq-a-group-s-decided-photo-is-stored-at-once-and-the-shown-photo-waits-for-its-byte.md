@@ -91,3 +91,10 @@ Kept true by:
   rewant line removed.
 - `InboundPipelineTest`'s photo cases (the tie, the stale pair, the re-arm, the refusal, a superseded arrival).
 - `GroupDaoTest`, `BlobDaoTest`, `BlobRepositoryTest` and the 17 → 18 case in `KnitDatabaseMigrationTest`.
+
+## Amendment 2026-11-26 — a departed sender names no photo (ADR 2026-11.zpdc)
+
+The decided photo is taken from a frame only while its sender is a current member on the roster the frame leaves us
+with (`groupPhotoDecision`'s `senderCurrent`, knit-next #363). A frame from a member we hold as departed, and that
+does not rejoin them, is read as naming no photo: the decided photo and its clock stay, no line is written, and the
+held decided photo's pull re-arms as for any photo-less frame. The tie rule above is unchanged.

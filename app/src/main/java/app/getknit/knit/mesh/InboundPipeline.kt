@@ -3877,6 +3877,12 @@ class InboundPipeline(
      * exception, a founding member who left re-adding *themselves* by their own signed frame
      * ([rejoinBy]) — group key state (docs/GROUP_FORWARD_SECRECY.md) distributes epoch seeds to exactly
      * this roster, so its integrity is a security input, not presentation.
+     *
+     * The name and the photo follow the sender's **standing** on that roster (ADR 2026-11.zpdc, #363): a sender
+     * who is not among the members this frame leaves us with — in our tombstones, and not rejoined by this frame —
+     * changes neither, and the frame is reconciled as if it carried no name and no photo. Everything else about it
+     * is unchanged: it is still accepted, and its chat, reaction or seed is handled as before. It runs here, the
+     * one door every roster passes (a `groupupdate`, a chat frame, a seed's roster), so no entry path skips it.
      */
     private suspend fun reconcileGroup(
         group: GroupInfo,
@@ -3903,14 +3909,21 @@ class InboundPipeline(
                 if (groupFrameRefused(group, senderId, existing, blocked)) return@withWriteTransaction null
                 val rejoining = existing != null && rejoinBy(group, senderId, existing, sentAt)
                 val roster = acceptedRoster(group, senderId, existing, me, rejoining) ?: return@withWriteTransaction null
+                // Whether the sender is a member on the roster this frame leaves us with: no row (a first sight has
+                // heard no leave), not in our tombstones, or rejoined by this very frame. A sender who is not changes
+                // neither the name nor the photo: the frame is read as if it carried neither (#363).
+                val senderCurrent = senderId in roster
 
                 // The name is shared only when explicitly set; an unnamed (blank/null) frame never clears a name
                 // someone else set. Adopt an incoming name only if it's newer (last-writer-wins on sentAt).
-                val incomingName = group.name?.takeIf { it.isNotBlank() }?.clampToUtf16(TextLimits.GROUP_NAME)
+                val incomingName =
+                    group.name
+                        ?.takeIf { senderCurrent && it.isNotBlank() }
+                        ?.clampToUtf16(TextLimits.GROUP_NAME)
                 val keepName = existing?.name.orEmpty()
                 val keepClock = existing?.nameUpdatedAt ?: 0L
                 val takeIncoming = incomingName != null && sentAt >= keepClock
-                val decision = groupPhotoDecision(existing, group, filtering)
+                val decision = groupPhotoDecision(existing, group, filtering, senderCurrent)
                 val createdAt = existing?.createdAt ?: sentAt
                 val (_, departed) = storedRoster(existing, senderId, rejoining)
                 groups.upsert(
@@ -4179,7 +4192,8 @@ class InboundPipeline(
         }
         // Us and the sender must both be founding members. Checked against the founding set, not the
         // frame's effective roster: a frame omitting us can't starve us out of our own group, and a
-        // departed member's in-flight (pre-leave) frames still deliver.
+        // departed member's frames still deliver — though, unless the frame rejoins them, they change
+        // neither the name nor the photo (reconcileGroup, ADR 2026-11.zpdc).
         if (me !in founding || senderId !in founding) return RosterVerdict.Refused
         return RosterVerdict.Accept(members)
     }
@@ -4203,16 +4217,22 @@ class InboundPipeline(
      * A photo screening refused (filtering on, verdict flagged) is still the decided one — the group goes on
      * advertising it — but is never shown and never fetched again: its kept verdict says so
      * ([BlobRepository.dropRefusedGroupPhoto]).
+     *
+     * [senderCurrent] is the sender's standing on the roster the frame leaves us with ([reconcileGroup]). Without
+     * it, the frame's photo and its clock are read as absent (ADR 2026-11.zpdc, #363): the decided photo stays, no
+     * change is reported, and the held decided photo's pull re-arms exactly as for a frame that names no photo.
      */
     private suspend fun groupPhotoDecision(
         existing: GroupEntity?,
         group: GroupInfo,
         filtering: Boolean,
+        senderCurrent: Boolean,
     ): PhotoDecision {
-        val incomingPhoto = group.photoHash
+        // A sender who is not a current member names no photo (#363): read as a frame that carries none.
+        val incomingPhoto = group.photoHash.takeIf { senderCurrent }
         // A payload field every member re-asserts in every frame, so a far-future one would circulate as
         // the group's photo clock forever; bounded here.
-        val incomingPhotoClock = clampFuture(group.photoUpdatedAt ?: 0L)
+        val incomingPhotoClock = if (senderCurrent) clampFuture(group.photoUpdatedAt ?: 0L) else 0L
         val keepPhoto = existing?.photoHash
         val keepPhotoClock = existing?.photoUpdatedAt ?: 0L
         val shownPhoto = existing?.photoShownHash

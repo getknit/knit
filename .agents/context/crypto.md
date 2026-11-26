@@ -186,7 +186,8 @@ LoRa plane (2026-09.ggq4).
   "the same people" is always the same group; membership shrinks only by your own signed leave and grows only
   by your own signed rejoin — nobody can add or remove anyone else. The seed carries the founding roster, so a
   member with no row pins the group from the seed through `reconcileGroup`'s one door (the relay-only case,
-  #47); a seed without one (an older build's) is parked, never consumed.
+  #47); a seed without one (an older build's) is parked, never consumed. A departed member's frames, the seed
+  included, are still accepted, but change neither the name nor the photo unless they rejoin them (ADR 2026-11.zpdc).
 - **When touching the exists-gate's DM re-ack — `InboundPipeline.acknowledge`'s `reDelivery` / `answeredInEra` /
   `claimUnansweredDmAcks`, `InboundPipeline.sealDmReceipt`'s record, `MeshManager.flushDmAcks` / `flushHeldTicks` /
   `originateDeliveryTick`'s record, `DmReAckLedger` and its `claim`, `RatchetSessions.sealDmTagged` / `rootTagFor`:** READ ADR
