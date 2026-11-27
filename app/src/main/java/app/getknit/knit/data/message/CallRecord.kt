@@ -63,6 +63,9 @@ data class CallRecord(
     val endedAt: Long? = null,
     // Ours, ended no_route because nothing this phone could see reached the peer (C-3.3-5), not a failed connect.
     val unreached: Boolean = false,
+    // A group mesh call's session (ADR 2026-11.ry36): written by this phone as it left, in the group's thread, the
+    // conversation being the group. Always [outgoing] and a [walkie]; each member keeps its own.
+    val group: Boolean = false,
 ) {
     fun encode(): String = json.encodeToString(this)
 
@@ -94,7 +97,8 @@ data class CallRecord(
      * The chat row for this record in the DM with [peerId]: a status-notice-shaped row (`received = true`, no tick, out
      * of unread counts and search) whose sender is whoever placed the call. The id is deterministic per call, so a
      * second write for the same call (a stale offer seen twice) upserts the one row; [startedAt] is this phone's clock
-     * when the call began here, so the line sits where the call happened, not where it ended.
+     * when the call began here, so the line sits where the call happened, not where it ended. A [group] record's
+     * [peerId] is the group: the row is ours, addressed to nobody, as a group's own rows are.
      */
     fun toEntity(
         peerId: String,
@@ -103,8 +107,13 @@ data class CallRecord(
     ): MessageEntity =
         MessageEntity(
             id = rowId(id),
-            senderId = if (outgoing) selfId else peerId,
-            recipientId = if (outgoing) peerId else selfId,
+            senderId = if (outgoing || group) selfId else peerId,
+            recipientId =
+                when {
+                    group -> null
+                    outgoing -> peerId
+                    else -> selfId
+                },
             conversationId = peerId,
             body = encode(),
             sentAt = startedAt,

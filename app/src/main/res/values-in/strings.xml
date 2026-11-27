@@ -271,6 +271,10 @@
     <string name="chat_call_no_relay">“Semua panggilan lewat server” aktif, tetapi tidak ada server TURN yang tersedia, jadi panggilan ini tidak dapat terhubung. Nonaktifkan di Setelan → Panggilan agar tetap bisa menelepon.</string>
     <string name="chat_call_mic_denied">Knit memerlukan mikrofon untuk menelepon</string>
     <string name="chat_mesh_call">Panggilan mesh</string>
+    <plurals name="chat_group_call_band">
+        <item quantity="other">Panggilan mesh · %d di dalamnya</item>
+    </plurals>
+    <string name="chat_group_call_join">Gabung</string>
     <string name="chat_mesh_call_peer_too_old">Mereka perlu build Knit yang mendukung panggilan mesh untuk menerimanya</string>
     <string name="chat_call_record_outgoing">Panggilan keluar</string>
     <string name="chat_call_record_incoming">Panggilan masuk</string>
@@ -555,6 +559,11 @@
     <string name="chat_transfer_consent_accept">Lanjutkan</string>
     <string name="chat_transfer_consent_decline">Nanti saja</string>
     <string name="notif_transfer_offer">Ingin mengirimi Anda %1$s</string>
+    <string name="notif_group_call_one">%1$s sedang dalam panggilan mesh</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="other">%1$s dan %2$d lainnya sedang dalam panggilan mesh</item>
+    </plurals>
+    <string name="notif_group_call_public">Panggilan mesh di grup</string>
     <string name="notif_transfer_offer_sized">Ingin mengirimi Anda %1$s (%2$s)</string>
     <string name="notif_update_request">Meminta Knit %1$s Anda</string>
     <string name="update_landed_title">Knit diperbarui ke %1$s</string>

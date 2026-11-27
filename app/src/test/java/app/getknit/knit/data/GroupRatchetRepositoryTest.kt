@@ -269,7 +269,7 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
             val sessions = GroupRatchetSessions(repo)
             // An exhausted epoch 1, still draining, so the seal mints epoch 2 over it.
             repo.commitSend(sendChain(epoch = 1, mintedAt = NOW - 10, count = GroupRatchetEngine.MAX_EPOCH_MESSAGES))
-            val first = checkNotNull(sessions.sealGroup(GROUP, SELF, "one".toByteArray(), "a".toByteArray(), now = NOW))
+            val first = sessions.sealed("one", "a", now = NOW)
             val firstEpoch = checkNotNull(first.minted).epoch
             assertEquals(listOf(2, 1), repo.sendChains(GROUP).map { it.epoch })
 
@@ -285,7 +285,7 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
             assertTrue("a retired chain is never re-served", repo.sendChains(GROUP).isEmpty())
             assertTrue(sessions.currentSeeds(GROUP).isEmpty())
 
-            val second = checkNotNull(sessions.sealGroup(GROUP, SELF, "two".toByteArray(), "b".toByteArray(), now = NOW + 1))
+            val second = sessions.sealed("two", "b", now = NOW + 1)
             assertEquals(firstEpoch + 1, checkNotNull(second.minted).epoch)
             assertEquals(listOf(firstEpoch + 1), repo.sendChains(GROUP).map { it.epoch })
             assertEquals(listOf(firstEpoch + 1), sessions.currentSeeds(GROUP).map { it.epoch })
@@ -340,7 +340,7 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
     fun aPurgeKeepsAKeylessRetiredRowAndTheNextMintNumbersPastIt() =
         runTest {
             val sessions = GroupRatchetSessions(repo)
-            val first = checkNotNull(sessions.sealGroup(GROUP, SELF, "one".toByteArray(), "a".toByteArray(), now = NOW))
+            val first = sessions.sealed("one", "a", now = NOW)
             val epoch = checkNotNull(first.minted).epoch
 
             repo.purgeGroup(GROUP)
@@ -350,7 +350,7 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
             assertEquals("no key byte survives", 0, retired.seed.size + retired.chainKey.size + retired.export.size)
             assertTrue(repo.sendChains(GROUP).isEmpty())
 
-            val second = checkNotNull(sessions.sealGroup(GROUP, SELF, "two".toByteArray(), "b".toByteArray(), now = NOW + 1))
+            val second = sessions.sealed("two", "b", now = NOW + 1)
             assertEquals(epoch + 1, checkNotNull(second.minted).epoch)
         }
 
@@ -372,17 +372,7 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
             assertEquals("no key byte", 0, retired.seed.size + retired.chainKey.size + retired.export.size)
             assertTrue(repo.sendChains(GROUP).isEmpty())
 
-            val next =
-                checkNotNull(
-                    GroupRatchetSessions(repo).sealGroup(
-                        GROUP,
-                        SELF,
-                        "x".toByteArray(),
-                        "a".toByteArray(),
-                        now =
-                            NOW + THIRTY_DAYS,
-                    ),
-                )
+            val next = GroupRatchetSessions(repo).sealed("x", "a", now = NOW + THIRTY_DAYS)
             assertEquals(4, checkNotNull(next.minted).epoch)
         }
 
@@ -398,6 +388,44 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
             repo.sweep(NOW + THIRTY_DAYS)
             assertEquals("an exhausted chain is not a retired one", listOf(6), repo.sendChains(GROUP).map { it.epoch })
         }
+
+    /**
+     * The departure guard inside the seal (the crypto review of 2026-11-26): a group gone or left when the seal takes the
+     * lock mints nothing and persists nothing, so a re-created group of the same id never inherits a keyed chain no seed
+     * went out for, and a retired number stays retired; the roster the read answered rides out with a seal that runs.
+     */
+    @Test
+    fun aSealWhoseRosterReadFindsTheGroupGoneMintsAndPersistsNothing() =
+        runTest {
+            val sessions = GroupRatchetSessions(repo)
+            val gone = sessions.sealGroup(GROUP, SELF, "x".toByteArray(), "a".toByteArray(), now = NOW) { null }
+            assertEquals(GroupRatchetSessions.GroupSeal.Gone, gone)
+            assertNull("a gone group minted a chain", repo.sendChain(GROUP))
+
+            val first = sessions.sealed("one", "a", now = NOW)
+            repo.retireSendChains(GROUP)
+            assertEquals(
+                GroupRatchetSessions.GroupSeal.Gone,
+                sessions.sealGroup(GROUP, SELF, "y".toByteArray(), "b".toByteArray(), NOW + 1) { null },
+            )
+            val retired = checkNotNull(repo.sendChain(GROUP))
+            assertTrue("the retired row was keyed again", retired.isRetired)
+            assertEquals(checkNotNull(first.minted).epoch, retired.epoch)
+
+            val roster = listOf("bbbb", "cccc")
+            val next = sessions.sealGroup(GROUP, SELF, "z".toByteArray(), "c".toByteArray(), NOW + 2) { roster }
+            assertEquals(roster, (next as GroupRatchetSessions.GroupSeal.Sealed).roster)
+        }
+
+    // One seal whose roster read holds the group, as every seal here but the guard's own case.
+    private suspend fun GroupRatchetSessions.sealed(
+        text: String,
+        aad: String,
+        now: Long,
+    ): GroupRatchetSessions.GroupSeal.Sealed =
+        sealGroup(GROUP, SELF, text.toByteArray(), aad.toByteArray(), now) {
+            emptyList()
+        } as GroupRatchetSessions.GroupSeal.Sealed
 
     private companion object {
         const val SELF = "self0000"

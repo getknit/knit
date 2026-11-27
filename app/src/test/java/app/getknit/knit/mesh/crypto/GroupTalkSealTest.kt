@@ -1,15 +1,23 @@
 package app.getknit.knit.mesh.crypto
 
 import app.getknit.knit.mesh.protocol.FrameId
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.cbor.ByteString
+import kotlinx.serialization.encodeToByteArray
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The group walkie chunk's seal (`gtalk`, the group mesh call's Phase 1) and the beacon's AAD, pinned byte for byte. The
+ * The group walkie chunk's seal (`gtalk`, the group mesh call's Phase 1), the beacon's AAD and its `gt` payload with
+ * its phase (ADR 2026-11.ry36), pinned byte for byte. The
  * expected bytes were computed by an independent HKDF-SHA256 and AES-256-GCM (Python's `cryptography`) from the formula
  * in [GroupTalkSeal]'s KDoc, so a change to the label, the salt, the nonce, the AAD or the layout fails here.
  */
@@ -108,6 +116,54 @@ class GroupTalkSealTest {
         assertEquals(one.size, two.size)
         assertFalse(one.contentEquals(two))
     }
+
+    /**
+     * The beacon's phase (ADR 2026-11.ry36): a here leaves `p` out (`encodeDefaults = false`), so its bytes are Phase 1's
+     * exactly; a leave carries `p` 1 and an empty `k`, never padding, so a decoder that predates `p` reads no key out of
+     * it. Both are pinned by hand from the CBOR rules, and both round-trip with their phase.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun theBeaconsPhaseIsAbsentOnAHereAndALeaveCarriesItWithAnEmptyKey() {
+        fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+        val here = GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(GroupTalkKeyPayload.KEY_BYTES) { 9 })
+        val leave = GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(0), ph = GroupTalkKeyPayload.PHASE_LEAVE)
+        // map(3) · "s" "gw-abc" · "i" uint32 · "k" bytes(32)
+        assertEquals(
+            "a3" + "6173" + "66" + "67772d616263" + "6169" + "1a01020304" + "616b" + "5820" + "09".repeat(32),
+            cryptoCbor.encodeToByteArray(here).hex(),
+        )
+        // map(4) · … · "k" bytes(0) · "p" 1
+        assertEquals(
+            "a4" + "6173" + "66" + "67772d616263" + "6169" + "1a01020304" + "616b" + "40" + "6170" + "01",
+            cryptoCbor.encodeToByteArray(leave).hex(),
+        )
+        assertEquals(
+            cryptoCbor.encodeToByteArray(PhaseOneTalkKey(here.sid, here.kid, here.k)).hex(),
+            cryptoCbor.encodeToByteArray(here).hex(),
+        )
+        for (payload in listOf(here, leave)) {
+            val content = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = payload)
+            assertEquals(payload, MessageContent.decode(content.encode())!!.gt)
+            assertNull(MessageContentV2.encodeOrNull(content))
+        }
+        assertEquals(
+            GroupTalkKeyPayload.PHASE_LEAVE,
+            MessageContent.decode(MessageContent(body = "", ctl = 13, gt = leave).encode())!!.gt?.ph,
+        )
+        // The phase tells two beacons apart, and the leave's toString names it.
+        assertFalse(here == GroupTalkKeyPayload(here.sid, here.kid, here.k, ph = GroupTalkKeyPayload.PHASE_LEAVE))
+        assertTrue(leave.toString().contains("ph=1"))
+    }
+
+    /** The Phase 1 `gt` payload, as the branch's first builds encoded it: a here must stay byte-identical to it. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    private class PhaseOneTalkKey(
+        @SerialName("s") val sid: String,
+        @SerialName("i") val kid: Int,
+        @SerialName("k") @ByteString val k: ByteArray,
+    )
 
     private companion object {
         const val SID = "gw-pin-group"

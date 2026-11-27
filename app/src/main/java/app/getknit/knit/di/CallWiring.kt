@@ -25,6 +25,7 @@ import app.getknit.knit.call.CaptureJournal
 import app.getknit.knit.call.CustomIce
 import app.getknit.knit.call.DirectCallPath
 import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.GroupCallUpkeep
 import app.getknit.knit.call.IceProbe
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.SystemCallSync
@@ -46,6 +47,7 @@ import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.blob.BlobDao
+import app.getknit.knit.data.message.CallRecord
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.relay.RelayStatusRepository
 import app.getknit.knit.data.settings.CallIntake
@@ -68,6 +70,7 @@ import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.indirectPeers
 import app.getknit.knit.mesh.power.AppVisibility
+import app.getknit.knit.mesh.protocol.CallPayload
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.spool.spoolPresentPeers
 import app.getknit.knit.moderation.ModelLoadGuard
@@ -79,6 +82,7 @@ import app.getknit.knit.ui.call.CallBarHost
 import app.getknit.knit.ui.call.CallController
 import app.getknit.knit.ui.call.CallFaces
 import app.getknit.knit.ui.call.CallService
+import app.getknit.knit.ui.call.GroupCallNotices
 import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.call.TalkLinks
 import app.getknit.knit.ui.call.TalkPath
@@ -143,8 +147,10 @@ const val CALLS_WIRED: Boolean = LIVE_CALLS_WIRED || WALKIE_WIRED
  * The capability bits this build's call kinds add to `Protocol.LOCAL_CAPABILITIES`: each kind's bit where that kind is
  * wired (ADR 2026-10.swvp), `CAP_CALL` meaning "takes a live call". `MeshManager` OR-s it into its profile; About shows it.
  */
-val CALL_CAPABILITIES: Long =
-    (if (LIVE_CALLS_WIRED) Protocol.CAP_CALL else 0L) or (if (WALKIE_WIRED) Protocol.CAP_WALKIE else 0L)
+val CALL_CAPABILITIES: Long
+    get() =
+        (if (LIVE_CALLS_WIRED) Protocol.CAP_CALL else 0L) or (if (WALKIE_WIRED) Protocol.CAP_WALKIE else 0L) or
+            (if (GROUP_WALKIE_WIRED) Protocol.CAP_GROUP_WALKIE else 0L)
 
 /**
  * Speech (docs/VOICE_CALLS.md C-3.11-9, C-3.7-5, ADR 2026-10.nz3g): the walkie's transcripts and a live call's
@@ -273,7 +279,6 @@ private fun Scope.callManager(): CallManager {
         field = fieldLog(),
         ranking = if (LIVE_CALLS_WIRED) get<TurnRanking>() else TurnRanking(),
         busyElsewhere = groupBusy(),
-        groupTalk = groupTalk(),
         groupAdmit = groupAdmit(),
     )
 }
@@ -286,6 +291,14 @@ private fun Scope.groupSend(): suspend (String, ByteArray) -> Int? =
         { _, _ -> null }
     }
 
+// A session's LEAVE beacon (`MeshManager.sendGroupCallLeave`), for the session left.
+private fun Scope.groupLeave(): suspend (String, String, Int) -> Boolean =
+    if (GROUP_WALKIE_WIRED) {
+        { groupId, sid, kid -> get<MeshManager>().sendGroupCallLeave(groupId, sid, kid) }
+    } else {
+        { _, _, _ -> false }
+    }
+
 private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
     if (GROUP_WALKIE_WIRED) {
         { groupId, sid -> get<GroupCallManager>().ownKey()?.let { get<MeshManager>().sendGroupTalkKey(groupId, sid, it) } == true }
@@ -293,12 +306,9 @@ private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
         { _, _ -> false }
     }
 
-// The group walkie's seams into CallManager (GROUP_WALKIE_WIRED): a session holds the phone, and a member's chunks reach
-// it, pairwise or by the group frame. Each a no-op in a build without it, so R8 drops the group walkie.
+// The group walkie's seams into CallManager (GROUP_WALKIE_WIRED): a session holds the phone, and a member's group frames
+// reach it. Each a no-op in a build without it, so R8 drops the group walkie.
 private fun Scope.groupBusy(): () -> Boolean = if (GROUP_WALKIE_WIRED) ({ get<GroupCallManager>().state.value != null }) else ({ false })
-
-private fun Scope.groupTalk(): (String, Int) -> String? =
-    if (GROUP_WALKIE_WIRED) ({ sender, tag -> get<GroupCallManager>().onTalk(sender, tag) }) else ({ _, _ -> null })
 
 private fun Scope.groupAdmit(): (String, Int, Int, Int, Int, Long) -> String? =
     if (GROUP_WALKIE_WIRED) {
@@ -599,25 +609,59 @@ private fun Module.speechGraph() {
     }
 }
 
+/**
+ * The group walkie (ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`): its session manager, the way a group joins it, the upkeep
+ * of each session left and of time passing, and the heads-up for a call this phone is not in.
+ */
+private fun Module.groupWalkieGraph() {
+    single {
+        GroupCallManager(
+            enabled = true,
+            // One call at a time: a 1:1 call that has not ended holds the phone.
+            busyElsewhere = {
+                get<CallManager>()
+                    .state.value
+                    ?.phase
+                    ?.let { it != CallPhase.Ended } == true
+            },
+            log = { line -> Log.i(TAG, line) },
+        )
+    }
+    // The group chat's Mesh call button, its band and the debug bridge join a group's call through it.
+    single {
+        GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get(), get<CoroutineScope>(), sendLeave = groupLeave())
+    }
+    // Each session left: its LEAVE and its record in the group's thread; and time passing for the offers.
+    single {
+        GroupCallUpkeep(
+            calls = get(),
+            sendLeave = groupLeave(),
+            saveRecord = { left ->
+                val record =
+                    CallRecord(
+                        id = left.callId,
+                        outgoing = true,
+                        walkie = true,
+                        group = true,
+                        reason = CallPayload.REASON_USER,
+                        connectedAt = left.joinedAt,
+                        endedAt = left.endedAt,
+                    )
+                get<MessageRepository>().save(record.toEntity(left.groupId, get<Identity>().nodeId(), startedAt = left.joinedAt))
+            },
+            scope = get<CoroutineScope>(),
+            log = { line -> Log.i(TAG, line) },
+        )
+    }
+    // The heads-up for a group's call this phone is not in: notify, never ring.
+    single {
+        GroupCallNotices(androidContext(), get(), get(), get(), get(), { get() }, get(), get(), get<CoroutineScope>())
+    }
+}
+
 /** The walkie's audio and its streaming over the mesh (§3.11); each tap feeds the transcript where speech is wired. */
 private fun Module.walkieGraph() {
-    if (GROUP_WALKIE_WIRED) {
-        single {
-            GroupCallManager(
-                enabled = true,
-                // One call at a time: a 1:1 call that has not ended holds the phone.
-                busyElsewhere = {
-                    get<CallManager>()
-                        .state.value
-                        ?.phase
-                        ?.let { it != CallPhase.Ended } == true
-                },
-                log = { line -> Log.i(TAG, line) },
-            )
-        }
-        // The group chat's Mesh call button and the debug bridge join a group's channel through it.
-        single { GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get(), get<CoroutineScope>()) }
-    }
+    if (GROUP_WALKIE_WIRED) groupWalkieGraph()
     single { TalkPlayer(tap = if (STT_WIRED) get<WalkieTranscriber>() else null) }
     single {
         TalkRecorder(
@@ -776,6 +820,10 @@ fun startCallsIfWired(koin: Koin) {
         runCatching { koin.get<CallController>().start() }.onFailure { Log.w(TAG, "calls not started", it) }
         runCatching { koin.get<CallLog>().start() }.onFailure { Log.w(TAG, "call records not started", it) }
         if (WALKIE_WIRED) runCatching { koin.get<WalkieTalk>().start() }.onFailure { Log.w(TAG, "walkie not started", it) }
+        if (GROUP_WALKIE_WIRED) {
+            runCatching { koin.get<GroupCallUpkeep>().start() }.onFailure { Log.w(TAG, "group calls' upkeep not started", it) }
+            runCatching { koin.get<GroupCallNotices>().start() }.onFailure { Log.w(TAG, "group call notices not started", it) }
+        }
         if (STT_WIRED) {
             runCatching { koin.get<SttModelStore>().start() }.onFailure { Log.w(TAG, "speech model not started", it) }
             runCatching { koin.get<SttKeytermFeed>().start() }.onFailure { Log.w(TAG, "speech key terms not started", it) }

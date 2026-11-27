@@ -72,6 +72,8 @@ internal data class TranscriptUi(
     // What the model costs to fetch, and whether the route a fetch would take now is mobile data or under Data Saver.
     val modelBytes: Long,
     val metered: Boolean,
+    // A group session's speakers by node id, as the chat names them (ADR 2026-11.ry36): each heard line's label.
+    val names: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -166,7 +168,7 @@ private fun LazyListScope.transcriptItems(
                     R.string.call_transcript_you,
                 )
             } else {
-                name.ifBlank { stringResource(R.string.call_transcript_them) }
+                line.speaker?.let { ui.names[it] } ?: name.ifBlank { stringResource(R.string.call_transcript_them) }
             }
         Line(line, who, times.format(Instant.ofEpochMilli(line.heardAt)), timeWidth)
     }

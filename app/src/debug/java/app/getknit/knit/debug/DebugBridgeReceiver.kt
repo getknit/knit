@@ -23,6 +23,7 @@ import app.getknit.knit.badge.Badges
 import app.getknit.knit.badge.PeerBadges
 import app.getknit.knit.call.CallAudioRoute
 import app.getknit.knit.call.CallCaptioner
+import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
@@ -3625,13 +3626,14 @@ class DebugBridgeReceiver :
         if (named.size > 1) return reply("error", "'$asked' names ${named.size} groups: ${named.joinToString(",") { it.groupId }}")
         val group = joinable.firstOrNull { it.groupId == asked } ?: named.singleOrNull() ?: return reply("error", "no group $asked")
         val groupId = group.groupId
-        // The group's one channel, as its chat's Mesh call button joins it, unless `--es session` names another; the call
-        // screen opens as a call's, and it starts the microphone's service once RECORD_AUDIO is granted.
+        // The group's call as its chat's Mesh call button joins it (the offered session, or a new one), unless `--es
+        // session` names one; the call screen opens as a call's, and it starts the microphone's service once RECORD_AUDIO
+        // is granted.
         val entry = getKoin().get<GroupWalkieEntry>()
-        val session = intent.getStringExtra("session") ?: GroupWalkieEntry.channelOf(groupId)
+        val session = intent.getStringExtra("session")
         val joined = entry.join(groupId, session, open = foreground) ?: return reply("error", "no group $asked")
         return reply(if (joined.joined) "ok" else "refused", joined.join.name)
-            .put("session", session)
+            .put("session", joined.session ?: JSONObject.NULL)
             .put("groupId", groupId)
             .put("members", JSONArray(joined.members))
             .put("screen", joined.joined && foreground)
@@ -3643,8 +3645,10 @@ class DebugBridgeReceiver :
     ): JSONObject =
         JSONObject()
             .put("session", s.id)
+            .put("callId", s.callId)
             .put("groupId", s.groupId)
             .put("members", JSONArray(s.members))
+            .put("inCall", JSONArray(s.inCall.sorted()))
             .put("joinedAt", s.joinedAt)
             .put("heard", JSONObject().apply { s.heard.forEach { (member, at) -> put(member, at) } })
             .put("speaking", speaking ?: JSONObject.NULL)
@@ -3699,12 +3703,12 @@ class DebugBridgeReceiver :
      * `capture`: the profile the next call opens on and why, and the open call's microphone (`profile`, `switched`,
      * `health`: WATCHING, LIVE, SILENCED, SWITCHED or DEAD). Hosting (ADR 2026-10.w3dw): `directHost`.
      *
-     * The group walkie (the group mesh call's Phase 1, debug builds only): `groupstart --es group <id|name>` joins that
-     * group's channel (`GroupWalkieEntry.channelOf`, the id its chat's Mesh call button joins) and replies its `session`
-     * id; `groupjoin --es group <id> --es session <id>` joins another session by its id (nothing on the wire announces a
-     * session in this phase); `groupleave` leaves. In a session, `talk` and
-     * `vox` send to every member, and `state`'s `group` block names the session, its `members`, when each was last
-     * `heard`, and who is `speaking` now.
+     * The group walkie (the group mesh call, ADR 2026-11.ry36, debug builds only): `groupstart --es group <id|name>` joins
+     * that group's call as its chat's Mesh call button does — the session its members' beacons offer, or a new one — and
+     * replies its `session` id; `groupjoin --es group <id> --es session <id>` joins a session by its id; `groupleave`
+     * leaves. In a session, `talk` and `vox` send to every member, and `state`'s `group` block names the session, the
+     * call's own `callId`, its `members`, who is `inCall` (a live HERE), when each was last `heard`, and who is `speaking`
+     * now; `groupOffers` lists the calls this phone could join, by group, with who is in each.
      */
 
     @Suppress("CyclomaticComplexMethod", "ReturnCount", "LongMethod") // a flat dispatch over the ops
@@ -3803,10 +3807,11 @@ class DebugBridgeReceiver :
                     val arming = on && !walkie.handsFree.value
                     if (arming && pcm != null) recorder.nextFrom = pcm
                     val armed =
+                        // The call the surfaces draw: a group session's own id where one is joined (ADR 2026-11.ry36).
                         walkie.setHandsFree(
                             on,
                             getKoin()
-                                .get<CallManager>()
+                                .get<CallControl>()
                                 .state.value
                                 ?.id,
                         )
@@ -4069,6 +4074,15 @@ class DebugBridgeReceiver :
                     ?.state
                     ?.value
                     ?.let { groupCallJson(it, getKoin().getOrNull<WalkieTalk>()?.speaking?.value) } ?: JSONObject.NULL,
+            ).put(
+                "groupOffers",
+                getKoin().getOrNull<GroupCallManager>()?.offers?.value?.let { offers ->
+                    JSONArray(
+                        offers.values.map { o ->
+                            JSONObject().put("groupId", o.groupId).put("session", o.sid).put("members", JSONArray(o.members.sorted()))
+                        },
+                    )
+                } ?: JSONObject.NULL,
             ).put(
                 "walkie",
                 getKoin().getOrNull<WalkieTalk>()?.let {

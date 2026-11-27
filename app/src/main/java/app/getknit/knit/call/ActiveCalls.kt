@@ -59,7 +59,8 @@ class ActiveCalls(
  */
 fun GroupCallState.asCallState(): CallState =
     CallState(
-        id = id,
+        // This join's own id, kept across a glare switch (ADR 2026-11.ry36): the surfaces see one call throughout.
+        id = callId,
         peerId = groupId,
         outgoing = true,
         phase = if (endedAt == null) CallPhase.Connected else CallPhase.Ended,

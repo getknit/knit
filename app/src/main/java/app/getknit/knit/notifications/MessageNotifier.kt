@@ -349,6 +349,54 @@ class MessageNotifier internal constructor(
         postNotification(tag, ID_UPDATE, notification)
     }
 
+    override fun notifyGroupCall(
+        groupId: String,
+        groupTitle: String,
+        speaker: String,
+        others: Int,
+        groupAvatarBytes: ByteArray?,
+        alert: Boolean,
+    ) {
+        // Reading the thread already: its band says the call is on, with Join.
+        if (groupId == visibleConversationId) return
+        val text =
+            if (others <= 0) {
+                context.getString(R.string.notif_group_call_one, speaker)
+            } else {
+                context.resources.getQuantityString(R.plurals.notif_group_call_many, others, speaker, others)
+            }
+        // The lock screen says a call is on, never who, where or in which group: "Alice is on a mesh call" says Alice is
+        // within reach of this phone now (the security design pass of 2026-11-26).
+        val public =
+            NotificationCompat
+                .Builder(context, NotificationChannels.GROUPS)
+                .setSmallIcon(R.drawable.ic_stat_mesh)
+                .setContentTitle(context.getString(R.string.notif_group_call_public))
+                .build()
+        val tag = GROUP_CALL_PREFIX + groupId
+        val notification =
+            NotificationCompat
+                .Builder(context, NotificationChannels.GROUPS)
+                .setSmallIcon(R.drawable.ic_stat_mesh)
+                .setLargeIcon(avatars.bitmapFor(groupAvatarBytes) ?: avatars.letterAvatar(groupTitle, groupId))
+                .setContentTitle(groupTitle)
+                .setContentText(text)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(public)
+                .setContentIntent(openChatIntent(tag, groupId))
+                .setAutoCancel(true)
+                // Standalone, not in the messages group; a replacement for another session of the group is silent.
+                .setOnlyAlertOnce(true)
+                .setSilent(!alert)
+                .build()
+        postNotification(tag, ID_GROUP_CALL, notification)
+    }
+
+    override fun clearGroupCall(groupId: String) {
+        runCatching { manager.cancel(GROUP_CALL_PREFIX + groupId, ID_GROUP_CALL) }
+    }
+
     override fun clearOpenToChat() {
         runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
     }
@@ -362,6 +410,8 @@ class MessageNotifier internal constructor(
         // card itself in front of the user, which is more than the notification was offering.
         runCatching { manager.cancel(transferTagFor(conversationId), ID_TRANSFER) }
         runCatching { manager.cancel(UPDATE_PREFIX + conversationId, ID_UPDATE) }
+        // A group's mesh call heads-up too: the thread's band now offers the call.
+        runCatching { manager.cancel(GROUP_CALL_PREFIX + conversationId, ID_GROUP_CALL) }
         postSummary()
     }
 
@@ -769,6 +819,10 @@ class MessageNotifier internal constructor(
         // A contact's ask for this phone's Knit (standalone, one per peer by tag, ADR 2026-11.29m7).
         private const val ID_UPDATE = 12
         private const val UPDATE_PREFIX = "update:"
+
+        // 13 is UpdateLanded's. A group's mesh call this phone is not in (standalone, one per group by tag, ADR 2026-11.ry36).
+        private const val ID_GROUP_CALL = 14
+        private const val GROUP_CALL_PREFIX = "gcall:"
 
         // Its PendingIntent tag: a request code of its own so its deep link never clobbers a chat's.
         private const val TAG_OPEN_TO_CHAT = "open-to-chat"

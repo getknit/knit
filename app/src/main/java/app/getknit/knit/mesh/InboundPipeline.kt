@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import androidx.room3.withWriteTransaction
 import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.Badges
+import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkWire
@@ -330,12 +331,14 @@ class InboundPipeline(
     // Whether this build runs the group walkie (`GROUP_WALKIE_WIRED`, debug builds only): without it a `gcall` or `gtalk`
     // is dropped before anything reads it, so a release build never peeks a beacon. False by default, so every rig chooses.
     private val groupWalkieWired: Boolean = false,
-    // A group walkie speaker's talk key, opened from its `gcall` beacon ([handleGroupCall]) once every gate passed, with the
-    // beacon envelope's signed `sentAt` (the sender's clock) as its stamp: the call layer takes it only for the session it
-    // has joined, orders a member's keys by the stamp (`GroupCallManager.onTalkKey`) and says whether it took it. It
-    // returns at once, like the hooks above. The default takes nothing: every rig, and every build without the walkie.
-    private val onGroupTalkKey: suspend (senderId: String, groupId: String, sid: String, kid: Int, k: ByteArray, stamp: Long) -> Boolean =
-        { _, _, _, _, _, _ -> false },
+    // A group walkie beacon, opened from its `gcall` frame ([handleGroupCall]) once every gate passed and its shape held,
+    // with the envelope's signed `sentAt` (the sender's clock) as its stamp: handed for every session of a group this phone
+    // holds, joined or not (ADR 2026-11.ry36), so the call layer makes an offer of one it is not in, takes a here's key for
+    // the one it is in, and orders each member's beacons by the stamp (`GroupCallManager.onBeacon`, true when it gave the
+    // joined session a key). A here's key is zeroed once the call returns; the call layer copies what it keeps. It returns
+    // at once, like the hooks above. The default takes nothing: every rig, and every build without the walkie.
+    private val onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
+        { _, _, _, _ -> false },
     // The talk key [senderId]'s `gtalk` chunks under `kid` open with and the joined session it is for ([handleGroupTalk]):
     // a copy, which the pipeline zeroes once used, or null when the call layer holds none (`GroupCallManager.talkKey`).
     private val groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
@@ -685,14 +688,17 @@ class InboundPipeline(
      * before the peek ([groupWalkieFresh]): the stamp orders the speaker's keys in the call layer and sets the first stamp
      * its replay floor counts from, so a re-aired beacon older than a minute must never reach it.
      *
-     * The seal is the group's sender-key ratchet under [GroupTalkSeal.beaconAad], sealed once per join and re-sent
-     * verbatim, so the same ciphertext arrives every 20 s under fresh envelopes. A `CTL_GROUP_TALK_KEY` is decided on the
-     * lock-free peek and **never committed**: the call layer takes the key only once this phone has joined the session,
+     * The seal is the group's sender-key ratchet under [GroupTalkSeal.beaconAad], sealed once per (join, kid, phase) and
+     * re-sent verbatim, so the same ciphertext arrives every 20 s under fresh envelopes. A `CTL_GROUP_TALK_KEY` is decided
+     * on the lock-free peek and **never committed**: the call layer takes a key only for the session this phone has joined,
      * and a beacon that opened and committed while it had not (or before it left and joined again) would read as
      * `DUPLICATE` for the rest of the speaker's join, so the phone would never hear them. Left uncommitted, every copy
-     * opens and the call layer keeps the key once (`GroupCallManager.onTalkKey` is idempotent by kid). Anything else
-     * sealed in a beacon commits its chain step inside the transaction (transaction outer, ratchet mutex inner) and
-     * delivers nothing. Every failure is a bare drop, counted only for a group this phone holds.
+     * opens; the call layer keeps a key once (idempotent by kid) and orders each member's beacons by their stamp. Every
+     * well-shaped beacon, here or leave, for a session this phone is in or not, goes to [onGroupBeacon] (ADR 2026-11.ry36:
+     * a session it is not in is an offer); one that breaks the shape ([beaconOf]) is counted as
+     * [DropReason.GROUP_CALL_MALFORMED] and goes nowhere. Anything else sealed in a beacon commits its chain step inside
+     * the transaction (transaction outer, ratchet mutex inner) and delivers nothing. Every failure is a bare drop, counted
+     * only for a group this phone holds.
      */
     @Suppress("ReturnCount") // a ladder of refusals ahead of the one hand-off
     private suspend fun handleGroupCall(
@@ -727,17 +733,51 @@ class InboundPipeline(
             return
         }
         try {
-            if (key.k.size == GroupTalkKeyPayload.KEY_BYTES) onGroupTalkKey(env.senderId, groupId, key.sid, key.kid, key.k, env.sentAt)
+            val beacon = beaconOf(key)
+            if (beacon == null) {
+                metrics.onDropped(DropReason.GROUP_CALL_MALFORMED)
+                Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: malformed beacon (phase ${key.ph}, ${key.k.size} key bytes)")
+                return
+            }
+            onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
         } finally {
             key.k.fill(0)
         }
     }
 
     /**
-     * [handleGroupCall]'s gate: the group [env] names, when it is one this phone holds (a row, not left) and the beacon's
-     * signed sender is someone else, a current member (never a departed one), not blocked and accepted; else null. A
-     * beacon for a group this phone does not hold is carrier traffic and goes uncounted; a refusal for one it holds is
-     * counted.
+     * The call layer's [GroupBeacon] for an opened [key], or null for one that breaks the beacon's shape (ADR 2026-11.ry36):
+     * a session id [FrameId.toBytesOrNull] refuses (the chunk's nonce and the call surfaces key on a canonical id), a here
+     * whose key is not [GroupTalkKeyPayload.KEY_BYTES], a leave that carries any key, or a phase this build does not know.
+     * A here's beacon shares [key]'s bytes, which the caller zeroes once the call layer has returned.
+     */
+    private fun beaconOf(key: GroupTalkKeyPayload): GroupBeacon? {
+        if (FrameId.toBytesOrNull(key.sid) == null) return null
+        return when {
+            key.ph == GroupTalkKeyPayload.PHASE_HERE && key.k.size == GroupTalkKeyPayload.KEY_BYTES -> {
+                GroupBeacon(
+                    key.sid,
+                    GroupBeacon.HERE,
+                    key.kid,
+                    key.k,
+                )
+            }
+
+            key.ph == GroupTalkKeyPayload.PHASE_LEAVE && key.k.isEmpty() -> {
+                GroupBeacon(key.sid, GroupBeacon.LEAVE, key.kid, null)
+            }
+
+            else -> {
+                null
+            }
+        }
+    }
+
+    /**
+     * [handleGroupCall]'s gate: the group [env] names, when it is one this phone holds (a row, not left) and accepted (not
+     * in message requests), and the beacon's signed sender is someone else, a current member (never a departed one), not
+     * blocked and accepted; else null. A beacon for a group this phone does not hold is carrier traffic and goes
+     * uncounted; a refusal for one it holds is counted.
      */
     @Suppress("ReturnCount") // a ladder of refusals
     private suspend fun beaconGroupOf(
@@ -749,7 +789,10 @@ class InboundPipeline(
         if (env.senderId == me || env.recipientId != null || wire.sig.isEmpty()) return null
         val group = groups.find(groupId)?.takeIf { !it.left } ?: return null
         val current = env.senderId in GroupMembersStore.decode(group.members) && env.senderId !in GroupMembersStore.decode(group.departed)
-        if (!current || env.senderId in settings.blockedNodeIds.first() || !isAccepted(env.senderId, me)) {
+        // The group thread itself must be accepted too, not only the sender's DM (the security design pass of 2026-11-26): a
+        // beacon makes an offer, and a group still in message requests is not one the user agreed to be called in.
+        val accepted = isAccepted(env.senderId, me) && isAccepted(groupId, me)
+        if (!current || env.senderId in settings.blockedNodeIds.first() || !accepted) {
             metrics.onDropped(DropReason.GROUP_CALL_REFUSED)
             return null
         }
@@ -1311,6 +1354,24 @@ class InboundPipeline(
         runCatchingUnlessCancelled {
             if (env.type != FrameType.CHAT || env.group != null || env.recipientId != identity.nodeId()) return false
             if (wire.sig.isEmpty()) return false
+            val bundle = verifierBundle(env, countDecode = false) ?: return false
+            NodeId.fromPublicKeyBundle(bundle.encoded) == env.senderId && MessageCrypto.verify(bundle, wire.sig, wire.signed)
+        }.getOrDefault(false)
+
+    /**
+     * Whether [wire], a one-hop frame (`MeshRouter.ONE_HOP_TYPES`: a group walkie beacon or chunk), is signed by its
+     * [RelayEnvelope.senderId] under a key this phone holds for it: the router's check before it schedules such a frame
+     * for relay (`MeshRouter.verifyOneHop`, the security design pass of 2026-11-26). [signedBySender]'s check, for these
+     * types: it counts no metric, asks for no key and parks nothing, so a copy it refuses costs one verify and nothing
+     * else, and the copy is still judged for delivery by [onDeliver]. A sender with no pinned key fails it: a relay hands
+     * on only what it can authenticate. Never throws; only the caller's cancellation is rethrown.
+     */
+    internal suspend fun verifiesOneHop(
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+    ): Boolean =
+        runCatchingUnlessCancelled {
+            if ((env.type != FrameType.GROUP_CALL && env.type != FrameType.GROUP_TALK) || wire.sig.isEmpty()) return false
             val bundle = verifierBundle(env, countDecode = false) ?: return false
             NodeId.fromPublicKeyBundle(bundle.encoded) == env.senderId && MessageCrypto.verify(bundle, wire.sig, wire.signed)
         }.getOrDefault(false)
@@ -4180,7 +4241,7 @@ class InboundPipeline(
         // delete(): otherwise a find that read left=false just before leave() commits would blind-upsert left=false
         // and resurrect the group. Returns the PhotoDecision on adoption (its bytes may still need pulling) with
         // the tombstones the row now holds, or null when the frame is refused.
-        val (photo, departed, firstSight) =
+        val reconciled =
             // Explicit type argument: withWriteTransaction's block is a TransactionScope<R> receiver, and R is
             // invariant, so inference latches onto the first `return@` (null) instead of unifying with the
             // Reconciled returned at the end.
@@ -4224,9 +4285,10 @@ class InboundPipeline(
                     ),
                 )
                 groupNotices(group, senderId, me, sentAt, existing, incomingName, keepName, takeIncoming, decision, createdAt)
-                if (rejoining) groups.recordRejoin(group.id, senderId, sentAt, rekey = rejoinRekeyDue(group.id, senderId))
-                Reconciled(decision, departed.toSet(), firstSight = existing == null)
+                val seedRejoiner = rejoining && recordRejoinFloored(group.id, senderId, sentAt)
+                Reconciled(decision, departed.toSet(), firstSight = existing == null, seedRejoiner = seedRejoiner)
             } ?: return false
+        val (photo, departed, firstSight) = reconciled
         // A decided photo whose bytes we don't hold yet: pull it hop-by-hop (after the upsert stored it, so
         // settleArrivedGroupPhoto finds the row waiting on it). Outside the transaction — a network-bound blob
         // fetch, and the reclaims below are their own transactions.
@@ -4242,7 +4304,41 @@ class InboundPipeline(
         // group we did not hold — so a group's ordinary frames never pay for it. [replayExcept] is the seed
         // whose own roster this sight came from (pinRosterFromSeed): custodied already, still mid-flight.
         if (firstSight) replaySeedCustody(group.id, replayExcept)
+        seedRejoiner(group.id, senderId, owed = reconciled.seedRejoiner)
         return true
+    }
+
+    /**
+     * Records [memberId]'s rejoin of [groupId] at [rejoinedAt] inside [reconcileGroup]'s transaction, rekeying when the
+     * per-(group, member) floor allows ([rejoinRekeyDue]); true when the floor held the rekey back, and the rejoiner is
+     * owed our current seed once the transaction commits ([seedRejoiner]).
+     */
+    private suspend fun recordRejoinFloored(
+        groupId: String,
+        memberId: String,
+        rejoinedAt: Long,
+    ): Boolean {
+        val rekey = rejoinRekeyDue(groupId, memberId)
+        groups.recordRejoin(groupId, memberId, rejoinedAt, rekey = rekey)
+        return !rekey
+    }
+
+    /**
+     * When [owed] — after a rejoin inside the rekey floor has committed: our send chain is where it was, and the rejoiner's own leave
+     * dropped every chain it held, so nothing it is sent opens, and nothing else sends it the epoch (a group beacon it
+     * cannot open asks for no key, and our outbox row for it went with its departure). The flush re-sends our current
+     * seed, unforced and bounded by the root-keyed seed floor (the crypto review of 2026-11-26). With our chain retired by
+     * the departure and nothing minted since there is no seed to send: the next seal mints, and that seed goes to the
+     * roster this rejoin restored.
+     */
+    private suspend fun seedRejoiner(
+        groupId: String,
+        memberId: String,
+        owed: Boolean,
+    ) {
+        if (!owed) return
+        Log.i(TAG, "rejoin of $memberId to group $groupId inside the rekey floor: sending our current seed")
+        flushGroupKeys(memberId, false)
     }
 
     /**
@@ -4253,6 +4349,8 @@ class InboundPipeline(
         val photo: PhotoDecision,
         val departed: Set<String>,
         val firstSight: Boolean,
+        // The sender rejoined inside the rejoin-rekey floor: our current seed goes to them once this commits.
+        val seedRejoiner: Boolean = false,
     )
 
     /**
@@ -6704,7 +6802,8 @@ class InboundPipeline(
         /**
          * How often one member's rejoin may force our rekey ([rejoinRekeyDue]). Membership itself is never
          * floored — the rejoiner is back the moment their frame lands — only the epoch re-mint it triggers,
-         * so the worst a leave/rejoin loop costs the roster is one mint and one seed fan-out an hour.
+         * so the worst a leave/rejoin loop costs the roster is one mint and one seed fan-out an hour. A rejoin inside
+         * it is sent our current seed instead, under the seed floor ([reconcileGroup]).
          */
         private const val REJOIN_REKEY_FLOOR_MS = 60 * 60_000L
 

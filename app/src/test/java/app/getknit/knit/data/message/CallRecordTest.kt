@@ -44,6 +44,21 @@ class CallRecordTest {
     }
 
     @Test
+    fun aGroupCallsRowIsOursInTheGroupsThreadAddressedToNobody() {
+        val group = CallRecord(id = "j1", outgoing = true, walkie = true, group = true, connectedAt = 1_000L, endedAt = 61_000L)
+        val row = group.toEntity(peerId = "g-1", selfId = "me", startedAt = 1_000L)
+        assertEquals("call:j1", row.id)
+        assertEquals("me", row.senderId)
+        assertNull(row.recipientId)
+        assertEquals("g-1", row.conversationId)
+        assertTrue(row.isStatusNotice)
+        assertEquals(group, CallRecord.decode(row.body))
+        assertEquals(CallOutcome.Completed, group.outcome)
+        // A record from before the field reads as a 1:1 call's.
+        assertEquals(false, CallRecord.decode(record.encode())?.group)
+    }
+
+    @Test
     fun aConnectedCallIsCompletedWithItsLengthWhoeverEndedIt() {
         assertEquals(CallOutcome.Completed, record.outcome)
         assertEquals(222_500L, record.durationMs)

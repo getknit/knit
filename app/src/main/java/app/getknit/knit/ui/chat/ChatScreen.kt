@@ -397,6 +397,7 @@ fun ChatScreen(
     val showPublicConsent by viewModel.showPublicConsent.collectAsStateWithLifecycle()
     val stagedLocation by viewModel.stagedLocation.collectAsStateWithLifecycle()
     val meshCallFirst by viewModel.meshCallFirst.collectAsStateWithLifecycle()
+    val groupCallOffer by viewModel.groupCallOffer.collectAsStateWithLifecycle()
     val peerOnline by viewModel.peerOnline.collectAsStateWithLifecycle()
     val showLocationConsent by viewModel.showLocationConsent.collectAsStateWithLifecycle()
     val showTransferConsent by viewModel.showTransferConsent.collectAsStateWithLifecycle()
@@ -761,6 +762,7 @@ fun ChatScreen(
         onStartCall = viewModel::startCall,
         onStartMeshCall = viewModel::startMeshCall,
         meshCallFirst = meshCallFirst,
+        groupCallOffer = groupCallOffer,
         peerOnline = peerOnline,
         // A peer update's first transfer reads the same disclosure: an Ask takes the receiving side's, a Send the sending side's.
         showTransferConsent = showTransferConsent ?: updateConsent?.let { TransferConsent(incoming = it == UpdateConsent.Ask) },
@@ -1110,6 +1112,8 @@ internal fun ChatScreenContent(
     // bar shows, the live call going to the overflow; else the other way round.
     onStartMeshCall: () -> Unit = {},
     meshCallFirst: Boolean = false,
+    // A group's mesh call this phone is not in (ADR 2026-11.ry36): how many are in it, for the band's Join; null when none.
+    groupCallOffer: Int? = null,
     // A DM's peer seen by a radio of ours right now ([ChatViewModel.peerOnline]): the header avatar's dot.
     peerOnline: Boolean = false,
     showTransferConsent: TransferConsent? = null,
@@ -1967,6 +1971,7 @@ internal fun ChatScreenContent(
                         )
                     }
                     if (state.commonsStale) CommonsStaleNotice(onClick = { onOpenCommonsDetails(conversationId) })
+                    if (groupCallOffer != null && state.canMeshCall) GroupCallNotice(inCall = groupCallOffer, onJoin = onStartMeshCall)
                 }
                 // Cold open: the state is a five-way combine, and its Room arm reads the *whole* thread and folds
                 // every row before it first emits. On a conversation with a lot of history that gap is long
@@ -2701,6 +2706,43 @@ internal fun PinnedBar(
                     modifier = Modifier.size(18.dp),
                 )
             }
+        }
+    }
+}
+
+/**
+ * A group's mesh call this phone is not in (ADR 2026-11.ry36, docs/VOICE_CALLS.md C-3.15-9): "Mesh call · [inCall] in
+ * it", pinned under the header while its members' beacons say it is on, with Join, which asks for the microphone as the
+ * top bar's call button does and then joins the call.
+ */
+@Composable
+private fun GroupCallNotice(
+    inCall: Int,
+    onJoin: () -> Unit,
+) {
+    val gate = rememberCallMicGate()
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth().testTag("chat_group_call"),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(imageVector = Icons.Filled.WifiCalling3, contentDescription = null, modifier = Modifier.size(16.dp))
+            Text(
+                text = pluralStringResource(R.plurals.chat_group_call_band, inCall, inCall),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            // Joining is this button's alone: no intent and no notification action joins a call (C-3.15-8).
+            TextButton(
+                onClick = { gate.runOrRequestThen(onJoin) },
+                enabled = gate.hasMicrophone,
+                modifier = Modifier.testTag("chat_group_call_join"),
+            ) { Text(stringResource(R.string.chat_group_call_join)) }
         }
     }
 }

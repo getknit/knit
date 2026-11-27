@@ -337,7 +337,19 @@ val uiModule =
         }
         // GroupDetailsViewModel takes the group id as a runtime param; the rest are resolved by type.
         viewModel { params ->
-            GroupDetailsViewModel(params.get(), get(), get(), get(), get(), get(), get(), get(), androidContext(), mutes = get<ChatMutes>())
+            GroupDetailsViewModel(
+                params.get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                androidContext(),
+                mutes = get<ChatMutes>(),
+                groupWalkie = if (GROUP_WALKIE_WIRED) get<GroupWalkieEntry>() else null,
+            )
         }
         // A commons' room details, keyed by its conversation id; no store while the commons is hidden.
         viewModel { params ->

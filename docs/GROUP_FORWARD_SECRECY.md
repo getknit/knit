@@ -270,7 +270,10 @@ stay silent and heal via §7 (the DM precedent).
 Processing a member's signed `groupleave` (`GroupRepository.recordDeparture`) retires the group's
 send chains (§4 rule 4: every seed and chain key deleted, the newest epoch number kept) and deletes the
 leaver's outbox row **in the same transaction** as the roster shrink; the next send mints the next
-epoch number, distributed to the remaining members only. The leaver's recv chains drain
+epoch number, distributed to the remaining members only. The seal reads the roster it distributes to inside
+the same write transaction as the mint, so a mint is strictly before or after a departure or a local leave: a
+group left (or deleted) by then mints, seals and sends nothing, in no form — no v1 wrap of the message, no
+cleartext ctl — and a v1 fallback wraps to the roster the seal read. The leaver's recv chains drain
 via the 48 h sweep (their pre-leave frames may still legitimately re-serve). Local leave/delete
 purges the group's ratchet state — receive chains, skipped keys, the outbox — and retires our send chain
 rather than deleting it (§4), so a group re-created with the same people mints past the epoch the others
@@ -281,7 +284,13 @@ they were out — the retired seed is never re-served to them, nor to anyone (`G
 atomic with the roster change in `reconcileGroup`'s transaction). Membership itself is never rate-limited — the rejoiner is back the moment their frame
 lands — but the rekey it triggers is floored per (group, member) at one an hour
 (`InboundPipeline.REJOIN_REKEY_FLOOR_MS`), so a leave/rejoin loop cannot make every member re-mint and
-fan seeds out on each turn. Leave and rejoin are last-writer-wins on the member's own `sentAt`, kept per
+fan seeds out on each turn. A rejoin inside that floor leaves our chains as they are, while the rejoiner's own
+leave purged every chain it held and our outbox row for it went with its departure, so nothing else would ever
+send it the epoch: once the rejoin commits, each member re-sends the rejoiner its current seed through the
+proactive re-send (`MeshManager.flushPendingGroupKeysFor`, unforced, under the per-(group, member) root-keyed
+15-minute seed floor of §3). Inside the floor the rejoiner therefore reads what that epoch sealed while they were out —
+the floor's accepted cost. A member whose chain the departure retired, with nothing minted since, has no seed
+to send; its next send mints, distributed to the roster the rejoin restored. Leave and rejoin are last-writer-wins on the member's own `sentAt`, kept per
 (group, member) in `group_member_clocks` beside the group (never in the notice lines, which the retention
 sweep may drop while the group lives on), so a custody re-serve of a pre-leave frame cannot rejoin them and
 a re-served old leave cannot evict them again.

@@ -42,6 +42,9 @@ class MeshRouter(
     private val suppressThreshold: Int = DEFAULT_SUPPRESS_THRESHOLD,
     private val jitter: () -> Long = { Random.nextLong(jitterWindowMs) },
     private val budget: IngressBudget = IngressBudget(),
+    // The group walkie's frames, metered per link apart from room posts (ADR 2026-11.ry36): a flood of one never spends
+    // the other's tokens.
+    private val walkieBudget: IngressBudget = IngressBudget.groupWalkie(),
     // A send on someone else's behalf that actually went somewhere: the frame and the peers it was sent to —
     // the flood's relay fan-out, and [handOn]'s last hop to a point-to-point frame's addressee. The router
     // reports the fact and nothing else — whether it counts as this phone helping anyone is `ContributionLedger`'s
@@ -52,6 +55,12 @@ class MeshRouter(
     // side effect (`InboundPipeline.signedBySender`): only such a copy is delivered while the guard stands. Fails closed,
     // so a rig with no pipeline drops every guarded copy. Before `onDeliver`, like `onRelayed`.
     private val verifyReopened: suspend (wire: WireEnvelope, envelope: RelayEnvelope) -> Boolean = { _, _ -> false },
+    // Whether a [ONE_HOP_TYPES] frame (a group walkie beacon or chunk) is signed by its sender under a key this phone has
+    // pinned, checked with no side effect (`InboundPipeline.verifiesOneHop`) before it is scheduled for relay: one that is
+    // not is still delivered (the pipeline judges it) and never relayed, so a stranger minting ids cannot spend an honest
+    // relay's walkie budget at every phone downstream (the security design pass of 2026-11-26). Fails closed, so a rig
+    // with no pipeline relays no one-hop frame. Before `onDeliver`, like `onRelayed`.
+    private val verifyOneHop: suspend (wire: WireEnvelope, envelope: RelayEnvelope) -> Boolean = { _, _ -> false },
     // [onLink]: the frame came in on a link, so [fromNodeId] is that link's peer ([InboundFrame.onLink], ADR 2026-11.264w).
     // [proven]: that link proved it ([InboundFrame.proven]), which custody's carry ledger alone reads.
     private val onDeliver: suspend (
@@ -140,7 +149,7 @@ class MeshRouter(
         // (it is evidence of propagation, not a cost — see countOverheard), and a refused frame is never
         // marked seen, so the custody re-serve can bring it through later. The gap between the two lets the
         // same first-seen frame arriving over two links at once spend two tokens; harmless.
-        if (!seen.contains(envelope.id) && budget.meters(envelope) && !budget.admit(fromNodeId)) {
+        if (!seen.contains(envelope.id) && (refuses(budget, envelope, fromNodeId) || refuses(walkieBudget, envelope, fromNodeId))) {
             metrics.onDropped(DropReason.INGRESS_REFUSED)
             return false
         }
@@ -318,8 +327,16 @@ class MeshRouter(
         // so the hop count alone bounds propagation regardless of what ttl a peer claims.
         // A group walkie's beacon and chunks go one relay hop at most, by type (the group mesh call's Phase 1): the ttl is
         // unsigned, so a relay that rewrote it to 8 would otherwise carry live audio across the whole mesh.
-        val effectiveTtl = minOf(wire.ttl, if (envelope.type in ONE_HOP_TYPES) ONE_HOP_TTL else DEFAULT_TTL)
+        val oneHop = envelope.type in ONE_HOP_TYPES
+        val effectiveTtl = minOf(wire.ttl, if (oneHop) ONE_HOP_TTL else DEFAULT_TTL)
         if (wire.hops >= effectiveTtl) return
+        // The router relays before the pipeline verifies anything else (#280), and these types are metered per link
+        // downstream (`walkieBudget`), so an unverified copy handed on spends the walkie tokens of every phone past us: a
+        // one-hop frame is relayed only once its signature has verified under its sender's pinned key.
+        if (oneHop && !verifyOneHop(wire, envelope)) {
+            metrics.onDropped(DropReason.ONE_HOP_UNVERIFIED)
+            return
+        }
         val entry =
             PendingRelay(
                 relayed = wire.relayed(), // only ttl/hops mutate; signed + sig pass through verbatim
@@ -416,6 +433,13 @@ class MeshRouter(
             metrics.onSuppressed()
         }
     }
+
+    // Whether [meter] meters [envelope] and [link]'s bucket in it is empty.
+    private fun refuses(
+        meter: IngressBudget,
+        envelope: RelayEnvelope,
+        link: String,
+    ): Boolean = meter.meters(envelope) && !meter.admit(link)
 
     private companion object {
         /** A copy's signature, the key [SeenSet.spendTry] counts tries under. */

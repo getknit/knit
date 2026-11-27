@@ -271,6 +271,10 @@
     <string name="chat_call_no_relay">“所有通话经由服务器”已开启，但没有可用的 TURN 服务器，因此此通话无法接通。如仍要拨打，请在“设置 → 通话”中关闭此项。</string>
     <string name="chat_call_mic_denied">Knit 需要麦克风权限才能通话</string>
     <string name="chat_mesh_call">Mesh 通话</string>
+    <plurals name="chat_group_call_band">
+        <item quantity="other">Mesh 通话 · %d 人参与</item>
+    </plurals>
+    <string name="chat_group_call_join">加入</string>
     <string name="chat_mesh_call_peer_too_old">对方需要支持 Mesh 通话的 Knit 版本才能接听</string>
     <string name="chat_call_record_outgoing">呼出通话</string>
     <string name="chat_call_record_incoming">呼入通话</string>
@@ -555,6 +559,11 @@
     <string name="chat_transfer_consent_accept">继续</string>
     <string name="chat_transfer_consent_decline">以后再说</string>
     <string name="notif_transfer_offer">想向你发送 %1$s</string>
+    <string name="notif_group_call_one">%1$s 正在 Mesh 通话中</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="other">%1$s 和另外 %2$d 人正在 Mesh 通话中</item>
+    </plurals>
+    <string name="notif_group_call_public">群组中有 Mesh 通话</string>
     <string name="notif_transfer_offer_sized">想向你发送 %1$s（%2$s）</string>
     <string name="notif_update_request">请求获取你的 Knit %1$s</string>
     <string name="update_landed_title">Knit 已更新到 %1$s</string>

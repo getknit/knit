@@ -77,7 +77,9 @@ class ActiveCallsTest {
             val (active, groups) = active()
             groups.join("s1", "g1", listOf("bob"))
             runCurrent()
-            assertEquals("s1", active.state.value?.id)
+            // Drawn under the join's own id (ADR 2026-11.ry36), which a glare switch keeps.
+            assertEquals(groups.state.value?.callId, active.state.value?.id)
+            assertEquals("g1", active.state.value?.group)
             active.setMuted(true)
             runCurrent()
             assertEquals(true, groups.state.value?.muted)

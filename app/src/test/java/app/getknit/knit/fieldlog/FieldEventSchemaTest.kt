@@ -358,6 +358,12 @@ class FieldEventSchemaTest {
             """{"t":42,"e":"talk","dir":"IN","chunks":5,"lost":1,"wait":700,"spread":2400}""",
             line(FieldEvent.Talk(TalkDirection.IN, chunks = 5, lost = 1, waitMs = 700, spreadMs = 2_400)),
         )
+        // A group session's burst names its speaker, as the log's pseudonym and never the node id (ADR 2026-11.ry36).
+        val speaker = "abcdefghijklmnopqrstuvwxyz"
+        assertEquals(
+            """{"t":42,"e":"talk","dir":"IN","chunks":5,"lost":0,"wait":700,"spread":2400,"from":"${names.of(speaker)}"}""",
+            line(FieldEvent.Talk(TalkDirection.IN, chunks = 5, lost = 0, waitMs = 700, spreadMs = 2_400, speaker = speaker)),
+        )
         assertEquals(
             """{"t":42,"e":"walkie_end","burstsOut":3,"burstsIn":2,"chunksOut":18,"failed":1,"chunksIn":11,"lost":2,""" +
                 """"transit":420,"jitter":35,"hand":12,"frameOut":310,"frameIn":305}""",

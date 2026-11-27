@@ -315,6 +315,12 @@ class CallActivity :
         val link by (walkie?.link ?: NO_LINK).collectAsState()
         val routing by system.routing.collectAsState()
         val lines by (transcriber?.lines ?: NO_LINES).collectAsState()
+        // A group session's transcript names each line's speaker as the chat does (ADR 2026-11.ry36).
+        val speakers = remember(lines) { lines.mapNotNullTo(HashSet()) { it.speaker } }
+        var speakerNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+        LaunchedEffect(speakers, group) {
+            speakerNames = if (group == null) emptyMap() else speakers.associateWith { callerName(peers, it) }
+        }
         val model by (stt?.state ?: NO_MODEL).collectAsState()
         // Off until read, so the card never flashes up on a phone that switched transcripts off or closed the offer.
         val transcriptsOn by (transcriptStore?.enabled ?: NO_SWITCH).collectAsState(initial = false)
@@ -360,7 +366,7 @@ class CallActivity :
             transcript =
                 stt
                     ?.takeIf { transcriptsOn && (model == SttModelState.Ready || !offerDismissed) }
-                    ?.let { store -> TranscriptUi(lines, model, store.model.bytes, metered) },
+                    ?.let { store -> TranscriptUi(lines, model, store.model.bytes, metered, speakerNames) },
             onSttDownload = { stt?.download() },
             onSttCancel = { stt?.cancel() },
             onSttDismiss = { lifecycleScope.launch { transcriptStore?.dismissOffer() } },

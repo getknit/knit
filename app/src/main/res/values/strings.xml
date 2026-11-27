@@ -367,6 +367,12 @@
     <string name="chat_call_no_relay">Relay all calls is on, but no TURN server is available, so this call can\'t connect. Turn it off in Settings → Calls to call anyway.</string>
     <string name="chat_call_mic_denied">Knit needs the microphone to call</string>
     <string name="chat_mesh_call">Mesh call</string>
+    <!-- A group thread's band while a mesh call this phone is not in is on (ADR 2026-11.ry36); Join joins it. -->
+    <plurals name="chat_group_call_band">
+        <item quantity="one">Mesh call · %d in it</item>
+        <item quantity="other">Mesh call · %d in it</item>
+    </plurals>
+    <string name="chat_group_call_join">Join</string>
     <string name="chat_mesh_call_peer_too_old">They need a build of Knit with mesh calls to take one</string>
     <!-- A call's line in its thread and its chat-list preview (call/CallLog, docs/VOICE_CALLS.md §3.12) -->
     <string name="chat_call_record_outgoing">Outgoing call</string>
@@ -705,6 +711,14 @@
     <string name="chat_transfer_consent_decline">Not now</string>
     <!-- The direct-transfer offer heads-up. Its own notification, so it wears the transfer mark. -->
     <string name="notif_transfer_offer">Wants to send you %1$s</string>
+    <!-- A group's mesh call this phone is not in (ADR 2026-11.ry36): the heads-up's line under the group's name, and the
+         same heads-up on the lock screen, which says a call is on, never who or where. -->
+    <string name="notif_group_call_one">%1$s is on a mesh call</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="one">%1$s and %2$d other are on a mesh call</item>
+        <item quantity="other">%1$s and %2$d others are on a mesh call</item>
+    </plurals>
+    <string name="notif_group_call_public">Mesh call in a group</string>
     <string name="notif_transfer_offer_sized">Wants to send you %1$s (%2$s)</string>
     <!-- A nearby contact asked this phone for its version of Knit (ADR 2026-11.29m7). %1$s is this phone's version, e.g. 2.14.0. -->
     <string name="notif_update_request">Asked for your Knit %1$s</string>

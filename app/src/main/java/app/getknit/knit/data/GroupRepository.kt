@@ -31,6 +31,9 @@ class GroupRepository(
 
     fun observeGroup(groupId: String): Flow<GroupEntity?> = dao.observeById(groupId)
 
+    /** A number that moves on every leave and rejoin applied in [groupId] ([GroupDao.observeClockSum]). */
+    fun observeRosterClock(groupId: String): Flow<Long> = dao.observeClockSum(groupId)
+
     /** [ids]' rows alone, as they change; an empty set is answered without a query (ADR 2026-10.jbsa). */
     fun observeGroups(ids: Set<String>): Flow<List<GroupEntity>> = if (ids.isEmpty()) flowOf(emptyList()) else dao.observeByIds(ids)
 
@@ -166,7 +169,9 @@ class GroupRepository(
      * [recordDeparture] reads back), a "member rejoined" notice stamped with it, and — when [rekey] — the same rekey a departure
      * forces: our send chains are retired so the next send mints a fresh epoch, distributed to the roster as it
      * is *now*, and the rejoiner reads nothing sealed while they were out. [rekey] is the caller's
-     * per-(group, member) floor, so a leave/rejoin loop cannot make every member re-mint on each turn.
+     * per-(group, member) floor, so a leave/rejoin loop cannot make every member re-mint on each turn; inside it our
+     * chains stay as they are, and the caller sends the rejoiner our current seed once this commits
+     * (`InboundPipeline.reconcileGroup`), since their own leave dropped every chain they held.
      * The group's spool root is untouched: a rejoiner adopts the current one from the next gossip.
      */
     suspend fun recordRejoin(

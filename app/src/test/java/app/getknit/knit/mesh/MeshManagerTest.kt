@@ -3,6 +3,7 @@ package app.getknit.knit.mesh
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.room3.Room
 import androidx.test.core.app.ApplicationProvider
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.contacts.DirectContacts
 import app.getknit.knit.data.AttachmentIdentities
 import app.getknit.knit.data.AttachmentStore
@@ -5318,6 +5319,134 @@ class MeshManagerTest {
             assertFalse("the stored group row is never pendingKey", rig.saved.single().pendingKey)
         }
 
+    /**
+     * The departure guard (the crypto design pass of 2026-11-26): a group send read its roster before the seal took the
+     * lock, and Carol's departure committed in between — its forced rekey is what makes this seal mint. The minted seed
+     * goes to the roster the row holds after the seal, so Bob gets it and Carol, who left, gets nothing, on the chat path
+     * and the beacon's alike; a group left in between takes no seed and sends nothing.
+     */
+    @Test
+    fun aMintAfterADepartureCommittedBetweenTheFindAndTheSealSkipsTheLeaver() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val carol = party()
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            rig.pinRatchetCapable(carol, RatchetCrypto.generateKeyPair().pub)
+            val everyone = listOf(rig.me.nodeId, rig.bob.nodeId, carol.nodeId)
+            val held =
+                GroupEntity(
+                    groupId = "g-1",
+                    name = "",
+                    members = GroupMembersStore.encode(everyone),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 1L,
+                )
+            val departed =
+                held.copy(
+                    members = GroupMembersStore.encode(everyone - carol.nodeId),
+                    departed = GroupMembersStore.encode(listOf(carol.nodeId)),
+                )
+            val stale = GroupInfo(id = "g-1", members = everyone, createdBy = rig.me.nodeId)
+
+            // The chat path: the caller's roster is from before the departure, the row is from after.
+            coEvery { rig.groups.find("g-1") } returns departed
+            assertTrue(rig.manager.sendChat("after carol left", group = stale))
+            advanceUntilIdle()
+            val seeds = rig.sentChatFrames().filter { it.group == null }
+            assertEquals(listOf(rig.bob.nodeId), seeds.map { it.recipientId })
+            assertNull("a seed went to the member who left", rig.groupRatchet.keySend("g-1", carol.nodeId))
+            assertEquals(1, rig.groupRatchet.keySend("g-1", rig.bob.nodeId)?.sentEpoch)
+
+            // The beacon's: its own find still saw Carol, the departure commits (retiring the chain) before the seal.
+            GroupRatchetRepository(rig.db.groupRatchetDao()).retireSendChains("g-1")
+            coEvery { rig.groups.find("g-1") } returnsMany listOf(held, departed)
+            val sent = rig.sentChatFrames().size
+            rig.manager.sendGroupTalkKey("g-1", FrameId.new(), GroupCallManager.freshKey())
+            advanceUntilIdle()
+            val beaconSeeds = rig.sentChatFrames().drop(sent).filter { it.group == null }
+            assertEquals(listOf(rig.bob.nodeId), beaconSeeds.map { it.recipientId })
+            assertNull(rig.groupRatchet.keySend("g-1", carol.nodeId))
+            assertEquals(2, rig.groupRatchet.keySend("g-1", rig.bob.nodeId)?.sentEpoch)
+
+            // Left in between: the mint distributes nothing and the seal is dropped.
+            GroupRatchetRepository(rig.db.groupRatchetDao()).retireSendChains("g-1")
+            coEvery { rig.groups.find("g-1") } returnsMany listOf(held, held.copy(left = true))
+            val before = rig.sentFrames().size
+            assertFalse(rig.manager.sendGroupTalkKey("g-1", FrameId.new(), GroupCallManager.freshKey()))
+            advanceUntilIdle()
+            assertEquals("a left group drew a seed or a beacon", before, rig.sentFrames().size)
+        }
+
+    /**
+     * The departure guard's left case on the paths a null used to turn into a fallback (the crypto review of 2026-11-26):
+     * a local leave committing between the caller's read of the group and the seal. The chat path floods no v1 wrap to
+     * the stale roster and writes no row into the thread the leave deleted; a reaction floods no cleartext frame; and no
+     * keyed send chain is left in the group for a re-created one of the same id to inherit.
+     */
+    @Test
+    fun aLeaveCommittedBetweenTheFindAndTheSealSendsNothingInAnyFormAndMintsNoChain() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val everyone = listOf(rig.me.nodeId, rig.bob.nodeId)
+            val left =
+                GroupEntity(
+                    groupId = "g-1",
+                    name = "",
+                    members = GroupMembersStore.encode(everyone),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 1L,
+                    left = true,
+                )
+            val stale = GroupInfo(id = "g-1", members = everyone, createdBy = rig.me.nodeId)
+            coEvery { rig.groups.find("g-1") } returns left
+
+            assertFalse(rig.manager.sendChat("after i left", group = stale))
+            rig.manager.sendReaction("gm1", "🔥", group = stale)
+            advanceUntilIdle()
+
+            assertTrue("a frame went out for a left group", rig.sentFrames().isEmpty())
+            assertTrue("a row was written into the left thread", rig.saved.isEmpty())
+            assertNull("a left group holds a send chain", GroupRatchetRepository(rig.db.groupRatchetDao()).sendChain("g-1"))
+            assertEquals(0L, rig.metrics.groups().groupSealedV1Fallback)
+            assertEquals(0L, rig.metrics.seals().reactionsSealedFallback)
+        }
+
+    /**
+     * A departure between the caller's read and the seal, then a seed that cannot seal to a remaining member: the post
+     * falls back to v1, wrapped to the roster the seal read — never to the caller's, which still names the leaver.
+     */
+    @Test
+    fun aV1FallbackAfterADepartureUnderTheSealWrapsToTheRosterTheSealRead() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val carol = party()
+            rig.pinRatchetCapable(rig.bob, lowOrderPoint)
+            rig.pinRatchetCapable(carol, RatchetCrypto.generateKeyPair().pub)
+            val everyone = listOf(rig.me.nodeId, rig.bob.nodeId, carol.nodeId)
+            coEvery { rig.groups.find("g-1") } returns
+                GroupEntity(
+                    groupId = "g-1",
+                    name = "",
+                    members = GroupMembersStore.encode(everyone - carol.nodeId),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 1L,
+                    departed = GroupMembersStore.encode(listOf(carol.nodeId)),
+                )
+
+            assertTrue(
+                rig.manager.sendChat("bob's seed fails", group = GroupInfo(id = "g-1", members = everyone, createdBy = rig.me.nodeId)),
+            )
+            advanceUntilIdle()
+
+            val frame = rig.sentChatFrames().single { it.group != null }
+            val enc = WireCodec.decodePayload<ChatContent>(frame.payload)!!.enc!!
+            assertEquals(1, enc.v)
+            assertEquals(listOf(rig.bob.nodeId), enc.keys.map { it.to })
+            assertTrue("a seed went to the member who left", rig.sentChatFrames().none { it.recipientId == carol.nodeId })
+            assertEquals(1L, rig.metrics.groups().groupSealedV1Fallback)
+        }
+
     @Test
     fun theSeedDmCarriesTheGroupsFoundingRosterWhenTheRowIsHeld() =
         runTest(UnconfinedTestDispatcher()) {
@@ -5331,20 +5460,23 @@ class MeshManagerTest {
                 rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
                 val group = GroupInfo(id = "g-1", members = listOf(rig.me.nodeId, rig.bob.nodeId), createdBy = rig.me.nodeId)
                 // Explicit either way: the relaxed mock would otherwise hand back a blank entity, not null.
-                coEvery { rig.groups.find("g-1") } returns
-                    if (withRow) {
-                        GroupEntity(
-                            groupId = "g-1",
-                            name = "Team",
-                            members = GroupMembersStore.encode(group.members),
-                            createdBy = rig.me.nodeId,
-                            createdAt = 1L,
-                            photoHash = "ph1",
-                            photoUpdatedAt = 42L,
-                        )
-                    } else {
-                        null
-                    }
+                val row =
+                    GroupEntity(
+                        groupId = "g-1",
+                        name = "Team",
+                        members = GroupMembersStore.encode(group.members),
+                        createdBy = rig.me.nodeId,
+                        createdAt = 1L,
+                        photoHash = "ph1",
+                        photoUpdatedAt = 42L,
+                    )
+                // Without a row the seed carries no roster. The mint's own read of the row (the departure guard) must
+                // still find it, or nothing is distributed at all: the row goes between that read and the payload's.
+                if (withRow) {
+                    coEvery { rig.groups.find("g-1") } returns row
+                } else {
+                    coEvery { rig.groups.find("g-1") } returnsMany listOf(row, null)
+                }
                 assertTrue(rig.manager.sendChat("mint", group = group))
                 advanceUntilIdle()
                 val seedDm = rig.sentChatFrames().single { it.recipientId == rig.bob.nodeId }

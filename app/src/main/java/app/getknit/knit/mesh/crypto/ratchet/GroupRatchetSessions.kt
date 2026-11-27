@@ -164,12 +164,28 @@ class GroupRatchetSessions(
         memberId: String,
     ): GroupKeySendState? = store.keySend(groupId, memberId)
 
-    /** One sealed group-form frame; [minted] non-null when this seal started a fresh epoch — the caller
-     *  MUST distribute it to the roster (and record the outbox rows) before flooding the frame. */
-    class SealedGroup(
-        val env: EncEnvelope,
-        val minted: GroupSeed?,
-    )
+    /** What [sealGroup] made of one outbound group frame. */
+    sealed interface GroupSeal {
+        /**
+         * One sealed group-form frame; [minted] non-null when this seal started a fresh epoch — the caller MUST distribute
+         * it to [roster] (and record the outbox rows) before flooding the frame. [roster] is what the caller's roster read
+         * answered inside the seal's critical section.
+         */
+        class Sealed(
+            val env: EncEnvelope,
+            val minted: GroupSeed?,
+            val roster: List<String>,
+        ) : GroupSeal
+
+        /**
+         * The group was gone or left when the seal took the lock: nothing was minted, sealed or persisted, and the caller
+         * sends nothing — no v1 wrap, no cleartext (the crypto review of 2026-11-26).
+         */
+        data object Gone : GroupSeal
+
+        /** The engine could not seal; nothing was persisted. */
+        data object Failed : GroupSeal
+    }
 
     /**
      * Seals one outbound group frame under our send chain for [groupId], minting a fresh epoch when
@@ -177,6 +193,14 @@ class GroupRatchetSessions(
      * arrives here as a retired chain, so the mint numbers past it, and a wipe as none). Runs read → mint →
      * seal → persist atomically under the shared lock; distribution of a minted seed happens strictly AFTER
      * (the caller seals per-member ctl DMs via [RatchetSessions.sealDm], which takes this same lock).
+     *
+     * [roster] is the departure guard (the crypto review of 2026-11-26): the caller's read of the group's row, run first
+     * inside the same write transaction as the mint, so a local leave, a delete or a member's departure commits strictly
+     * before or after it. Null — the row is gone or left — makes this [GroupSeal.Gone] before any chain is read or
+     * written: a left group never mints, and a re-created group of the same id never inherits a keyed chain no seed went
+     * out for. A leave after the mint purges the chain the mint persisted, and a departure after it retires it, so the
+     * minted seed only ever goes to a roster read in order with both. It reads the database alone and must not take this
+     * facade's lock.
      */
     suspend fun sealGroup(
         groupId: String,
@@ -184,17 +208,19 @@ class GroupRatchetSessions(
         plaintext: ByteArray,
         aad: ByteArray,
         now: Long,
-    ): SealedGroup? =
+        roster: suspend () -> List<String>?,
+    ): GroupSeal =
         locked {
+            val members = roster() ?: return@locked GroupSeal.Gone
             var chain = store.sendChain(groupId)
             var minted: GroupSeed? = null
             if (engine.needsNewEpoch(chain, now)) {
                 chain = engine.mint(groupId, selfNodeId, prevEpoch = chain?.epoch ?: 0, now = now)
                 minted = GroupSeed(epoch = chain.epoch, seed = chain.seed, mintedAt = chain.mintedAt)
             }
-            val sealed = engine.seal(checkNotNull(chain), plaintext, aad) ?: return@locked null
+            val sealed = engine.seal(checkNotNull(chain), plaintext, aad) ?: return@locked GroupSeal.Failed
             store.commitSend(sealed.chain)
-            SealedGroup(sealed.toEnvelope(), minted)
+            GroupSeal.Sealed(sealed.toEnvelope(), minted, members)
         }
 
     /** Our retained seeds for [groupId] (current + draining previous), newest first — the

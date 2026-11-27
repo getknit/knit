@@ -704,13 +704,14 @@ val meshModule =
                             .onFailure { Log.w("KnitCall", "walkie chunk dropped: ${it.javaClass.simpleName}") }
                     }
                 },
-                // The group walkie's beacon keys and chunks (the group mesh call's Phase 1, `GROUP_WALKIE_WIRED`) go the
-                // same late-bound, never-throwing way, to the group session and the call layer; nothing without it.
+                // The group walkie's beacons and chunks (ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`) go the same late-bound,
+                // never-throwing way, to the group session and the call layer; nothing without it. Every beacon of a group
+                // this phone holds reaches the call layer, joined or not: one for a session it is not in is an offer.
                 groupWalkieWired = GROUP_WALKIE_WIRED,
-                onGroupTalkKey = { sender, groupId, sid, kid, k, stamp ->
+                onGroupBeacon = { sender, groupId, beacon, stamp ->
                     GROUP_WALKIE_WIRED &&
-                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onTalkKey(sender, groupId, sid, kid, k, stamp) == true }
-                            .onFailure { Log.w("KnitCall", "group talk key dropped: ${it.javaClass.simpleName}") }
+                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onBeacon(sender, groupId, beacon, stamp) == true }
+                            .onFailure { Log.w("KnitCall", "group call beacon dropped: ${it.javaClass.simpleName}") }
                             .getOrDefault(false)
                 },
                 groupTalkKey = { sender, kid ->

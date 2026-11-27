@@ -460,21 +460,25 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     lines; credentials are never logged). Each `webrtc: route <local>/<remote> (<libwebrtc's reason>)` is followed by
     `webrtc: pairs …`: every answered candidate pair, fastest first, with its round trip and the selected one starred —
     what a switch to a relay pair was chosen on.
-  - **The group walkie** (the group mesh call's Phase 1 spike, debug builds only, `GROUP_WALKIE_WIRED`;
-    `.agents/memory/roadmap.md`): `--es op groupstart --es group <groupId|name>` joins the channel of a group this phone
-    is in (named by its id, or by its shared name when that names one group), the same `gw-<groupId>` session its chat's
-    Mesh call button joins, and replies its `session` id, `groupId` and the `members` it sends to; `--es op groupjoin
-    --es group <groupId> --es session <id>` joins another session by its id (nothing on the wire announces a session in
-    this phase); `groupleave` leaves. A join with Knit in
-    the foreground opens the call screen (`screen: true`), which starts the microphone's service once RECORD_AUDIO is
-    granted. Members this phone blocked, or whose DM it never accepted, are left out of the session. In a session, `talk`
-    (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk once, as one signed `gtalk`
-    frame every member in range opens under this phone's talk key (its `gcall` beacon goes out on joining and every 20 s),
-    and `state`'s `group` block names the `session`, its `members`, when each was last `heard` and who is `speaking`.
-    `STATE`'s `metrics.dropsByReason` counts the group frames refused: `GROUP_WALKIE_STALE` (a stamp more than
-    `GroupCallManager.FRESH_MS` from this phone's clock), `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` (beacons) and
-    `GROUP_TALK_UNOPENED` (chunks). A phone in a session answers a 1:1 call busy. The oracle is logcat under `KnitCall`: `walkie: heard
-    burst <n> from <member>: …` per burst heard, and `walkie: burst <b> of <ms>ms to <members> …` per burst sent.
+  - **The group walkie** (group mesh calls, ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15, debug builds only,
+    `GROUP_WALKIE_WIRED`): `--es op groupstart --es group <groupId|name>` joins the call of a group this phone is in
+    (named by its id, or by its shared name when that names one group) as its chat's Mesh call button does: the session
+    the group's beacons offer, or a new one. It replies its `session` id, `groupId` and the `members` it sends to.
+    `--es op groupjoin --es group <groupId> --es session <id>` joins one session by its id; `groupleave` leaves. A join
+    with Knit in the foreground opens the call screen (`screen: true`), which starts the microphone's service once
+    RECORD_AUDIO is granted. Members this phone blocked, or whose DM it never accepted, are left out of the session. In a
+    session, `talk` (with `--es pcm <file>`, no microphone or call screen needed) and `vox` send each chunk once, as one
+    signed `gtalk` frame every member in range opens under this phone's talk key (its HERE beacon goes out on joining,
+    on each new key and 4 s after it, then every 20 s; a LEAVE as it leaves). `state`'s `group` block names the
+    `session`, the call's own `callId`, its `members`, who is `inCall` (a live HERE), when each was last `heard` and who
+    is `speaking`; `groupOffers` lists the calls this phone could join, by group, with who is in each — the oracle for
+    the heads-up (a session in it that this phone never joined posts one) and the thread's band. `STATE`'s
+    `metrics.dropsByReason` counts the group frames refused: `GROUP_WALKIE_STALE` (a stamp more than
+    `GroupCallManager.FRESH_MS` from this phone's clock), `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
+    `GROUP_CALL_MALFORMED` (beacons), `GROUP_TALK_UNOPENED` (chunks) and `ONE_HOP_UNVERIFIED` (a `gcall` or `gtalk`
+    delivered here but not relayed, its signature not verified against a pinned key). A phone in a session answers a 1:1 call busy. The oracle is logcat under
+    `KnitCall`: `walkie: heard burst <n> from <member>: …` per burst heard, `walkie: burst <b> of <ms>ms to <members> …`
+    per burst sent, and `group walkie: moved from <a> to <b> …` per glare switch.
   - **The Wi-Fi Direct leg** (§3.10, ADR 2026-10.kxnw): `state` adds `directMode` and `direct` (the radio's owner,
     each leg as `<id>:host|join:Starting|Up|Over`, and the group interface), and a `route` ending `/wifi-direct` is a
     pair on the group. `--es op direct --es mode prewarm|answer|off` sets when a call between neighbours raises its

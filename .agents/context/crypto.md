@@ -489,33 +489,65 @@ LoRa plane (2026-09.ggq4).
   contacts trigger).
 
 - **When touching the group walkie's frames — `FrameType.GROUP_CALL` (`gcall`) / `GROUP_TALK` (`gtalk`),
-  `MessageContent.CTL_GROUP_TALK_KEY` / `gt` (`GroupTalkKeyPayload`), `mesh/crypto/GroupTalkSeal`, `MeshManager.sendGroupTalkKey`
-  / `sendGroupTalk` / `talkKeyPayload`, `InboundPipeline.handleGroupCall` / `handleGroupTalk` / `groupWalkieFresh` / `groupWalkieWired`,
-  `MeshRouter.ONE_HOP_TYPES`, `GroupCallManager.FRESH_MS`, or the `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` / `GROUP_TALK_UNOPENED` /
-  `GROUP_WALKIE_STALE` drops:** READ
-  `.agents/memory/roadmap.md`'s "Group mesh calls" entry and `GroupTalkSeal`'s KDoc; no ADR yet (Phase 2 owes it, with
-  `docs/VOICE_CALLS.md` §3.15). Debug builds only (`GROUP_WALKIE_WIRED`). The beacon is a `CTL_GROUP_TALK_KEY` sealed
-  **once per (join, kid)** on the group sender-key ratchet under `GroupTalkSeal.beaconAad` (no frame id, no `sentAt`) and
-  re-sent verbatim in fresh signed envelopes at ttl 1; a seal per beacon would mint an epoch every ~67 minutes and run
-  receivers into `MAX_ADOPTIONS_PER_DAY`. A failed seal is retried no sooner than `TALK_KEY_RESEAL_FLOOR_MS`; a null group
-  seal sends nothing, never v1. The receiver takes it on its own path (never `decryptAndDeliverGroup`'s failure branch, a
-  key request or a reset, #218), only from a current, accepted, unblocked member of a group it holds, and **never
-  commits** a talk key: decided on the peek, so a phone that joins (or rejoins) after the first copy still opens a later
-  one; any other content in a beacon commits and delivers nothing, and a talk key inside a `chat` is
-  `commitGroupCtl`'s no-op. Both types are dropped unread where `GROUP_WALKIE_WIRED` is off, and refused before any open
-  when their signed `sentAt` is more than `GroupCallManager.FRESH_MS` (60 s) from our clock either way
-  (`GROUP_WALKIE_STALE`): the beacon's stamp orders a speaker's keys and sets the first stamp the call layer's replay floor
-  counts from (`GroupCallManager.onTalkKey` / `admit`), so a recording is good for a minute at most, whoever flushes a
-  listener's seen set (the security follow-ups of 2026-11-25; the maintainer's bound). A speaker whose clock is more than
-  a minute off is not heard, and frames of one far ahead pass when re-aired once our clock catches up: accepted for the
-  spike, gated in Phase 2. A chunk opens under
-  the `SessionKey` the call layer hands for (sender, kid): its key and the joined session's id. The chunk is AES-256-GCM under `HKDF(k, sid, "knit/gtalk/v1/chunk")`, its nonce the frame id's
+  `MessageContent.CTL_GROUP_TALK_KEY` / `gt` (`GroupTalkKeyPayload`, its `ph` / `PHASE_HERE` / `PHASE_LEAVE`), `mesh/crypto/GroupTalkSeal`,
+  `MeshManager.sendGroupTalkKey` / `sendGroupCallLeave` / `beaconPayload` / `talkKeySeals` / `sendGroupTalk`, `InboundPipeline.handleGroupCall` /
+  `beaconOf` / `beaconGroupOf` / `handleGroupTalk` / `groupWalkieFresh` / `groupWalkieWired` / `verifiesOneHop` / the `onGroupBeacon` hook,
+  `MeshRouter.ONE_HOP_TYPES` / `verifyOneHop`, `GroupCallManager.FRESH_MS`, or the `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
+  `GROUP_CALL_MALFORMED` / `GROUP_TALK_UNOPENED` / `GROUP_WALKIE_STALE` / `ONE_HOP_UNVERIFIED` drops:** READ ADR 2026-11.ry36,
+  `.agents/memory/roadmap.md`'s "Group mesh calls" entry and `GroupTalkSeal`'s KDoc (`docs/VOICE_CALLS.md` §3.15).
+  Debug builds only (`GROUP_WALKIE_WIRED`). A beacon is a `CTL_GROUP_TALK_KEY` sealed **once per (group, sid, kid, phase)** on
+  the group sender-key ratchet under `GroupTalkSeal.beaconAad` (no frame id, no `sentAt`) and re-sent verbatim in fresh
+  signed envelopes at ttl 1; a seal per beacon would mint an epoch every ~67 minutes and run receivers into
+  `MAX_ADOPTIONS_PER_DAY`. The seals sit in a three-slot access-ordered cache (the live here, its leave, the next key's
+  here), so a leave never evicts the here still being re-sent. A failed seal is retried no sooner than
+  `TALK_KEY_RESEAL_FLOOR_MS`; a null group seal sends nothing, never v1. **The phase:** `p` is absent on a here (byte-identical
+  to Phase 1) and 1 on a leave, which names the kid last beaconed and carries an **empty** `k` — never pad it to a key's
+  length, since a decoder that predates `p` would read the padding as a key; so the phase shows in the ciphertext's
+  length. A leave is sealed at leave time, never in advance, only while the group is held and not left, and not without
+  a radio link (it is sent once). The receiver takes a beacon on its own path (never `decryptAndDeliverGroup`'s failure
+  branch, a key request or a reset, #218), only from a current, accepted, unblocked member of a group it holds **whose
+  thread is accepted too** (a group in message requests makes no offer), and **never commits** one: decided on the peek,
+  so a phone that joins (or rejoins) after the first copy still opens a later one; any other content in a beacon commits
+  and delivers nothing, and a talk key inside a `chat` is `commitGroupCtl`'s no-op. Every well-shaped beacon, here or
+  leave, joined or not, goes to the call layer (`GroupCallManager.onBeacon`: an offer for a session not joined); a sid
+  `FrameId.toBytesOrNull` refuses, a here whose `k` is not 32 B, a leave with any `k` and an unknown phase are
+  `GROUP_CALL_MALFORMED`, never handed on and never reset evidence. A here's key is zeroed after the hook. Both types are
+  dropped unread where `GROUP_WALKIE_WIRED` is off, and refused before any open when their signed `sentAt` is more than
+  `GroupCallManager.FRESH_MS` (60 s) from our clock either way (`GROUP_WALKIE_STALE`): the stamp orders a member's
+  beacons and sets the first stamp the replay floor counts from, so a recording is good for a minute at most. **Verify
+  before relay:** the router relays before the pipeline verifies (#280), so a `ONE_HOP_TYPES` frame is relayed only when
+  `verifyOneHop` (`InboundPipeline.verifiesOneHop`: signed, a pinned bundle, `NodeId` match, `MessageCrypto.verify`, no
+  side effects) passes; an unverified copy is still delivered and counted `ONE_HOP_UNVERIFIED`. It stops a stranger's
+  forged or unpinned junk spending the walkie bucket at every phone past an honest relay; an identity that is pinned
+  (its profile flooded) still passes, and keying the bucket on the proven link (#283) is the follow-up. **The departure
+  guard:** the caller's `GroupInfo` is read before `sealGroup`'s lock, so `GroupRatchetSessions.sealGroup` takes a
+  `roster` read (`MeshManager.heldOthers`) that runs first **inside** its `locked()` block, in the same write transaction as
+  the mint: mint and leave, delete or departure are strictly ordered (a departure's tombstone commits with its rekey, ADR
+  2026-10.xgwj). A row gone or left there is `GroupSeal.Gone`: nothing minted, sealed or persisted, and
+  `GroupSealing.Gone` / `ChatSealing.GroupGone` send nothing in any form — no v1 wrap, no cleartext reaction, no row saved
+  into the deleted thread. Otherwise the seed goes to the caller's members less the row's `departed`, and a v1 fallback
+  (ineligible member, failed distribution) wraps to that same set, never to the caller's roster. On the chat path in
+  release builds too. **A rejoin inside the rejoin-rekey floor** (ADR 2026-09.v6fu) leaves our chains as they are while
+  the rejoiner's own leave dropped every chain it held, so `reconcileGroup` flushes it our current seed
+  (`flushGroupKeys(rejoiner, false)`, under the 15-min root-keyed seed floor; the outbox row went with the departure, so no
+  force). With our chain retired by the departure and nothing minted since, there is no seed to send (root-only at most):
+  the next seal mints, and that seed goes to the roster the rejoin restored. The rejoiner inside the floor can open what
+  we sealed under that epoch while it was out (the floor's accepted cost). A
+  chunk opens under the `SessionKey` the call layer hands for (sender, kid): its key and the joined session's id. The
+  chunk is AES-256-GCM under `HKDF(k, sid, "knit/gtalk/v1/chunk")`, its nonce the frame id's
   first 12 random bytes, its AAD `header(id, sender, sentAt, sid)`, its clear `b`/`q` equal to the plaintext's; the
   call layer's replay floor (`GroupCallManager.admit`) owns replays. Both types are one relay hop by type in
   `scheduleRelay`, never custodial, cast, fanned out, carried by a direct link or LoRa, and in `NO_KEY_REQUEST_TYPES`.
   Never a key in a log line or a `toString`. Regression: `GroupTalkSealTest` (the pins), `MessageContentTest`'s talk-key
-  case, `InboundPipelineTest`'s beacon and chunk cases, `MeshRouterTest.aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays`,
-  `GroupTalkLabTest`.
+  and phase cases, `GoldenVectorTest`'s `messageContentGroupTalkKey*` / `groupTalkChunk`, `InboundPipelineTest`'s beacon
+  and chunk cases, `MeshRouterTest.aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays` /
+  `anUnverifiedGroupWalkieFrameIsDeliveredButNeverRelayed`,
+  `MeshManagerTest.aMintAfterADepartureCommittedBetweenTheFindAndTheSealSkipsTheLeaver` /
+  `aLeaveCommittedBetweenTheFindAndTheSealSendsNothingInAnyFormAndMintsNoChain` /
+  `aV1FallbackAfterADepartureUnderTheSealWrapsToTheRosterTheSealRead`,
+  `GroupRatchetRepositoryTest.aSealWhoseRosterReadFindsTheGroupGoneMintsAndPersistsNothing`,
+  `InboundPipelineTest.aDepartedMemberRejoinsByItsOwnFrameAndItsEarlySeedIsReplayed`,
+  `GroupMembershipLabTest.aChatSealRacingALocalLeaveFloodsNoV1FrameAndLeavesNoKeyedChain`, `GroupTalkLabTest`.
 
 ## Adding an entry
 

@@ -139,28 +139,38 @@ lines.
   fetched with `Network.openConnection` on the gate's network, not okhttp; each burst is one stream fed as the audio
   comes, looked at on `PassGate`'s cadence, one model call at a time, and every stream call holds the lease. A chat voice note
   is written out only on the person's tap, kept on the row, never during a call, and never on the wire (ADR 2026-10.am8d).
-  **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupJoin`,
-  `SpeakerBursts`), `TalkSession` and `WalkieTalk.speaking` / `sendToAll` in `ui/call/WalkieTalk.kt`, `TalkIn.speaker`,
-  `CallManager`'s `busyElsewhere` / `groupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`,
-  `SystemCallRequest.group`, `CallFaces.ofCall` / `groupCallTitle`, `ui/call/GroupWalkieEntry` (`channelOf`), the group
-  chat's Mesh call button (`ChatViewModel.startMeshCall`'s group branch, `groupWalkie`), `GROUP_WALKIE_WIRED` or
-  `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ `.agents/memory/roadmap.md`'s "Group mesh calls" entry — Phase 1 is a debug-only spike: a group session's chunk
-  is one signed `gtalk` frame for the whole group at ttl 1 under the speaker's per-join talk key, which a `gcall` beacon
-  carries on joining and every `WalkieTalk.GROUP_BEACON_MS` (both additive types, no capability bit yet), and the members
-  still joined are tracked from the group's roster and the block list (`GroupCallManager.keepMembers`); joined only
-  through `GroupWalkieEntry`: each group has one channel (`gw-<groupId>`) its chat's Mesh call button and the bridge's
-  `groupstart` both join, with no announcement, and blocked or unaccepted members left out; one call at a time across
-  the two managers; the members' bursts play one after another in
-  arrival order, no burst heard more than `WalkiePolicy.GROUP_MAX_LAG_MS` behind (`TalkQueue.maxLagMs`), and a group
-  session takes no reports (C-3.11-10), casts or transcript. The
-  call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow `CallControl`,
-  which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing walkie call whose
-  `peerId` is its group, ended once left; answering, declining, ringing and calling back stay the 1:1 call's
-  (`CallController` still follows `CallManager` alone). The
-  maintainer's decisions for Phase 2 (notify, never ring; signed chunks; at least one relay hop) are there too. The
-  group frame pulled into Phase 1 (the `gcall` key beacon and the `gtalk` chunk; `MeshManager.sendGroupTalkKey` /
-  `sendGroupTalk`, `GroupCallManager.ownKey` / `onTalkKey` / `talkKey` / `admit`, `CallManager.onGroupTalk`) is the crypto
-  plane's: READ `crypto.md`'s group walkie entry. Its replay window is the call layer's `GroupCallManager.FRESH_MS`
-  (60 s either way of this phone's clock, the maintainer's call of 2026-11-25), and `KEEP_AFTER_LEAVE_MS` (twice it)
-  keeps a left session's floors and retired kids, a dropped member's kids among them, for a join soon after.
+  **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupCallOffer`,
+  `GroupCallLeft`, `GroupBeacon`, `GroupJoin`, `SpeakerBursts`), `call/GroupCallAlerts`, `call/GroupCallUpkeep`,
+  `ui/call/GroupCallNotices`, `TalkSession` and `WalkieTalk.speaking` / `sendToAll` / `groupPath` in
+  `ui/call/WalkieTalk.kt`, `TalkIn.speaker`, `TranscriptLine.speaker`, `CallManager`'s `busyElsewhere` / `groupAdmit` /
+  `onGroupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`, `SystemCallRequest.group`, `CallFaces.ofCall` /
+  `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
+  button and band (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCallOffer`, `GroupCallNotice`),
+  `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-13). Debug builds only. A call is a session
+  whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and
+  each chunk is one signed `gtalk` frame per link, one relay hop, never custodied. Every phone holding the group reads
+  the beacons, joined or not: each member is in one session of a group at a time, the one its newest-stamped beacon
+  names, so a recording or a LEAVE re-aired never moves anyone (C-3.15-5); a session this phone is not in is an
+  `offers` row, which the heads-up (`GroupCallAlerts`: one per group, never for a session joined or left, sound at most
+  once in 10 minutes) and the thread's band offer. Glare moves a joined phone to a session more members are in (ties to
+  the smaller id) only once it was beaconed twice, at most once a minute and three times an hour (`GLARE_FLOOR_MS`,
+  `GLARE_PER_HOUR`): each move seals two beacons, and the design passes of 2026-11-26 found a member grinding ever-
+  smaller ids could otherwise burn every joined phone's group chain past its receivers' daily adoption budget. A change
+  of the roster (`setMembers`) mints a new own key, at most one a minute and two a day per group (`REKEY_FLOOR_MS`,
+  `REKEYS_PER_DAY`, held back to the next tick past them; a glare move while one is due spends it): each mints an
+  epoch, and the security review of 2026-11-26 found a member flipping leave and rejoin could otherwise run every
+  joined phone past its receivers' daily adoption budget. A block only filters what plays. Leaving emits `GroupCallLeft`:
+  `GroupCallUpkeep` sends the LEAVE and writes the record under the join's own `callId`, never a peer-chosen id;
+  `GroupWalkieEntry.leaveGroup` sends the LEAVE itself before a local group leave. No intent, route extra or
+  notification action joins a call: the thread's button alone. One call at a time across the two managers; the
+  members' bursts play one after another in arrival order, none more than `WalkiePolicy.GROUP_MAX_LAG_MS` behind
+  (`TalkQueue.maxLagMs`); a group session takes no reports (C-3.11-10) or casts, and its transcript names each line's
+  speaker. The call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow
+  `CallControl`, which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing
+  walkie call on its group under `callId`, ended once left; answering, declining, ringing and calling back stay the
+  1:1 call's (`CallController` still follows `CallManager` alone). The frames, the beacon's seal and the router's
+  verify-before-relay are the crypto plane's: READ `crypto.md`'s group walkie entry. The replay window is the call
+  layer's `GroupCallManager.FRESH_MS` (60 s either way of this phone's clock, the maintainer's call of 2026-11-25), and
+  `KEEP_AFTER_LEAVE_MS` / `TOMB_MS` (twice it) keep a left session's floors and retired kids, and each member's newest
+  beacon, for as long as a recording could still pass it.

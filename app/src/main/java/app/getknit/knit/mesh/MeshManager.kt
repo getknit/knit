@@ -11,6 +11,7 @@ import app.getknit.knit.badge.PinnedBadgeKey
 import app.getknit.knit.badge.hexOf
 import app.getknit.knit.badge.sha256
 import app.getknit.knit.call.CallSignals
+import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkKey
 import app.getknit.knit.call.TalkWire
@@ -464,15 +465,16 @@ class MeshManager(
     // bound to return at once the same way; viaRelay is whether a spool cast it. The default drops it.
     onCallTalk: suspend (senderId: String, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
         { _, _, _, _, _ -> },
-    // The group walkie's three seams (experimental, the group mesh call's Phase 1, `GROUP_WALKIE_WIRED`), late-bound and
-    // bound to return at once like onCallTalk: a member's talk key opened from its `gcall` beacon, taken only for the
-    // joined session and ordered by the beacon's signed stamp (`GroupCallManager.onTalkKey`, true when taken); the key a
-    // `gtalk` chunk under a kid opens with and its session, a copy (`GroupCallManager.talkKey`); and an opened chunk's
-    // plaintext (`CallManager.onGroupTalk`), viaRelay as for onCallTalk. [groupWalkieWired] gates both frame types before
-    // anything reads them. The defaults take nothing: every test, and every build without the group walkie.
+    // The group walkie's three seams (experimental, the group mesh call, ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`), late-bound
+    // and bound to return at once like onCallTalk: every opened `gcall` beacon of a group this phone holds, here or leave,
+    // joined or not, with its signed stamp (`GroupCallManager.onBeacon`, true when it gave the joined session a key; a
+    // here's key is zeroed once it returns); the key a `gtalk` chunk under a kid opens with and its session, a copy
+    // (`GroupCallManager.talkKey`); and an opened chunk's plaintext (`CallManager.onGroupTalk`), viaRelay as for
+    // onCallTalk. [groupWalkieWired] gates both frame types before anything reads them. The defaults take nothing: every
+    // test, and every build without the group walkie.
     groupWalkieWired: Boolean = false,
-    onGroupTalkKey: suspend (senderId: String, groupId: String, sid: String, kid: Int, k: ByteArray, stamp: Long) -> Boolean =
-        { _, _, _, _, _, _ -> false },
+    onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
+        { _, _, _, _ -> false },
     groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
     onGroupCallTalk: suspend (senderId: String, kid: Int, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
         { _, _, _, _, _, _ -> },
@@ -1107,7 +1109,7 @@ class MeshManager(
                 onCallTalk(senderId, chunk, sentAt, frameBytes, hop == null && kind != TransportKind.DirectLink)
             },
             groupWalkieWired = groupWalkieWired,
-            onGroupTalkKey = onGroupTalkKey,
+            onGroupBeacon = onGroupBeacon,
             groupTalkKey = groupTalkKey,
             // A group chunk names no hop off the phone radios, as a `talk` does; it is never cast and never crosses a
             // direct link (LinkPairFilter admits nothing addressed to nobody), so the radios are its only way here.
@@ -2217,8 +2219,10 @@ class MeshManager(
             seen = SeenSet(maxSize = seenMax, clock = clock, reopenedMax = reopenedMax),
             metrics = metrics,
             budget = ingressBudget,
+            walkieBudget = IngressBudget.groupWalkie(clock),
             onRelayed = { env, to -> ledger.onHandedOff(env, to.filterTo(HashSet(), ::radioLinked)) },
             verifyReopened = pipeline::signedBySender,
+            verifyOneHop = pipeline::verifiesOneHop,
             onDeliver = pipeline::onDeliver,
         ).also { it.onHandled = { frame -> onInboundHandled?.invoke(frame) } }
 
@@ -2787,11 +2791,11 @@ class MeshManager(
         // Read receipts (ADR 2026-11.z6jw): owed reads toward this recipient ride the signed copy as more inline acks, the
         // mask over the whole list; the compact copy keeps only the LoRa-held acks, with a mask of its own.
         val inline = inlineReadsFor(recipientId, group, inlineIds)
-        val seal = sealEnvelopeFor(id, me, sentAt, recipientId, group, row.sealedContent(), inline.signedAcks, inline.signedMask)
-        val envelope = seal?.envelope
-        releaseUncarriedReads(inline, envelope)
+        val sealing = sealEnvelopeFor(id, me, sentAt, recipientId, group, row.sealedContent(), inline.signedAcks, inline.signedMask)
+        val seal = (sealing as? ChatSealing.Sealed)?.seal
+        releaseUncarriedReads(inline, seal?.envelope)
         if (inlineIds.isNotEmpty() && recipientId != null) {
-            val carried = envelope != null && EncEnvelope.isDmRatchetVersion(envelope.v)
+            val carried = seal != null && EncEnvelope.isDmRatchetVersion(seal.envelope.v)
             if (carried) {
                 metrics.onReceiptCoalesced(inlineAcks.dmAll.size)
                 onDmAcksInlined?.invoke(recipientId, inlineAcks.dmAll)
@@ -2807,17 +2811,12 @@ class MeshManager(
                 ackSync.giveBackRiding(recipientId, inlineAcks.room)
             }
         }
-        // Persist our own plaintext copy regardless, so the sender always sees their message. A DM whose
-        // recipient key isn't known yet is flagged pendingKey so handleProfile can retransmit it when the
-        // recipient's profile (carrying the key) finally arrives (groups stay unsent, as before).
-        // A DM sealed inside a session its recipient already confirmed says so on its row (#301): that peer answers it sealed.
-        messages.save(row.copy(pendingKey = envelope == null && group == null, sealedConfirmed = seal?.confirmed == true))
-        if (envelope == null) {
-            // No recipient's key is known yet — nothing can decrypt this. Saved locally above; a DM is
-            // marked pendingKey and retransmitted on key arrival, a group message stays unsent.
-            Log.w(TAG, "no known keys for recipient(s) of chat $id; not flooded yet")
-            return true
-        }
+        // Persist our own plaintext copy regardless, so the sender always sees their message ([saveUnsealed] for one that
+        // did not seal). A DM sealed inside a session its recipient already confirmed says so on its row (#301): that peer
+        // answers it sealed.
+        if (seal == null) return saveUnsealed(row, sealing, group)
+        messages.save(row.copy(pendingKey = false, sealedConfirmed = seal.confirmed))
+        val envelope = seal.envelope
         if (recipientId != null && group == null) {
             wantCommonsIntro(recipientId)
             onAuthoredDm(recipientId)
@@ -2995,6 +2994,40 @@ class MeshManager(
     )
 
     /**
+     * [sendChat]'s end for [row] when [sealing] sealed nothing. No recipient's key is known yet: the row is saved, a DM
+     * flagged pendingKey so handleProfile retransmits it when the recipient's profile (carrying the key) arrives, a group
+     * message unsent, and the send counts as taken. A group gone or left by the seal ([ChatSealing.GroupGone], the
+     * departure guard) saves nothing — its thread is gone — and the send is refused; a group carries no inline acks or
+     * reads to give back.
+     */
+    private suspend fun saveUnsealed(
+        row: MessageEntity,
+        sealing: ChatSealing,
+        group: GroupInfo?,
+    ): Boolean {
+        if (sealing == ChatSealing.GroupGone) {
+            Log.w(TAG, "group of chat ${row.id} gone or left by its seal; not saved, not sent")
+            return false
+        }
+        messages.save(row.copy(pendingKey = group == null, sealedConfirmed = false))
+        Log.w(TAG, "no known keys for recipient(s) of chat ${row.id}; not flooded yet")
+        return true
+    }
+
+    /** What [sealEnvelopeFor] made of one chat. */
+    private sealed interface ChatSealing {
+        class Sealed(
+            val seal: ChatSeal,
+        ) : ChatSealing
+
+        /** Nobody addressable holds a key. */
+        data object Keyless : ChatSealing
+
+        /** The group was gone or left by the seal: nothing is saved or sent. */
+        data object GroupGone : ChatSealing
+    }
+
+    /**
      * The seal chokepoint for every encrypted chat (compose-time [sendChat] and flush-time
      * [flushPendingFor]). A DM to a ratchet-capable peer — pinned profile advertising
      * [Protocol.CAP_RATCHET], both on one signed frame with any prekey — goes **v2** (the epoch-ratchet
@@ -3002,7 +3035,9 @@ class MeshManager(
      * (the sender-key chain, minted on first use, its seed distributed pairwise before the frame
      * floods); everything else takes the v1 static per-recipient wrap. An eligible seal can still fall
      * back to v1 (peer downgraded mid-session; a member's seed unsendable), which every build reads.
-     * Null means nobody addressable holds a key at all — the caller parks the DM pendingKey.
+     * [ChatSealing.Keyless] means nobody addressable holds a key at all — the caller parks the DM pendingKey;
+     * [ChatSealing.GroupGone], that the group was gone or left by the seal ([sealGroupRatchet]'s departure guard), and
+     * the caller neither saves nor sends.
      */
     private suspend fun sealEnvelopeFor(
         id: String,
@@ -3015,17 +3050,28 @@ class MeshManager(
         inlineAcks: List<String> = emptyList(),
         // Their read mask (ADR 2026-11.z6jw), with them and only with them.
         readMask: Long? = null,
-    ): ChatSeal? {
+    ): ChatSealing {
         val thread = group?.id ?: recipientId.orEmpty()
         val aad = MessageCrypto.header(id, me, sentAt, thread)
         if (group == null && recipientId != null && recipientId != me) {
             val acks = inlineAcks.takeIf { it.isNotEmpty() }
-            sealDmRatchet(recipientId, content.copy(acks = acks, rm = readMask.takeIf { acks != null }), aad)?.let { return it }
+            sealDmRatchet(recipientId, content.copy(acks = acks, rm = readMask.takeIf { acks != null }), aad)?.let {
+                return ChatSealing.Sealed(it)
+            }
         }
+        var v1Group = group
         if (group != null && recipientId == null) {
-            sealGroupRatchet(group, me, content, aad)?.let { return ChatSeal(it, confirmed = false) }
+            when (val sealing = sealGroupRatchet(group, me, content, aad)) {
+                is GroupSealing.Sealed -> return ChatSealing.Sealed(ChatSeal(sealing.env, confirmed = false))
+
+                GroupSealing.Gone -> return ChatSealing.GroupGone
+
+                // The v1 wrap goes to the roster the seal read, never to [group] as the caller read it (the departure guard).
+                is GroupSealing.Unsealed -> v1Group = group.copy(members = sealing.others)
+            }
         }
-        return messageCrypto.seal(content.encode(), aad, recipientBundles(recipientId, group, me))?.let { ChatSeal(it, confirmed = false) }
+        val sealed = messageCrypto.seal(content.encode(), aad, recipientBundles(recipientId, v1Group, me))
+        return sealed?.let { ChatSealing.Sealed(ChatSeal(it, confirmed = false)) } ?: ChatSealing.Keyless
     }
 
     /**
@@ -3052,38 +3098,105 @@ class MeshManager(
         return ChatSeal(sealed.envelope, sealed.confirmed, sealed.rootTag)
     }
 
+    /** What [sealGroupRatchet] made of one group frame. */
+    private sealed interface GroupSealing {
+        /** Sealed in the group form; any seed it minted went out first. */
+        class Sealed(
+            val env: EncEnvelope,
+        ) : GroupSealing
+
+        /**
+         * Not sealed in the group form: the chat path wraps v1 to [others] (the members other than us, as the group's row
+         * held them at the seal, never the caller's stale [GroupInfo]); a ctl sends nothing.
+         */
+        class Unsealed(
+            val others: List<String>,
+        ) : GroupSealing
+
+        /** The group was gone or left by the seal: nothing is sent, in no form (the crypto review of 2026-11-26). */
+        data object Gone : GroupSealing
+    }
+
     /**
      * The ratchet half of the group seal: all-or-nothing per message. Every other member must be
      * ratchet-eligible ([groupRatchetEligible]) AND a mint's seed must seal to every member
-     * ([distributeGroupSeed] — v2-or-nothing, never a v1-wrapped seed); any shortfall returns null and
-     * the whole message falls back to v1, which every build reads. Re-evaluated per send, so the group
+     * ([distributeGroupSeed] — v2-or-nothing, never a v1-wrapped seed); any shortfall is [GroupSealing.Unsealed]
+     * and the whole message falls back to v1, which every build reads. Re-evaluated per send, so the group
      * upgrades the instant the last capable profile lands. A minted seed is distributed and its outbox
      * rows recorded BEFORE the group frame floods (first frames may still race their seed — benign:
      * NO_KEY now, the custody re-serve decrypts once the seed lands).
+     *
+     * **The departure guard** (the crypto design pass and review of 2026-11-26). [group] was read before the seal took
+     * the lock, so a departure that committed in between — its forced rekey ([GroupRepository.recordDeparture], ADR
+     * 2026-10.xgwj) is exactly what makes this seal mint — is not in it, nor a local leave. So the seal reads the group's
+     * row itself, inside [GroupRatchetSessions.sealGroup]'s critical section and the same write transaction as the mint
+     * ([heldOthers]): mint and leave, delete or departure are strictly ordered. A row gone or left there mints nothing,
+     * seals nothing and persists no chain, and the outcome is [GroupSealing.Gone] — no v1 wrap, no cleartext. Otherwise a
+     * mint's seed goes to [group]'s members less the row's departed, and a v1 fallback wraps to the same set. A mint
+     * before a departure may still reach the leaver: it seals only this frame, sent while they were a member, and the
+     * departure retires its chain. A member who rejoined since [group] was read is not added — eligibility was judged on
+     * [group] — and takes the epoch from the seed the rejoin itself sends them (`InboundPipeline.reconcileGroup`).
      */
     private suspend fun sealGroupRatchet(
         group: GroupInfo,
         me: String,
         content: MessageContent,
         aad: ByteArray,
-    ): EncEnvelope? {
+    ): GroupSealing {
         val members = group.members.filter { it != me }
-        if (members.isEmpty() || !groupRatchetEligible(members)) return null
-        val sealed = groupRatchet.sealGroup(group.id, me, content.encode(), aad, clock())
-        if (sealed == null) {
-            metrics.onGroupSealedV1Fallback()
-            return null
+        if (members.isEmpty() || !groupRatchetEligible(members)) {
+            // No seal to order against, but a group left meanwhile still takes nothing: its thread is gone with it.
+            return heldOthers(group.id, members)?.let { GroupSealing.Unsealed(it) } ?: GroupSealing.Gone
         }
+        val sealed =
+            when (val outcome = groupRatchet.sealGroup(group.id, me, content.encode(), aad, clock()) { heldOthers(group.id, members) }) {
+                is GroupRatchetSessions.GroupSeal.Sealed -> {
+                    outcome
+                }
+
+                GroupRatchetSessions.GroupSeal.Gone -> {
+                    return GroupSealing.Gone
+                }
+
+                GroupRatchetSessions.GroupSeal.Failed -> {
+                    metrics.onGroupSealedV1Fallback()
+                    return heldOthers(group.id, members)?.let { GroupSealing.Unsealed(it) } ?: GroupSealing.Gone
+                }
+            }
         val minted = sealed.minted
-        if (minted != null && !distributeGroupSeed(group.id, members, minted, me)) {
+        if (minted != null && !distributeGroupSeed(group.id, sealed.roster, minted, me)) {
             // A member couldn't receive the seed (stale prekey, dead session): stay v1 for the whole
-            // message. The mint is already persisted — harmless; the next eligible send reuses it and
-            // re-attempts the missing distributions.
+            // message, to the roster the seal read. The mint is already persisted — harmless; the next eligible
+            // send reuses it and re-attempts the missing distributions.
             metrics.onGroupSealedV1Fallback()
-            return null
+            return GroupSealing.Unsealed(sealed.roster)
         }
         metrics.onGroupSealedRatchet()
-        return sealed.env
+        return GroupSealing.Sealed(sealed.env)
+    }
+
+    /**
+     * [members] less those the held row of [groupId] has since recorded as departed; null when the row is gone or left
+     * ([sealGroupRatchet]'s departure guard). Called inside the seal's critical section, so it reads the database alone.
+     */
+    private suspend fun heldOthers(
+        groupId: String,
+        members: List<String>,
+    ): List<String>? {
+        val row = groups.find(groupId)?.takeIf { !it.left }
+        if (row == null) {
+            Log.w(TAG, "group ${groupId.take(GROUP_LOG_CHARS)} gone or left under a seal: nothing minted, nothing sent")
+            return null
+        }
+        val departed = GroupMembersStore.decode(row.departed).toSet()
+        val roster = members.filter { it !in departed }
+        if (roster.size < members.size) {
+            Log.i(
+                TAG,
+                "group ${groupId.take(GROUP_LOG_CHARS)}: ${members.size - roster.size} member(s) departed under a seal; nothing to them",
+            )
+        }
+        return roster
     }
 
     /** Whether every one of [members] has a pinned profile carrying [Protocol.CAP_RATCHET] and a
@@ -4434,7 +4547,8 @@ class MeshManager(
      * non-members included). A DM target rides the pairwise ratchet, a group target the sender-key
      * chain via [sealGroupRatchet] (all-or-nothing eligibility, may mint + distribute a seed — exactly
      * like a group chat). Returns false — caller floods the legacy cleartext frame — for a broadcast
-     * target (the room is plaintext by design), an incapable peer/group, or a failed seal. **Never
+     * target (the room is plaintext by design), an incapable peer/group, or a failed seal; true, with nothing sent, for
+     * a group gone or left by the seal ([sealGroupRatchet]'s departure guard). **Never
      * v1-wraps a ctl** (a pre-ratchet build would decrypt it, strip the unknown field, and persist an
      * empty bubble); the sealDm/sealGroupRatchet-direct path is the ctl-sender precedent.
      */
@@ -4461,7 +4575,15 @@ class MeshManager(
         content: MessageContent,
     ): Boolean {
         val id = FrameId.new()
-        val sealed = sealGroupRatchet(group, me, content, MessageCrypto.header(id, me, now, group.id)) ?: return false
+        val sealed =
+            when (val sealing = sealGroupRatchet(group, me, content, MessageCrypto.header(id, me, now, group.id))) {
+                is GroupSealing.Sealed -> sealing.env
+
+                is GroupSealing.Unsealed -> return false
+
+                // Left by the seal: handled, and nothing goes — never the cleartext flood the caller sends for a false.
+                GroupSealing.Gone -> return true
+            }
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -6641,7 +6763,9 @@ class MeshManager(
         if (!confirmed.containsAll(group.members.filter { it != me })) return false
         val id = FrameId.new()
         val now = clock()
-        val sealed = sealGroupRatchet(group, me, content, MessageCrypto.header(id, me, now, group.id)) ?: return false
+        val sealed =
+            (sealGroupRatchet(group, me, content, MessageCrypto.header(id, me, now, group.id)) as? GroupSealing.Sealed)?.env
+                ?: return false
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -6712,31 +6836,43 @@ class MeshManager(
     }
 
     /**
-     * The one beacon payload sealed for the group walkie's current join ([sendGroupTalkKey]), with the join it belongs to;
-     * null before the first, or once the seal failed ([sealedAt] then is when). Under [talkKeySealLock]. Holds ciphertext
-     * only: the key itself rides inside the group seal.
+     * One beacon payload sealed for the group walkie ([sendGroupTalkKey], [sendGroupCallLeave]); [payload] null once the
+     * seal failed ([sealedAt] then is when). Held in [talkKeySeals] under [talkKeySealLock]. Holds ciphertext only: the key
+     * itself rides inside the group seal.
      */
     private class TalkKeySeal(
-        val groupId: String,
-        val sid: String,
-        val kid: Int,
         val payload: ByteArray?,
         val sealedAt: Long,
     )
 
-    private var talkKeySeal: TalkKeySeal? = null
+    /** What a [TalkKeySeal] is the seal of: one beacon phase of one kid of one session on one group. */
+    private data class TalkKeySealKey(
+        val groupId: String,
+        val sid: String,
+        val kid: Int,
+        val phase: Int,
+    )
+
+    // The beacon seals, keyed by (group, sid, kid, phase) and kept in access order, the [TALK_KEY_SEALS] most recently
+    // used: the live here, the leave that ends it and a here of the next key (a rekey or a glare switch) fit together, so
+    // a leave never evicts the here still being re-sent and each kid is sealed once (the crypto design pass of
+    // 2026-11-26). Under [talkKeySealLock].
+    private val talkKeySeals =
+        object : LinkedHashMap<TalkKeySealKey, TalkKeySeal>(TALK_KEY_SEALS + 1, LOAD_FACTOR, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TalkKeySealKey, TalkKeySeal>?): Boolean = size > TALK_KEY_SEALS
+        }
     private val talkKeySealLock = Mutex()
 
     /**
-     * Sends this phone's group walkie talk [key] for session [sid] on group [groupId] (experimental, the group mesh
-     * call's Phase 1): a signed, non-custodial [FrameType.GROUP_CALL] beacon at ttl [GROUP_CALL_TTL]. The call layer calls
-     * it on join and every 20 s.
+     * Sends this phone's group walkie talk [key] for session [sid] on group [groupId] (experimental, the group mesh call,
+     * ADR 2026-11.ry36): a signed, non-custodial [FrameType.GROUP_CALL] here beacon at ttl [GROUP_CALL_TTL]. The call
+     * layer calls it on join, on each new key and every 20 s.
      *
      * The payload — a `CTL_GROUP_TALK_KEY` sealed on the group's sender-key ratchet ([sealGroupRatchet]) under
-     * [GroupTalkSeal.beaconAad], which binds no frame id and no `sentAt` — is sealed **once per (join, kid)** and every
-     * call wraps that same ciphertext in a fresh signed envelope (a new id, a new `sentAt`). A seal per beacon would burn
-     * a chain step every 20 s, mint an epoch every ~67 minutes and run each receiver into `MAX_ADOPTIONS_PER_DAY` within
-     * hours (the crypto design pass of 2026-11-25). A seal that failed is tried again no sooner than
+     * [GroupTalkSeal.beaconAad], which binds no frame id and no `sentAt` — is sealed **once per (join, kid, phase)** and
+     * every call wraps that same ciphertext in a fresh signed envelope (a new id, a new `sentAt`). A seal per beacon would
+     * burn a chain step every 20 s, mint an epoch every ~67 minutes and run each receiver into `MAX_ADOPTIONS_PER_DAY`
+     * within hours (the crypto design pass of 2026-11-25). A seal that failed is tried again no sooner than
      * [TALK_KEY_RESEAL_FLOOR_MS], since a failed distribution can still have spent a step.
      *
      * The envelope's [GroupInfo] names the group with no members, so the cleartext roster never rides a beacon. Sent by
@@ -6750,11 +6886,48 @@ class MeshManager(
         sid: String,
         key: TalkKey,
     ): Boolean {
-        val me = identity.nodeId()
-        val group = groups.find(groupId)?.takeIf { !it.left }?.toGroupInfo() ?: return false
-        if (me !in group.members) return false
-        val payload = talkKeyPayload(group, sid, key, me) ?: return false
+        val group = heldGroupInfo(groupId) ?: return false
+        val payload = beaconPayload(group, sid, key.kid, GroupTalkKeyPayload.PHASE_HERE, key.k) ?: return false
         if (radioLinks().isEmpty()) return false
+        sendBeacon(groupId, payload)
+        return true
+    }
+
+    /**
+     * Says this phone left session [sid] of group [groupId] (ADR 2026-11.ry36): a [FrameType.GROUP_CALL] leave beacon
+     * naming [kid], the talk key it last beaconed, with no key, sealed and sent as a here is ([sendGroupTalkKey]). Sealed
+     * at leave time, never in advance, and only while this phone still holds the group and has not left it: the call
+     * layer's `left` flow sends it, and leaving the group sends it before `GroupRepository.leave` (a leave that commits
+     * between this check and the seal finds the row left inside the seal's own lock, mints nothing and sends nothing,
+     * [sealGroupRatchet]). Nothing is sealed without a radio link, since the leave is sent once and a seal nobody hears
+     * only spends a chain step.
+     * Members that miss it see this phone quiet within `GroupCallManager.OFFER_MS`. False when nothing was sent.
+     */
+    suspend fun sendGroupCallLeave(
+        groupId: String,
+        sid: String,
+        kid: Int,
+    ): Boolean {
+        val group = heldGroupInfo(groupId) ?: return false
+        if (radioLinks().isEmpty()) return false
+        val payload = beaconPayload(group, sid, kid, GroupTalkKeyPayload.PHASE_LEAVE, ByteArray(0)) ?: return false
+        sendBeacon(groupId, payload)
+        Log.i(TAG, "group call leave for ${group.id.take(GROUP_LOG_CHARS)} sent")
+        return true
+    }
+
+    // The group [groupId] as this phone holds it, when it holds it, has not left it and is in it; else null.
+    private suspend fun heldGroupInfo(groupId: String): GroupInfo? {
+        val group = groups.find(groupId)?.takeIf { !it.left }?.toGroupInfo() ?: return null
+        return group.takeIf { identity.nodeId() in it.members }
+    }
+
+    // One signed one-hop beacon around [payload], to every radio neighbour.
+    private suspend fun sendBeacon(
+        groupId: String,
+        payload: ByteArray,
+    ) {
+        val me = identity.nodeId()
         val env =
             RelayEnvelope(
                 type = FrameType.GROUP_CALL,
@@ -6765,26 +6938,29 @@ class MeshManager(
                 payload = payload,
             )
         router.originate(signedOneHop(env), env.id)
-        return true
     }
 
-    // [sendGroupTalkKey]'s payload for this join: the cached seal, or a new one when the join or the kid changed.
-    private suspend fun talkKeyPayload(
+    // A beacon's payload for (group, [sid], [kid], [phase]): the cached seal, or a new one; [k] is the here's key (copied
+    // into the plaintext, which is zeroed) or empty for a leave.
+    private suspend fun beaconPayload(
         group: GroupInfo,
         sid: String,
-        key: TalkKey,
-        me: String,
+        kid: Int,
+        phase: Int,
+        k: ByteArray,
     ): ByteArray? =
         talkKeySealLock.withLock {
-            val held = talkKeySeal?.takeIf { it.groupId == group.id && it.sid == sid && it.kid == key.kid }
+            val slot = TalkKeySealKey(group.id, sid, kid, phase)
+            val held = talkKeySeals[slot]
             if (held?.payload != null) return@withLock held.payload
             val now = clock()
             if (held != null && now - held.sealedAt < TALK_KEY_RESEAL_FLOOR_MS) return@withLock null
-            val gt = GroupTalkKeyPayload(sid = sid, kid = key.kid, k = key.k.copyOf())
+            val me = identity.nodeId()
+            val gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = phase)
             val sealed =
                 try {
                     val content = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt)
-                    sealGroupRatchet(group, me, content, GroupTalkSeal.beaconAad(me, group.id))
+                    (sealGroupRatchet(group, me, content, GroupTalkSeal.beaconAad(me, group.id)) as? GroupSealing.Sealed)?.env
                 } finally {
                     gt.k.fill(0)
                 }
@@ -6795,7 +6971,7 @@ class MeshManager(
                 )
             }
             val payload = sealed?.let { WireCodec.encodePayload(ChatContent(enc = it)) }
-            talkKeySeal = TalkKeySeal(group.id, sid, key.kid, payload, now)
+            talkKeySeals[slot] = TalkKeySeal(payload, now)
             payload
         }
 
@@ -8246,7 +8422,8 @@ class MeshManager(
         // The one builder sendChat seals through too, so a re-seal carries every sealed field the first send did
         // (a file's name and size were dropped here once — #131).
         val seal =
-            sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = row.sealedContent())
+            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = row.sealedContent()) as? ChatSealing.Sealed)
+                ?.seal
                 ?: return false
         val envelope = seal.envelope
         if (!seal.confirmed && row.sealedConfirmed) messages.clearSealedConfirmed(row.id)
@@ -8415,6 +8592,10 @@ class MeshManager(
 
         /** How soon a group walkie beacon whose seal failed is sealed again: a failed distribution may have spent a step. */
         const val TALK_KEY_RESEAL_FLOOR_MS = 5 * 60_000L
+
+        // The beacon seals kept: the live here, its leave and the next key's here.
+        private const val TALK_KEY_SEALS = 3
+        private const val LOAD_FACTOR = 0.75f
 
         // How much of a group id a log line names.
         private const val GROUP_LOG_CHARS = 8

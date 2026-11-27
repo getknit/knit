@@ -209,7 +209,7 @@ class SessionTransactorOrderTest {
     @Test
     fun `sealGroup opens the transaction before touching the store`() =
         runTest {
-            sessions().sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L)
+            sessions().sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L) { emptyList() }
             assertEquals("the transaction must be the first thing acquired", "tx", order.first())
             assertTrue("the store must have been used", order.contains("sendChain"))
         }
@@ -232,7 +232,7 @@ class SessionTransactorOrderTest {
             val s = sessions()
             withTimeout(5_000) {
                 transactor.transact {
-                    s.sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L)
+                    s.sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L) { emptyList() }
                 }
             }
             assertEquals("only one transaction was opened", 1, order.count { it == "tx" })
@@ -256,7 +256,7 @@ class SessionTransactorOrderTest {
                             mutex.withLock { yield() } // stands in for commitOpen's locked body
                         }
                     }
-                val sealSide = async { s.sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L) }
+                val sealSide = async { s.sealGroup("g-1", "aaaa", "hi".toByteArray(), ByteArray(0), now = 1L) { emptyList() } }
                 decryptSide.await()
                 sealSide.await()
             }

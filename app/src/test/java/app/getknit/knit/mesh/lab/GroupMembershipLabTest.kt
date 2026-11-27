@@ -1,12 +1,18 @@
 package app.getknit.knit.mesh.lab
 
+import app.getknit.knit.data.group.toGroupInfo
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.mesh.DropReason
+import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -171,6 +177,48 @@ class GroupMembershipLabTest {
                         it.second
                     }.toSet(),
             )
+        }
+
+    /**
+     * The departure guard's left case, end to end (the crypto review of 2026-11-26). Alice's composer read the group, then
+     * her leave committed, then the send sealed: the seal finds the row left inside its own lock, so nothing floods — not
+     * the group form, not a v1 wrap to the roster she read — no row lands in the thread the leave deleted, and no keyed
+     * send chain is minted in the left group, which a re-creation of the same id would inherit with no seed sent. Then
+     * the same send races her second leave: whichever commits first, no v1 frame from her is custodied anywhere, her
+     * chain for the group holds no key, and Bob and Carol converge. Which commits first is left to the scheduler, so the
+     * race shows only that both orders converge; the first half, and `MeshManagerTest`'s guard cases, pin the order.
+     */
+    @Test
+    fun aChatSealRacingALocalLeaveFloodsNoV1FrameAndLeavesNoKeyedChain() =
+        runBlocking {
+            val alice = lab.node("alice").apply { setDisplayName("Alice") }
+            val bob = lab.node("bob").apply { setDisplayName("Bob") }
+            val carol = lab.node("carol").apply { setDisplayName("Carol") }
+            val groupId = triangleWithAGroup(alice, bob, carol)
+            val aliceChains = GroupRatchetRepository(alice.db.groupRatchetDao())
+
+            val read = checkNotNull(alice.groups.find(groupId)).toGroupInfo()
+            alice.leaveGroup(groupId)
+            assertFalse("a send past the leave was taken", alice.manager.sendChat(text = "after i left", group = read))
+            assertTrue("a send past the leave wrote into the deleted thread", alice.decrypted(groupId).isEmpty())
+            assertTrue("a left group holds a keyed send chain", aliceChains.sendChains(groupId).isEmpty())
+
+            // Back by her own frame, then a send launched beside a second leave.
+            assertEquals(groupId, alice.createGroup(bob, carol))
+            assertTrue(alice.sendGroup(groupId, "i am back"))
+            lab.assertConverged(listOf(bob, carol), atLeast = 2, carriers = listOf(alice)) { groupId }
+            val again = checkNotNull(alice.groups.find(groupId)).toGroupInfo()
+            val racing = launch(Dispatchers.Default) { alice.manager.sendChat(text = "racing the leave", group = again) }
+            alice.leaveGroup(groupId)
+            racing.join()
+            assertTrue("a left group holds a keyed send chain", aliceChains.sendChains(groupId).isEmpty())
+
+            assertTrue(bob.sendGroup(groupId, "after alice left again"))
+            lab.assertConverged(listOf(bob, carol), atLeast = 3, carriers = listOf(alice)) { groupId }
+            for (node in listOf(alice, bob, carol)) {
+                val v1 = node.custodyIdsFrom(alice).mapNotNull { node.custodiedSeal(it) }.filter { it.v < EncEnvelope.VERSION_RATCHET }
+                assertTrue("${node.name} custodies a v1 frame of alice's", v1.isEmpty())
+            }
         }
 
     /**

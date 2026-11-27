@@ -869,29 +869,43 @@ class PresenceKeyPayload(
 }
 
 /**
- * The `gt` payload for a `CTL_GROUP_TALK_KEY` ctl (experimental, the group mesh call's Phase 1; additive): a group
- * walkie speaker's talk key for one join of session [sid] — [kid] names it on every `gtalk` chunk, [k] is its
- * [KEY_BYTES] bytes. Sealed only in a [FrameType.GROUP_CALL] beacon, on the group's sender-key ratchet; a receiver
- * acts on it there alone, and a copy inside a `chat` is the usual chain-advancing no-op. Named form only
- * (`MessageContentV2` refuses it). A plain class equal by its bytes, like [PresenceKeyPayload], and never a key in a
- * log line: [toString] names the session and the kid alone.
+ * The `gt` payload for a `CTL_GROUP_TALK_KEY` ctl (experimental, the group mesh call, ADR 2026-11.ry36; additive): one
+ * group walkie beacon of session [sid], its phase [ph] saying here or leave. A [PHASE_HERE] beacon carries the speaker's
+ * talk key for one join — [kid] names it on every `gtalk` chunk, [k] is its [KEY_BYTES] bytes. A [PHASE_LEAVE] beacon
+ * names the [kid] the speaker last beaconed and carries an empty [k]: never padded to a key's length, since a decoder
+ * that predates [ph] would read the padding as a key (so the phase shows in the ciphertext's length, which every
+ * member's peek learns anyway). [ph] is absent at [PHASE_HERE] (`encodeDefaults = false`), so a here beacon is
+ * byte-identical to the Phase 1 payload; a receiver drops any other phase, a here whose [k] is not [KEY_BYTES] and a
+ * leave whose [k] is not empty (`InboundPipeline.handleGroupCall`).
+ *
+ * Sealed only in a [FrameType.GROUP_CALL] beacon, on the group's sender-key ratchet; a receiver acts on it there alone,
+ * and a copy inside a `chat` is the usual chain-advancing no-op. Named form only (`MessageContentV2` refuses it). A
+ * plain class equal by its bytes, like [PresenceKeyPayload], and never a key in a log line: [toString] names the
+ * session, the kid and the phase alone.
  */
 @Serializable
 class GroupTalkKeyPayload(
     @SerialName("s") val sid: String,
     @SerialName("i") val kid: Int,
     @SerialName("k") @ByteString val k: ByteArray,
+    @SerialName("p") val ph: Int = PHASE_HERE,
 ) {
     override fun equals(other: Any?): Boolean =
-        other is GroupTalkKeyPayload && sid == other.sid && kid == other.kid && k.contentEquals(other.k)
+        other is GroupTalkKeyPayload && sid == other.sid && kid == other.kid && k.contentEquals(other.k) && ph == other.ph
 
-    override fun hashCode(): Int = (sid.hashCode() * 31 + kid) * 31 + k.contentHashCode()
+    override fun hashCode(): Int = ((sid.hashCode() * 31 + kid) * 31 + k.contentHashCode()) * 31 + ph
 
-    override fun toString(): String = "GroupTalkKeyPayload(sid=$sid, kid=${Integer.toHexString(kid)})"
+    override fun toString(): String = "GroupTalkKeyPayload(sid=$sid, kid=${Integer.toHexString(kid)}, ph=$ph)"
 
     companion object {
         /** A talk key's bytes (AES-256 input keying material). */
         const val KEY_BYTES = 32
+
+        /** In the session, with the talk key: sent on joining, on each new key and every 20 s. Absent on the wire. */
+        const val PHASE_HERE = 0
+
+        /** Gone from the session: the kid last beaconed and no key. Sent once, sealed at leave time. */
+        const val PHASE_LEAVE = 1
     }
 }
 

@@ -5,6 +5,7 @@ package app.getknit.knit.mesh
 import androidx.room3.Room
 import androidx.test.core.app.ApplicationProvider
 import app.getknit.knit.TextLimits
+import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkChunk
@@ -400,9 +401,11 @@ class InboundPipelineTest {
         // What the walkie hook saw (handleTalk): each chunk's author, the hop it named and the link's transport.
         val talkHops = mutableListOf<Triple<String, String?, TransportKind>>()
 
-        // The group walkie's seams (handleGroupCall, handleGroupTalk): each key a beacon handed the call layer, as (sender,
-        // group, sid, kid); whether the call layer takes it; the keys it holds by (sender, kid); and each chunk it was handed.
+        // The group walkie's seams (handleGroupCall, handleGroupTalk): each here beacon's key handed the call layer, as
+        // (sender, group, sid, kid); each beacon of either phase, as (sender, group, sid, phase, kid); whether the call layer
+        // takes a here's key; the keys it holds by (sender, kid); and each chunk it was handed.
         val groupTalkKeyCalls = mutableListOf<List<Any>>()
+        val groupBeacons = mutableListOf<List<Any>>()
         var takesTalkKey: (sender: String, groupId: String, sid: String) -> Boolean = { _, _, _ -> true }
         val heldTalkKeys = ConcurrentHashMap<Pair<String, Int>, SessionKey>()
         val talkKeyStamps = mutableListOf<Long>()
@@ -733,10 +736,18 @@ class InboundPipelineTest {
                     onCallCtl = { sender, cl, at -> callSignals += Triple(sender, cl, at) },
                     onCallTalk = { sender, _, _, _, hop, kind -> talkHops += Triple(sender, hop, kind) },
                     groupWalkieWired = groupWalkie,
-                    onGroupTalkKey = { sender, groupId, sid, kid, k, stamp ->
-                        groupTalkKeyCalls += listOf(sender, groupId, sid, kid)
+                    onGroupBeacon = { sender, groupId, beacon, stamp ->
+                        groupBeacons += listOf(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
                         talkKeyStamps += stamp
-                        takesTalkKey(sender, groupId, sid).also { if (it) heldTalkKeys[sender to kid] = SessionKey(sid, k.copyOf()) }
+                        val k = beacon.k
+                        if (beacon.phase == GroupBeacon.HERE && k != null) {
+                            groupTalkKeyCalls += listOf(sender, groupId, beacon.sid, beacon.kid)
+                            takesTalkKey(sender, groupId, beacon.sid).also {
+                                if (it) heldTalkKeys[sender to beacon.kid] = SessionKey(beacon.sid, k.copyOf())
+                            }
+                        } else {
+                            false
+                        }
                     },
                     groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
                     onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
@@ -11188,11 +11199,15 @@ class InboundPipelineTest {
 
     // --- the group walkie's beacon (`gcall`) and chunk (`gtalk`), the group mesh call's Phase 1 ---
 
-    /** A rig holding a ratchet group with [alice], an accepted contact whose seed it adopted, and her chain's author. */
+    /**
+     * A rig holding a ratchet group with [alice], an accepted contact whose seed it adopted, and her chain's author. The
+     * group thread is accepted too (out of message requests), as a beacon needs.
+     */
     private suspend fun Rig.walkieGroup(alice: Party): Pair<GroupInfo, GroupRatchetAuthor> {
         pin(alice)
         peerMap[alice.nodeId] = peerMap.getValue(alice.nodeId).copy(verified = true)
         val group = seedRatchetGroup(alice)
+        settings.accepted.value += group.id
         val author = GroupRatchetAuthor(alice, group.id)
         deliver(
             alice,
@@ -11214,7 +11229,12 @@ class InboundPipelineTest {
         kid: Int = KID,
         sid: String = SESSION,
         k: ByteArray = TALK_KEY,
-    ) = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf()))
+        ph: Int = GroupTalkKeyPayload.PHASE_HERE,
+    ) = MessageContent(
+        body = "",
+        ctl = MessageContent.CTL_GROUP_TALK_KEY,
+        gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = ph),
+    )
 
     /** One `gcall` envelope around [enc] from [from] on [groupId]: a fresh id and stamp each time, no members, no recipient. */
     private fun beacon(
@@ -11346,6 +11366,143 @@ class InboundPipelineTest {
             // The same beacon from the member, gate open, opens.
             rig.deliver(alice, beacon(alice, group.id, enc))
             assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, KID)), rig.groupTalkKeyCalls)
+        }
+
+    /**
+     * Every well-shaped beacon of a group this phone holds reaches the call layer, here or leave, for a session this
+     * phone is in or not (ADR 2026-11.ry36: one it is not in is an offer): a leave names its kid and carries no key. Each
+     * copy is the peek's, never committed, so the same leave opens again.
+     */
+    @Test
+    fun aHereOrALeaveForAnySessionReachesTheCallLayerAndALeaveCarriesNoKey() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            val other = FrameId.new()
+            // The call layer has joined nothing: a here for a session it is not in still reaches it.
+            rig.takesTalkKey = { _, _, _ -> false }
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent(sid = other))))
+            val leave = author.sealBeacon(talkKeyContent(sid = other, k = ByteArray(0), ph = GroupTalkKeyPayload.PHASE_LEAVE))
+            rig.deliver(alice, beacon(alice, group.id, leave))
+            rig.deliver(alice, beacon(alice, group.id, leave))
+
+            assertEquals(
+                listOf(
+                    listOf(alice.nodeId, group.id, other, GroupBeacon.HERE, KID),
+                    listOf(alice.nodeId, group.id, other, GroupBeacon.LEAVE, KID),
+                    listOf(alice.nodeId, group.id, other, GroupBeacon.LEAVE, KID),
+                ),
+                rig.groupBeacons,
+            )
+            assertEquals("only the here carried a key", 1, rig.groupTalkKeyCalls.size)
+            assertTrue(rig.heldTalkKeys.isEmpty())
+            assertTrue(rig.msgMap.values.none { it.conversationId == group.id })
+            for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
+        }
+
+    /**
+     * A beacon that opens but breaks the shape goes nowhere and is counted (ADR 2026-11.ry36): a session id `FrameId.new`
+     * never mints, a here whose key is short, long or empty, a leave that carries a key, and a phase this build does not
+     * know. Nothing commits, so the well-shaped beacon after them still opens, and nothing asks for a key or counts as a
+     * group-ratchet failure.
+     */
+    @Test
+    fun aMalformedBeaconIsCountedAndNeverReachesTheCallLayer() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            val malformed =
+                listOf(
+                    talkKeyContent(sid = "gw-${group.id.take(4)}"),
+                    talkKeyContent(sid = SESSION + "A"),
+                    talkKeyContent(k = ByteArray(31)),
+                    talkKeyContent(k = ByteArray(33)),
+                    talkKeyContent(k = ByteArray(0)),
+                    talkKeyContent(ph = GroupTalkKeyPayload.PHASE_LEAVE),
+                    talkKeyContent(k = ByteArray(1), ph = GroupTalkKeyPayload.PHASE_LEAVE),
+                    talkKeyContent(ph = 2),
+                    talkKeyContent(k = ByteArray(0), ph = -1),
+                )
+            for (content in malformed) rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(content)))
+
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(malformed.size.toLong(), rig.drops(DropReason.GROUP_CALL_MALFORMED))
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_UNOPENED))
+            for (reason in DropReason.entries.filter {
+                it.name.startsWith(
+                    "GROUP_RATCHET_",
+                )
+            }) {
+                assertEquals("$reason", 0L, rig.drops(reason))
+            }
+            assertTrue(rig.redistributed.isEmpty())
+            // Nothing committed: a later well-shaped beacon on the same chain opens.
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, KID)), rig.groupTalkKeyCalls)
+        }
+
+    /**
+     * A group still in message requests takes no beacon, though its sender is an accepted contact (the security design
+     * pass of 2026-11-26): a beacon makes an offer, and a group the user has not accepted is not one to be called in. The
+     * refusal is counted; once the thread is accepted the same beacon opens.
+     */
+    @Test
+    fun aBeaconForAGroupStillInRequestsIsRefused() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            rig.settings.accepted.value -= group.id
+            val enc = author.sealBeacon(talkKeyContent())
+
+            rig.deliver(alice, beacon(alice, group.id, enc))
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(1L, rig.drops(DropReason.GROUP_CALL_REFUSED))
+
+            rig.settings.accepted.value += group.id
+            rig.deliver(alice, beacon(alice, group.id, enc))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, KID)), rig.groupTalkKeyCalls)
+        }
+
+    /**
+     * The router's relay check for a one-hop frame (`MeshRouter.verifyOneHop`): a beacon or chunk signed by its sender under
+     * the key pinned for them passes; one unsigned, signed by someone else, from a sender with no pinned key, or of another
+     * type does not. Side-effect free: no drop is counted and no key is asked for.
+     */
+    @Test
+    fun aOneHopFrameVerifiesForRelayOnlyUnderItsSendersPinnedKey() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            val stranger = party()
+            val dropsBefore = DropReason.entries.associateWith { rig.drops(it) }
+
+            fun signedBy(
+                signer: Party,
+                env: RelayEnvelope,
+            ): WireEnvelope {
+                val bytes = WireCodec.encodeEnvelope(env)
+                return WireEnvelope(ttl = 1, sig = signer.crypto.signRaw(bytes), signed = bytes)
+            }
+            val here = beacon(alice, group.id, author.sealBeacon(talkKeyContent()))
+            val chunk = chunkFrame(alice)
+            assertTrue(rig.pipeline.verifiesOneHop(signedBy(alice, here), here))
+            assertTrue(rig.pipeline.verifiesOneHop(signedBy(alice, chunk), chunk))
+            // Unsigned, or another's signature over Alice's frame.
+            assertFalse(rig.pipeline.verifiesOneHop(WireEnvelope(sig = ByteArray(0), signed = WireCodec.encodeEnvelope(chunk)), chunk))
+            assertFalse(rig.pipeline.verifiesOneHop(signedBy(stranger, chunk), chunk))
+            // A sender with no pinned key, signing its own frame: a relay hands on only what it can authenticate.
+            val strangers = chunkFrame(stranger)
+            assertFalse(rig.pipeline.verifiesOneHop(signedBy(stranger, strangers), strangers))
+            // Not a one-hop type.
+            val chat = RelayEnvelope(type = FrameType.CHAT, id = FrameId.new(), senderId = alice.nodeId, payload = ByteArray(0))
+            assertFalse(rig.pipeline.verifiesOneHop(signedBy(alice, chat), chat))
+
+            assertEquals(dropsBefore, DropReason.entries.associateWith { rig.drops(it) })
+            assertTrue(rig.redistributed.isEmpty())
         }
 
     /**
@@ -16234,13 +16391,17 @@ class InboundPipelineTest {
             assertEquals(1, rig.groupRatchetStore.recvChains(group.id, alice.nodeId, 1).size)
             assertEquals("back again", rig.msgMap["g-back"]?.body)
             assertEquals(0L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
+            assertTrue("a rejoin that rekeys sends no seed of its own", rig.groupKeysFlushed.none { it.first == alice.nodeId })
 
             // A second leave/rejoin inside the hour restores membership again but does not rekey again —
-            // the fan-out floor.
+            // the fan-out floor — so our current seed goes to her instead: her own leave dropped every chain she held,
+            // and nothing else would send it (the crypto review of 2026-11-26). Not forced: her outbox row went with her
+            // departure, and the seed floor bounds it.
             rig.depart(group, alice, leftAt = 30L)
             rig.deliver(alice, rig.groupUpdate(alice, group, sentAt = 40L))
             assertEquals(setOf(rig.self.nodeId, alice.nodeId), rig.members(group.id))
             coVerify(exactly = 1) { rig.groups.recordRejoin(group.id, alice.nodeId, 40L, rekey = false) }
+            assertEquals(listOf(alice.nodeId to false), rig.groupKeysFlushed.filter { it.first == alice.nodeId })
         }
 
     @Test
@@ -17375,7 +17536,9 @@ class InboundPipelineTest {
     private companion object {
         // The group walkie's talk key and session in the beacon and chunk tests.
         const val KID = 0x5eed
-        const val SESSION = "gw-session"
+
+        // A session id as `FrameId.new` mints one: a beacon naming anything else is malformed (ADR 2026-11.ry36).
+        val SESSION = FrameId.fromBytes(ByteArray(16) { (0x30 + it).toByte() })
         val TALK_KEY = ByteArray(32) { 0x42 }
 
         const val HYBRID_TEMPLATE = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM_RAW"

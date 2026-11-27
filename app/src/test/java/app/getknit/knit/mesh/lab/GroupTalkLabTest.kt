@@ -1,10 +1,12 @@
 package app.getknit.knit.mesh.lab
 
+import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupJoin
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkIn
 import app.getknit.knit.call.TalkWire
+import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.mesh.DropReason
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
@@ -29,12 +31,14 @@ import org.robolectric.RobolectricTestRunner
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * The group walkie's own frames between real stacks (the group mesh call's Phase 1): each speaker's talk key rides a
- * signed `gcall` beacon sealed once on the group's sender-key ratchet, and each chunk is one signed `gtalk` frame for the
- * whole group under that key, relayed one hop and custodied by nobody. Members Alice, Bob and Carol sit on a line, Alice
- * to Carol through Bob; Dave, who is in no group, links Alice to Carol beside Bob; Erin hangs off Carol, two hops past
- * every relay. The scenarios send the beacons themselves, as the walkie's 20 s loop will.
+ * The group walkie's own frames between real stacks (the group mesh call, ADR 2026-11.ry36): each speaker's talk key rides
+ * a signed `gcall` here beacon sealed once on the group's sender-key ratchet, a leave beacon ends its join, and each chunk
+ * is one signed `gtalk` frame for the whole group under that key, relayed one hop — by a relay that verified it — and
+ * custodied by nobody. Members Alice, Bob and Carol sit on a line, Alice to Carol through Bob; Dave, who is in no group,
+ * links Alice to Carol beside Bob; Erin hangs off Carol, two hops past every relay. The scenarios send the here beacons
+ * themselves, as the walkie's 20 s loop will; a node's leave goes out from its call layer's `left` flow, as the app's.
  */
+@Suppress("LargeClass") // one scenario per rule of the group frame over one shared pod; splitting would scatter it
 @RunWith(RobolectricTestRunner::class)
 class GroupTalkLabTest {
     private lateinit var lab: MeshLab
@@ -77,9 +81,14 @@ class GroupTalkLabTest {
 
     /**
      * The three members, each the others' accepted contact, in a group Alice made and spoke in, every one joined to its
-     * session; with [outsiders], Dave beside Bob and Erin past Carol.
+     * session [session] when [join]; with [outsiders], Dave beside Bob and Erin past Carol, each holding the profiles of
+     * the members it is linked to, so it can verify what it relays.
      */
-    private suspend fun pod(outsiders: Boolean = true): Pod {
+    private suspend fun pod(
+        outsiders: Boolean = true,
+        join: Boolean = true,
+        session: String = FrameId.new(),
+    ): Pod {
         val alice = lab.node("alice").apply { setDisplayName("Alice") }
         val bob = lab.node("bob").apply { setDisplayName("Bob") }
         // Carol's router keeps a small seen set, so a scenario can turn it over (`flushSeen`) with a burst of hundreds.
@@ -103,10 +112,13 @@ class GroupTalkLabTest {
         if (outsiders) {
             val (dave, erin) = others
             lab.linkAll(alice to dave, dave to carol, carol to erin)
+            // A relay hands on only a one-hop frame it can verify: the outsiders hold their neighbours' profiles first.
+            lab.await(1) { if (dave.knows(alice) && dave.knows(carol) && erin.knows(carol)) 1 else 0 }
         }
-        val session = "gw-$groupId"
-        for (node in members) {
-            assertEquals(GroupJoin.JOINED, node.groupCalls.join(session, groupId, members.filter { it !== node }.map { it.nodeId }))
+        if (join) {
+            for (node in members) {
+                assertEquals(GroupJoin.JOINED, node.groupCalls.join(session, groupId, members.filter { it !== node }.map { it.nodeId }))
+            }
         }
         return Pod(members, others, groupId, session)
     }
@@ -124,12 +136,47 @@ class GroupTalkLabTest {
      * Each member beacons until every other member holds its key, as the walkie's 20 s loop would: a member's first beacon
      * seals its first group frame, so it can outrun the seed it needs, and a later copy of the same ciphertext opens.
      */
-    private suspend fun keyAll(pod: Pod) {
+    private suspend fun keyAll(pod: Pod) = keyAll(pod.groupId, pod.members)
+
+    private suspend fun keyAll(
+        groupId: String,
+        members: List<LabNode>,
+    ) {
         repeat(BEACON_ROUNDS) {
-            for (node in pod.members) if (!keyedBy(node, pod.members)) assertTrue(node.sendGroupTalkKey(pod.groupId))
-            if (lab.tryAwait(1, BEACON_WAIT_MS) { if (pod.members.all { keyedBy(it, pod.members) }) 1 else 0 }) return
+            for (node in members) if (!keyedBy(node, members)) assertTrue(node.sendGroupTalkKey(groupId))
+            if (lab.tryAwait(1, BEACON_WAIT_MS) { if (members.all { keyedBy(it, members) }) 1 else 0 }) return
         }
-        throw AssertionError("the members never held each other's talk keys\n${lab.report(pod.members)}")
+        val missing =
+            members.flatMap { speaker ->
+                val kid = speaker.groupCalls.ownKey()?.kid
+                members
+                    .filter {
+                        it !== speaker && (kid == null || it.groupCalls.talkKey(speaker.nodeId, kid) == null)
+                    }.map { "${it.name} lacks ${speaker.name}'s" }
+            }
+        val calls = members.joinToString("\n") { node -> "  ${node.name} calls: ${node.callLog.takeLast(CALL_LOG_TAIL)}" }
+        throw AssertionError("the members never held each other's talk keys: $missing\n$calls\n${lab.report(members)}")
+    }
+
+    /** [speaker] beacons here until [done], as its 20 s loop would; fails when it never comes. */
+    private suspend fun beaconUntil(
+        speaker: LabNode,
+        groupId: String,
+        nodes: List<LabNode>,
+        done: suspend () -> Boolean,
+    ) {
+        repeat(BEACON_ROUNDS) {
+            speaker.sendGroupTalkKey(groupId)
+            if (lab.tryAwait(1, BEACON_WAIT_MS) { if (done()) 1 else 0 }) return
+        }
+        throw AssertionError("${speaker.name}'s beacons never did it\n${lab.report(nodes)}")
+    }
+
+    // No node custodies a beacon or a chunk any of them sent.
+    private suspend fun assertNoWalkieCustody(nodes: List<LabNode>) {
+        val walkie = nodes.flatMapTo(HashSet()) { it.sentIds(FrameType.GROUP_TALK) + it.sentIds(FrameType.GROUP_CALL) }
+        assertTrue(walkie.isNotEmpty())
+        for (node in nodes) assertTrue("${node.name} custodies a walkie frame", node.custodyIds().none { it in walkie })
     }
 
     private fun chunk(
@@ -358,11 +405,27 @@ class GroupTalkLabTest {
             val (alice, bob, carol) = pod.members
             keyAll(pod)
             val kid = checkNotNull(alice.groupCalls.ownKey()).kid
+            val carolsOld = checkNotNull(carol.groupCalls.ownKey()).kid
+            // Carol joins again at once, so the app's scope may send her LEAVE after her new HERE: it names her old key,
+            // and every member retires that one alone (`GroupCallManager.onBeacon`), so keyAll still sees her new one.
             assertTrue(carol.groupCalls.leave())
             assertNull(carol.groupCalls.talkKey(alice.nodeId, kid))
             assertEquals(GroupJoin.JOINED, carol.groupCalls.join(pod.session, pod.groupId, listOf(alice.nodeId, bob.nodeId)))
             keyAll(pod)
             assertEquals("Alice kept her key", kid, alice.groupCalls.ownKey()?.kid)
+            // The same, pinned whichever way the race above went: her first join's LEAVE again, the cached seal in a new
+            // envelope stamped after her new HERE. Alice and Bob retire the old key alone and keep the new one.
+            val others = listOf(alice, bob)
+
+            fun lateLeaves(node: LabNode) =
+                node.groupBeaconsHeard.count { it.sender == carol.nodeId && it.phase == GroupBeacon.LEAVE && it.kid == carolsOld }
+            // Her first join's own LEAVE says the same: it is let land first, so the count below rises for the re-send alone.
+            lab.await(1) { carol.groupCallsLeft.count { it.kid == carolsOld } }
+            if (carol.groupLeavesSent.any { it.kid == carolsOld }) lab.await(others.size) { others.count { lateLeaves(it) >= 1 } }
+            val leavesBefore = others.associateWith(::lateLeaves)
+            assertTrue(carol.manager.sendGroupCallLeave(pod.groupId, pod.session, carolsOld))
+            lab.await(others.size) { others.count { lateLeaves(it) > leavesBefore.getValue(it) } }
+            assertTrue("a LEAVE of Carol's earlier join took her new key", keyedBy(carol, pod.members))
 
             val (heard, jobs) = collect(listOf(carol))
             try {
@@ -399,13 +462,21 @@ class GroupTalkLabTest {
         return recorded
     }
 
-    // [node] leaves the session and joins it again: a new talk key, and every member's key it held forgotten.
-    private fun rejoin(
+    // [node] leaves the session — its leave beacon sent first, as the app's scope sends it — and joins it again: a new
+    // talk key, and every member's key it held forgotten.
+    private suspend fun rejoin(
         node: LabNode,
         pod: Pod,
     ) {
-        assertTrue(node.groupCalls.leave())
+        leaveCall(node)
         assertEquals(GroupJoin.JOINED, node.groupCalls.join(pod.session, pod.groupId, pod.members.filter { it !== node }.map { it.nodeId }))
+    }
+
+    // [node] leaves its session, and its leave beacon has been sent (or refused) before this returns.
+    private suspend fun leaveCall(node: LabNode) {
+        val before = node.groupCallsLeft.size
+        assertTrue(node.groupCalls.leave())
+        lab.await(before + 1) { node.groupCallsLeft.size }
     }
 
     // Alice's first beacon and two chunks of her first join, as Dave's radio recorded them.
@@ -584,6 +655,9 @@ class GroupTalkLabTest {
             keyAll(pod)
             val kid = checkNotNull(alice.groupCalls.ownKey()).kid
             val (heard, jobs) = collect(listOf(carol))
+            // The lab's calendar is the wall's: a slow runner stretching the flush below must not carry the honest
+            // recording past `FRESH_MS`, which this scenario needs it inside.
+            lab.clock.pace(PACED_MS)
             try {
                 val recorded =
                     recordFrom(alice, dave, setOf(FrameType.GROUP_TALK), count = 2) {
@@ -607,8 +681,594 @@ class GroupTalkLabTest {
                 val marks = heard.getValue(carol).marks(alice)
                 assertEquals("a replayed chunk played", listOf(OLD, OLD + 1, LIVE), marks.take(2).sorted() + marks.drop(2))
             } finally {
+                lab.clock.endPace()
                 jobs.forEach { it.cancel() }
             }
+            assertTrue(alice.sendGroup(pod.groupId, "over"))
+            lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
+        }
+
+    // --- Phase 2 (ADR 2026-11.ry36): offers, leaves, verify before relay, the departure rekey, glare ---
+
+    /**
+     * (a, b, c) Alice starts a call and beacons it. Bob and Carol, joined to nothing, each get an offer naming Alice's
+     * session, and nothing rings: no call, no session. Bob enters from the offer and hears Alice's next chunk at once — the
+     * key came with the here he saw while not joined, no new beacon needed — and so does Carol, on the line's far end,
+     * through Bob.
+     */
+    @Test
+    fun aStartedCallIsOfferedWithoutRingingAndAMemberWhoEntersHearsTheNextBurstAtOnce() =
+        runBlocking {
+            val pod = pod(outsiders = false, join = false)
+            val (alice, bob, carol) = pod.members
+            val (joined, sid) = alice.groupCalls.start(pod.groupId, listOf(bob.nodeId, carol.nodeId))
+            assertEquals(GroupJoin.JOINED, joined)
+            val session = checkNotNull(sid)
+            beaconUntil(alice, pod.groupId, pod.members) {
+                listOf(bob, carol).all {
+                    it.groupCalls.offers.value[pod.groupId]
+                        ?.sid == session
+                }
+            }
+            for (node in listOf(bob, carol)) {
+                assertEquals(
+                    setOf(alice.nodeId),
+                    node.groupCalls.offers.value
+                        .getValue(pod.groupId)
+                        .members,
+                )
+                assertNull("${node.name} rang", node.calls.state.value)
+                assertNull("${node.name} joined on its own", node.groupCalls.state.value)
+            }
+
+            val (heard, jobs) = collect(listOf(bob, carol))
+            try {
+                for (node in listOf(bob, carol)) {
+                    val others = pod.members.filter { it !== node }.map { it.nodeId }
+                    assertEquals(GroupJoin.JOINED to session, node.groupCalls.enter(pod.groupId, others))
+                    assertTrue(
+                        "${node.name} took no key from the offer's here",
+                        node.groupCalls.talkKey(alice.nodeId, alice.groupCalls.ownKey()!!.kid) != null,
+                    )
+                }
+                assertTrue(alice.sendGroupTalk(chunk(session, b = 1, q = 0, mark = 1)))
+                lab.await(2) { heard.getValue(bob).marks(alice).size + heard.getValue(carol).marks(alice).size }
+                // Carol heard it through Bob, the line's only way.
+                assertTrue(alice.lastSent(FrameType.GROUP_TALK) in bob.sentIds(FrameType.GROUP_TALK, to = carol))
+                assertTrue(
+                    listOf(bob, carol).none {
+                        it.groupCalls.offers.value
+                            .containsKey(pod.groupId)
+                    },
+                )
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertNoWalkieCustody(pod.members)
+            assertTrue(alice.sendGroup(pod.groupId, "over"))
+            lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
+        }
+
+    /**
+     * (d) Verify before relay. Carol hears Alice through Dave alone, who is in no group, and a fork beside Dave floods
+     * hundreds of junk chunks a Sybil signed — an identity nobody pinned. Dave relays none of them (each refused relay
+     * counted) and keeps relaying Alice's, which he can verify, so the junk never spends the walkie tokens Carol holds for
+     * Dave's link and she hears every chunk of Alice's.
+     */
+    @Test
+    fun aRelayHandsOnNoUnverifiedChunkSoASybilFloodCannotSilenceTheSpeaker() =
+        runBlocking {
+            val pod = pod()
+            val (alice, bob, carol) = pod.members
+            val dave = pod.outsiders[0]
+            keyAll(pod)
+            lab.unlink(bob, carol)
+            val mallory = lab.node("mallory")
+            lab.link(mallory, dave)
+            lab.await(1) { if (dave.knows(mallory)) 1 else 0 }
+            val sybil = LabSybil(seed = 7, name = "sybil")
+            val (heard, jobs) = collect(listOf(carol))
+            try {
+                val junk = List(JUNK) { sybil.groupTalk(lab.clock.now()) }
+                val junkIds = junk.mapTo(HashSet()) { checkNotNull(WireCodec.decodeEnvelope(it.signed)).id }
+                mallory.transport.sendBurst(dave.transport, junk)
+                dave.transport.awaitInboundDrained()
+                repeat(CHUNKS) { q -> assertTrue(alice.sendGroupTalk(chunk(pod.session, b = 1, q = q, mark = q))) }
+                lab.await(CHUNKS) { heard.getValue(carol).marks(alice).size }
+                assertEquals((0 until CHUNKS).toList(), heard.getValue(carol).marks(alice).sorted())
+                assertTrue("Dave relayed a Sybil's chunk", dave.sentIds(FrameType.GROUP_TALK).none { it in junkIds })
+                assertTrue("Dave counted no refused relay", dave.drops(DropReason.ONE_HOP_UNVERIFIED) > 0)
+                assertEquals("Carol refused none of Alice's chunks at the meter", 0L, carol.drops(DropReason.INGRESS_REFUSED))
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertTrue(dave.groupTalksOpened.isEmpty())
+            assertNoWalkieCustody(pod.members + pod.outsiders)
+            assertTrue(alice.sendGroup(pod.groupId, "over"))
+            lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
+        }
+
+    /**
+     * (e) A member leaves the group and keeps listening: Carol floods her signed leave but keeps her row, her session and
+     * Alice's old key. Alice's departure rekey lands while a seal of hers is in flight (a here for a fresh key, sealed as
+     * Bob's relay hands her Carol's leave). Then Alice's roster changes, her call layer mints a new key and beacons it:
+     * Bob takes it, Carol cannot open it, and none of what Alice says under it opens at Carol. Alice's seed outbox never
+     * holds an epoch past the departure for Carol, and Carol holds no receive chain of it. Which of the seal and the
+     * departure takes the seal's lock first is left to the scheduler: both orders converge here, and
+     * `MeshManagerTest.aMintAfterADepartureCommittedBetweenTheFindAndTheSealSkipsTheLeaver` pins the one in between.
+     */
+    @Test
+    fun aMemberWhoLeftTheGroupOpensNothingSpokenAfterTheRekeyEvenWithASealInFlight() =
+        runBlocking {
+            val pod = pod(outsiders = false)
+            val (alice, bob, carol) = pod.members
+            keyAll(pod)
+            val aliceStore = GroupRatchetRepository(alice.db.groupRatchetDao())
+            // Carol's leave is held on Bob's link to Alice, then let go while Alice seals.
+            bob.transport.hold(alice.transport)
+            carol.manager.sendGroupLeave(pod.groupId)
+            lab.await(1) {
+                bob.transport
+                    .held(alice.transport)
+                    .count { WireCodec.decodeEnvelope(it.signed)?.type == FrameType.GROUP_LEAVE }
+            }
+            val inFlight =
+                launch(Dispatchers.Default) { alice.manager.sendGroupTalkKey(pod.groupId, pod.session, GroupCallManager.freshKey()) }
+            bob.transport.release(alice.transport)
+            inFlight.join()
+            lab.await(1) { if (carol.nodeId in alice.groupShape(pod.groupId)?.departed.orEmpty()) 1 else 0 }
+            lab.await(1) { if (carol.nodeId in bob.groupShape(pod.groupId)?.departed.orEmpty()) 1 else 0 }
+
+            val remaining = listOf(alice, bob)
+            val oldKid = checkNotNull(alice.groupCalls.ownKey()).kid
+            alice.refreshGroupCallMembers(pod.groupId)
+            bob.refreshGroupCallMembers(pod.groupId)
+            val newKid = checkNotNull(alice.groupCalls.ownKey()).kid
+            assertTrue("the roster change minted no key", newKid != oldKid)
+            val unopened = carol.drops(DropReason.GROUP_CALL_UNOPENED)
+            keyAll(pod.groupId, remaining)
+            // Carol hears Alice's new here, through Bob's relay, and cannot open it. Bob's own here reaching her says
+            // nothing of Alice's, so the relay of Alice's is what is awaited.
+            val here = alice.lastSent(FrameType.GROUP_CALL)
+            lab.await(1) { if (here in bob.sentIds(FrameType.GROUP_CALL, to = carol)) 1 else 0 }
+            carol.transport.awaitInboundDrained()
+            assertTrue(carol.drops(DropReason.GROUP_CALL_UNOPENED) > unopened)
+            assertNull(carol.groupCalls.talkKey(alice.nodeId, newKid))
+
+            val opened = carol.groupTalksOpened.count { it.first == alice.nodeId }
+            val (heard, jobs) = collect(listOf(bob))
+            try {
+                val before = alice.sentIds(FrameType.GROUP_TALK)
+                repeat(CHUNKS) { q -> assertTrue(alice.sendGroupTalk(chunk(pod.session, b = 2, q = q, mark = q))) }
+                lab.await(CHUNKS) { heard.getValue(bob).marks(alice).size }
+                // Bob relays each chunk up to 150 ms after he plays it: Carol's inbound is read once every one has gone to her.
+                val spoken = alice.sentIds(FrameType.GROUP_TALK) - before
+                lab.await(spoken.size) { (spoken intersect bob.sentIds(FrameType.GROUP_TALK, to = carol)).size }
+                carol.transport.awaitInboundDrained()
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertEquals("Carol opened a chunk spoken after the rekey", opened, carol.groupTalksOpened.count { it.first == alice.nodeId })
+            val epoch = checkNotNull(aliceStore.sendChain(pod.groupId)).epoch
+            val toCarol = aliceStore.keySend(pod.groupId, carol.nodeId)
+            assertTrue("a seed of epoch $epoch went to Carol", toCarol == null || toCarol.sentEpoch < epoch)
+            assertEquals(epoch, aliceStore.keySend(pod.groupId, bob.nodeId)?.sentEpoch)
+            assertTrue(GroupRatchetRepository(carol.db.groupRatchetDao()).recvChains(pod.groupId, alice.nodeId, epoch).isEmpty())
+            assertNoWalkieCustody(pod.members)
+            assertTrue(alice.sendGroup(pod.groupId, "without carol"))
+            lab.assertConverged(remaining, atLeast = 2) { pod.groupId }
+        }
+
+    // Until each of [nodes] holds [member] in [groupId]'s roster ([inGroup]) or departed from it.
+    private suspend fun awaitMembership(
+        nodes: List<LabNode>,
+        groupId: String,
+        member: LabNode,
+        inGroup: Boolean,
+    ) {
+        lab.await(nodes.size) {
+            nodes.count { node ->
+                val shape = node.groupShape(groupId)
+                if (inGroup) member.nodeId in shape?.members.orEmpty() else member.nodeId in shape?.departed.orEmpty()
+            }
+        }
+    }
+
+    // [node] comes back to [groupId] by its own beacon, as a member who re-creates the group and joins its call does: the
+    // beacon's seal mints, and the seed it sends each member carries the roster that rejoins it (no chat).
+    private suspend fun returnByBeacon(
+        node: LabNode,
+        groupId: String,
+        session: String,
+        others: List<LabNode>,
+    ) {
+        assertEquals(groupId, node.createGroupWith(others.map { it.nodeId }))
+        assertEquals(GroupJoin.JOINED, node.groupCalls.join(session, groupId, others.map { it.nodeId }))
+        assertTrue(node.sendGroupTalkKey(groupId))
+        awaitMembership(others, groupId, node, inGroup = true)
+    }
+
+    /**
+     * (i) A member who comes back inside the rejoin-rekey floor hears the call again (the crypto review of 2026-11-26).
+     * Carol left the group and came back once before the call, which spent each member's rejoin rekey for her (one an hour,
+     * ADR 2026-09.v6fu). In the call she leaves again: Alice's departure rekey mints an epoch Carol is not sent, and nothing
+     * Alice says under it opens at Carol while she is out. Carol comes back by her own beacon, inside the hour and with no
+     * chat. That rejoin no longer rekeys and her own leave dropped every chain she held, so each member sends her its current
+     * seed, and Alice's next beacon — the same ciphertext — keys her: she hears Alice's next burst.
+     */
+    @Test
+    fun aMemberWhoRejoinsInsideTheRekeyFloorTakesTheCurrentSeedAndHearsTheNextBurst() =
+        runBlocking {
+            val pod = pod(outsiders = false, join = false)
+            val (alice, bob, carol) = pod.members
+            val others = listOf(alice, bob)
+            carol.leaveGroup(pod.groupId)
+            awaitMembership(others, pod.groupId, carol, inGroup = false)
+            assertEquals(pod.groupId, carol.createGroup(alice, bob))
+            assertTrue(carol.sendGroup(pod.groupId, "back once"))
+            awaitMembership(others, pod.groupId, carol, inGroup = true)
+            for (node in pod.members) {
+                assertEquals(
+                    GroupJoin.JOINED,
+                    node.groupCalls.join(pod.session, pod.groupId, pod.members.filter { it !== node }.map { it.nodeId }),
+                )
+            }
+            keyAll(pod)
+
+            assertTrue(carol.leaveGroupWithCall(pod.groupId))
+            awaitMembership(others, pod.groupId, carol, inGroup = false)
+            for (node in others) node.refreshGroupCallMembers(pod.groupId)
+            keyAll(pod.groupId, others)
+            val aliceStore = GroupRatchetRepository(alice.db.groupRatchetDao())
+            val epoch = checkNotNull(aliceStore.sendChain(pod.groupId)).epoch
+            assertNull("a seed of the departure's epoch went to Carol", aliceStore.keySend(pod.groupId, carol.nodeId))
+            val opened = carol.groupTalksOpened.size
+            val (heard, jobs) = collect(listOf(bob, carol))
+            try {
+                assertTrue(alice.sendGroupTalk(chunk(pod.session, b = 2, q = 0, mark = OLD)))
+                lab.await(1) { heard.getValue(bob).marks(alice).size }
+                carol.transport.awaitInboundDrained()
+                assertEquals("Carol opened a chunk spoken while she was out", opened, carol.groupTalksOpened.size)
+                assertTrue(GroupRatchetRepository(carol.db.groupRatchetDao()).recvChains(pod.groupId, alice.nodeId, epoch).isEmpty())
+
+                returnByBeacon(carol, pod.groupId, pod.session, others)
+                for (node in others) node.refreshGroupCallMembers(pod.groupId)
+                keyAll(pod)
+                assertEquals("Carol was not sent Alice's current seed", epoch, aliceStore.keySend(pod.groupId, carol.nodeId)?.sentEpoch)
+                assertTrue(alice.sendGroupTalk(chunk(pod.session, b = LIVE_BURST, q = 0, mark = LIVE)))
+                lab.await(1) { heard.getValue(carol).marks(alice).count { it == LIVE } }
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertNoWalkieCustody(pod.members)
+            assertTrue(alice.sendGroup(pod.groupId, "welcome back"))
+            lab.assertConverged(others, atLeast = 3, carriers = listOf(carol)) { pod.groupId }
+        }
+
+    /**
+     * (j) The security review's flipper (2026-11-26): Mallory, a fork of a founding member, flips groupleave and rejoin
+     * every 4.5 s for over two minutes beside a call the three honest members are in, coming back each time by her own beacon.
+     * Each departure retires every honest chain and each change of roster makes a rekey due, but the call layer spends at
+     * most `REKEYS_PER_DAY`, so no honest phone mints more epochs from the call than that; a rejoin inside the floor is sent
+     * a seed under the seed floor, so the outbox stays bounded; and afterwards each honest member's chat opens at the
+     * others, no receiver past its adoption budget for an honest sender.
+     */
+    @Test
+    fun aMemberFlippingLeaveAndRejoinMintsNoMoreThanTheRekeyBudgetAndStrandsNoChat() =
+        runBlocking {
+            val pod = pod(outsiders = false, join = false)
+            val honest = pod.members
+            val (alice, bob, carol) = honest
+            val mallory = lab.node("mallory").apply { setDisplayName("Mallory") }
+            lab.linkAll(alice to mallory, bob to mallory, carol to mallory)
+            lab.awaitAcquainted(alice, bob, carol, mallory)
+            // A group of four, founded by Alice: Mallory is a founding member, so her own frame can always rejoin her.
+            val groupId = alice.createGroup(bob, carol, mallory)
+            assertTrue(alice.sendGroup(groupId, "the call starts"))
+            lab.assertConverged(honest + mallory, atLeast = 1) { groupId }
+            val everyone = honest + mallory
+            for (node in everyone) {
+                assertEquals(
+                    GroupJoin.JOINED,
+                    node.groupCalls.join(pod.session, groupId, everyone.filter { it !== node }.map { it.nodeId }),
+                )
+            }
+            keyAll(groupId, honest)
+
+            val stores = honest.associateWith { GroupRatchetRepository(it.db.groupRatchetDao()) }
+            val epochs = honest.associateWith { checkNotNull(stores.getValue(it).sendChain(groupId)).epoch }
+            val seeds = honest.associateWith { it.metrics.groups().groupSeedsSent }
+            var sinceBeacon = 0L
+            // An even count of turns, so Mallory ends in the group: none of her seeds is left parked on a departed sender.
+            repeat(FLIP_TURNS) { flips ->
+                if (flips % 2 == 0) {
+                    mallory.leaveGroupWithCall(groupId)
+                    awaitMembership(honest, groupId, mallory, inGroup = false)
+                } else {
+                    returnByBeacon(mallory, groupId, pod.session, honest)
+                }
+                // As `GroupWalkieEntry.watchMembers` hands each change of the row, and the walkie's loop ticks and beacons.
+                for (node in honest) {
+                    node.refreshGroupCallMembers(groupId)
+                    node.groupCalls.tick()
+                }
+                lab.clock.advance(FLIP_MS)
+                sinceBeacon += FLIP_MS
+                if (sinceBeacon >= BEACON_PERIOD_MS) {
+                    sinceBeacon = 0L
+                    for (node in honest) node.sendGroupTalkKey(groupId)
+                }
+            }
+            for (node in honest) {
+                val store = stores.getValue(node)
+                val minted = (store.sendChain(groupId)?.epoch ?: 0) - epochs.getValue(node)
+                assertTrue("${node.name} minted $minted epochs from the call", minted in 1..GroupCallManager.REKEYS_PER_DAY)
+                assertTrue(
+                    "${node.name}'s seed outbox grew past the roster",
+                    node.db
+                        .groupRatchetDao()
+                        .keySends(groupId)
+                        .size <= everyone.size - 1,
+                )
+                val sent = node.metrics.groups().groupSeedsSent - seeds.getValue(node)
+                assertTrue("${node.name} sent $sent seeds", sent <= (GroupCallManager.REKEYS_PER_DAY + 2) * (everyone.size - 1))
+            }
+
+            for (node in honest) assertTrue(node.sendGroup(groupId, "${node.name} after the flips"))
+            lab.assertConverged(honest, atLeast = 1 + honest.size, carriers = listOf(mallory)) { groupId }
+        }
+
+    /**
+     * (k) Three phones in a call; Carol leaves the group and comes back by her own beacon, then leaves and comes back again
+     * inside the hour, with no chat. While she is out, nothing Alice or Bob says opens at her. Each time she is back she
+     * hears Alice's and Bob's next bursts: the first return takes the members' rejoin rekey, and the call layer's own rekey
+     * for it (held to the next tick past `REKEY_FLOOR_MS`) is the first seal of a fresh epoch, which goes to her; the second
+     * is inside the rekey floor, and the members' current seed goes to her, while their call layers, out of rekeys for the
+     * day, kept the key she took before she left.
+     */
+    @Test
+    fun aMemberWhoLeavesTheGroupAndComesBackTwiceInsideTheHourHearsTheNextBursts() =
+        runBlocking {
+            val pod = pod(outsiders = false)
+            val (alice, bob, carol) = pod.members
+            val others = listOf(alice, bob)
+            keyAll(pod)
+            val (heard, jobs) = collect(pod.members)
+            try {
+                repeat(2) { turn ->
+                    assertTrue(carol.leaveGroupWithCall(pod.groupId))
+                    awaitMembership(others, pod.groupId, carol, inGroup = false)
+                    for (node in others) node.refreshGroupCallMembers(pod.groupId)
+                    keyAll(pod.groupId, others)
+                    val opened = carol.groupTalksOpened.size
+                    for (speaker in others) {
+                        assertTrue(
+                            speaker.sendGroupTalk(chunk(pod.session, b = 2 * turn + 1, q = 0, mark = OLD + turn)),
+                        )
+                    }
+                    lab.await(2) {
+                        others.sumOf { node ->
+                            heard.getValue(node).marks(others.first { it !== node }).count { it == OLD + turn }
+                        }
+                    }
+                    carol.transport.awaitInboundDrained()
+                    assertEquals("Carol opened a chunk spoken while she was out", opened, carol.groupTalksOpened.size)
+
+                    returnByBeacon(carol, pod.groupId, pod.session, others)
+                    for (node in others) node.refreshGroupCallMembers(pod.groupId)
+                    lab.clock.advance(GroupCallManager.REKEY_FLOOR_MS + 1_000L)
+                    for (node in others) node.groupCalls.tick()
+                    keyAll(pod)
+                    for (speaker in others) {
+                        assertTrue(
+                            speaker.sendGroupTalk(chunk(pod.session, b = 2 * turn + 2, q = 0, mark = LIVE + turn)),
+                        )
+                    }
+                    lab.await(2) { others.sumOf { speaker -> heard.getValue(carol).marks(speaker).count { it == LIVE + turn } } }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertNoWalkieCustody(pod.members)
+            assertTrue(alice.sendGroup(pod.groupId, "welcome back"))
+            lab.assertConverged(others, atLeast = 2, carriers = listOf(carol)) { pod.groupId }
+        }
+
+    // Alice and Bob, each other's contact in a group of two both spoke in, then out of range.
+    private suspend fun pairApart(): Pair<List<LabNode>, String> {
+        val alice = lab.node("alice").apply { setDisplayName("Alice") }
+        val bob = lab.node("bob").apply { setDisplayName("Bob") }
+        val pair = listOf(alice, bob)
+        lab.linkAll(alice to bob)
+        lab.awaitAcquainted(alice, bob)
+        trade(alice, bob, carriers = emptyList())
+        val groupId = alice.createGroup(bob)
+        assertTrue(alice.sendGroup(groupId, "hi"))
+        lab.assertConverged(pair, atLeast = 1) { groupId }
+        assertTrue(bob.sendGroup(groupId, "hello"))
+        lab.assertConverged(pair, atLeast = 2) { groupId }
+        lab.unlink(alice, bob)
+        return pair to groupId
+    }
+
+    /**
+     * (f) Glare. Two members apart each start a call, then come in range: each sees the other's session beaconed, the one
+     * whose id orders later says leave for its own and moves, and both end in the smaller session, hearing each other.
+     */
+    @Test
+    fun twoPhonesThatStartedApartConvergeOnOneSession() =
+        runBlocking {
+            val (pair, groupId) = pairApart()
+            val (alice, bob) = pair
+
+            val a = checkNotNull(alice.groupCalls.start(groupId, listOf(bob.nodeId)).second)
+            val b = checkNotNull(bob.groupCalls.start(groupId, listOf(alice.nodeId)).second)
+            val winner = minOf(a, b)
+            lab.link(alice, bob)
+            repeat(BEACON_ROUNDS) {
+                lab.clock.advance(BEACON_STEP_MS)
+                for (node in pair) {
+                    node.sendGroupTalkKey(groupId)
+                    node.groupCalls.tick()
+                }
+                if (lab.tryAwait(1, BEACON_WAIT_MS) {
+                        if (pair.all {
+                                it.groupCalls.state.value
+                                    ?.id == winner
+                            }
+                        ) {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                ) {
+                    return@repeat
+                }
+            }
+            for (node in pair) {
+                assertEquals(
+                    "${node.name} is in another session",
+                    winner,
+                    node.groupCalls.state.value
+                        ?.id,
+                )
+            }
+            val loser = if (a == winner) bob else alice
+            lab.await(1) { loser.groupLeavesSent.count { it.sid == maxOf(a, b) && !it.record } }
+
+            keyAll(groupId, pair)
+            val (heard, jobs) = collect(pair)
+            try {
+                val speaker = pair.first { it !== loser }
+                assertTrue(speaker.sendGroupTalk(chunk(winner, b = 1, q = 0, mark = 1)))
+                lab.await(1) { heard.getValue(loser).marks(speaker).size }
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+            assertNoWalkieCustody(pair)
+            assertTrue(alice.sendGroup(groupId, "one call"))
+            lab.assertConverged(pair, atLeast = 3) { groupId }
+        }
+
+    /**
+     * (g) A hostile member grinds glare: Bob beacons ten fresh session ids, each smaller than the last and each twice, a
+     * glare floor apart. Alice moves at most `GLARE_PER_HOUR` times — each move seals a leave on her chain — and her group
+     * chat still opens at every other member.
+     */
+    @Test
+    fun aMemberGrindingSmallerSessionIdsMovesUsOnlyWithinTheGlareCap() =
+        runBlocking {
+            val ids = List(HOSTILE_SIDS + 1) { FrameId.new() }.sortedDescending()
+            val pod = pod(outsiders = false, session = ids.first())
+            val (alice, bob, carol) = pod.members
+            // Bob's chain is distributed first, so his beacons open from the first copy.
+            assertTrue(bob.sendGroup(pod.groupId, "bob here"))
+            lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
+            for (sid in ids.drop(1)) {
+                val key = GroupCallManager.freshKey()
+                assertTrue(bob.manager.sendGroupTalkKey(pod.groupId, sid, key))
+                lab.clock.advance(1_000L)
+                assertTrue(bob.manager.sendGroupTalkKey(pod.groupId, sid, key))
+                alice.transport.awaitInboundDrained()
+                lab.clock.advance(GroupCallManager.GLARE_FLOOR_MS + 1_000L)
+            }
+            val moves = alice.groupCallsLeft.count { !it.record }
+            assertTrue("Alice moved $moves times", moves in 1..GroupCallManager.GLARE_PER_HOUR)
+            assertTrue(alice.sendGroup(pod.groupId, "still talking"))
+            lab.assertConverged(pod.members, atLeast = 3) { pod.groupId }
+            assertTrue(carol.drops(DropReason.GROUP_CALL_MALFORMED) == 0L)
+        }
+
+    /**
+     * (h) A recorded leave re-aired after its speaker came back moves nothing: Alice leaves (Dave's radio records her
+     * leave) and joins again, and once Carol's seen set is flushed the leave comes back from Erin inside the freshness
+     * minute. It is older than Alice's here since, so Alice stays in Carol's call and her next chunk plays.
+     */
+    @Test
+    fun aReplayedLeaveAfterARejoinLeavesTheSpeakerInTheCall() =
+        runBlocking {
+            val pod = pod()
+            val (alice, _, carol) = pod.members
+            val (dave, erin) = pod.outsiders
+            keyAll(pod)
+            val (heard, jobs) = collect(listOf(carol))
+            lab.clock.pace(PACED_MS)
+            try {
+                val recorded = recordFrom(alice, dave, setOf(FrameType.GROUP_CALL), count = 1) { leaveCall(alice) }
+                lab.await(1) {
+                    if (carol.groupCalls.state.value
+                            ?.inCall
+                            ?.contains(alice.nodeId) == false
+                    ) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                assertEquals(GroupJoin.JOINED, alice.groupCalls.join(pod.session, pod.groupId, listOf(pod.bob.nodeId, carol.nodeId)))
+                keyAll(pod)
+                lab.await(1) {
+                    if (carol.groupCalls.state.value
+                            ?.inCall
+                            ?.contains(alice.nodeId) == true
+                    ) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+
+                flushSeen(pod, recorded)
+                val stale = carol.drops(DropReason.GROUP_WALKIE_STALE)
+                recorded.forEach { erin.flood(it) }
+                carol.transport.awaitInboundDrained()
+                assertEquals("the replay was too old to test anything", stale, carol.drops(DropReason.GROUP_WALKIE_STALE))
+                assertTrue(
+                    carol.groupCalls.state.value
+                        ?.inCall
+                        ?.contains(alice.nodeId) == true,
+                )
+                assertTrue(alice.sendGroupTalk(chunk(pod.session, b = 1, q = 0, mark = LIVE)))
+                lab.await(1) { heard.getValue(carol).marks(alice).count { it == LIVE } }
+            } finally {
+                lab.clock.endPace()
+                jobs.forEach { it.cancel() }
+            }
+            assertNoWalkieCustody(pod.members + pod.outsiders)
+            assertTrue(alice.sendGroup(pod.groupId, "over"))
+            lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
+        }
+
+    /**
+     * (h) A leave is never an offer: Alice starts a call and leaves it without a here, so the members' first beacon of the
+     * session is its leave. Nobody is offered it; a here for her next call is, which shows the leave was heard.
+     */
+    @Test
+    fun aLeaveOnlyFirstContactMakesNoOffer() =
+        runBlocking {
+            val pod = pod(outsiders = false, join = false)
+            val (alice, bob, carol) = pod.members
+            val first = checkNotNull(alice.groupCalls.start(pod.groupId, listOf(bob.nodeId, carol.nodeId)).second)
+            leaveCall(alice)
+            assertTrue("no leave went out", alice.groupLeavesSent.any { it.sid == first })
+            bob.transport.awaitInboundDrained()
+            carol.transport.awaitInboundDrained()
+            for (node in listOf(
+                bob,
+                carol,
+            )) {
+                assertNull("${node.name} was offered a call it only heard leave", node.groupCalls.offers.value[pod.groupId])
+            }
+
+            val next = checkNotNull(alice.groupCalls.start(pod.groupId, listOf(bob.nodeId, carol.nodeId)).second)
+            beaconUntil(alice, pod.groupId, pod.members) {
+                listOf(bob, carol).all {
+                    it.groupCalls.offers.value[pod.groupId]
+                        ?.sid == next
+                }
+            }
+            assertNoWalkieCustody(pod.members)
             assertTrue(alice.sendGroup(pod.groupId, "over"))
             lab.assertConverged(pod.members, atLeast = 2) { pod.groupId }
         }
@@ -628,13 +1288,34 @@ class GroupTalkLabTest {
         const val CAROL_SEEN = 512
         const val SEEN_FLUSH = CAROL_SEEN + 128
         const val BEACON_ROUNDS = 10
+
+        // How much of each node's call log a failure report shows.
+        const val CALL_LOG_TAIL = 12
         const val BEACON_WAIT_MS = 3_000L
         const val BEACON_PERIOD_MS = 20_000L
+
+        // How far the calendar moves between two glare rounds: past a beacon's stamp, inside the freshness minute.
+        const val BEACON_STEP_MS = 2_000L
 
         // How long a relay that should not happen is given to show itself: the router's jitter and a chaos stall.
         const val RELAY_WINDOW_MS = 2_000L
 
         // Two hours of a beacon every 20 s.
         const val LONG_CALL_BEACONS = 360
+
+        // How far the paced calendar runs at the wall's rate: half the freshness minute (`LabClock.pace`).
+        const val PACED_MS = GroupCallManager.FRESH_MS / 2
+
+        // The Sybil's junk chunks: past the walkie budget's burst of 64 at the phone behind the relay.
+        const val JUNK = 200
+
+        // The hostile member's fresh session ids, each beaconed twice: past `GLARE_PER_HOUR` within the hour.
+        const val HOSTILE_SIDS = 10
+
+        // The security review's flipper: a leave or a rejoin every 4.5 s, for over two minutes. Its last tick, at turn 28
+        // (126 s), is past two of `REKEY_FLOOR_MS` from the first rekey, so the floor alone would allow a third and only
+        // `REKEYS_PER_DAY` holds it back. Even, so Mallory ends in the group.
+        const val FLIP_MS = 4_500L
+        const val FLIP_TURNS = 30
     }
 }

@@ -131,8 +131,9 @@ internal enum class TalkPath(
 
 /**
  * The walkie session [WalkieTalk] serves: a connected 1:1 walkie call's ([group] null, its one peer in [peers], [reports]
- * its `hr`, C-3.11-10), or a group walkie session's ([GroupCallManager]: the group's other members, each sent every
- * burst, and no reports). [id] is the call's or the session's, whose [tag] every chunk carries.
+ * its `hr`, C-3.11-10), or a group walkie session's ([GroupCallManager]: the group's other members, every burst one
+ * group frame, and no reports). [id] is the call's or the session's, whose [tag] every chunk carries; [callId] is the
+ * call the surfaces draw, which for a group is the join's own id ([GroupCallState.callId]), kept across a glare switch.
  */
 internal data class TalkSession(
     val id: String,
@@ -140,6 +141,7 @@ internal data class TalkSession(
     val group: String? = null,
     val reports: Boolean = false,
     val degraded: Boolean = false,
+    val callId: String = id,
 ) {
     val tag: Int get() = TalkWire.tagOf(id)
 
@@ -170,7 +172,7 @@ internal data class TalkSession(
         ): TalkSession? =
             call?.takeIf { it.walkie && it.phase == CallPhase.Connected }?.let {
                 TalkSession(it.id, listOf(it.peerId), reports = it.peerReportsHeard, degraded = it.degraded)
-            } ?: group?.let { TalkSession(it.id, it.members, group = it.groupId) }
+            } ?: group?.let { TalkSession(it.id, it.members, group = it.groupId, callId = it.callId) }
     }
 }
 
@@ -199,9 +201,10 @@ internal data class TalkSession(
  * Each burst each way, and each session's totals as it ends, go into the field log ([field], ADR 2026-10.a239's
  * amendment): counts, times and the way to the peer, never a sound.
  *
- * **A group walkie session** ([groups], the group mesh call's Phase 1, debug builds only) is served the same way: each
- * burst goes to every member, one `talk` frame each ([send]), and the members' bursts play one after another in the
- * order each began to arrive ([SpeakerBursts]); [speaking] names whose plays. It takes no reports and no transcript.
+ * **A group walkie session** ([groups], ADR 2026-11.ry36, debug builds only) is served the same way: each chunk is one
+ * group frame every member in range opens ([groupSend]), this phone's talk key is beaconed while it is joined
+ * ([beacon]), and the members' bursts play one after another in the order each began to arrive ([SpeakerBursts]);
+ * [speaking] names whose plays. It takes no reports, and its transcript names each line's speaker.
  */
 internal class WalkieTalk(
     private val calls: CallManager,
@@ -247,7 +250,7 @@ internal class WalkieTalk(
     // The session's numbers for the diagnostics card ([stats]).
     private val meter = WalkieMeter()
 
-    // The transcript this session writes to: none in a group session (C-3.11-9 names one peer's lines).
+    // The transcript this session writes to (C-3.11-9); a group session's lines each name their speaker (ADR 2026-11.ry36).
     @Volatile
     private var tx: WalkieTranscriber? = transcript
 
@@ -400,10 +403,7 @@ internal class WalkieTalk(
     }
 
     /** The session's numbers now, for the call screen's diagnostics card; read once a second while it shows. */
-    fun stats(): WalkieStats {
-        val peerId = current()?.peers?.firstOrNull()
-        return meter.snapshot().copy(path = peerId?.let(::pathTo))
-    }
+    fun stats(): WalkieStats = meter.snapshot().copy(path = current()?.let { label(pathOf(it)) })
 
     // Whether the walkie call's peer said it holds a cast ticket (§2.7): then a relay that sells casts carries ours. A
     // group session's members say nothing of theirs.
@@ -413,11 +413,16 @@ internal class WalkieTalk(
                 ?.takeIf { it.walkie }
                 ?.peerCastTicketed == true
 
-    // Where a chunk to the peer goes now ("Wi-Fi Aware · direct · held"), and whether the call holds that link.
-    private fun pathTo(peerId: String): String? {
-        val path = links?.pathTo(peerId, peerTicketed(), castToo()) ?: return null
-        return path.label + if (holding && path == TalkPath.WIFI_AWARE) " · held" else ""
+    // The way [call]'s chunks go now: the 1:1 peer's, or a group's best way to any member ([groupPath]), as a group
+    // frame goes over the radios alone.
+    private fun pathOf(call: TalkSession): TalkPath? {
+        val mesh = links ?: return null
+        if (call.group == null) return mesh.pathTo(call.peers.first(), peerTicketed(), castToo())
+        return groupPath(call.peers.map { mesh.pathTo(it, peerTicketed = false) })
     }
+
+    // A way as the card and the log name it ("Wi-Fi Aware · direct · held"), with whether the call holds that link.
+    private fun label(path: TalkPath?): String? = path?.let { it.label + if (holding && it == TalkPath.WIFI_AWARE) " · held" else "" }
 
     /**
      * Starts a burst; false when no walkie session is connected, or the microphone would not open. During a hands-free
@@ -465,7 +470,7 @@ internal class WalkieTalk(
         val armed =
             armLock.withLock {
                 if (_handsFree.value) return@withLock true
-                if (current()?.id != callId) {
+                if (current()?.callId != callId) {
                     return@withLock false
                 }
                 // Not while a burst holds the microphone: the press, and its loop, come first.
@@ -678,12 +683,12 @@ internal class WalkieTalk(
         if (q == 0) return Talk.Note.TOO_SHORT
         out(if (keep) chunker.flush() else ByteArray(0), end = true)
         awaitReport(b, chunks = q, delivered = delivered)
-        val first = call.peers.first()
-        recordOut(first, chunks = q, audioMs = chunker.totalMs, sent = delivered)
+        val path = pathOf(call)
+        recordOut(path, chunks = q, audioMs = chunker.totalMs, sent = delivered)
         log(
             "walkie: ${burstWord(vox)} $b of ${chunker.totalMs}ms to ${call.peers.joinToString(",")} in $q chunks " +
                 "($bytesOut B before the seal), $delivered sealed, " +
-                "via ${pathTo(first) ?: "?"}; " +
+                "via ${label(path) ?: "?"}; " +
                 "cut>sent ms ${timings.joinToString(
                     " ",
                 )}",
@@ -721,14 +726,13 @@ internal class WalkieTalk(
         if (delivered > 0) route?.sent(b, chunks, at = clock())
     }
 
-    /** A burst out's field-log line: its chunks, those a link took, and the way to [peerId] as it ended. */
+    /** A burst out's field-log line: its chunks, those a link took, and the [path] its chunks took as it ended. */
     private fun recordOut(
-        peerId: String,
+        path: TalkPath?,
         chunks: Int,
         audioMs: Long,
         sent: Int,
     ) {
-        val path = links?.pathTo(peerId, peerTicketed(), castToo())
         field.record(
             FieldEvent.Talk(
                 TalkDirection.OUT,
@@ -749,7 +753,7 @@ internal class WalkieTalk(
         lastActivity = clock()
         meter.reset()
         transcript?.reset()
-        tx = if (call.group != null) null else transcript
+        tx = transcript
         // C-3.11-10: reports go only to a peer that said it reads them, and only its reports judge our path.
         val reports = call.reports && call.group == null
         route = if (reports) TalkRoute(judged = meter::judged) else null
@@ -759,7 +763,11 @@ internal class WalkieTalk(
         try {
             coroutineScope {
                 launch { hangUpWhenIdle(call) }
-                call.group?.let { group -> launch { beaconing(group, call.id, beacon, log) } }
+                call.group?.let { group ->
+                    // Each key this join mints (the join, a roster change) beaconed at once; the key's id is the signal.
+                    val kids = groups?.state?.map { it?.takeIf { g -> g.id == call.id }?.kid } ?: flowOf(null)
+                    launch { beaconing(group, call.id, kids, beacon, log) }
+                }
                 if (ledger != null) launch { reporting(call, ledger) }
                 hear(call, ledger)
             }
@@ -822,8 +830,9 @@ internal class WalkieTalk(
                             _speaking.value = null
                             // Played out: every sample has been through the tap, so the burst is whole.
                             tx?.end(step.burst)
-                            val from = numbering?.let { " from ${call.speakerOf(step.burst, it) ?: "?"}" }.orEmpty()
-                            logHeard(step.burst, arrivals.remove(step.burst).orEmpty(), playedAt, burstSkipped, step.cutShort, from)
+                            val speaker = numbering?.let { call.speakerOf(step.burst, it) }
+                            val at = arrivals.remove(step.burst).orEmpty()
+                            logHeard(step.burst, at, playedAt, burstSkipped, step.cutShort, speaker, group = numbering != null)
                             heard.incrementAndGet()
                             meter.burstHeard()
                             if (_talk.value == Talk.Hearing) _talk.value = rest()
@@ -870,23 +879,26 @@ internal class WalkieTalk(
         _speaking.value = speaker
         firstArrival?.let { meter.started(it, at) }
         if (_talk.value.let { it is Talk.Idle || it is Talk.Listening }) _talk.value = Talk.Hearing
-        tx?.begin(b)
+        tx?.begin(b, speaker = speaker)
         return at
     }
 
     // One line per burst heard, in the log and the field log: when each chunk came after the first, whether its last
-    // never came, and when the burst began to play.
+    // never came, and when the burst began to play; in a [group] session, who spoke it ([speaker], null once forgotten).
+    @Suppress("LongParameterList") // a burst's facts, each written out
     private fun logHeard(
         b: Int,
         at: List<Long>,
         playedAt: Long,
         skipped: Int,
         cutShort: Boolean,
-        from: String,
+        speaker: String?,
+        group: Boolean,
     ) {
         val first = at.minOrNull() ?: return
         val offsets = at.joinToString("/") { "${it - first}" }
         val cut = if (cutShort) ", cut short" else ""
+        val from = if (group) " from ${speaker ?: "?"}" else ""
         log("walkie: heard burst $b$from: ${at.size} chunks, $skipped skipped$cut, arrivals +$offsets ms, began +${playedAt - first} ms")
         field.record(
             FieldEvent.Talk(
@@ -895,6 +907,7 @@ internal class WalkieTalk(
                 lost = skipped,
                 waitMs = playedAt - first,
                 spreadMs = at.max() - first,
+                speaker = speaker.takeIf { group },
             ),
         )
     }
@@ -977,19 +990,49 @@ internal class WalkieTalk(
 // How often a group session beacons its talk key.
 private const val GROUP_BEACON_MS = 20_000L
 
+// A new key's second beacon, this soon after its first: a HERE that minted an epoch races its seed's DMs, so its first
+// copies may not open yet (the crypto design pass of 2026-11-26).
+private const val GROUP_BEACON_AGAIN_MS = 4_000L
+
+/**
+ * A group session's way to its members (ADR 2026-11.ry36): the best of [paths], each a member's as a 1:1 chunk would go
+ * ([TalkLinks.pathTo]), read as a group frame goes — over the radios alone and one relay hop, never cast and never over
+ * a direct link — so a member reached only through a relay or a direct link counts as no link, and a fading Bluetooth
+ * link as Bluetooth (no relay copy goes beside it). Pure (`GroupPathTest`).
+ */
+internal fun groupPath(paths: List<TalkPath>): TalkPath =
+    paths
+        .map {
+            when (it) {
+                TalkPath.WIFI_AWARE, TalkPath.BLUETOOTH_CODED, TalkPath.BLUETOOTH, TalkPath.FLOODED -> it
+                TalkPath.FADING -> TalkPath.BLUETOOTH
+                TalkPath.DIRECT_LINK, TalkPath.LOSSY, TalkPath.SPOOL, TalkPath.CAST_UNSEEN, TalkPath.NONE -> TalkPath.NONE
+            }
+        }.minByOrNull { it.ordinal } ?: TalkPath.NONE
+
 // Wi-Fi Aware links a group session holds at once: all `NanLinkHolds` keeps.
 private const val GROUP_LINKS_HELD = 2
 
-/** A group session's talk key, beaconed from the join until the session ends ([beacon], `MeshManager.sendGroupTalkKey`). */
+/**
+ * A group session's talk key, beaconed from the join until the session ends ([beacon], `MeshManager.sendGroupTalkKey`):
+ * each key [kids] names (the join's, and each a roster change mints) at once, again [GROUP_BEACON_AGAIN_MS] later, then
+ * every [GROUP_BEACON_MS].
+ */
 private suspend fun beaconing(
     groupId: String,
     sid: String,
+    kids: Flow<Int?>,
     beacon: suspend (groupId: String, sid: String) -> Boolean,
     log: (String) -> Unit,
 ) {
-    while (true) {
+    kids.distinctUntilChanged().collectLatest { kid ->
+        if (kid == null) return@collectLatest
         if (!beacon(groupId, sid)) log("walkie: no beacon for $sid went out")
-        delay(GROUP_BEACON_MS)
+        delay(GROUP_BEACON_AGAIN_MS)
+        while (true) {
+            if (!beacon(groupId, sid)) log("walkie: no beacon for $sid went out")
+            delay(GROUP_BEACON_MS)
+        }
     }
 }
 

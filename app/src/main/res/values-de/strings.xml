@@ -278,6 +278,11 @@
     <string name="chat_call_no_relay">„Alle Anrufe über Server“ ist an, aber kein TURN-Server ist verfügbar, daher kann dieser Anruf keine Verbindung herstellen. Schalte es unter Einstellungen → Anrufe aus, um trotzdem anzurufen.</string>
     <string name="chat_call_mic_denied">Knit braucht das Mikrofon, um anzurufen</string>
     <string name="chat_mesh_call">Mesh-Anruf</string>
+    <plurals name="chat_group_call_band">
+        <item quantity="one">Mesh-Anruf · %d dabei</item>
+        <item quantity="other">Mesh-Anruf · %d dabei</item>
+    </plurals>
+    <string name="chat_group_call_join">Beitreten</string>
     <string name="chat_mesh_call_peer_too_old">Die andere Person braucht eine Knit-Version mit Mesh-Anrufen, um einen anzunehmen</string>
     <string name="chat_call_record_outgoing">Ausgehender Anruf</string>
     <string name="chat_call_record_incoming">Eingehender Anruf</string>
@@ -565,6 +570,12 @@
     <string name="chat_transfer_consent_accept">Weiter</string>
     <string name="chat_transfer_consent_decline">Nicht jetzt</string>
     <string name="notif_transfer_offer">Möchte dir %1$s senden</string>
+    <string name="notif_group_call_one">%1$s ist in einem Mesh-Anruf</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="one">%1$s und %2$d weitere Person sind in einem Mesh-Anruf</item>
+        <item quantity="other">%1$s und %2$d weitere sind in einem Mesh-Anruf</item>
+    </plurals>
+    <string name="notif_group_call_public">Mesh-Anruf in einer Gruppe</string>
     <string name="notif_transfer_offer_sized">Möchte dir %1$s senden (%2$s)</string>
     <string name="notif_update_request">Fragt nach deinem Knit %1$s</string>
     <string name="update_landed_title">Knit auf %1$s aktualisiert</string>

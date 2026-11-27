@@ -1,13 +1,21 @@
 package app.getknit.knit.call
 
 import app.getknit.knit.call.TalkQueue.Step
+import app.getknit.knit.mesh.protocol.FrameId
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The group walkie's session (the group mesh call's Phase 1): who is in it, what it takes, and its speakers' order. */
+/** The group walkie's session (ADR 2026-11.ry36): who is in it, what it takes, and its speakers' order. */
+@OptIn(ExperimentalCoroutinesApi::class) // UnconfinedTestDispatcher
 class GroupCallManagerTest {
     private var now = 1_000L
     private var busy = false
@@ -64,10 +72,11 @@ class GroupCallManagerTest {
     fun leavingEndsTheSessionOnce() {
         val groups = manager()
         groups.join("s1", "g1", listOf("bob"))
+        groups.onTalkKey("bob", "g1", "s1", 5, ByteArray(GroupCallManager.KEY_BYTES) { 1 }, stamp = 100)
         assertTrue(groups.leave())
         assertNull(groups.state.value)
         assertFalse(groups.leave())
-        assertNull(groups.onTalk("bob", TalkWire.tagOf("s1")))
+        assertNull(groups.admit("bob", 5, TalkWire.tagOf("s1"), b = 0, q = 0, sentAt = 200))
     }
 
     @Test
@@ -102,9 +111,12 @@ class GroupCallManagerTest {
         val groups = manager()
         groups.join("s1", "g1", listOf("bob", "carol"))
         val tag = TalkWire.tagOf("s1")
-        assertEquals("s1", groups.onTalk("bob", tag))
-        assertNull(groups.onTalk("mallory", tag))
-        assertNull(groups.onTalk("carol", tag xor 1))
+        val k = ByteArray(GroupCallManager.KEY_BYTES) { 1 }
+        groups.onTalkKey("bob", "g1", "s1", 5, k, stamp = 100)
+        groups.onTalkKey("carol", "g1", "s1", 6, k, stamp = 100)
+        assertEquals("s1", groups.admit("bob", 5, tag, b = 0, q = 0, sentAt = 200))
+        assertNull(groups.admit("mallory", 5, tag, b = 0, q = 1, sentAt = 200))
+        assertNull(groups.admit("carol", 6, tag xor 1, b = 0, q = 0, sentAt = 200))
         assertEquals(
             setOf("bob"),
             groups.state.value
@@ -118,14 +130,15 @@ class GroupCallManagerTest {
         val groups = manager()
         groups.join("s1", "g1", listOf("bob"))
         val tag = TalkWire.tagOf("s1")
-        groups.onTalk("bob", tag)
+        groups.onTalkKey("bob", "g1", "s1", 5, ByteArray(GroupCallManager.KEY_BYTES) { 1 }, stamp = 100)
+        groups.admit("bob", 5, tag, b = 0, q = 0, sentAt = 200)
         val noted = groups.state.value
         now += GroupCallManager.HEARD_STEP_MS - 1
-        groups.onTalk("bob", tag)
+        groups.admit("bob", 5, tag, b = 0, q = 1, sentAt = 200)
         // The state does not move with every chunk.
         assertTrue(noted === groups.state.value)
         now += 1
-        groups.onTalk("bob", tag)
+        groups.admit("bob", 5, tag, b = 0, q = 2, sentAt = 200)
         assertEquals(
             now,
             groups.state.value
@@ -293,7 +306,7 @@ class GroupCallManagerTest {
         val groups = manager()
         groups.join("s1", "g1", listOf("bob", "carol"))
         groups.onTalkKey("bob", "g1", "s1", 5, ByteArray(GroupCallManager.KEY_BYTES) { 1 }, stamp = 100)
-        groups.keepMembers(listOf("carol"))
+        groups.setMembers(listOf("carol"), setOf("carol"))
         assertEquals(listOf("carol"), groups.state.value?.members)
         assertNull(groups.talkKey("bob", 5))
         assertNull(groups.admit("bob", 5, TalkWire.tagOf("s1"), b = 0, q = 0, sentAt = 200))
@@ -306,7 +319,7 @@ class GroupCallManagerTest {
         groups.join("s1", "g1", listOf("bob", "carol"))
         groups.onTalkKey("bob", "g1", "s1", 5, k, stamp = 100)
         assertEquals("s1", groups.admit("bob", 5, TalkWire.tagOf("s1"), b = 3, q = 0, sentAt = 200))
-        groups.keepMembers(listOf("carol"))
+        groups.setMembers(listOf("carol"), setOf("carol"))
         groups.leave()
         // Back in the roster and joined again inside the keep window: his floor went with him, so his recorded beacon
         // must not bring kid 5 back.
@@ -317,6 +330,316 @@ class GroupCallManagerTest {
         // A key he mints on joining again is taken.
         assertTrue(groups.onTalkKey("bob", "g1", "s1", 6, k, stamp = 400))
     }
+
+    // ---- beacons, offers, glare and the roster (ADR 2026-11.ry36) ----
+
+    // Session ids as FrameId.new mints them, in their sort order: [ids][0] orders first.
+    private val ids = List(4) { FrameId.new() }.sorted()
+
+    private fun here(
+        sid: String,
+        kid: Int,
+    ) = GroupBeacon(sid, GroupBeacon.HERE, kid, ByteArray(GroupCallManager.KEY_BYTES) { kid.toByte() })
+
+    private fun leaving(
+        sid: String,
+        kid: Int,
+    ) = GroupBeacon(sid, GroupBeacon.LEAVE, kid, null)
+
+    private fun GroupCallManager.offerOn(groupId: String) = offers.value[groupId]
+
+    @Test
+    fun aHereForASessionNotJoinedOffersItAndALeaveAloneOffersNothing() {
+        val groups = manager()
+        assertFalse(groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 100))
+        // A LEAVE heard first (a phone coming into range as someone hangs up) is no call to join.
+        assertNull(groups.offerOn("g1"))
+        assertFalse(groups.onBeacon("carol", "g1", here(ids[1], 6), stamp = 100))
+        assertEquals(GroupCallOffer("g1", ids[1], setOf("carol")), groups.offerOn("g1"))
+    }
+
+    @Test
+    fun anOfferEndsWhenItsMembersGoQuietOrSayLeave() {
+        val groups = manager()
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 100)
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 200)
+        assertEquals(setOf("carol"), groups.offerOn("g1")?.members)
+        now += GroupCallManager.OFFER_MS
+        groups.tick()
+        assertEquals(setOf("carol"), groups.offerOn("g1")?.members)
+        now += 1
+        groups.tick()
+        assertNull(groups.offerOn("g1"))
+    }
+
+    @Test
+    fun aRecordedHereBehindTheMembersLeaveRevivesNothing() {
+        val groups = manager()
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 200)
+        // Bob's HERE re-aired once the mesh's dedup forgot it (#233): its stamp is behind his LEAVE.
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 150)
+        assertNull(groups.offerOn("g1"))
+        // Joined anyway, no key comes of it either.
+        groups.join(ids[0], "g1", listOf("bob"))
+        assertFalse(groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 199))
+        assertNull(groups.talkKey("bob", 5))
+    }
+
+    @Test
+    fun aMemberIsInOneSessionOfAGroupSoOneMemberHoldsOneRow() {
+        val groups = manager()
+        groups.onBeacon("bob", "g1", here(ids[3], 5), stamp = 100)
+        groups.onBeacon("carol", "g1", here(ids[3], 6), stamp = 100)
+        // Bob grinds a fresh id per beacon, each ordering before Carol's: each moves him, never adds a row, and never
+        // hides Carol's call, heard longer than any of his.
+        now += 20_000
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 200)
+        now += 20_000
+        groups.onBeacon("bob", "g1", here(ids[1], 5), stamp = 300)
+        assertEquals(GroupCallOffer("g1", ids[3], setOf("carol")), groups.offerOn("g1"))
+        // Two in his against one in hers: the session more members are in is offered.
+        groups.onBeacon("dave", "g1", here(ids[1], 7), stamp = 100)
+        assertEquals(GroupCallOffer("g1", ids[1], setOf("bob", "dave")), groups.offerOn("g1"))
+    }
+
+    @Test
+    fun aBeaconWithASessionIdNoPhoneMintsOrAMisshapenKeyIsRefused() {
+        val groups = manager()
+        assertFalse(groups.onBeacon("bob", "g1", here("s1", 5), stamp = 100))
+        assertFalse(groups.onBeacon("bob", "g1", GroupBeacon(ids[0], GroupBeacon.HERE, 5, ByteArray(16)), stamp = 100))
+        assertFalse(groups.onBeacon("bob", "g1", GroupBeacon(ids[0], GroupBeacon.LEAVE, 5, ByteArray(1)), stamp = 100))
+        assertFalse(groups.onBeacon("bob", "g1", GroupBeacon(ids[0], 2, 5, null), stamp = 100))
+        assertNull(groups.offerOn("g1"))
+    }
+
+    @Test
+    fun enteringJoinsTheOfferedSessionAndOpensItsChunksAtOnce() {
+        val groups = manager()
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        val (joined, sid) = groups.enter("g1", listOf("bob", "carol"))
+        assertEquals(GroupJoin.JOINED, joined)
+        assertEquals(ids[0], sid)
+        // The key Bob's HERE carried is held already: no wait for his next beacon.
+        assertEquals(ids[0], groups.talkKey("bob", 5)?.sid)
+        assertEquals(setOf("bob"), groups.state.value?.inCall)
+        // The call the surfaces draw is this phone's own id, never the session's.
+        assertEquals("session-1", groups.state.value?.callId)
+        // With no offer, entering starts a session.
+        val other = manager()
+        assertEquals(GroupJoin.JOINED to "session-1", other.enter("g2", listOf("bob")))
+    }
+
+    @Test
+    fun aLeaveRetiresTheMembersKeysButAnOlderOneNeverItsNewest() {
+        val groups = manager()
+        groups.join(ids[0], "g1", listOf("bob"))
+        assertTrue(groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100))
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 200)
+        assertNull(groups.talkKey("bob", 5))
+        assertEquals(emptySet<String>(), groups.state.value?.inCall)
+        // Bob comes back under a new key; his old LEAVE, re-aired, leaves the new key alone.
+        assertTrue(groups.onBeacon("bob", "g1", here(ids[0], 6), stamp = 300))
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 200)
+        assertEquals(ids[0], groups.talkKey("bob", 6)?.sid)
+        assertEquals(setOf("bob"), groups.state.value?.inCall)
+    }
+
+    @Test
+    fun aLeaveSentAfterTheMemberJoinedAgainRetiresItsOldKeyAndLeavesTheMemberIn() {
+        val groups = manager()
+        groups.join(ids[0], "g1", listOf("bob", "carol"))
+        assertTrue(groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100))
+        // Bob hangs up and joins again at once: his new HERE goes out before the app has sent the LEAVE of his first
+        // join, which his clock therefore stamps later.
+        assertTrue(groups.onBeacon("bob", "g1", here(ids[0], 6), stamp = 300))
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 310)
+        assertNull(groups.talkKey("bob", 5))
+        assertEquals(ids[0], groups.talkKey("bob", 6)?.sid)
+        assertEquals(setOf("bob"), groups.state.value?.inCall)
+        // The old key stays retired: its HERE re-aired gives nothing back.
+        assertFalse(groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100))
+        // The same, for a key this phone never held: Carol's first join ended before this phone joined.
+        assertTrue(groups.onBeacon("carol", "g1", here(ids[0], 8), stamp = 300))
+        groups.onBeacon("carol", "g1", leaving(ids[0], 7), stamp = 310)
+        assertEquals(ids[0], groups.talkKey("carol", 8)?.sid)
+        assertEquals(setOf("bob", "carol"), groups.state.value?.inCall)
+        // Her LEAVE of the key she speaks under now does take her out.
+        groups.onBeacon("carol", "g1", leaving(ids[0], 8), stamp = 400)
+        assertNull(groups.talkKey("carol", 8))
+        assertEquals(setOf("bob"), groups.state.value?.inCall)
+        // A phone not in the session keeps offering Bob's: his earlier join's LEAVE never took him out of it.
+        val other = manager()
+        other.onBeacon("bob", "g1", here(ids[0], 6), stamp = 300)
+        other.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 310)
+        assertEquals(setOf("bob"), other.offerOn("g1")?.members)
+    }
+
+    @Test
+    fun twoLonePhonesMeetInTheSessionWhoseIdOrdersFirstOnceItIsBeaconedTwice() =
+        runTest(UnconfinedTestDispatcher()) {
+            var minted = 0
+            val groups =
+                GroupCallManager(
+                    enabled = true,
+                    busyElsewhere = { false },
+                    clock = { now },
+                    newId = { "call-1" },
+                    mintKey = { key(++minted) },
+                )
+            val left = mutableListOf<GroupCallLeft>()
+            backgroundScope.launch { groups.left.toList(left) }
+            groups.join(ids[1], "g1", listOf("bob"))
+            groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+            // One beacon (a replay, a fresh id per beacon) moves nothing.
+            assertEquals(ids[1], groups.state.value?.id)
+            now += 20_000
+            groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 20_100)
+            val s = groups.state.value!!
+            assertEquals(ids[0], s.id)
+            // The same call throughout, under a new key, with Bob's key held at once; the old session's LEAVE is owed,
+            // and no record.
+            assertEquals("call-1", s.callId)
+            assertEquals(2, s.kid)
+            assertEquals(ids[0], groups.talkKey("bob", 5)?.sid)
+            runCurrent()
+            assertEquals(listOf(GroupCallLeft("g1", ids[1], 1, "call-1", 1_000, now, record = false)), left)
+        }
+
+    @Test
+    fun aSessionWithMoreMembersInItHoldsAgainstOneWhoseIdOrdersFirst() {
+        val groups = manager()
+        groups.join(ids[2], "g1", listOf("bob", "carol", "dave"))
+        groups.onBeacon("bob", "g1", here(ids[2], 5), stamp = 100)
+        // Carol alone in a session whose id orders first, beaconed twice: two of us against one.
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 100)
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 200)
+        assertEquals(ids[2], groups.state.value?.id)
+        // Carol and Dave in another whose id orders after ours: as many as us, so we stay.
+        groups.onBeacon("carol", "g1", here(ids[3], 6), stamp = 300)
+        groups.onBeacon("carol", "g1", here(ids[3], 6), stamp = 400)
+        groups.onBeacon("dave", "g1", here(ids[3], 7), stamp = 100)
+        assertEquals(ids[2], groups.state.value?.id)
+        // Eve in it too, but she is no member of this phone's session until the group holds her: then three against two.
+        groups.onBeacon("eve", "g1", here(ids[3], 8), stamp = 100)
+        assertEquals(ids[2], groups.state.value?.id)
+        groups.setMembers(listOf("bob", "carol", "dave", "eve"), setOf("bob", "carol", "dave", "eve"))
+        groups.tick()
+        assertEquals(ids[3], groups.state.value?.id)
+    }
+
+    @Test
+    fun aMemberGrindingEverSmallerIdsMovesThePhoneAtMostTheHourlyCap() {
+        var minted = 0
+        val groups =
+            GroupCallManager(enabled = true, busyElsewhere = { false }, clock = { now }, mintKey = { key(++minted) })
+        val grind = List(1_000) { FrameId.new() }.sorted().reversed()
+        // Our session's id orders after every id a phone mints ('z' is base64url's last), so every ground one would win.
+        groups.join("z".repeat(22), "g1", listOf("mallory"))
+        var stamp = 1L
+        // Each id beaconed twice, a second apart: half an hour of them.
+        for (sid in grind) {
+            repeat(2) {
+                now += 1_000
+                groups.onBeacon("mallory", "g1", here(sid, 9), stamp = stamp++)
+            }
+        }
+        // One key for the join, one per move: each move seals a LEAVE and a HERE, so the cap bounds the chain steps.
+        assertEquals(1 + GroupCallManager.GLARE_PER_HOUR, minted)
+    }
+
+    @Test
+    fun aChangeOfTheRosterMintsANewKeyAndABlockAloneDoesNot() {
+        var minted = 0
+        val groups =
+            GroupCallManager(enabled = true, busyElsewhere = { false }, clock = { now }, mintKey = { key(++minted) })
+        groups.join("s1", "g1", listOf("bob", "carol"), roster = setOf("bob", "carol"))
+        assertEquals(1, groups.state.value?.kid)
+        // Carol blocked: she is left out of what plays, and her chains are unchanged, so no key.
+        groups.setMembers(listOf("bob"), setOf("bob", "carol"))
+        assertEquals(1, groups.ownKey()?.kid)
+        // Carol left the group: the next HERE carries a new key, sealed after the departure's rekey.
+        groups.setMembers(listOf("bob"), setOf("bob"))
+        assertEquals(2, groups.ownKey()?.kid)
+        assertEquals(2, groups.state.value?.kid)
+    }
+
+    @Test
+    fun aLeaveAndARejoinSettledIntoOneRosterStillRekeyByTheRosterClock() {
+        var minted = 0
+        val groups =
+            GroupCallManager(enabled = true, busyElsewhere = { false }, clock = { now }, mintKey = { key(++minted) })
+        val both = setOf("bob", "carol")
+        groups.join("s1", "g1", listOf("bob", "carol"), roster = both)
+        // The first clock after the join only sets the mark.
+        groups.setMembers(listOf("bob", "carol"), both, clock = 1_000)
+        assertEquals(1, groups.ownKey()?.kid)
+        // Carol left and came back inside one settle: the roster is as it was, the clock is not.
+        groups.setMembers(listOf("bob", "carol"), both, clock = 5_000)
+        assertEquals(2, groups.ownKey()?.kid)
+        // The same clock again (a block, say) is no roster change.
+        now += GroupCallManager.REKEY_FLOOR_MS
+        groups.setMembers(listOf("bob"), both, clock = 5_000)
+        assertEquals(2, groups.ownKey()?.kid)
+    }
+
+    @Test
+    fun aMemberFlippingLeaveAndRejoinMintsNoMoreThanTheDaysRekeysAndAHeldBackOneComesOnATick() {
+        var minted = 0
+        val groups =
+            GroupCallManager(enabled = true, busyElsewhere = { false }, clock = { now }, mintKey = { key(++minted) })
+        val both = setOf("bob", "carol")
+        groups.join(ids[3], "g1", listOf("bob", "carol"), roster = both)
+        // Carol leaves the group: a new key at once.
+        groups.setMembers(listOf("bob"), setOf("bob"))
+        assertEquals(2, groups.ownKey()?.kid)
+        // She comes back 3 s later, inside the floor: the key she can open waits for the first tick past it.
+        now += 3_000
+        groups.setMembers(listOf("bob", "carol"), both)
+        assertEquals(2, groups.ownKey()?.kid)
+        now += GroupCallManager.REKEY_FLOOR_MS
+        groups.tick()
+        assertEquals(3, groups.ownKey()?.kid)
+        // Half an hour of her flipping every 4.5 s, each settled flip a roster change: the day's rekeys are spent.
+        repeat(400) { i ->
+            now += 4_500
+            if (i % 2 == 0) groups.setMembers(listOf("bob"), setOf("bob")) else groups.setMembers(listOf("bob", "carol"), both)
+            groups.tick()
+        }
+        assertEquals(1 + GroupCallManager.REKEYS_PER_DAY, minted)
+        // Nor does glare mint for her: a move after a change of the roster spends a rekey too.
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 200)
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 100)
+        assertEquals(ids[3], groups.state.value?.id)
+        assertEquals(1 + GroupCallManager.REKEYS_PER_DAY, minted)
+        // A day after the first rekey, the held-back one comes.
+        now += 24 * 3_600_000L
+        groups.tick()
+        assertEquals(2 + GroupCallManager.REKEYS_PER_DAY, minted)
+        assertEquals(minted, groups.state.value?.kid)
+    }
+
+    @Test
+    fun leavingEmitsTheRecordAndLeavingTheGroupLeavesTheLeaveToTheCaller() =
+        runTest(UnconfinedTestDispatcher()) {
+            val groups = manager()
+            val left = mutableListOf<GroupCallLeft>()
+            backgroundScope.launch { groups.left.toList(left) }
+            groups.join("s1", "g1", listOf("bob"))
+            assertNull(groups.leaveGroup("g2"))
+            now += 5_000
+            val ended = groups.leaveGroup("g1")
+            val kid = groups.latest.value!!.kid
+            assertEquals(GroupCallLeft("g1", "s1", kid, "session-1", 1_000, 6_000, record = true, sendLeave = false), ended)
+            groups.join("s2", "g1", listOf("bob"))
+            assertTrue(groups.leave())
+            runCurrent()
+            assertEquals(listOf(true, true), left.map { it.record })
+            assertEquals(listOf(false, true), left.map { it.sendLeave })
+        }
 
     // ---- SpeakerBursts ----
 

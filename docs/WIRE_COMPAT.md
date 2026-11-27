@@ -41,8 +41,10 @@ Each evolves independently; bump the right one:
   `blobhave` and `blobhas` (the blob holder query and its answer: unsigned, point-to-point, ADR 2026-10.6e5t),
   `blobprog` (a file receiver's progress report to its sender: unsigned, point-to-point, ADR 2026-10.nsr7),
   `blobcancel` (an asker withdraws its ask: unsigned, point-to-point, ADR 2026-10.nsr7),
-  `gcall` and `gtalk` (the group walkie's key beacon and chunk: signed, non-custodial, relayed one hop by type; debug
-  builds only, the group mesh call's Phase 1; `.agents/context/crypto.md`).
+  `gcall` and `gtalk` (the group walkie's key beacon and chunk: signed, non-custodial, relayed one hop by type and only
+  once verified; debug builds only, ADR 2026-11.ry36; `.agents/context/crypto.md`). The beacon's sealed `gt` payload
+  gained `p` additively: absent on a here, so a here is Phase 1's bytes, and 1 on a leave, whose `k` is empty and never
+  padded (a decoder without `p` must not read a key out of a leave).
   (`meshpost` is **burned**: minted on an unpushed branch in September 2026 and withdrawn before it
   shipped — never reuse the string, since a lab build may still hold a frame of it.)
 - **`EncEnvelope.v`**: the E2E crypto scheme — `1` = static keys (AES-GCM + per-recipient HPKE wrap),

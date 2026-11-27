@@ -1,17 +1,26 @@
 package app.getknit.knit.call
 
 import app.getknit.knit.mesh.protocol.FrameId
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.SecureRandom
 
 /**
- * The group walkie session this phone is in (experimental, Phase 1 of the group mesh call: debug builds only, nothing
- * new on the wire): session [id] on group [groupId], heard by the group's other [members]. Each of their chunks is
- * tagged [tag] like a 1:1 session's ([TalkWire.tagOf]), and [heard] is when each member's last chunk came, on this
- * phone's clock, to within [GroupCallManager.HEARD_STEP_MS]. [muted] holds the hands-free microphone shut, as a call's
- * Mute does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone.
+ * The group walkie session this phone is in (experimental, the group mesh call, ADR 2026-11.ry36: debug builds only):
+ * session [id] on group [groupId], heard by the group's other [members] — its roster less departed, blocked and
+ * unaccepted members, as `GroupWalkieEntry` hands them. Each of their chunks is tagged [tag] like a 1:1 session's
+ * ([TalkWire.tagOf]), and [heard] is when each member's last chunk came, on this phone's clock, to within
+ * [GroupCallManager.HEARD_STEP_MS]. [inCall] are the members whose live HERE beacon names [id].
+ *
+ * [callId] is this join's own id, minted here and kept across a glare switch, which moves [id]: what the call surfaces
+ * draw and the call's record is saved under, never an id a peer chose. [kid] names this phone's talk key now (a rekey or
+ * a switch mints another, and the beacon loop follows it). [muted] holds the hands-free microphone shut, as a call's Mute
+ * does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone.
  */
 data class GroupCallState(
     val id: String,
@@ -21,14 +30,68 @@ data class GroupCallState(
     val heard: Map<String, Long> = emptyMap(),
     val muted: Boolean = false,
     val endedAt: Long? = null,
+    val callId: String = id,
+    val kid: Int = 0,
+    val inCall: Set<String> = emptySet(),
 ) {
     val tag: Int get() = TalkWire.tagOf(id)
 }
 
 /**
+ * A call on group [groupId] this phone is not in, as its members' beacons show it (ADR 2026-11.ry36): session [sid] and
+ * the [members] whose live HERE names it, each heard within [GroupCallManager.OFFER_MS] and not left since. What the
+ * heads-up and the thread's band offer, and what joining the group's call joins.
+ */
+data class GroupCallOffer(
+    val groupId: String,
+    val sid: String,
+    val members: Set<String>,
+)
+
+/**
+ * This phone left session [sid] of group [groupId] (ADR 2026-11.ry36). Its LEAVE goes out under [kid], the key it last
+ * beaconed, unless [sendLeave] is false (the caller sends it itself, before the group is left). [record] says the call
+ * ended here, so the thread gets its line under [callId], joined [joinedAt] and left [endedAt]; a glare switch, which
+ * keeps the call, has none.
+ */
+data class GroupCallLeft(
+    val groupId: String,
+    val sid: String,
+    val kid: Int,
+    val callId: String,
+    val joinedAt: Long,
+    val endedAt: Long,
+    val record: Boolean,
+    val sendLeave: Boolean = true,
+)
+
+/**
+ * One opened `gcall` beacon (ADR 2026-11.ry36), as the mesh hands it to [GroupCallManager.onBeacon]: session [sid]'s
+ * [phase] from its sender, under the sender's talk key [kid], whose 32 bytes [k] a [HERE] carries and a [LEAVE] does not.
+ * The mesh zeroes [k] once the call returns, and the call layer keeps a copy of what it keeps. Its [toString] never shows
+ * [k].
+ */
+class GroupBeacon(
+    val sid: String,
+    val phase: Int,
+    val kid: Int,
+    val k: ByteArray?,
+) {
+    override fun toString(): String = "GroupBeacon($sid, ${if (phase == HERE) "here" else "leave"}, kid=${Integer.toHexString(kid)})"
+
+    companion object {
+        /** In the session, with the sender's talk key: sent on joining, on each new key and every 20 s. */
+        const val HERE = 0
+
+        /** Gone from the session, naming the key it last beaconed and carrying none. */
+        const val LEAVE = 1
+    }
+}
+
+/**
  * One speaker's talk key for one join of a group session (the group frame, `gtalk`): [kid] names it on every chunk, [k]
- * is its 32 bytes. Minted afresh at each join, so a speaker's burst numbers, which restart at 0, never meet an old key.
- * Held in memory only and zeroed when the session ends; its [toString] never shows [k].
+ * is its 32 bytes. Minted afresh at each join and on each rekey, so a speaker's burst numbers, which restart at 0, never
+ * meet an old key. Held in memory only and zeroed when the session ends; its [toString] never shows [k].
  */
 class TalkKey(
     val kid: Int,
@@ -65,14 +128,28 @@ enum class GroupJoin {
 }
 
 /**
- * The group walkie's session (experimental; the group mesh call's Phase 1): a half-duplex channel that every member of
- * a group who joins hears, beside [CallManager], which stays 1:1. In this phase a session is joined out of band (the
- * debug bridge names it), and each burst goes to every member as an ordinary pairwise `talk` frame, so nothing about
- * it is on the wire; a chunk from a member, tagged with the session's [GroupCallState.tag], belongs to it ([onTalk]).
+ * The group walkie (experimental, ADR 2026-11.ry36, docs/VOICE_CALLS.md §3.15): a half-duplex channel on a group that
+ * every member who joins hears, beside [CallManager], which stays 1:1. A call is a session whose id its starter mints;
+ * its members announce it by their `gcall` beacons, and each burst is one signed `gtalk` frame per link under the
+ * speaker's talk key, which its HERE beacon carries.
  *
- * One call at a time: [busyElsewhere] says a 1:1 call is live, and [CallManager] asks [state] the same of a session
- * here. Pure, clocked by its caller and thread-safe, so `GroupCallManagerTest` runs it on the JVM.
+ * - **Beacons** ([onBeacon]) come from every group this phone holds, joined or not. Each member is in one session of a
+ *   group at a time, the one its newest-stamped beacon names: a recorded older beacon re-aired later, a HERE behind the
+ *   member's LEAVE included, is ordered below it and changes nothing. A session this phone is not in is an [offers] row.
+ * - **Glare:** a group has one session. A joined phone moves to another session of its group when more members are in
+ *   it, or as many and its id orders first, once one of them beaconed it twice, at most once a [GLARE_FLOOR_MS] and
+ *   [GLARE_PER_HOUR] times an hour: each move seals a LEAVE and a new HERE on the group's sender-key ratchet, so a member
+ *   grinding ever-smaller ids must not spend the phone's chain (the design passes of 2026-11-26).
+ * - **Rekey:** a change of the group's roster ([setMembers]) mints a new own key, which the next HERE carries, sealed
+ *   after the departure's forced rekey, at most once a [REKEY_FLOOR_MS] and [REKEYS_PER_DAY] times a day, since each
+ *   mints an epoch; a blocked or unaccepted member is only left out of what plays.
+ * - **Leaving** ([leave]) emits a [GroupCallLeft] on [left]: the app sends the LEAVE and writes the record.
+ *
+ * One call at a time: [busyElsewhere] says a 1:1 call is live, and [CallManager] asks [state] the same of a session here.
+ * Pure, clocked by its caller ([tick] for time passing without a beacon) and thread-safe, so `GroupCallManagerTest` runs
+ * it on the JVM.
  */
+@Suppress("TooManyFunctions") // one session's state machine: join, beacons, keys, floors, glare, roster, leave
 class GroupCallManager(
     private val enabled: Boolean,
     private val busyElsewhere: () -> Boolean,
@@ -99,6 +176,12 @@ class GroupCallManager(
     private var keptRetired: Map<String, Set<Int>> = emptyMap()
     private var keptAt = Long.MIN_VALUE
 
+    // The joined session's roster (the group's members less departed ones) and the group's roster clock, as last handed,
+    // and whether either changed since the own key was minted: a rekey is then due ([rekeyIfDue]).
+    private var roster: Set<String> = emptySet()
+    private var rosterClock: Long? = null
+    private var rekeyDue = false
+
     // A member's key, the stamp of the first beacon this session took it from and the newest, on the member's own clock.
     private class Held(
         val key: TalkKey,
@@ -114,8 +197,39 @@ class GroupCallManager(
         val q = HashSet<Int>()
     }
 
+    // What a member's newest beacon on a group said: its session, key, stamp (the member's clock) and when it came (ours),
+    // whether it was a LEAVE, how many beacons of [sid] the member sent in a row and since when (ours), and a HERE's key,
+    // for a join of [sid] to open its chunks at once rather than at the next beacon (wiped once the member is no longer
+    // live in it).
+    private class Seen(
+        val sid: String,
+        val kid: Int,
+        val stamp: Long,
+        val at: Long,
+        val left: Boolean,
+        val count: Int,
+        val since: Long,
+        var key: TalkKey?,
+    ) {
+        fun live(now: Long): Boolean = !left && now - at <= OFFER_MS
+
+        // Whether a LEAVE of this HERE's session names another key than this one: an earlier join's.
+        fun anotherKeyThan(leave: GroupBeacon): Boolean = !left && sid == leave.sid && kid != leave.kid
+    }
+
+    // By group, then member: kept [TOMB_MS] past a member's last beacon, so a recording re-aired once the mesh's dedup has
+    // forgotten it still orders below the newest. Bounded by the groups held and their current members (the mesh takes a
+    // beacon only from one).
+    private val seen = HashMap<String, HashMap<String, Seen>>()
+
+    // Each group's glare switches within the hour, and its roster rekeys within the day, on this phone's clock.
+    private val switches = HashMap<String, ArrayDeque<Long>>()
+    private val rekeys = HashMap<String, ArrayDeque<Long>>()
+
     private val _state = MutableStateFlow<GroupCallState?>(null)
     private val _latest = MutableStateFlow<GroupCallState?>(null)
+    private val _offers = MutableStateFlow<Map<String, GroupCallOffer>>(emptyMap())
+    private val _left = MutableSharedFlow<GroupCallLeft>(extraBufferCapacity = LEFT_BUFFER, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     /** The session this phone is in, or null. */
     val state: StateFlow<GroupCallState?> = _state.asStateFlow()
@@ -125,6 +239,15 @@ class GroupCallManager(
      * its end as they draw a call's; null before the first.
      */
     val latest: StateFlow<GroupCallState?> = _latest.asStateFlow()
+
+    /**
+     * By group, the call this phone could join: of a group's sessions it is not in, the one most members are live in
+     * (ties to the id that orders first). None for the group of the joined session, whose other sessions glare decides.
+     */
+    val offers: StateFlow<Map<String, GroupCallOffer>> = _offers.asStateFlow()
+
+    /** Each session this phone left, as it leaves it: for its LEAVE and its record. */
+    val left: SharedFlow<GroupCallLeft> = _left.asSharedFlow()
 
     // Every change of the session, under [lock]: the joined one, and the latest with it.
     private fun publish(s: GroupCallState?) {
@@ -136,17 +259,33 @@ class GroupCallManager(
     fun start(
         groupId: String,
         members: List<String>,
+        roster: Set<String> = members.toSet(),
     ): Pair<GroupJoin, String?> {
         val id = newId()
-        val joined = join(id, groupId, members)
+        val joined = join(id, groupId, members, roster)
         return joined to id.takeIf { joined == GroupJoin.JOINED }
     }
 
-    /** Joins session [id] on [groupId], whose other members are [members]. */
+    /**
+     * Joins [groupId]'s call: the session its [offers] row names, or a new one when there is none. Its id once joined (or
+     * already joined), else why not.
+     */
+    fun enter(
+        groupId: String,
+        members: List<String>,
+        roster: Set<String> = members.toSet(),
+    ): Pair<GroupJoin, String?> {
+        val id = synchronized(lock) { offerOf(groupId, clock())?.sid } ?: newId()
+        val joined = join(id, groupId, members, roster)
+        return joined to id.takeIf { joined == GroupJoin.JOINED || joined == GroupJoin.ALREADY }
+    }
+
+    /** Joins session [id] on [groupId], whose other members are [members] and whose roster is [roster]. */
     fun join(
         id: String,
         groupId: String,
         members: List<String>,
+        roster: Set<String> = members.toSet(),
     ): GroupJoin {
         if (!enabled) return GroupJoin.OFF
         val others = members.distinct()
@@ -155,57 +294,130 @@ class GroupCallManager(
             val current = _state.value
             if (current?.id == id) return GroupJoin.ALREADY
             if (current != null || busyElsewhere()) return GroupJoin.BUSY
-            publish(GroupCallState(id = id, groupId = groupId, members = others, joinedAt = clock()))
-            own = mintKey()
-            if (clock() - keptAt <= KEEP_AFTER_LEAVE_MS) {
+            val now = clock()
+            if (now - keptAt <= KEEP_AFTER_LEAVE_MS) {
                 floors.putAll(keptFloors)
                 keptRetired.forEach { (member, kids) -> retired.getOrPut(member) { HashSet() } += kids }
             }
+            val key = mintKey()
+            own = key
+            this.roster = roster
+            rosterClock = null
+            rekeyDue = false
+            val s = GroupCallState(id = id, groupId = groupId, members = others, joinedAt = now, callId = newId(), kid = key.kid)
+            publish(s)
+            takeSeenKeys(s, others, now)
+            refresh(now)
         }
         log("group walkie: joined $id on $groupId with ${others.size} member(s)")
         return GroupJoin.JOINED
     }
 
     /** Leaves the session; false when there was none. */
-    fun leave(): Boolean {
-        val left =
-            synchronized(lock) {
-                val s = _state.value ?: return false
-                publish(null)
-                _latest.value = s.copy(endedAt = clock())
-                forgetKeys()
-                s
-            }
-        log("group walkie: left ${left.id}")
-        return true
-    }
+    fun leave(): Boolean = end(record = true, sendLeave = true, groupId = null) != null
 
     /**
-     * The session a chunk tagged [tag] from [senderId] belongs to, or null: [senderId] must be one of its members.
-     * Notes the member heard, at most once per [HEARD_STEP_MS], so the state does not move with every chunk.
+     * Leaves the session if it is on [groupId], before this phone leaves the group itself: the event goes out with
+     * [GroupCallLeft.sendLeave] false and is returned, for the caller to send the LEAVE while the group is still held.
      */
-    fun onTalk(
-        senderId: String,
-        tag: Int,
-    ): String? {
-        val now = clock()
-        synchronized(lock) {
-            val s = _state.value ?: return null
-            if (s.tag != tag || senderId !in s.members) return null
-            val last = s.heard[senderId]
-            if (last == null || now - last >= HEARD_STEP_MS) publish(s.copy(heard = s.heard + (senderId to now)))
-            return s.id
-        }
+    fun leaveGroup(groupId: String): GroupCallLeft? = end(record = true, sendLeave = false, groupId = groupId)
+
+    // Ends the joined session (on [groupId] only, where one is named) and emits what was left.
+    private fun end(
+        record: Boolean,
+        sendLeave: Boolean,
+        groupId: String?,
+    ): GroupCallLeft? {
+        val left =
+            synchronized(lock) {
+                val s = _state.value?.takeIf { groupId == null || it.groupId == groupId } ?: return null
+                val now = clock()
+                val kid = own?.kid ?: s.kid
+                publish(null)
+                _latest.value = s.copy(endedAt = now)
+                forgetKeys(now)
+                refresh(now)
+                GroupCallLeft(s.groupId, s.id, kid, s.callId, s.joinedAt, now, record, sendLeave)
+            }
+        _left.tryEmit(left)
+        log("group walkie: left ${left.sid}")
+        return left
     }
 
     /** This phone's talk key for the joined session, for its chunks and its beacon; null outside a session. */
     fun ownKey(): TalkKey? = synchronized(lock) { own }
 
     /**
+     * One opened `gcall` beacon from [senderId] on [groupId], [stamp] its signed `sentAt` on the sender's clock; true when
+     * it gave the joined session a key. The mesh hands every beacon of a group this phone holds, from a current, accepted,
+     * unblocked member. A session id that is not one [FrameId.new] mints, a HERE without a 32-byte key and a LEAVE with
+     * one are refused. A beacon stamped at or before the member's newest is a copy or a recording: it never moves where
+     * the member is, a HERE behind the member's LEAVE of its session gives no key, and an older LEAVE retires only a key
+     * the member has since outlived, never its newest. A newer LEAVE naming another key than the member's newest HERE of
+     * the session is an earlier join's, stamped after the member joined again: it retires that key and older ones, and
+     * leaves the member in the session.
+     */
+    @Suppress("ReturnCount", "CyclomaticComplexMethod") // a ladder of refusals, then one rule per phase
+    fun onBeacon(
+        senderId: String,
+        groupId: String,
+        beacon: GroupBeacon,
+        stamp: Long,
+    ): Boolean {
+        if (!enabled || FrameId.toBytesOrNull(beacon.sid) == null) return false
+        val k = beacon.k
+        when (beacon.phase) {
+            GroupBeacon.HERE -> if (k == null || k.size != KEY_BYTES) return false
+            GroupBeacon.LEAVE -> if (k != null && k.isNotEmpty()) return false
+            else -> return false
+        }
+        val (took, events) =
+            synchronized(lock) {
+                val now = clock()
+                purge(now)
+                val table = seen.getOrPut(groupId) { HashMap() }
+                val before = table[senderId]
+                val newest = before == null || stamp > before.stamp
+                val s = _state.value?.takeIf { it.groupId == groupId }
+                var took = false
+                if (beacon.phase == GroupBeacon.HERE) {
+                    val bytes = checkNotNull(k)
+                    if (newest) {
+                        before?.key?.wipe()
+                        val again = before != null && !before.left && before.sid == beacon.sid
+                        val count = if (again) before.count + 1 else 1
+                        val since = if (again) before.since else now
+                        table[senderId] =
+                            Seen(beacon.sid, beacon.kid, stamp, now, left = false, count, since, key = TalkKey(beacon.kid, bytes.copyOf()))
+                    }
+                    // A HERE behind the member's LEAVE of the same session is a recording: it gives no key.
+                    val leftSince = !newest && before.left && before.sid == beacon.sid
+                    if (s?.id == beacon.sid && !leftSince) took = takeKey(s, senderId, beacon.kid, bytes, stamp)
+                } else if (newest && before?.anotherKeyThan(beacon) == true) {
+                    // A LEAVE naming a key older than the member's newest HERE of the session is an earlier join's, sent
+                    // after the member joined again (the app sends it once the leave settles): that key goes, not the member.
+                    if (s?.id == beacon.sid) retireUpTo(senderId, beacon.kid)
+                } else if (newest) {
+                    before?.key?.wipe()
+                    table[senderId] = Seen(beacon.sid, beacon.kid, stamp, now, left = true, count = 0, since = now, key = null)
+                    if (s?.id == beacon.sid) retireAll(senderId)
+                } else if (s?.id == beacon.sid) {
+                    retireIfOutlived(senderId, beacon.kid)
+                }
+                val events = s?.let { glare(it, now) }.orEmpty()
+                refresh(now)
+                took to events
+            }
+        events.forEach { _left.tryEmit(it) }
+        return took
+    }
+
+    /**
      * A member's talk key from its beacon (`gcall`), [stamp] the beacon's signed `sentAt` on the member's own clock: taken
      * only for the joined session ([groupId] and [sid] its own) from one of its members. Keys are ordered by their newest
      * beacon's stamp, so a recorded older beacon can neither add a key nor push a newer one out; a key a newer one has
      * outlived by [KEY_OVERLAP_MS] retires, and a retired kid is never taken again in the session. False when refused.
+     * [onBeacon]'s HERE for the joined session.
      */
     fun onTalkKey(
         senderId: String,
@@ -218,19 +430,31 @@ class GroupCallManager(
         synchronized(lock) {
             val s = _state.value ?: return false
             if (s.groupId != groupId || s.id != sid) return false
-            if (senderId !in s.members || k.size != KEY_BYTES) return false
-            if (retired[senderId]?.contains(kid) == true) return false
-            val held = keys.getOrPut(senderId) { ArrayDeque() }
-            val known = held.firstOrNull { it.key.kid == kid }
-            if (known != null) {
-                known.stamp = maxOf(known.stamp, stamp)
-            } else {
-                if (held.any { it.stamp >= stamp }) return false
-                held.addLast(Held(TalkKey(kid, k.copyOf()), stamp))
-            }
-            retireStale(senderId, held)
-            true
+            takeKey(s, senderId, kid, k, stamp)
         }
+
+    // Under [lock]: [onTalkKey]'s rule for the joined session [s].
+    @Suppress("ReturnCount") // a ladder of refusals ahead of the one take
+    private fun takeKey(
+        s: GroupCallState,
+        senderId: String,
+        kid: Int,
+        k: ByteArray,
+        stamp: Long,
+    ): Boolean {
+        if (senderId !in s.members || k.size != KEY_BYTES) return false
+        if (retired[senderId]?.contains(kid) == true) return false
+        val held = keys.getOrPut(senderId) { ArrayDeque() }
+        val known = held.firstOrNull { it.key.kid == kid }
+        if (known != null) {
+            known.stamp = maxOf(known.stamp, stamp)
+        } else {
+            if (held.any { it.stamp >= stamp }) return false
+            held.addLast(Held(TalkKey(kid, k.copyOf()), stamp))
+        }
+        retireStale(senderId, held)
+        return true
+    }
 
     // Under [lock]: [senderId]'s keys a newer one has outlived, and any past the latest two, retired for the session.
     private fun retireStale(
@@ -241,12 +465,46 @@ class GroupCallManager(
         val stale = held.filter { it.stamp < newest - KEY_OVERLAP_MS }.toMutableList()
         val byAge = held.sortedBy { it.stamp }
         stale += byAge.take((held.size - stale.size - KEYS_PER_MEMBER).coerceAtLeast(0)).filter { it !in stale }
-        for (gone in stale) {
-            held.remove(gone)
-            floors.remove(senderId to gone.key.kid)
-            retired.getOrPut(senderId) { HashSet() } += gone.key.kid
-            gone.key.wipe()
-        }
+        stale.forEach { retire(senderId, it) }
+    }
+
+    // Under [lock]: one of [senderId]'s keys gone for the session, its kid never taken again.
+    private fun retire(
+        senderId: String,
+        gone: Held,
+    ) {
+        keys[senderId]?.remove(gone)
+        floors.remove(senderId to gone.key.kid)
+        retired.getOrPut(senderId) { HashSet() } += gone.key.kid
+        gone.key.wipe()
+    }
+
+    // Under [lock]: every key of [senderId]'s, retired (its LEAVE, or it left the session's members).
+    private fun retireAll(senderId: String) {
+        keys[senderId]?.toList()?.forEach { retire(senderId, it) }
+        keys.remove(senderId)
+    }
+
+    // Under [lock]: [senderId]'s key [kid] and every one held no newer than it, retired; [kid] even where none was held, so
+    // a recorded HERE of it never gives it back.
+    private fun retireUpTo(
+        senderId: String,
+        kid: Int,
+    ) {
+        val held = keys[senderId]
+        val target = held?.firstOrNull { it.key.kid == kid }
+        if (target != null) held.filter { it.stamp <= target.stamp }.forEach { retire(senderId, it) }
+        retired.getOrPut(senderId) { HashSet() } += kid
+    }
+
+    // Under [lock]: [senderId]'s key [kid], retired only when it holds a newer one (an older LEAVE, behind a rejoin's HERE).
+    private fun retireIfOutlived(
+        senderId: String,
+        kid: Int,
+    ) {
+        val held = keys[senderId] ?: return
+        val target = held.firstOrNull { it.key.kid == kid } ?: return
+        if (held.any { it.stamp > target.stamp }) retire(senderId, target)
     }
 
     /** The key [senderId]'s chunks under [kid] open with, and the session it is for; null when this session holds none. */
@@ -261,11 +519,11 @@ class GroupCallManager(
 
     /**
      * Whether a group frame's chunk ([b], [q] of the session tagged [tag]) from [senderId] under [kid], signed [sentAt] on
-     * the speaker's clock, plays: the session it belongs to, or null. Beside [onTalk]'s rule, the key must be held and the
-     * chunk new under it: a burst older than the newest taken, or a chunk taken already, is a replay (anyone in range can
-     * air a recorded frame again once the mesh's dedup window has passed), and so is one stamped more than
-     * [BEACON_SLACK_MS] before the first beacon this session took its key from. No restart allowance: a speaker that joins
-     * again mints a new key.
+     * the speaker's clock, plays: the session it belongs to, or null. The sender must be a member of the joined session,
+     * the key held and the chunk new under it: a burst older than the newest taken, or a chunk taken already, is a replay
+     * (anyone in range can air a recorded frame again once the mesh's dedup window has passed), and so is one stamped
+     * more than [BEACON_SLACK_MS] before the first beacon this session took its key from. No restart allowance: a
+     * speaker that joins again mints a new key. Notes the member heard, at most once per [HEARD_STEP_MS].
      */
     @Suppress("ReturnCount") // a ladder of refusals ahead of the one admit
     fun admit(
@@ -295,34 +553,233 @@ class GroupCallManager(
     }
 
     /**
-     * The joined session's members as the group now holds them: one no longer among [members] (left the group, or
-     * blocked) is dropped, and every key of theirs with it. Their kids retire, so a join soon after, which brings the
-     * retired kids back, never takes one of those keys again from a recorded beacon without its floor.
+     * The joined session's [members] as the group now holds them (its roster less departed, blocked and unaccepted
+     * members), its [roster] (less departed alone) and its [clock], a number that moves on every leave and rejoin the
+     * group applies (`GroupRepository.observeRosterClock`), so a leave and a rejoin that settle into one roster still
+     * count; null where the caller has none, as at the join, whose first clock then sets the mark. A member no longer
+     * among [members] is dropped and every key of theirs retires, so a join soon after, which brings the retired kids
+     * back, never takes one of them again from a recorded beacon without its floor. A member added is taken, with the
+     * key its live HERE carried. A change of [roster] or [clock] makes a new own key due for the next HERE ([rekeyIfDue]).
+     * For someone who left the group, the mesh seals it after the departure's forced rekey (ADR 2026-10.xgwj), so the
+     * member who left opens nothing spoken under it. For someone who came back, it is a HERE they can open: their leave
+     * dropped every chain they held, and the HERE before may be sealed under an epoch nobody can serve them again.
      */
-    fun keepMembers(members: List<String>) =
-        synchronized(lock) {
-            val s = _state.value ?: return@synchronized
-            val kept = s.members.filter { it in members }
-            if (kept.size == s.members.size) return@synchronized
-            for (gone in s.members - kept.toSet()) {
-                keys.remove(gone)?.forEach { held ->
-                    retired.getOrPut(gone) { HashSet() } += held.key.kid
-                    held.key.wipe()
-                }
-                floors.keys.removeAll { it.first == gone }
-            }
-            publish(s.copy(members = kept, heard = s.heard.filterKeys { it in kept }))
+    fun setMembers(
+        members: List<String>,
+        roster: Set<String>,
+        clock: Long? = null,
+    ) = synchronized(lock) {
+        val s = _state.value ?: return@synchronized
+        val now = clock()
+        val kept = members.distinct()
+        (s.members - kept.toSet()).forEach { gone ->
+            retireAll(gone)
+            floors.keys.removeAll { it.first == gone }
         }
+        val clockMoved = rosterClock?.let { before -> clock != null && clock != before } == true
+        if (roster != this.roster || clockMoved) rekeyDue = true
+        this.roster = roster
+        if (clock != null) rosterClock = clock
+        val next = rekeyIfDue(s.copy(members = kept, heard = s.heard.filterKeys { it in kept }), now)
+        if (next != s) publish(next)
+        takeSeenKeys(next, kept - s.members.toSet(), now)
+        refresh(now)
+    }
+
+    /** Time passing without a beacon: members go quiet, offers end, and glare looks again. */
+    fun tick() {
+        val events =
+            synchronized(lock) {
+                val now = clock()
+                purge(now)
+                // Glare first: a move takes a due rekey with it.
+                val events = _state.value?.let { glare(it, now) }.orEmpty()
+                _state.value?.let { s -> rekeyIfDue(s, now).also { if (it != s) publish(it) } }
+                refresh(now)
+                events
+            }
+        events.forEach { _left.tryEmit(it) }
+    }
+
+    // Under [lock]: [s] under a new own key when the roster changed since the current key was minted and the group's
+    // budget allows ([REKEY_FLOOR_MS], [REKEYS_PER_DAY]), else [s] as it is: a rekey held back is due again at the
+    // next [tick]. Each rekey's HERE is the first seal after a departure's forced rekey, so it mints an epoch, and a
+    // member flipping leave and rejoin must not make every joined phone mint one per flip: receivers adopt at most four
+    // epochs a day from one sender (`GroupRatchetSessions.MAX_ADOPTIONS_PER_DAY`), past which its group frames go dark
+    // for a day (the security review of 2026-11-26). Past the budget the key stays until the budget returns: a member who
+    // left meanwhile can still open the call's beacons, and one who came back hears only if it is back within [OFFER_MS]
+    // of the last HERE it heard from us, whose key its own phone kept ([takeSeenKeys]).
+    private fun rekeyIfDue(
+        s: GroupCallState,
+        now: Long,
+    ): GroupCallState {
+        if (!rekeyDue || !rekeyAllowed(s.groupId, now)) return s
+        book(rekeys, s.groupId, now)
+        rekeyDue = false
+        own?.wipe()
+        val key = mintKey()
+        own = key
+        log("group walkie: ${s.id}'s roster changed; a new key")
+        return s.copy(kid = key.kid)
+    }
+
+    // Under [lock]: the live members of [table] by the session they are in, among [members] where named.
+    private fun sessionsOf(
+        table: Map<String, Seen>,
+        now: Long,
+        members: Collection<String>? = null,
+    ): Map<String, Set<String>> =
+        table
+            .filter { (member, seen) -> seen.live(now) && (members == null || member in members) }
+            .entries
+            .groupBy({ it.value.sid }, { it.key })
+            .mapValues { it.value.toSet() }
+
+    // Under [lock]: [groupId]'s session this phone is not in that most members are live in; of as many, the one heard
+    // longest (a member grinding a fresh id per beacon is always the newest, so it never hides a call already going),
+    // then the smaller id.
+    private fun offerOf(
+        groupId: String,
+        now: Long,
+    ): GroupCallOffer? {
+        val table = seen[groupId] ?: return null
+        val joined = _state.value?.id
+
+        fun since(members: Set<String>): Long = members.minOf { table.getValue(it).since }
+        return sessionsOf(table, now)
+            .filterKeys { it != joined }
+            .entries
+            .maxWithOrNull(
+                compareBy<Map.Entry<String, Set<String>>> { it.value.size }
+                    .thenByDescending { since(it.value) }
+                    .thenByDescending { it.key },
+            )?.let { GroupCallOffer(groupId, it.key, it.value) }
+    }
+
+    // Under [lock]: whether the joined session [s] moves to another session of its group, and the LEAVE that move owes.
+    @Suppress("ReturnCount") // a ladder of reasons to stay
+    private fun glare(
+        s: GroupCallState,
+        now: Long,
+    ): List<GroupCallLeft> {
+        val table = seen[s.groupId] ?: return emptyList()
+        val sessions = sessionsOf(table, now, s.members)
+        // This phone is in its own session too.
+        val ours = (sessions[s.id]?.size ?: 0) + 1
+        val best =
+            sessions
+                .filterKeys { it != s.id }
+                .entries
+                .maxWithOrNull(compareBy<Map.Entry<String, Set<String>>> { it.value.size }.thenByDescending { it.key })
+                ?: return emptyList()
+        val theirs = best.value.size
+        if (theirs < ours || (theirs == ours && best.key >= s.id)) return emptyList()
+        // Honest glare is a session beaconed again every 20 s: one beacon, a replay or an id ground fresh for each beacon,
+        // moves nothing.
+        if (best.value.none { (table[it]?.count ?: 0) >= 2 }) return emptyList()
+        // A move's HERE is a new key's first seal, so after a change of the roster it spends a rekey too: a member must not
+        // turn its leaves into epochs through glare where the rekey budget holds them back.
+        if (!allows(switches, s.groupId, now, GLARE_FLOOR_MS, GLARE_PER_HOUR, HOUR_MS)) return emptyList()
+        if (rekeyDue && !rekeyAllowed(s.groupId, now)) return emptyList()
+        book(switches, s.groupId, now)
+        if (rekeyDue) book(rekeys, s.groupId, now)
+        val leaving = GroupCallLeft(s.groupId, s.id, own?.kid ?: s.kid, s.callId, s.joinedAt, now, record = false)
+        forgetKeys(now)
+        val key = mintKey()
+        own = key
+        rekeyDue = false
+        val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap())
+        publish(next)
+        takeSeenKeys(next, next.members, now)
+        log("group walkie: moved from ${s.id} to ${best.key} ($theirs in it against our $ours)")
+        return listOf(leaving)
+    }
+
+    // Under [lock]: whether [groupId]'s book in [budget] allows one more at [now] — [floor] after the last, at most [max]
+    // within [window]: a glare switch or a roster rekey, counted by [book].
+    @Suppress("LongParameterList") // one budget's book and its three bounds
+    private fun allows(
+        budget: HashMap<String, ArrayDeque<Long>>,
+        groupId: String,
+        now: Long,
+        floor: Long,
+        max: Int,
+        window: Long,
+    ): Boolean {
+        val recent = budget[groupId] ?: return true
+        while (recent.isNotEmpty() && now - recent.first() > window) recent.removeFirst()
+        if (recent.isNotEmpty() && now - recent.last() < floor) return false
+        return recent.size < max
+    }
+
+    private fun rekeyAllowed(
+        groupId: String,
+        now: Long,
+    ): Boolean = allows(rekeys, groupId, now, REKEY_FLOOR_MS, REKEYS_PER_DAY, DAY_MS)
+
+    // Under [lock]: one spent from [groupId]'s book in [budget], at [now].
+    private fun book(
+        budget: HashMap<String, ArrayDeque<Long>>,
+        groupId: String,
+        now: Long,
+    ) {
+        budget.getOrPut(groupId) { ArrayDeque() }.addLast(now)
+    }
+
+    // Under [lock]: the keys [members]' live HEREs for [s] carried, taken as their beacons would give them.
+    private fun takeSeenKeys(
+        s: GroupCallState,
+        members: Collection<String>,
+        now: Long,
+    ) {
+        val table = seen[s.groupId] ?: return
+        for (member in members) {
+            val it = table[member] ?: continue
+            val key = it.key
+            if (it.sid == s.id && it.live(now) && key != null) takeKey(s, member, it.kid, key.k, it.stamp)
+        }
+    }
+
+    // Under [lock]: members quiet past [OFFER_MS] lose the key they carried, and past [TOMB_MS] their row.
+    private fun purge(now: Long) {
+        val groupIds = seen.keys.toList()
+        for (groupId in groupIds) {
+            val table = seen.getValue(groupId)
+            for (row in table.values) {
+                if (!row.live(now)) {
+                    row.key?.wipe()
+                    row.key = null
+                }
+            }
+            table.values.removeAll { now - it.at > TOMB_MS }
+            if (table.isEmpty()) seen.remove(groupId)
+        }
+    }
+
+    // Under [lock]: the offers and the joined session's [GroupCallState.inCall] as the beacons now stand.
+    private fun refresh(now: Long) {
+        val s = _state.value
+        val offers =
+            seen.keys
+                .filter { it != s?.groupId }
+                .mapNotNull { offerOf(it, now) }
+                .associateBy { it.groupId }
+        if (offers != _offers.value) _offers.value = offers
+        if (s != null) {
+            val inCall = seen[s.groupId]?.let { sessionsOf(it, now, s.members)[s.id] }.orEmpty()
+            if (inCall != s.inCall) publish(s.copy(inCall = inCall))
+        }
+    }
 
     // Under [lock]: every key held, zeroed; the floors and retired kids kept aside for a join soon after.
-    private fun forgetKeys() {
+    private fun forgetKeys(now: Long) {
         own?.wipe()
         own = null
         keys.values.forEach { held -> held.forEach { it.key.wipe() } }
         keys.clear()
         keptFloors = HashMap(floors)
         keptRetired = retired.mapValues { (_, kids) -> kids.toSet() }
-        keptAt = clock()
+        keptAt = now
         floors.clear()
         retired.clear()
     }
@@ -359,7 +816,8 @@ class GroupCallManager(
          * phone's clock, either way, for the mesh to take it (`InboundPipeline.groupWalkieFresh`). It bounds a replay:
          * anyone in range can air a recorded frame again once the dedup window is flushed, and a phone holding no floor
          * for its key (one that joined late, was away or restarted) would play it, so a recording is good for a minute
-         * at most. A speaker whose clock is further off is not heard, and the stale-drop count shows it.
+         * at most, inside its one session. A speaker whose clock is further off is not heard, and the stale-drop count
+         * shows it.
          */
         const val FRESH_MS = 60_000L
 
@@ -369,6 +827,31 @@ class GroupCallManager(
          * [FRESH_MS] after that.
          */
         const val KEEP_AFTER_LEAVE_MS = 2 * FRESH_MS
+
+        /** How long a member counts as in a session after its last HERE: three beacon periods. */
+        const val OFFER_MS = 60_000L
+
+        /** How long a member's newest beacon is kept, to order a recording below it: as long as one can pass [FRESH_MS]. */
+        const val TOMB_MS = 2 * FRESH_MS
+
+        /** The least time between two glare switches on a group. */
+        const val GLARE_FLOOR_MS = FRESH_MS
+
+        /** The most glare switches on a group in an hour: each seals two beacons, so a day's worth never mints an epoch. */
+        const val GLARE_PER_HOUR = 3
+
+        /** The least time between two roster rekeys on a group: a burst of departures settles into one key. */
+        const val REKEY_FLOOR_MS = FRESH_MS
+
+        /**
+         * The most roster rekeys on a group in a day. Each mints an epoch on the group's sender-key ratchet, and receivers
+         * adopt four a day from one sender: two leaves room for the chat's own advances.
+         */
+        const val REKEYS_PER_DAY = 2
+
+        private const val HOUR_MS = 3_600_000L
+        private const val DAY_MS = 24 * HOUR_MS
+        private const val LEFT_BUFFER = 16
         private val random = SecureRandom()
 
         /** A fresh talk key: 32 random bytes, named by 4 more. */

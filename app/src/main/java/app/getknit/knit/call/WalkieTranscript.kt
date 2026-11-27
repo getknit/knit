@@ -227,7 +227,8 @@ class BurstPcm(
  * One burst, as the transcript shows it: [burst] is the sender's number, [heardAt] when it began to play — or, [mine],
  * a burst this phone spoke, numbered by its own count and stamped when the button went down, transcribed from the
  * microphone before Opus touched it. [live] is what the model has heard so far, while the burst is still coming
- * ([State.Listening]) or being finished ([State.Pending]).
+ * ([State.Listening]) or being finished ([State.Pending]). [speaker] is who spoke a burst heard, where known: in a group
+ * session (ADR 2026-11.ry36) the member, whose bursts [burst] numbers in the session's one arrival order.
  */
 data class TranscriptLine(
     val burst: Int,
@@ -244,6 +245,7 @@ data class TranscriptLine(
     // While [live] is shown: the part of the words the model has closed at a pause and will not change (a live call's
     // captions, or a burst split at pauses); [live] is then the rest.
     val settled: String = "",
+    val speaker: String? = null,
 ) {
     /** The words so far while the line is still coming: [settled], then [live]. */
     val words: String get() = listOf(settled, live).filter { it.isNotBlank() }.joinToString(" ")
@@ -367,10 +369,11 @@ class WalkieTranscriber(
         gone.forEach(::closeLater)
     }
 
-    /** The burst [burst] has begun to play, or ([mine]) to be spoken. */
+    /** The burst [burst] has begun to play, spoken by [speaker] where known, or ([mine]) to be spoken here. */
     fun begin(
         burst: Int,
         mine: Boolean = false,
+        speaker: String? = null,
     ) {
         // Switched off, the slot is still cleared, so the burst before never takes this one's audio.
         val on = enabled()
@@ -384,7 +387,9 @@ class WalkieTranscriber(
             }
         replaced?.let(::closeLater)
         if (!on) return
-        _lines.update { withLine(it, TranscriptLine(burst, clock(), TranscriptLine.State.Listening, mine = mine)) }
+        _lines.update {
+            withLine(it, TranscriptLine(burst, clock(), TranscriptLine.State.Listening, mine = mine, speaker = speaker.takeIf { !mine }))
+        }
     }
 
     override fun pcm(

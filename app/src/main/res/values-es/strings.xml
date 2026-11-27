@@ -285,6 +285,12 @@
     <string name="chat_call_no_relay">“Retransmitir todas las llamadas” está activado, pero no hay ningún servidor TURN disponible, así que esta llamada no puede conectarse. Desactívalo en Configuración → Llamadas para llamar de todos modos.</string>
     <string name="chat_call_mic_denied">Knit necesita el micrófono para llamar</string>
     <string name="chat_mesh_call">Llamada mesh</string>
+    <plurals name="chat_group_call_band">
+        <item quantity="one">Llamada mesh · %d en ella</item>
+        <item quantity="many">Llamada mesh · %d en ella</item>
+        <item quantity="other">Llamada mesh · %d en ella</item>
+    </plurals>
+    <string name="chat_group_call_join">Unirse</string>
     <string name="chat_mesh_call_peer_too_old">Esa persona necesita una versión de Knit con llamadas mesh para contestar</string>
     <string name="chat_call_record_outgoing">Llamada saliente</string>
     <string name="chat_call_record_incoming">Llamada entrante</string>
@@ -575,6 +581,13 @@
     <string name="chat_transfer_consent_accept">Continuar</string>
     <string name="chat_transfer_consent_decline">Ahora no</string>
     <string name="notif_transfer_offer">Quiere enviarte %1$s</string>
+    <string name="notif_group_call_one">%1$s está en una llamada mesh</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="one">%1$s y %2$d persona más están en una llamada mesh</item>
+        <item quantity="many">%1$s y %2$d personas más están en una llamada mesh</item>
+        <item quantity="other">%1$s y %2$d personas más están en una llamada mesh</item>
+    </plurals>
+    <string name="notif_group_call_public">Llamada mesh en un grupo</string>
     <string name="notif_transfer_offer_sized">Quiere enviarte %1$s (%2$s)</string>
     <string name="notif_update_request">Pidió tu Knit %1$s</string>
     <string name="update_landed_title">Knit se actualizó a %1$s</string>

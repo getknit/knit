@@ -28,6 +28,7 @@ import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.normalizeSingleLine
 import app.getknit.knit.notifications.ChatMuteHandle
 import app.getknit.knit.notifications.MuteFor
+import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.util.computeAvatarCrop
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,6 +90,9 @@ class GroupDetailsViewModel(
     context: Context,
     // The chats the user muted (ADR 2026-11.sp7k): null in a rig that wires none, which offers no Mute.
     private val mutes: ChatMutes? = null,
+    // The group's mesh call, where the group walkie is wired (ADR 2026-11.ry36): left before the group, so its LEAVE is
+    // sealed while the group is still held. Null in every other build.
+    private val groupWalkie: GroupWalkieEntry? = null,
 ) : ViewModel() {
     private val me = MutableStateFlow<String?>(null)
 
@@ -234,6 +238,7 @@ class GroupDetailsViewModel(
      */
     fun leaveGroup() {
         viewModelScope.launch {
+            groupWalkie?.leaveGroup(groupId)
             meshManager.sendGroupLeave(groupId)
             groups.leave(groupId)
             // Leaving deletes the thread's messages, and an unsent line in it is no different; a mute of a group

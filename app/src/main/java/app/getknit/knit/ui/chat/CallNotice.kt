@@ -83,10 +83,14 @@ fun callNoticeText(record: CallRecord): Int =
         }
     }
 
-/** A connected call's sentence: its direction, and whether it was a walkie (a "mesh call", as the chat names one). */
+/**
+ * A connected call's sentence: its direction, and whether it was a walkie (a "mesh call", as the chat names one). A
+ * group's session has no direction (every member joined it), so it reads "Mesh call".
+ */
 @StringRes
 private fun completedText(record: CallRecord): Int =
     when {
+        record.group -> R.string.chat_mesh_call
         record.outgoing && record.walkie -> R.string.chat_call_record_outgoing_mesh
         record.outgoing -> R.string.chat_call_record_outgoing
         record.walkie -> R.string.chat_call_record_incoming_mesh

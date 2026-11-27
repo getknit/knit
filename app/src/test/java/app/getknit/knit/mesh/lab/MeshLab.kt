@@ -18,6 +18,7 @@ import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.CallWalkie
+import app.getknit.knit.call.GroupCallLeft
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.TurnSource
@@ -219,8 +220,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -2177,6 +2180,18 @@ class LabNode internal constructor(
         private set
 
     /**
+     * Every session this node's [groupCalls] left, as its `left` flow said it, across boots: each is added once its LEAVE
+     * was sent or refused, so a scenario that waits for it knows the LEAVE is stamped before anything it sends next.
+     */
+    val groupCallsLeft = CopyOnWriteArrayList<GroupCallLeft>()
+
+    /** The leaves of [groupCallsLeft] whose LEAVE beacon this node sent (`MeshManager.sendGroupCallLeave` said so). */
+    val groupLeavesSent = CopyOnWriteArrayList<GroupCallLeft>()
+
+    /** Every beacon the mesh handed this node's call layer, after the call layer took it, across boots. */
+    val groupBeaconsHeard = CopyOnWriteArrayList<HeardBeacon>()
+
+    /**
      * Whether this node's call layer runs the walkie (§3.11), every peer taken to run one too and a live call to look
      * possible (C-3.11-3), and whether it holds any network a live call could gather on (C-3.3-8). Off and on by
      * default, so a scenario that sets neither calls as before. Read at each call, so a scenario sets them after boot.
@@ -2434,10 +2449,15 @@ class LabNode internal constructor(
                     heardTalk(chunk, viaRelay)
                     calls.onTalk(sender, chunk, sentAt, frameBytes, viaRelay)
                 },
-                // The group walkie's three seams, as di/MeshModule wires them where `GROUP_WALKIE_WIRED`: a beacon's key to the
-                // group session, the key a chunk opens with, and each opened chunk to the call layer.
+                // The group walkie's three seams, as di/MeshModule wires them where `GROUP_WALKIE_WIRED`: every beacon to the
+                // group call layer (an offer, a here's key, a leave), the key a chunk opens with, and each opened chunk to the
+                // call layer.
                 groupWalkieWired = true,
-                onGroupTalkKey = { sender, groupId, sid, kid, k, stamp -> groupCalls.onTalkKey(sender, groupId, sid, kid, k, stamp) },
+                onGroupBeacon = { sender, groupId, beacon, stamp ->
+                    val took = groupCalls.onBeacon(sender, groupId, beacon, stamp)
+                    groupBeaconsHeard += HeardBeacon(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
+                    took
+                },
                 groupTalkKey = { sender, kid -> groupCalls.talkKey(sender, kid) },
                 onGroupCallTalk = { sender, kid, chunk, sentAt, frameBytes, viaRelay ->
                     groupTalksOpened += sender to chunk
@@ -2473,6 +2493,7 @@ class LabNode internal constructor(
         bindBoard()
         val callLines = CopyOnWriteArrayList<String>().also { callLog = it }
         groupCalls = groupCallsOver(callLines)
+        sendLeavesOf(groupCalls, scope)
         calls =
             CallManager(
                 signals = CallSignals { peerId, payload -> manager.sendCallSignal(peerId, payload) },
@@ -2498,7 +2519,6 @@ class LabNode internal constructor(
                 tombs = CallTombStore(dataStore),
                 networked = { networked },
                 busyElsewhere = { groupCalls.state.value != null },
-                groupTalk = { sender, tag -> groupCalls.onTalk(sender, tag) },
                 groupAdmit = { sender, kid, tag, b, q, sentAt -> groupCalls.admit(sender, kid, tag, b, q, sentAt) },
             )
         peerUpdates = peerUpdatesOver(scope)
@@ -2517,6 +2537,31 @@ class LabNode internal constructor(
             }
         }
         awaitMeshcoreReady()
+    }
+
+    /**
+     * Each session [calls] leaves sends its LEAVE as the app's scope does (`GroupCallUpkeep`, from `GroupCallManager.left`):
+     * subscribed before anything can leave, so no event is emitted into nobody. A send that throws costs that LEAVE alone,
+     * as the upkeep's does, and the leave is still counted, so a scenario waiting on it wakes.
+     */
+    private fun sendLeavesOf(
+        calls: GroupCallManager,
+        scope: CoroutineScope,
+    ) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            calls.left.collect { left ->
+                try {
+                    val sent =
+                        left.sendLeave &&
+                            runCatching { manager.sendGroupCallLeave(left.groupId, left.sid, left.kid) }
+                                .onFailure { if (it is CancellationException) throw it }
+                                .getOrDefault(false)
+                    if (sent) groupLeavesSent += left
+                } finally {
+                    groupCallsLeft += left
+                }
+            }
+        }
     }
 
     /** This boot's group walkie, as `di/CallWiring` builds it: busy while [calls] holds a call that has not ended. */
@@ -3309,6 +3354,30 @@ class LabNode internal constructor(
         val session = groupCalls.state.value ?: return false
         val key = groupCalls.ownKey() ?: return false
         return manager.sendGroupTalkKey(groupId, session.id, key)
+    }
+
+    /**
+     * Leaves [groupId] with a group call on it as `GroupWalkieEntry.leaveGroup` does: the session ends first and its LEAVE
+     * goes out while the group is still held, then the group is left ([leaveGroup]). Whether a LEAVE was sent.
+     */
+    suspend fun leaveGroupWithCall(groupId: String): Boolean {
+        val left = groupCalls.leaveGroup(groupId)
+        val sent = left != null && manager.sendGroupCallLeave(groupId, left.sid, left.kid)
+        if (sent) groupLeavesSent += checkNotNull(left)
+        leaveGroup(groupId)
+        return sent
+    }
+
+    /**
+     * Hands the joined session [groupId]'s roster as it stands, as `GroupWalkieEntry.watchMembers` does on each change of
+     * the group's row: the other current members, the roster (members less departed) and the group's roster clock. A
+     * changed roster or clock makes a new own key due, which the next HERE carries.
+     */
+    suspend fun refreshGroupCallMembers(groupId: String) {
+        val row = checkNotNull(groups.find(groupId)) { "$name holds no group $groupId" }
+        val departed = GroupMembersStore.decode(row.departed).toSet()
+        val roster = GroupMembersStore.decode(row.members).filterTo(LinkedHashSet()) { it !in departed }
+        groupCalls.setMembers(roster.filter { it != nodeId }, roster, groups.observeRosterClock(groupId).first())
     }
 
     /** Sends one chunk of a group walkie burst as a `gtalk` frame under this node's talk key; false when nothing took it. */
@@ -5011,3 +5080,12 @@ private class ZeroSpread(
         source: String?,
     ): CarrySnapshot = CarrySnapshot.EMPTY
 }
+
+/** One beacon the mesh handed a lab node's group call layer: who sent it, on which group, and what it said. */
+data class HeardBeacon(
+    val sender: String,
+    val groupId: String,
+    val sid: String,
+    val phase: Int,
+    val kid: Int,
+)

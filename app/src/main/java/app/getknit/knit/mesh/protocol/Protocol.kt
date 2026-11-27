@@ -256,6 +256,16 @@ object Protocol {
      */
     const val CAP_READ_RECEIPTS = 0x200000L
 
+    /**
+     * Group mesh calls (experimental, ADR 2026-11.ry36, docs/VOICE_CALLS.md §3.15): this build reads a group walkie's
+     * `gcall` beacons and `gtalk` chunks and joins a group's session. Like [CAP_WALKIE], never in [LOCAL_CAPABILITIES] —
+     * OR-ed in by a build that wires it (`di/CallWiring.GROUP_WALKIE_WIRED`, debug builds only for now) — and a send-time
+     * input only: a group offers its Mesh call when at least one other current member's pinned profile carries it. A
+     * build without it drops both types unread, so a call toward a group of such builds would talk to nobody.
+     * Profile-only: above the 8 bits a BLE advert carries.
+     */
+    const val CAP_GROUP_WALKIE = 0x400000L
+
     /** This build's advertised capability bitfield. */
     const val LOCAL_CAPABILITIES: Long =
         CAP_E2E or CAP_GROUPS or CAP_REACTIONS or CAP_STORE_FORWARD or CAP_RATCHET or CAP_FAST_COMPACT or

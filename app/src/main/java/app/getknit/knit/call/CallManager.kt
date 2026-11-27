@@ -210,8 +210,8 @@ data class CallTimings(
  * included — written beside the thread's record, never instead of it, and never on anything slower than a queue.
  *
  * **One call at a time, a group walkie's session included** ([busyElsewhere], the group mesh call's Phase 1): while
- * this phone is in a group session, [start] refuses [CallRefusal.BUSY] and an offer is declined busy; a chunk from a
- * member of that session, tagged for it, goes to [talk] under its id ([groupTalk]).
+ * this phone is in a group session, [start] refuses [CallRefusal.BUSY] and an offer is declined busy; a group frame's
+ * chunk from a member of that session goes to [talk] under its id ([onGroupTalk]).
  *
  * **A call relays through one TURN server, the nearest** ([ranking], docs/SPOOL_PROTOCOL.md C-7.6-51 to C-7.6-54):
  * each spool that names its servers is asked for the one [TurnRanking] ranks best, and of the credentials that come
@@ -249,9 +249,8 @@ class CallManager(
     private val ranking: TurnRanking = TurnRanking(),
     // Whether a group walkie session holds the phone (GroupCallManager): then this is busy.
     private val busyElsewhere: () -> Boolean = { false },
-    // The group walkie session a chunk tagged [tag] from [senderId] belongs to (GroupCallManager.onTalk), or null.
-    private val groupTalk: (senderId: String, tag: Int) -> String? = { _, _ -> null },
-    // The same for a group frame's chunk under key [kid], with its replay floor (GroupCallManager.admit).
+    // The group walkie session a group frame's chunk from [senderId] under key [kid] belongs to, with its replay floor
+    // (GroupCallManager.admit), or null.
     private val groupAdmit: (senderId: String, kid: Int, tag: Int, b: Int, q: Int, sentAt: Long) -> String? =
         { _, _, _, _, _, _ -> null },
 ) : CallControl {
@@ -576,9 +575,8 @@ class CallManager(
      * while this phone's call is a connected walkie session with that peer and the chunk names it. Returns at once; a
      * talk frame is never re-served, and the player orders and dedups by burst and chunk. [sentAt] and [frameBytes]
      * are the frame's, measured for the diagnostics only; [viaRelay] is whether a spool cast it (C-3.11-10). A report of
-     * one of our bursts ([TalkWire.decodeReport]) goes to [talkReports] under the same rule instead. A chunk from a
-     * member of this phone's group walkie session, tagged for it ([groupTalk]), goes to [talk] under that session's id,
-     * naming its speaker; a group session takes no reports.
+     * one of our bursts ([TalkWire.decodeReport]) goes to [talkReports] under the same rule instead. A group session's
+     * chunks come as group frames alone ([onGroupTalk]), never as this pairwise frame (ADR 2026-11.ry36).
      */
     suspend fun onTalk(
         senderId: String,
@@ -592,12 +590,8 @@ class CallManager(
             return
         }
         val (tag, chunk) = TalkWire.decode(bytes) ?: return
-        sessionWith(senderId, tag)?.let { id ->
-            talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay))
-            return
-        }
-        val group = groupTalk(senderId, tag) ?: return
-        talkIn.trySend(TalkIn(group, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId))
+        val id = sessionWith(senderId, tag) ?: return
+        talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay))
     }
 
     /**

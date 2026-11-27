@@ -118,6 +118,14 @@ interface GroupDao {
         memberId: String,
     ): GroupMemberClockEntity?
 
+    /**
+     * The sum of every member's leave and rejoin clocks in [groupId], as it changes. Each leave or rejoin applied raises
+     * one member's clock past its other one, so the sum moves on every roster change, even a leave and a rejoin that
+     * leave [GroupEntity.members] as it was: the group walkie's rekey reads it (ADR 2026-11.ry36).
+     */
+    @Query("SELECT COALESCE(SUM(leftAt + rejoinedAt), 0) FROM group_member_clocks WHERE groupId = :groupId")
+    fun observeClockSum(groupId: String): Flow<Long>
+
     /** Writes one member's clocks whole; the caller read them in the same transaction ([clocksOf]). */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putClocks(clocks: GroupMemberClockEntity)

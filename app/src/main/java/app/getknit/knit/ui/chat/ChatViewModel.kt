@@ -222,6 +222,28 @@ data class QuoteView(
 )
 
 /**
+ * Whether [group]'s thread offers its Mesh call (ADR 2026-11.ry36, docs/VOICE_CALLS.md C-3.15-2): at least one other
+ * current member's pinned profile ([caps]) carries `CAP_GROUP_WALKIE`, and every other current member's `CAP_RATCHET`,
+ * since a beacon is sealed on the group's sender-key ratchet only when every member can take it. Departed members do
+ * not count; a group this phone left offers nothing.
+ */
+internal fun groupCallable(
+    group: GroupEntity,
+    me: String,
+    caps: (String) -> Long?,
+): Boolean {
+    if (group.left) return false
+    val departed = GroupMembersStore.decode(group.departed).toSet()
+    val others = GroupMembersStore.decode(group.members).filter { it != me && it !in departed }
+
+    fun carries(
+        id: String,
+        bit: Long,
+    ) = (caps(id) ?: 0L) and bit != 0L
+    return others.isNotEmpty() && others.all { carries(it, Protocol.CAP_RATCHET) } && others.any { carries(it, Protocol.CAP_GROUP_WALKIE) }
+}
+
+/**
  * The name the thread puts on a message's author, one rule for the bubbles and the pinned bar. A heard post's author is
  * the Meshtastic speaker ([origin]), never this phone, whose id sits in the sender column by convention: the contact
  * the speaker resolved to, else the name the radio heard, else the board's `!hex` label. Otherwise this phone's own
@@ -869,8 +891,8 @@ class ChatViewModel(
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
-    // A group's Mesh call button (the group mesh call's Phase 1, debug builds only, `GROUP_WALKIE_WIRED`): it joins the
-    // group's walkie channel. Null everywhere else, which offers a group no call.
+    // A group's Mesh call button and band (ADR 2026-11.ry36, debug builds only, `GROUP_WALKIE_WIRED`): it joins the
+    // group's call. Null everywhere else, which offers a group no call.
     private val groupWalkie: GroupWalkieEntry? = null,
     // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s
     // initializer alone; a test hands in its own, since the real one opens the microphone.
@@ -1245,6 +1267,17 @@ class ChatViewModel(
     val meshCallFirst: StateFlow<Boolean> =
         combine(autoMeshFirst, preferMeshCalls) { auto, preferred -> preferred || auto }
             .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /**
+     * While a mesh call on this group is on and this phone is not in it (ADR 2026-11.ry36): how many members are in it,
+     * for the thread's band and its Join; null otherwise, and in every thread but a group where the group walkie is wired.
+     */
+    val groupCallOffer: StateFlow<Int?> =
+        groupWalkie
+            ?.takeIf { Conversations.kindFor(conversationId) == ConversationKind.GROUP }
+            ?.offerSize(conversationId)
+            ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+            ?: MutableStateFlow(null)
 
     /**
      * Whether a short-range radio of ours sees this DM's peer right now ([MeshController.neighbors], `Reach.Direct`,
@@ -2169,7 +2202,7 @@ class ChatViewModel(
                 canCall = calls?.liveEnabled == true && callable && offers(Protocol.CAP_CALL),
                 canMeshCall =
                     (calls?.walkieEnabled == true && callable && offers(Protocol.CAP_WALKIE)) ||
-                        (groupWalkie != null && isGroup && members.size > 1),
+                        (groupWalkie != null && group != null && me != null && groupCallable(group, me) { peersByNode[it]?.capabilities }),
                 verified = isPeerThread && peersByNode[conversationId]?.verified == true,
                 isGroup = isGroup,
                 memberCount = members.size,
@@ -4196,7 +4229,8 @@ class ChatViewModel(
 
     /**
      * Calls this thread's peer as a walkie-talkie over the mesh (§3.11); a peer without one is a toast. In a group, joins
-     * the group's walkie channel instead (the group mesh call's Phase 1), and the call screen opens on the join.
+     * the group's mesh call instead (ADR 2026-11.ry36): the session its members' beacons offer, or a new one; the call
+     * screen opens on the join. The thread's band's Join comes here too.
      */
     fun startMeshCall() {
         val entry = groupWalkie?.takeIf { Conversations.kindFor(conversationId) == ConversationKind.GROUP }
@@ -4204,7 +4238,7 @@ class ChatViewModel(
             placeCall(CallKind.WALKIE)
             return
         }
-        // A group joins its walkie channel (the group mesh call's Phase 1): each member who taps hears the rest.
+        // A group joins its call: the offered session, or a new one its HERE beacons then offer to the rest.
         viewModelScope.launch {
             val joined = entry.join(conversationId) ?: return@launch
             if (joined.join == GroupJoin.BUSY) _events.tryEmit(R.string.chat_call_busy)

@@ -280,14 +280,15 @@ class MeshRouterTest {
     /**
      * The group walkie's beacon and chunk go one relay hop, whatever ttl the wrapper claims (the group mesh call's Phase
      * 1): the ttl is unsigned, so a relay that rewrote it to 8 must not carry live audio past its own neighbours. The
-     * originator's neighbour relays a fresh frame once; a copy that already took that hop goes no further.
+     * originator's neighbour relays a fresh frame once, its signature verified; a copy that already took that hop goes no
+     * further.
      */
     @Test
     fun aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays() =
         runTest {
             for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
                 val transport = RecordingTransport(setOf("b", "c"))
-                val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+                val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
 
                 val (fresh, freshEnv) = frame("$type-fresh", ttl = 8, hops = 0, type = type)
                 router.handleInbound(fresh, freshEnv, fromNodeId = "b")
@@ -307,6 +308,81 @@ class MeshRouterTest {
             router.handleInbound(chat, chatEnv, fromNodeId = "b")
             advanceUntilIdle()
             assertEquals(1, transport.sent.size)
+        }
+
+    /**
+     * Verify before relay (the security design pass of 2026-11-26): a group walkie frame whose signature does not verify
+     * under its sender's pinned key is still delivered — the pipeline judges it — but never relayed, so junk a stranger
+     * mints spends no walkie tokens downstream; each refused relay is counted. A frame of any other type never asks.
+     */
+    @Test
+    fun anUnverifiedGroupWalkieFrameIsDeliveredButNeverRelayed() =
+        runTest {
+            val metrics = MeshMetrics()
+            val delivered = mutableListOf<String>()
+            val asked = mutableListOf<String>()
+            val signed = setOf(frameIdOf("good-gcall"), frameIdOf("good-gtalk"))
+            val transport = RecordingTransport(setOf("b", "c"))
+            val router =
+                MeshRouter(
+                    transport,
+                    this,
+                    metrics = metrics,
+                    jitter = { 0L },
+                    verifyOneHop = { _, env ->
+                        asked += env.id
+                        env.id in signed
+                    },
+                ) { _, env, _, _, _, _ -> delivered += env.id }
+
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val (junk, junkEnv) = frame("junk-$type", ttl = 1, type = type)
+                router.handleInbound(junk, junkEnv, fromNodeId = "b")
+                val (good, goodEnv) = frame("good-$type", ttl = 1, type = type)
+                router.handleInbound(good, goodEnv, fromNodeId = "b")
+            }
+            val (chat, chatEnv) = frame("chat", ttl = 1)
+            router.handleInbound(chat, chatEnv, fromNodeId = "b")
+            advanceUntilIdle()
+
+            val ids = listOf("junk-gcall", "good-gcall", "junk-gtalk", "good-gtalk", "chat").map(::frameIdOf)
+            assertEquals("every copy is delivered", ids, delivered)
+            assertEquals("only the one-hop types are asked", ids.take(4), asked)
+            val relayed = transport.sent.map { (wire, _) -> checkNotNull(WireCodec.decodeEnvelope(wire.signed)).id }
+            assertEquals(listOf("good-gcall", "good-gtalk", "chat").map(::frameIdOf), relayed)
+            assertEquals(2L, metrics.frames().dropsByReason[DropReason.ONE_HOP_UNVERIFIED])
+        }
+
+    @Test
+    fun aGroupWalkieFloodOverALinkIsRefusedByItsOwnMeterAndLeavesTheRoomPostsBudgetAlone() =
+        runTest {
+            val metrics = MeshMetrics()
+            val delivered = mutableListOf<String>()
+            val now = 0L
+            val router =
+                MeshRouter(
+                    RecordingTransport(setOf("b", "c")),
+                    this,
+                    metrics = metrics,
+                    jitter = { 0L },
+                    budget = IngressBudget(burst = 1, perMinute = 0, clock = { now }),
+                    walkieBudget = IngressBudget(burst = 2, perMinute = 0, clock = { now }, metered = IngressBudget::isGroupWalkie),
+                ) { _, env, _, _, _, _ -> delivered += env.id }
+
+            // Two group walkie frames spend b's walkie tokens; the third (a beacon or a chunk alike) is refused.
+            for ((i, type) in listOf(FrameType.GROUP_TALK, FrameType.GROUP_CALL, FrameType.GROUP_TALK).withIndex()) {
+                val (w, e) = frame("gw$i", ttl = 1, type = type)
+                router.handleInbound(w, e, fromNodeId = "b")
+            }
+            // The room post's own token is still there, and c's walkie bucket is its own.
+            val (post, postEnv) = frame("post")
+            router.handleInbound(post, postEnv, fromNodeId = "b")
+            val (other, otherEnv) = frame("gw-c", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(other, otherEnv, fromNodeId = "c")
+            advanceUntilIdle()
+
+            assertEquals(listOf("gw0", "gw1", "post", "gw-c").map(::frameIdOf), delivered)
+            assertEquals(1L, metrics.frames().dropsByReason[DropReason.INGRESS_REFUSED])
         }
 
     @Test

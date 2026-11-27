@@ -190,6 +190,25 @@ interface Notifier {
         peerAvatarBytes: ByteArray?,
     )
 
+    /**
+     * Posts, or replaces in place, the heads-up for a group's mesh call this phone is not in (ADR 2026-11.ry36,
+     * docs/VOICE_CALLS.md C-3.15-8): "[speaker] is on a mesh call", with [others] more, under the group's [groupTitle].
+     * Groups channel, never the ring channel and never full-screen, and no Join action: an intent another app could send
+     * must never join a call. A tap opens the group thread, whose band joins. Private on the lock screen; it makes a
+     * sound only when [alert]. Skipped while the thread is on screen.
+     */
+    fun notifyGroupCall(
+        groupId: String,
+        groupTitle: String,
+        speaker: String,
+        others: Int,
+        groupAvatarBytes: ByteArray?,
+        alert: Boolean,
+    ) {}
+
+    /** Takes [groupId]'s mesh call heads-up down. */
+    fun clearGroupCall(groupId: String) {}
+
     /** Posts a high-priority "you were mentioned" notification (separate Mentions entry for the thread). */
     fun notifyMention(
         incoming: NotifMessage,

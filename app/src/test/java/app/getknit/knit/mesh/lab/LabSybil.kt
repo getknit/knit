@@ -157,6 +157,20 @@ class LabSybil(
             ),
         )
 
+    /**
+     * A group walkie chunk (`gtalk`) stamped [sentAt] that opens under no key: a fresh id, a random kid and noise in
+     * `GroupTalkSeal`'s layout, signed by this identity and marked for relay at ttl 1, as a fork's radio would flood one
+     * to spend the walkie budget of every phone past an honest relay. Its signature verifies only where this identity is
+     * pinned ([profile]).
+     */
+    fun groupTalk(sentAt: Long): WireEnvelope {
+        val random = Random(sentAt xor FrameId.new().hashCode().toLong())
+        val payload = byteArrayOf(1) + random.nextBytes(4) + byteArrayOf(0, 0) + random.nextBytes(KEY_BYTES)
+        val env = RelayEnvelope(type = FrameType.GROUP_TALK, id = FrameId.new(), senderId = nodeId, sentAt = sentAt, payload = payload)
+        val bytes = WireCodec.encodeEnvelope(env)
+        return WireEnvelope(ttl = 1, sig = party.sign(bytes), signed = bytes)
+    }
+
     private fun signed(env: RelayEnvelope): WireEnvelope {
         val bytes = WireCodec.encodeEnvelope(env)
         return WireEnvelope(sig = party.sign(bytes), signed = bytes)

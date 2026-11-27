@@ -180,7 +180,14 @@ internal class GroupWorld(
         val aad = MessageCrypto.header(id, me.nodeId, at, groupId)
         val plaintext = content.encode()
         val drawsBefore = me.draws.count
-        val sealed = checkNotNull(me.groupSessions.sealGroup(groupId, me.nodeId, plaintext, aad, at))
+        val sealed =
+            me.groupSessions.sealGroup(
+                groupId,
+                me.nodeId,
+                plaintext,
+                aad,
+                at,
+            ) { emptyList() } as GroupRatchetSessions.GroupSeal.Sealed
         val env =
             RelayEnvelope(
                 type = FrameType.CHAT,

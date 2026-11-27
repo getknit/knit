@@ -1043,6 +1043,8 @@ sealed interface FieldEvent {
         val lost: Int? = null,
         val waitMs: Long? = null,
         val spreadMs: Long? = null,
+        // A group session's speaker of a burst heard (ADR 2026-11.ry36), as the log's pseudonym; none in a 1:1 session.
+        val speaker: String? = null,
     ) : FieldEvent {
         override val kind get() = "talk"
 
@@ -1056,6 +1058,7 @@ sealed interface FieldEvent {
             lost?.let { out.num("lost", it.toLong()) }
             waitMs?.let { out.num("wait", it) }
             spreadMs?.let { out.num("spread", it) }
+            speaker?.let { out.peer("from", it) }
         }
     }
 

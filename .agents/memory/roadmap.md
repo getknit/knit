@@ -249,16 +249,20 @@ doc). **Don't start a deferred item without explicit direction.**
     serving a `TalkSession` of either kind. The first field test (2026-11-25) overloaded Coded PHY links with a
     pairwise `talk` frame per member, so the group frame was pulled forward from Phase 2: one signed `gtalk` chunk per
     link at ttl 1 under the speaker's per-join talk key, which a signed, non-custodial `gcall` beacon carries on the
-    group seal (sealed once per join, re-sent every 20 s); `crypto.md`'s group walkie entry has the rules. Each group has one channel (`gw-<groupId>`), joined
-    by the group chat's Mesh call button or `…debug.CALL --es op groupstart`; joining opens the call screen. The call surfaces draw a session through `call/ActiveCalls`: the group's name and photo,
+    group seal (sealed once per join, re-sent every 20 s); `crypto.md`'s group walkie entry has the rules. Each group had
+    one channel (`gw-<groupId>`) until Phase 2 gave every call its own session; joining opens the call screen. The call surfaces draw a session through `call/ActiveCalls`: the group's name and photo,
     who is talking, a self-managed Telecom call on the loudspeaker, Hang up leaving and Mute holding the hands-free
     microphone. Still owed: the three-to-four-phone trial (loss and delay for a neighbour and a relayed member, sender
     bytes/s, battery) whose numbers set Phase 2's beacon period and link holds. The first lab trial (2026-11-25) found a
     phone whose call audio is on a Bluetooth headset (SCO) stalls its Bluetooth links for seconds, a pre-existing walkie
     issue filed as #362.
-  - **Phase 2, the wire:** an ADR and `docs/VOICE_CALLS.md` §3.15 recording `gcall`/`gtalk`; a `CAP_GROUP_WALKIE` bit;
-    rekeying when a member departs; IngressBudget metering of both types; the heads-up on the groups channel, a thread
-    banner, glare, a record line, per-speaker transcripts and a build flag.
+  - **Phase 2, the wire** (ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15; still debug-only, the maintainer keeping
+    `GROUP_WALKIE_WIRED` for now): built 2026-11-26. A session id per call; HERE and LEAVE beacons; offers from the
+    beacons of a session not joined; the heads-up on the Groups channel and the thread's band (notify, never ring);
+    bounded glare; a rekey on each roster change; `CAP_GROUP_WALKIE`; per-link metering and verify-before-relay of both
+    types; a record line; transcripts naming their speaker. Still owed before a release build: the field trial (a member
+    reached only through a relay, Coded PHY at range, loss and delay against the Phase 1 targets, battery), a clock-skew
+    trial, #355's packet sizes and a `BuildConfig` flag.
   - **Phase 3:** group casts through a spool (C-7.7-13 forbids them now), more than one hop, aggregated loss reports,
     and a full-duplex live conference on a Wi-Fi Direct group among neighbours.
 

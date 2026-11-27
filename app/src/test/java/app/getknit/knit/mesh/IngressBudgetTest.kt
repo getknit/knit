@@ -28,6 +28,18 @@ class IngressBudgetTest {
     }
 
     @Test
+    fun `the group walkie's meter takes its beacons and chunks alone`() {
+        val walkie = IngressBudget.groupWalkie { now }
+        assertTrue(walkie.meters(env(type = FrameType.GROUP_CALL)))
+        assertTrue(walkie.meters(env(type = FrameType.GROUP_TALK)))
+        assertFalse(walkie.meters(env())) // a room post is the other meter's
+        assertFalse(walkie.meters(env(type = FrameType.TALK))) // a 1:1 walkie chunk is addressed, never a flood
+        assertFalse(budget.meters(env(type = FrameType.GROUP_TALK)))
+        repeat(IngressBudget.GROUP_WALKIE_BURST) { assertTrue(walkie.admit("link")) }
+        assertFalse(walkie.admit("link"))
+    }
+
+    @Test
     fun `a link spends its burst, then is refused until the bucket refills`() {
         repeat(3) { assertTrue(budget.admit("link")) }
         assertFalse(budget.admit("link"))

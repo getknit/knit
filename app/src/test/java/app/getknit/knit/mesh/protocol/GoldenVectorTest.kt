@@ -1,6 +1,9 @@
 package app.getknit.knit.mesh.protocol
 
+import app.getknit.knit.call.TalkChunk
+import app.getknit.knit.call.TalkWire
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.MessageContentV2
 import app.getknit.knit.mesh.crypto.PresenceKeyFrame
@@ -921,6 +924,43 @@ class GoldenVectorTest {
                 PresenceKeyFrame
                     .content(listOf(PRESENCE_GENERATION to bytes(32, 17), PRESENCE_GENERATION + 1 to bytes(32, 18)))
                     .encode(),
+            // The group walkie's beacon plaintext (ctl 13, `gt`; experimental, debug builds only, ADR 2026-11.ry36), named
+            // form only, sealed on the group's sender-key ratchet under `GroupTalkSeal.beaconAad`: a here with its 32-byte
+            // talk key and no `p` (the Phase 1 bytes), and a leave naming the kid with an empty `k` and `p` 1.
+            "messageContentGroupTalkKeyHere" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_GROUP_TALK_KEY,
+                    gt = GroupTalkKeyPayload(sid = frameId(22), kid = GROUP_TALK_KID, k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21)),
+                ).encode(),
+            "messageContentGroupTalkKeyLeave" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_GROUP_TALK_KEY,
+                    gt =
+                        GroupTalkKeyPayload(
+                            sid = frameId(22),
+                            kid = GROUP_TALK_KID,
+                            k = ByteArray(0),
+                            ph = GroupTalkKeyPayload.PHASE_LEAVE,
+                        ),
+                ).encode(),
+            // One `gtalk` chunk's payload (`GroupTalkSeal`): the here's talk key, its session and kid, frame id 23's nonce,
+            // sender 24, a TalkWire chunk numbered b 3, q 7. AES-GCM under a fixed key and nonce is deterministic.
+            "groupTalkChunk" to
+                checkNotNull(
+                    GroupTalkSeal.seal(
+                        k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21),
+                        sid = frameId(22),
+                        frameId = frameId(23),
+                        senderId = nodeId(24),
+                        sentAt = GROUP_TALK_SENT_AT,
+                        kid = GROUP_TALK_KID,
+                        b = 3,
+                        q = 7,
+                        plain = TalkWire.encode(TalkWire.tagOf(frameId(22)), TalkChunk(b = 3, q = 7, a = bytes(6, 25))),
+                    ),
+                ),
         )
 
     private fun compact(content: MessageContent): ByteArray =
@@ -1024,6 +1064,10 @@ class GoldenVectorTest {
     }
 
     private companion object {
+        // The group walkie fixtures' kid and the chunk's stamp (2025-11-24T16:00:00Z).
+        const val GROUP_TALK_KID = 0x0a0b0c0d
+        const val GROUP_TALK_SENT_AT = 1_764_000_000_000L
+
         /** A presence-key generation as a phone mints one: a millisecond wall clock (2026-11-02T00:00:00Z). */
         const val PRESENCE_GENERATION = 1_793_577_600_000L
 

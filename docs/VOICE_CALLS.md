@@ -3,7 +3,7 @@
 | | |
 |--------------------|-------------------------------------------------------------------------------------------------------------------------------|
 | Status             | **Draft sketch, not normative.** Nothing here is on the wire                                                                  |
-| Decision           | ADR 2026-10.3tee (Proposed); §3.10, a call between neighbours over Wi-Fi Direct, is ADR 2026-10.kxnw; §3.11, the walkie-talkie, is ADR 2026-10.79yb; §3.12, call records, is 3tee's second amendment; §3.13, the audio route, is ADR 2026-10.wbua |
+| Decision           | ADR 2026-10.3tee (Proposed); §3.10, a call between neighbours over Wi-Fi Direct, is ADR 2026-10.kxnw; §3.11, the walkie-talkie, is ADR 2026-10.79yb; §3.12, call records, is 3tee's second amendment; §3.13, the audio route, is ADR 2026-10.wbua; §3.15, group mesh calls, is ADR 2026-11.ry36 |
 | Spool side         | §2.1–§2.6 are written to drop into `docs/SPOOL_PROTOCOL.md` as §7.6, and §2.7 as §7.7, each with §10.1 bullets, once accepted |
 | Client side        | §3 is app protocol: a new `MessageContent.ctl` value, invisible to spools and relays                                          |
 
@@ -1124,6 +1124,36 @@ rows and every call takes the spools' servers, whatever the store holds.
 
 The debug bridge's `…debug.CALL --es op turn` reports `turnSource` and `stunSource` (`own` or `relays`) beside the
 servers a call would use, and never the username or password of an own server.
+
+### 3.15 A group mesh call: the walkie on a group
+
+Members of a group in range of each other can share one walkie channel: each burst a member speaks plays on every
+member's phone that joined. Starting a call notifies the members in range and never rings. It is experimental, debug
+builds only (`di/CallWiring.GROUP_WALKIE_WIRED`), until a field trial and #355's packet sizes clear it. ADR 2026-11.ry36
+records why. A call is a session whose id its starter mints (`call/GroupWalkie.kt`, `GroupCallManager`). Two frame
+types carry it, both signed, relayed one hop and never custodied: the `gcall` beacon, sealed on the group's sender-key
+ratchet, and the `gtalk` chunk, sealed under the speaker's talk key (`mesh/crypto/GroupTalkSeal`). `.agents/context/
+crypto.md`'s group walkie entry has the seal rules.
+
+| ID           | Requirement |
+|--------------|-------------|
+| **C-3.15-1** | A build that runs group mesh calls advertises `CAP_GROUP_WALKIE` (`0x400000`). It is never in `LOCAL_CAPABILITIES`. A build without it drops `gcall` and `gtalk` unread. |
+| **C-3.15-2** | A group thread offers the Mesh call when every other current member's pinned profile carries `CAP_RATCHET` and at least one carries `CAP_GROUP_WALKIE` (`ui/chat/groupCallable`). Joining takes the session the group's beacons offer, or starts one with a fresh `FrameId.new` id. |
+| **C-3.15-3** | A member in a session sends a HERE beacon (the talk key, phase `p = 0`) on joining, on each new key and 4 s after it, then every 20 s, and one LEAVE (`p = 1`, the kid, no key) as it leaves. Each (join, kid, phase) is sealed once; a re-send is the same ciphertext in a fresh signed envelope. A member who leaves the group ends its call first, so the LEAVE is sealed while the group is held. |
+| **C-3.15-4** | A receiver takes a beacon only from a current, accepted, unblocked member of a group it holds whose thread is accepted, and only within 60 s of its own clock (`GroupCallManager.FRESH_MS`). It refuses a session id `FrameId.new` could not have minted, a HERE without a 32-byte key and a LEAVE with one. A beacon is never committed, so a phone that joins after the first copy opens the next. |
+| **C-3.15-5** | Each member is in one session of a group at a time: the one its newest-stamped beacon names. A beacon stamped at or before the member's newest changes nothing about where it is, a HERE behind its LEAVE of the same session gives no key, and an older LEAVE retires only a key the member has since outlived. A newer LEAVE naming another key than the member's newest HERE of the session is an earlier join's, sent after the member joined again: it retires that key and older ones, and the member stays in. |
+| **C-3.15-6** | A phone not in a session holds an offer for each group (`GroupCallManager.offers`): of its sessions, the one most members are live in (a HERE within 60 s and no LEAVE since), ties to the one heard longest, then the smaller id. Joining from an offer takes the keys its HEREs carried, so the next chunk plays. |
+| **C-3.15-7** | Glare: a joined phone moves to another session of its group when more members are in it, or as many and its id orders first, once one of them beaconed it twice; at most once a minute and three times an hour per group. A move sends the old session's LEAVE and mints a new key; the call the surfaces draw keeps its own id (`GroupCallState.callId`). |
+| **C-3.15-8** | Notify, never ring: one heads-up per group on the Groups channel (`gcall:<groupId>`), "<name> is on a mesh call" under the group's title, for a session this phone was never in, not while the group is muted or its thread is on screen. It sounds at most once in 10 minutes per group; a later session replaces it silently. It is private on the lock screen ("Mesh call in a group"), never on the ring channel or full-screen, and has no Join action: a tap opens the thread. |
+| **C-3.15-9** | While an offer is live, the group thread shows "Mesh call · <n> in it" with Join, which asks for the microphone as the top bar's call button does. No route or intent extra joins a call. |
+| **C-3.15-10** | Leaving writes one local line in the group thread ("Mesh call · 4:12"): a `CallRecord` with `group = true` under `call:<callId>`, the id this phone minted. It is never sent. |
+| **C-3.15-11** | A change of the group's roster (a member left or came back) mints a new talk key, beaconed at once, 2 s after the roster settles. A departure's forced rekey (ADR 2026-10.xgwj) has retired the group chain by then, so the member who left opens nothing sealed after it; a member who came back opens the new HERE, where its own leave left it none of the old one's chains. A leave and a rejoin that settle into the same roster still count, by the group's roster clock. Each rekey mints an epoch, so a group gets at most one a minute and two a day (`GroupCallManager.REKEY_FLOOR_MS`, `REKEYS_PER_DAY`); one held back comes at the next tick past the budget, and a glare move made while one is due spends it. Past the budget a member who left can still open the beacons, and one who came back hears only if it is back within a minute of the last HERE it heard. Blocking or not accepting a member only leaves them out of what plays. |
+| **C-3.15-12** | Every relay meters `gcall` and `gtalk` per link on their own budget (64 at once, 600 a minute) before the signature check, and relays a copy only once it verifies against the sender's key. |
+| **C-3.15-13** | Bursts from several members play one after another in the order each began to arrive, none more than 8 s behind (`WalkiePolicy.GROUP_MAX_LAG_MS`). A group session takes no reports and no casts. Its transcript (C-3.11-9) names each line's speaker. |
+
+The debug bridge's `…debug.CALL --es op groupstart --es group <id|name>` joins a group's call as the Mesh call button
+does, `groupjoin --es session <id>` joins one session by its id, and `groupleave` leaves. `state` carries the `group`
+block (the session, `callId`, `members`, `inCall`, `heard`, `speaking`) and `groupOffers`.
 
 ## 4. Tests this would add
 

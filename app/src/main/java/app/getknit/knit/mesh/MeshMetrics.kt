@@ -341,6 +341,24 @@ enum class DropReason {
      * speaker whose clock is that far off. Dropped before any open. Never reset-triggering: no ratchet takes part.
      */
     GROUP_WALKIE_STALE,
+
+    /**
+     * A group walkie key beacon that opened from a member this phone takes beacons from, but whose payload breaks the
+     * beacon's shape (ADR 2026-11.ry36): a session id `FrameId.new` never mints, a here whose key is not 32 bytes, a
+     * leave that carries a key, or a phase this build does not know. Dropped on the peek, never committed, and never
+     * handed to the call layer. Never reset-triggering and never a key request: the seal opened, so the ratchet is fine,
+     * and only the sender's own build is wrong.
+     */
+    GROUP_CALL_MALFORMED,
+
+    /**
+     * A one-hop frame (`MeshRouter.ONE_HOP_TYPES`: a group walkie beacon or chunk) this phone would have relayed, refused
+     * the relay because it is not signed by its sender under a key this phone has pinned (`InboundPipeline.verifiesOneHop`,
+     * the security design pass of 2026-11-26). Counted per refused relay, not per drop: the pipeline still judges the copy
+     * for delivery. What keeps a stranger minting ids or signatures from spending an honest relay's walkie budget at every
+     * phone downstream of it. Never reset-triggering: nothing was opened.
+     */
+    ONE_HOP_UNVERIFIED,
 }
 
 /**

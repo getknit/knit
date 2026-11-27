@@ -292,6 +292,13 @@
     <string name="chat_call_no_relay">Увімкнено «Усі дзвінки через сервер», але сервер TURN недоступний, тому дзвінок не з’єднається. Вимкніть цей параметр у розділі «Налаштування → Дзвінки», щоб усе одно подзвонити.</string>
     <string name="chat_call_mic_denied">Для дзвінків Knit потрібен мікрофон</string>
     <string name="chat_mesh_call">Дзвінок через mesh</string>
+    <plurals name="chat_group_call_band">
+        <item quantity="one">Дзвінок через mesh · %d учасник</item>
+        <item quantity="few">Дзвінок через mesh · %d учасники</item>
+        <item quantity="many">Дзвінок через mesh · %d учасників</item>
+        <item quantity="other">Дзвінок через mesh · %d учасників</item>
+    </plurals>
+    <string name="chat_group_call_join">Приєднатися</string>
     <string name="chat_mesh_call_peer_too_old">Щоб прийняти дзвінок, співрозмовнику потрібна версія Knit із дзвінками через mesh</string>
     <string name="chat_call_record_outgoing">Вихідний дзвінок</string>
     <string name="chat_call_record_incoming">Вхідний дзвінок</string>
@@ -585,6 +592,14 @@
     <string name="chat_transfer_consent_accept">Продовжити</string>
     <string name="chat_transfer_consent_decline">Не зараз</string>
     <string name="notif_transfer_offer">Хоче надіслати вам %1$s</string>
+    <string name="notif_group_call_one">%1$s у дзвінку через mesh</string>
+    <plurals name="notif_group_call_many">
+        <item quantity="one">%1$s і ще %2$d особа в дзвінку через mesh</item>
+        <item quantity="few">%1$s і ще %2$d особи в дзвінку через mesh</item>
+        <item quantity="many">%1$s і ще %2$d осіб у дзвінку через mesh</item>
+        <item quantity="other">%1$s і ще %2$d осіб у дзвінку через mesh</item>
+    </plurals>
+    <string name="notif_group_call_public">Дзвінок через mesh у групі</string>
     <string name="notif_transfer_offer_sized">Хоче надіслати вам %1$s (%2$s)</string>
     <string name="notif_update_request">Просить ваш Knit %1$s</string>
     <string name="update_landed_title">Knit оновлено до %1$s</string>

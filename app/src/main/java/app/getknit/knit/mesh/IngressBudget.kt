@@ -4,8 +4,10 @@ import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 
 /**
- * A per-**link** token bucket over the one frame anyone in radio range can write: the cleartext
- * broadcast-room post.
+ * A per-**link** token bucket over a frame anyone in radio range can write: by default the cleartext
+ * broadcast-room post ([isRoomPost]). A second one, [groupWalkie], meters the group walkie's flooded frames on
+ * their own tokens (ADR 2026-11.ry36); the rest of this note is the room post's case, and holds for those too, except
+ * that nothing re-serves a refused walkie frame.
  *
  * Every other bound on a room post is keyed on a node id, and a node id is free — it is the hash of a key
  * pair the sender minted itself — so a flood from one device can wear a fresh identity per frame and slip
@@ -30,6 +32,7 @@ class IngressBudget(
     private val burst: Int = DEFAULT_BURST,
     private val perMinute: Int = DEFAULT_PER_MINUTE,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val metered: (RelayEnvelope) -> Boolean = ::isRoomPost,
 ) {
     private class Bucket(
         var tokens: Double,
@@ -44,8 +47,8 @@ class IngressBudget(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bucket>): Boolean = size > MAX_LINKS
         }
 
-    /** Whether [env] is a frame this budget meters: a cleartext broadcast-room post. */
-    fun meters(env: RelayEnvelope): Boolean = env.type == FrameType.CHAT && env.recipientId == null && env.group == null
+    /** Whether [env] is a frame this budget meters: by default a cleartext broadcast-room post. */
+    fun meters(env: RelayEnvelope): Boolean = metered(env)
 
     /** Takes one token from [link]'s bucket, or returns false when it is empty (the frame is refused). */
     @Synchronized
@@ -69,5 +72,32 @@ class IngressBudget(
 
         private const val MAX_LINKS = 64
         private const val MS_PER_MINUTE = 60_000.0
+
+        /** A cleartext broadcast-room post: what the default budget meters. */
+        fun isRoomPost(env: RelayEnvelope): Boolean = env.type == FrameType.CHAT && env.recipientId == null && env.group == null
+
+        /**
+         * A group walkie frame's (ADR 2026-11.ry36): a `gcall` beacon or a `gtalk` chunk, signed by a sender id anyone can
+         * mint and relayed one hop by every neighbour, so a flood of them under fresh ids costs every listener in range a
+         * verify each unless the link pays first.
+         */
+        fun isGroupWalkie(env: RelayEnvelope): Boolean = env.type == FrameType.GROUP_CALL || env.type == FrameType.GROUP_TALK
+
+        /**
+         * Group walkie frames one link may hand over at once: a few speakers' worth of chunks queued behind a link that
+         * came round again, and a rekey's beacons from every member.
+         */
+        const val GROUP_WALKIE_BURST = 64
+
+        /**
+         * Group walkie frames per minute one link may sustain: one speaker's chunks are 125 a minute (one per
+         * `WalkiePolicy.CHUNK_MS`, 480 ms), so this is about five speakers at once, or their chunks and every member's
+         * beacon (3 a minute each) through one relay. A refused one is lost, never re-served, so it errs generous.
+         */
+        const val GROUP_WALKIE_PER_MINUTE = 600
+
+        /** The per-link meter on group walkie frames ([isGroupWalkie]), on [clock]. */
+        fun groupWalkie(clock: () -> Long = { System.currentTimeMillis() }): IngressBudget =
+            IngressBudget(GROUP_WALKIE_BURST, GROUP_WALKIE_PER_MINUTE, clock, ::isGroupWalkie)
     }
 }
