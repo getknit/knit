@@ -6,6 +6,7 @@ import app.getknit.knit.mesh.protocol.CallPayload
 import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.PresenceKeyPayload
 import app.getknit.knit.mesh.protocol.ProfilePayload
@@ -450,6 +451,7 @@ class MessageContentV2Test {
                 sc = ScopeConfigPayload(spools = listOf("wss://a.example/spool/v1"), maxFrames = 1, ttlMs = 1L, maxBlob = 1, version = 1),
             ),
             full.copy(pk = PresenceKeyPayload(generation = 1L, key = ByteArray(32))),
+            full.copy(gt = GroupTalkKeyPayload(sid = "s", kid = 1, k = ByteArray(32))),
         )) {
             assertNull("a named-only payload refuses the compact form", MessageContentV2.encodeOrNull(named))
         }
@@ -493,7 +495,7 @@ class MessageContentV2Test {
         const val MESHCORE_KEY_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 
         /** The schema version (elided while default) and the payloads [MessageContentV2] has no label for. */
-        val NAMED_ONLY = setOf("v", "gk", "xf", "cl", "sc", "pk", "au")
+        val NAMED_ONLY = setOf("v", "gk", "xf", "cl", "sc", "pk", "au", "gt")
 
         /** Omits what equals its default, as the CBOR codec does, so the keys left are the fields the fixture set. */
         val JSON = Json { encodeDefaults = false }
