@@ -19,6 +19,7 @@ import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.protocol.frameIdOf
 import app.getknit.knit.mesh.sha256Hex
 import com.google.crypto.tink.subtle.X25519
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -56,6 +57,9 @@ class ScopeSyncTest {
     private val pairwiseRoot = ByteArray(32) { it.toByte() }
     private val groupRoot = ByteArray(32) { (it + 30).toByte() }
     private val now = 1_000L
+
+    /** A frame's age in the band: past mesh custody's 24 h TTL, inside a DM scope's 48 h. */
+    private val bandAgeMs = 25 * 60 * 60_000L
     private val url = "ws://spool.test/spool/v1"
 
     private class Member(
@@ -227,6 +231,14 @@ class ScopeSyncTest {
     // Whether each SUB of [scopeHex] carried a stamp, in order.
     private fun List<Pair<String, Boolean>>.stampedFor(scopeHex: String): List<Boolean> =
         synchronized(this) { filter { it.first == scopeHex }.map { it.second } }
+
+    /** [scopeHex]'s row in this member's status. */
+    private fun Member.scopeStatus(scopeHex: String) =
+        sync
+            .status()
+            .single()
+            .scopes
+            .single { it.scopeHex == scopeHex }
 
     /** Steps virtual time in small slices so the infinite loops make progress without being drained. */
     private fun TestScope.pump(rounds: Int = 8) {
@@ -861,6 +873,109 @@ class ScopeSyncTest {
             pump(rounds = 120)
             assertEquals("without the ledger the restart re-pulls it", 2, spool.pulled.size)
             forgetful.sync.stop()
+        }
+
+    /**
+     * The ledgers load in the first reconcile, whichever starts it (#366's lab scenario found this). An event's reconcile,
+     * such as the ratchet roots loading at startup, used to run beside the supervisor's load and adopt the DM scope before
+     * its stored ids were read; the scope then never took them for the rest of the process, and pulled the band again.
+     */
+    @Test
+    fun `a reconcile an event starts before the ledger has loaded still hands the scope its stored ids`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            val before = member(spool, alice, bob, accountedLedger = ledger)
+            before.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            before.sync.start(backgroundScope)
+            pump()
+            before.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals("accounted and written down", 1, ledger.ids(scopeHex(alice, bob)).size)
+            before.sync.stop()
+
+            // The restart, with a database slow to answer and a scope-table event while it is.
+            val loaded = CompletableDeferred<Unit>()
+            val slow =
+                object : SpoolAccountedLedger by ledger {
+                    override suspend fun load(now: Long): Map<String, Map<String, List<String>>> {
+                        loaded.await()
+                        return ledger.load(now)
+                    }
+                }
+            val after = member(spool, alice, bob, custody = before.custody, accountedLedger = slow)
+            after.sync.start(backgroundScope)
+            after.sync.onScopeTableChanged()
+            pump()
+            loaded.complete(Unit)
+            pump(rounds = 120)
+
+            assertEquals("never pulled again", 1, spool.pulled.size)
+            assertEquals("folded from the stored row", 1, after.scopeStatus(scopeHex(alice, bob)).accountedCount)
+            after.sync.stop()
+        }
+
+    /**
+     * #366: C-9.6-1's "custody does not hold it" is a live row. A frame past its 24 h keeps its expired row until the next
+     * custody sweep (15 min on a phone), and the heal round pulls the blob back well inside that, so asking whether the
+     * row existed left the blob neither held nor accounted, and the scope listing on every tick until a reconnect.
+     */
+    @Test
+    fun `a band blob pulled before custody sweeps its expired row is accounted all the same`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            var late = 0L
+            val holder = member(spool, alice, bob, accountedLedger = ledger, clock = { now + late })
+            holder.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            holder.sync.start(backgroundScope)
+            pump()
+            assertEquals("pushed first", 1, spool.pushed.size)
+
+            // A day and an hour on: custody's live view has lost the frame, and nothing has swept its row.
+            late = bandAgeMs
+            pump(rounds = 120)
+            assertTrue("the expired row is still there", holder.custody.has(fid("m1")))
+            assertEquals("pulled once", 1, spool.pulled.size)
+            val scope = holder.scopeStatus(scopeHex(alice, bob))
+            assertEquals("and accounted", 1, scope.accountedCount)
+            assertTrue("so the scope converges", scope.converged)
+            assertEquals("and the ledger keeps it", 1, ledger.ids(scopeHex(alice, bob)).size)
+            holder.sync.stop()
+        }
+
+    /**
+     * #366's other half: a frame delivered on this connection that custody kept, then aged out while the connection
+     * lived. The per-connection guard stops the round pulling it again, so C-9.6-1 never met it, and the scope listed on
+     * every tick until the next reconnect. It is accounted now, with no pull, and kept as its admitted delivery earned.
+     */
+    @Test
+    fun `a delivered frame that ages out of custody mid-connection is accounted without a pull`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryAccountedLedger()
+            var late = 0L
+            val sender = member(spool, alice, bob)
+            val receiver = member(spool, bob, alice, accountedLedger = ledger, clock = { now + late })
+            sender.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            receiver.sync.start(backgroundScope)
+            pump()
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.stop()
+            assertEquals("delivered once", listOf(fid("m1")), receiver.delivered.map { it.id })
+            assertEquals("custody kept it, so nothing is accounted yet", 0, receiver.scopeStatus(scopeHex(alice, bob)).accountedCount)
+            val pulled = spool.pulled.size
+
+            late = bandAgeMs
+            pump(rounds = 120)
+            val scope = receiver.scopeStatus(scopeHex(alice, bob))
+            assertEquals("never pulled again", pulled, spool.pulled.size)
+            assertEquals("nor delivered again", 1, receiver.delivered.size)
+            assertEquals("but accounted", 1, scope.accountedCount)
+            assertTrue("so the scope converges", scope.converged)
+            assertEquals("and the ledger keeps it", 1, ledger.ids(scopeHex(alice, bob)).size)
+            receiver.sync.stop()
         }
 
     @Test

@@ -75,6 +75,8 @@ document:
   through your relay.
 - Each time Knit restarted, it downloaded up to two days of messages it already had from your relays again and
   passed them on to nearby phones. It now remembers what it already took, which saves data and battery.
+- Once a message in a chat was a day old, Knit could ask your relay for that chat's whole message list every
+  minute until the connection dropped. It now stops asking once it has everything, which saves data (#366).
 - At a busy gathering, a message waiting for other phones to carry it could be lost before it arrived, when
   repeated copies of profiles nobody had changed filled their storage. Knit now sends a new copy of your
   profile only after you edit it (#335).

@@ -69,3 +69,9 @@ regression), and the debug bridge reports `accounted` per scope beside `local`/`
 The set now outlives a process restart for DM and pair scopes (`SpoolAccountedLedger`, the `spool_accounted` table). A
 commons, and a frame whose open may succeed later (`InboundPipeline.mayOpenLater`), stay in memory only, so a restart
 still re-pulls them once.
+
+## Amended by ADR 2026-11.jkmw (2026-11-26)
+
+"Ask the store" asks for a live row (`ForwardStore.frame`), not `has`: an expired row the custody sweep has not
+reclaimed yet is in no fold. A blob custody kept at delivery and dropped later in the same connection is now accounted too; the
+`accepted` guard had kept it from ever meeting this rule, so the scope listed on every tick until a reconnect (#366).

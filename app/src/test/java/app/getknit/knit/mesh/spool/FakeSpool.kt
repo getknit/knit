@@ -1179,6 +1179,12 @@ class FakeCustody(
 
     override suspend fun has(id: String): Boolean = rows.containsKey(id)
 
+    // The real repository's live-row read: an expired row the sweep has not reclaimed is not held. Not a table read.
+    override suspend fun frame(
+        id: String,
+        now: Long,
+    ): CarriedFrame? = rows[id]?.takeIf { it.envelope.sentAt + ttlMs >= now }
+
     override suspend fun remove(id: String) {
         rows.remove(id)
     }

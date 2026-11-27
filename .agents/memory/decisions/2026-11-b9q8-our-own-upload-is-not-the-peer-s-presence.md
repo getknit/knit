@@ -103,3 +103,8 @@ Also by `FramePresenceTest.aRouteNeedsAFreshFrameOrALiveUpload` and `aFrameFromT
 `KnitDatabaseMigrationTest`'s 39 → 40 case, and the field case in the lab:
 `RoomTickPlanesLabTest.aContactWhoNeverDialledARelayIsNotCoveredByOurOwnUploadsOfHisFrames`. It fails with the ledger
 check removed.
+
+## Amended by ADR 2026-11.jkmw (2026-11-26)
+
+`loadUploads` runs at the top of `reconcile`, under its lock, rather than beside it in the supervisor: an event's
+reconcile at startup could create a worker before the ledger was read, and its first rounds had no own-upload check.

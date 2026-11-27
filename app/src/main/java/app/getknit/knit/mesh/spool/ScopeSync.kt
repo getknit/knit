@@ -415,7 +415,7 @@ class ScopeSync(
     @Volatile
     private var lastUploadTable: Set<String> = emptySet()
 
-    // Whether [uploaded] has been read from [uploads] this process; the supervisor loads it before its first reconcile.
+    // Whether [uploaded] has been read from [uploads] this process; the first [reconcile] loads it, under its lock.
     @Volatile
     private var uploadsLoaded = false
 
@@ -465,8 +465,6 @@ class ScopeSync(
         this.session = session
         supervisor =
             session.launch {
-                loadUploads()
-                loadAccounted()
                 while (isActive) {
                     reconcileLock.withLock { reconcile() }
                     delay(RECONCILE_INTERVAL_MS)
@@ -474,7 +472,10 @@ class ScopeSync(
             }
     }
 
-    /** Reads [uploads] once per process, before any worker can accept a blob. A store that fails reads as empty. */
+    /**
+     * Reads [uploads] once per process, from the first [reconcile], before any worker exists to accept a blob. A store that
+     * fails reads as empty.
+     */
     private suspend fun loadUploads() {
         if (uploadsLoaded) return
         runCatching { uploads.expire(clock()) }
@@ -489,7 +490,10 @@ class ScopeSync(
         uploadsLoaded = true
     }
 
-    /** Reads [accountedLedger] once per process, before the first reconcile adopts a table. A store that fails reads as empty. */
+    /**
+     * Reads [accountedLedger] once per process, from the first [reconcile], before it adopts a table. A store that fails
+     * reads as empty.
+     */
     private suspend fun loadAccounted() {
         if (accountedLoaded) return
         runCatching { accountedLedger.expire(clock()) }
@@ -917,6 +921,11 @@ class ScopeSync(
      */
     private suspend fun reconcile() {
         val host = session ?: return
+        // The ledgers load here, under [reconcileLock], so whichever reconcile runs first reads them before it adopts a
+        // table. An event's reconcile ([onScopeTableChanged], the ratchet roots loading at startup) used to beat the
+        // supervisor's load, and a scope adopted then never took its stored accounted ids (#366).
+        loadUploads()
+        loadAccounted()
         // First, before any early return: with the relays off nothing below runs, and an expired upload row still names
         // a scope and when we relayed into it (removal removes, ADR 2026-09.adgd).
         expireUploads()
@@ -976,6 +985,12 @@ class ScopeSync(
     private class Held(
         val sealed: ScopeFrames.Sealed,
         val carried: CarriedFrame,
+    )
+
+    /** A blob delivered on this connection whose frame custody kept: the frame's id, and the ledger expiry it earned. */
+    private class Custodied(
+        val envelopeId: String,
+        val persistUntil: Long?,
     )
 
     /** What a pull round did: the ids the spool no longer had, and how many blobs the mesh door took. */
@@ -1043,6 +1058,12 @@ class ScopeSync(
         private val localCounts = ConcurrentHashMap<String, Int>()
         private val invalid = ConcurrentHashMap<String, LinkedHashSet<String>>()
         private val accepted = ConcurrentHashMap<String, LinkedHashSet<String>>()
+
+        // The blobs delivered on this connection whose frame custody kept, per scope, oldest first (#366). Custody ages
+        // such a frame out at 24 h while the spool lists it to 48 h, and [accepted] keeps the round from pulling it
+        // again, so C-9.6-1 never meets it: [accountAgedOut] accounts it once custody no longer holds it. Guarded by
+        // itself, bounded like [accepted], and pruned and cleared with it.
+        private val custodied = HashMap<String, LinkedHashMap<String, Custodied>>()
 
         // §9.6's accounted set, per scope: blob id hex → its digest contribution. Holds the fold value
         // rather than the id so a round costs no hex round-trip and a prune is a key removal. Unlike
@@ -1401,6 +1422,7 @@ class ScopeSync(
                 synchronized(sets) { sets.keys.retainAll(live) }
             }
             synchronized(accounted) { accounted.keys.retainAll(live) }
+            synchronized(custodied) { custodied.keys.retainAll(live) }
             stampDemanded.retainAll(live)
             stampedSubs.retainAll(live)
             synchronized(invalidAttachments) { invalidAttachments.keys.retainAll(live) }
@@ -1921,6 +1943,7 @@ class ScopeSync(
             // live is simply re-pulled); dropping `accounted` only re-pulls what can never be held, which
             // is the reconnect storm ADR 062 is about.
             accepted.clear()
+            synchronized(custodied) { custodied.clear() }
             // What a round settled was settled against THIS spool's chunk store; the next session asks again.
             synchronized(settledAttachments) {
                 settledAttachments.clear()
@@ -2202,7 +2225,9 @@ class ScopeSync(
             val quarantined = invalid[scope.idHex].orEmpty()
             val spoolIds = listing.blobIds.associateBy { hex(it) }
             val tombstoned = listing.tombstones.mapTo(mutableSetOf()) { hex(it) }
-            val learnt = noteListing(scope, local, spoolIds.keys, tombstoned, accountedHere.keys, quarantined)
+            val learnt =
+                noteListing(scope, local, spoolIds.keys, tombstoned, accountedHere.keys, quarantined) or
+                    accountAgedOut(scope, spoolIds, local, accountedHere)
             // Skip what we already processed on this connection, and what we have accounted for across
             // every connection. The scope TTL (48 h) deliberately outlives mesh custody (24 h), so a frame
             // we delivered and then swept still sits at the spool for another day: it is absent from
@@ -2227,6 +2252,51 @@ class ScopeSync(
             // round that only found ids it may not take — quarantined, parked — does not, or it would spin;
             // the tick is that case's retry, as it always was.
             if (pulled.accepted > 0 || pushed.isNotEmpty() || learnt) markDirty(scope.idHex)
+        }
+
+        /**
+         * C-9.6-1 for a frame custody held when it was delivered on this connection and holds no longer: aged out at its
+         * 24 h, or evicted (#366). [accepted] keeps the round from pulling it again, which is the only way C-9.6-1 would
+         * meet it, so without this the blob would be neither held nor accounted, and the scope would list on every tick
+         * until the next reconnect. It is accounted with the ledger expiry its delivery earned. Asked of the store's live
+         * row, as C-9.6-1 is, so a frame a racing event has only just stored stays out. True when any was accounted.
+         */
+        private suspend fun accountAgedOut(
+            scope: Scope,
+            spoolIds: Map<String, ByteArray>,
+            local: Map<String, Held>,
+            accountedHere: Map<String, Long>,
+        ): Boolean {
+            val candidates =
+                synchronized(custodied) {
+                    custodied[scope.idHex]?.filterKeys { it in spoolIds && it !in local && it !in accountedHere }.orEmpty()
+                }
+            if (candidates.isEmpty()) return false
+            val now = clock()
+            var any = false
+            for ((idHex, held) in candidates) {
+                if (store.frame(held.envelopeId, now) != null) continue
+                synchronized(custodied) { custodied[scope.idHex]?.remove(idHex) }
+                if (account(scope.idHex, idHex, spoolIds.getValue(idHex), held.persistUntil)) {
+                    metrics.onSpoolAccounted()
+                    any = true
+                }
+            }
+            return any
+        }
+
+        /** Notes that custody kept [blobIdHex]'s frame when it was delivered ([custodied]), evicting the oldest past the bound. */
+        private fun rememberCustodied(
+            scopeHex: String,
+            blobIdHex: String,
+            entry: Custodied,
+        ) {
+            synchronized(custodied) {
+                val held = custodied.getOrPut(scopeHex) { LinkedHashMap() }
+                held.remove(blobIdHex)
+                held[blobIdHex] = entry
+                while (held.size > BLOB_SET_MAX) held.remove(held.keys.first())
+            }
         }
 
         /**
@@ -3292,7 +3362,11 @@ class ScopeSync(
             // it" is the store's own dead-on-arrival + quota decision (`ForwardRepository.store`), and a
             // second copy of a convergence-critical TTL rule here is exactly how the two drift apart.
             val until = if (admitted) persistUntil(scope, opened.env) else null
-            if (!store.has(opened.env.id) && account(scope.idHex, idHex, blobId, until)) {
+            // "Holds" is a live row (#366): an expired one the custody sweep has not reclaimed yet is in no fold, ours or the
+            // spool's, so `has` would leave the blob neither held nor accounted.
+            if (store.frame(opened.env.id, clock()) != null) {
+                rememberCustodied(scope.idHex, idHex, Custodied(opened.env.id, until))
+            } else if (account(scope.idHex, idHex, blobId, until)) {
                 metrics.onSpoolAccounted()
             }
             return Accept.DELIVERED

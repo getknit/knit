@@ -118,3 +118,10 @@ Kept true by:
   - `a scope's accounted rows go when it leaves the table, never because a table lacks it yet`.
 - `CommonsSyncTest.a commons is never written to the accounted ledger, so a restart pulls the room again`.
 - `RoomSpoolAccountedLedgerTest` and `KnitDatabaseMigrationTest`'s 40 → 41 case.
+
+## Amended by ADR 2026-11.jkmw (2026-11-26)
+
+A blob custody kept at delivery is accounted once custody drops it, with the ledger expiry its delivery earned by the
+rule above. The ledger now loads at the top of `reconcile`, under its lock: an event's reconcile at startup used to adopt
+the DM scope before the supervisor's load, and that process never took the scope's stored ids. The lab scenario for a band DM across a restart is now
+`SpoolBandLabTest.aRestartDoesNotPullBackWhatTheRelayAlreadyGaveIt`.
