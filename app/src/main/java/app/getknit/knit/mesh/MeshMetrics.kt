@@ -296,6 +296,16 @@ enum class DropReason {
     LINK_STALE,
 
     /**
+     * A direct link's signal (`link`) that came by no lane it may take (`LinkSignalLane`, `docs/DIRECT_LINKS.md` L-2-8):
+     * neither a spool's sig nor its author's own sealed Bluetooth or Wi-Fi Aware link, point to point — a copy someone
+     * relayed or handed on, a side-channel page, a fast frame, a plain or unproven link, LoRa or a direct link. Dropped by
+     * the router before its id is marked seen, so the honest copy under the same id still lands. No build sends one so,
+     * so a count here is a crafted frame — whoever it is addressed to — or a sender whose link was replaced between its
+     * pick and its send.
+     */
+    LINK_NOT_FROM_LINK,
+
+    /**
      * A MeshCore One reaction heard on the MeshCore room's channel that names no post this phone holds, or names two (a
      * 40-bit tag over public inputs, ADR 2026-11.gsqu's 2026-11-21 amendment). Nothing is drawn: never shown as text.
      */

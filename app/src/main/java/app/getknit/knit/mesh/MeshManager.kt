@@ -90,6 +90,7 @@ import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.sealBytes
 import app.getknit.knit.mesh.crypto.sealedContent
 import app.getknit.knit.mesh.inet.LinkHolderProof
+import app.getknit.knit.mesh.inet.LinkSignalLanes
 import app.getknit.knit.mesh.link.FileIntake
 import app.getknit.knit.mesh.link.LinkClaims
 import app.getknit.knit.mesh.lora.BoardAddr
@@ -496,10 +497,10 @@ class MeshManager(
     // the group walkie's cue to hand them its HERE pairwise (`GroupCallManager.onRejoin`, ADR 2026-11.ry36's amendment of
     // 2026-11-27). Late-bound and bound to return at once like the seams above; the default takes nothing.
     onGroupRejoin: (groupId: String, memberId: String, floored: Boolean) -> Unit = { _, _, _ -> },
-    // A direct link's OFFER or ANSWER from an accepted contact over a confirmed session (a `link` frame cast through a
-    // spool, ADR 2026-10.a5yj), late-bound and bound to return at once the same way. Taken only where
-    // [extraCapabilities] carries [Protocol.CAP_INET_LINK]; the default drops it.
-    onLinkSignal: (senderId: String, signal: LinkSignal, sentAt: Long) -> Unit = { _, _, _ -> },
+    // A direct link's OFFER or ANSWER from an accepted contact over a confirmed session (a `link` frame from a spool's sig
+    // or its sender's own sealed radio link, `viaRadio`, ADR 2026-10.a5yj, L-2-8), late-bound and bound to return at once
+    // the same way. Taken only where [extraCapabilities] carries [Protocol.CAP_INET_LINK]; the default drops it.
+    onLinkSignal: (senderId: String, signal: LinkSignal, sentAt: Long, viaRadio: Boolean) -> Unit = { _, _, _, _ -> },
     // Capability bits this build advertises beyond [Protocol.LOCAL_CAPABILITIES] — [Protocol.CAP_CALL] when the call
     // media is wired (di/CallWiring). OR-ed into our own profile; a change republishes it at the next start.
     private val extraCapabilities: Long = 0L,
@@ -7221,35 +7222,58 @@ class MeshManager(
     fun castTicketed(): Boolean = scopeSync?.castTicketed() == true
 
     /**
-     * Whether a direct link's signal to [peerId] could leave as a sig through a connected spool now ([ScopeSync.canSig],
-     * C-7.8-17): one that advertises sigs and carries the pair's DM scope. False without the plane.
+     * Whether a direct link's signal to [peerId] could leave now (`docs/DIRECT_LINKS.md` L-1-3): as a sig through a
+     * connected spool that advertises sigs and carries the pair's DM scope ([ScopeSync.canSig], C-7.8-17), or over a phone
+     * radio's sealed link to the peer ([radioSignalLane], L-2-8).
      */
-    fun canSignalLink(peerId: String): Boolean = scopeSync?.canSig(peerId) == true
+    suspend fun canSignalLink(peerId: String): Boolean = scopeSync?.canSig(peerId) == true || radioSignalLane(peerId)
+
+    /**
+     * Whether a direct link's signal to [peerId] may go over the radio (L-2-8): links wired here, never ourselves, a phone
+     * radio holding a sealed link to the peer now ([MeshTransport.sealedRadioLinked], read off the link the send would
+     * take, never the peer's proof capability as its stand-in), and a pinned profile carrying
+     * [Protocol.CAP_LINK_SIG_RADIO] — an older build marks a radio copy's id seen before its spool-only door drops it,
+     * which would cost the spool copy behind it.
+     */
+    private suspend fun radioSignalLane(peerId: String): Boolean {
+        if (extraCapabilities and Protocol.CAP_LINK_SIG_RADIO == 0L || peerId == identity.nodeId()) return false
+        if (!transport.sealedRadioLinked(peerId)) return false
+        return (peers.find(peerId)?.capabilities ?: 0L) and Protocol.CAP_LINK_SIG_RADIO != 0L
+    }
 
     /** The bytes a link signal to [peerId] would wait behind on the busiest sig-carrying spool socket ([ScopeSync.sigQueuedAhead]). */
     fun linkSignalQueued(peerId: String): Long? = scopeSync?.sigQueuedAhead(peerId)
 
     /**
-     * Sends one direct-link [signal] (an OFFER or an ANSWER, ADR 2026-10.a5yj, experimental) to [peerId] as a sig
-     * through every connected spool that advertises sigs ([ScopeSync.sig], C-7.8-17), which no ticket gates. True when
-     * at least one spool took it. Sig-only by design: what the signal carries — this phone's addresses and half a lane's
-     * key — is for the one contact and the next ten seconds, so it never rides the radios, custody, a cast or a chat
-     * ctl, and no spool that will carry it means no attempt, never a fallback.
+     * Sends one direct-link [signal] (an OFFER, ANSWER or DECLINE, ADR 2026-10.a5yj) to [peerId] on every lane that takes
+     * it (`docs/DIRECT_LINKS.md` L-2-2, L-2-8): over a phone radio's sealed link to the peer, point to point
+     * ([MeshRouter.sendOwnShortRange], [radioSignalLane]), and as a sig through every connected spool that advertises sigs
+     * ([ScopeSync.sig], C-7.8-17), which no ticket gates. One seal under one id on both: the peer takes the first copy and
+     * drops the other by its id (C-7.8-15). The lanes that took it, or null when none did. What the signal carries — this
+     * phone's addresses and half a lane's key — is for the one contact and the next ten seconds, so it never rides
+     * custody, a flood, a hand-on, the coordination plane, a cast or a chat ctl, and no lane that will carry it means no
+     * attempt, never a fallback.
      *
-     * Nothing is sealed unless it can go, so the ratchet moves only for a signal a spool would take: links wired here,
-     * never to ourselves, a sig lane available now ([ScopeSync.canSig], asked before the seal), and then
-     * [linkSignalFrame]'s refusals. The window between the ask and the send (a spool dropping in between) spends one
-     * chain key on nothing, a hole the peer's chain reads past. Each call is one frame under a fresh id, sealed once
-     * and never re-sent: a retry is a new attempt the link layer paces.
+     * Nothing is sealed unless it can go, so the ratchet moves only for a signal a lane would take: links wired here,
+     * never to ourselves, a lane available now (asked before the seal), and then [linkSignalFrame]'s refusals. The window
+     * between the ask and the send (a spool or the radio link dropping in between) spends one chain key on nothing, a
+     * hole the peer's chain reads past. Each call is one frame under a fresh id, sealed once and never re-sent: a retry is
+     * a new attempt the link layer paces.
      */
     suspend fun sendLinkSignal(
         peerId: String,
         signal: LinkSignal,
-    ): Boolean {
-        val sync = scopeSync ?: return false
-        if (peerId == identity.nodeId() || !sync.canSig(peerId)) return false
-        val (env, wire) = linkSignalFrame(peerId, signal) ?: return false
-        return sync.sig(peerId, env, wire.sig, wire.signed) > 0
+    ): LinkSignalLanes? {
+        if (peerId == identity.nodeId()) return null
+        val sync = scopeSync
+        val bySig = sync?.canSig(peerId) == true
+        val byRadio = radioSignalLane(peerId)
+        if (!bySig && !byRadio) return null
+        val (env, wire) = linkSignalFrame(peerId, signal) ?: return null
+        // The radio first: it lands in milliseconds, where a spool's lane takes its pull round.
+        val radio = byRadio && router.sendOwnShortRange(wire, env.id, Peer(peerId))
+        val sigs = bySig && sync.sig(peerId, env, wire.sig, wire.signed) > 0
+        return LinkSignalLanes.of(radio = radio, relay = sigs)
     }
 
     /**

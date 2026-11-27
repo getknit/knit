@@ -108,6 +108,30 @@ class PunchPolicyTest {
         assertFalse(PunchPolicy.inPrefix(v4(192, 168, 1, 7), 24, v4(192, 168, 2, 20)))
     }
 
+    /**
+     * A port with no route (docs/DIRECT_LINKS.md L-4-4) sends only where it reaches: a LAN address or an IPv6 one inside its
+     * own prefixes, a unique-local one among them — never a reflexive or public candidate, an off-subnet private one, a ULA
+     * outside its prefixes, or a link-local address.
+     */
+    @Test
+    fun aPortWithNoRouteTargetsOnlyItsOwnNetworksAddresses() {
+        val ula = LinkCandidate(v6(0xfd, 0x12), 40_004, Kind.V6)
+        val otherUla = LinkCandidate(v6(0xfd, 0x99), 40_005, Kind.V6)
+        val linkLocal = LinkCandidate(v6(0xfe, 0x80), 40_006, Kind.V6)
+        val offSubnet = LinkCandidate(v4(10, 0, 0, 9), 40_007, Kind.HOST)
+        val own = listOf(v4(192, 168, 1, 7) to 24, v6(0xfd, 0x12) to 16, v6(0xfe, 0x80) to 64)
+        val reaches = { address: ByteArray -> own.any { (mine, length) -> PunchPolicy.inPrefix(mine, length, address) } }
+        val remote = listOf(reflexive, host, v6temp, v6, ula, otherUla, linkLocal, offSubnet)
+
+        val targets = PunchPolicy.targets(remote, localV6 = true, localV4 = true, lanReaches = reaches)
+
+        assertEquals(listOf(ula, host), targets)
+        assertFalse("reflexive is never a LAN candidate", PunchPolicy.lanSane(reflexive))
+        assertFalse("link-local", PunchPolicy.lanSane(linkLocal))
+        assertTrue("a ULA is, for a port with no route", PunchPolicy.lanSane(ula))
+        assertFalse("but never for one with a route", PunchPolicy.sane(ula))
+    }
+
     private companion object {
         val v6temp = LinkCandidate(v6(0x24, 0x01), 40_001, Kind.V6_TEMPORARY)
         val v6 = LinkCandidate(v6(0x2a, 0x02), 40_002, Kind.V6)

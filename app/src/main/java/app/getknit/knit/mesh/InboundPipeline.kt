@@ -368,7 +368,7 @@ class InboundPipeline(
     // A direct link's OFFER or ANSWER ([handleLink]) from an accepted contact over a confirmed session, once its seal
     // opened and its shape and clock passed. The link layer decides what to do with it; the hook returns without
     // waiting, since it runs on this frame's inbound path.
-    private val onLinkSignal: (senderId: String, signal: LinkSignal, sentAt: Long) -> Unit = { _, _, _ -> },
+    private val onLinkSignal: (senderId: String, signal: LinkSignal, sentAt: Long, viaRadio: Boolean) -> Unit = { _, _, _, _ -> },
     // A commons' advertised name for its notification title (`CommonsStore.find`), null when the operator
     // set none — the notifier then uses the generic room title.
     commonsTitle: suspend (conversationId: String) -> String? = { null },
@@ -486,7 +486,7 @@ class InboundPipeline(
         // path). It is not healed by a re-serve: the custody capture above already ran, so our digest folds the
         // frame and no peer offers it again. A caller's cancellation is rethrown rather than logged here, and the
         // router's own deliveries never see one (ADR 2026-10.f82h).
-        runCatchingUnlessCancelled { dispatchByType(env, wire, fromNodeId, kind, onLink) }
+        runCatchingUnlessCancelled { dispatchByType(env, wire, fromNodeId, kind, onLink, proven) }
             .onFailure { Log.w(TAG, "handler error on ${env.type} ${env.id} from ${env.senderId}: ${it.message}") }
     }
 
@@ -557,6 +557,8 @@ class InboundPipeline(
         fromNodeId: String,
         kind: TransportKind,
         onLink: Boolean = false,
+        // The link that delivered it proved [fromNodeId] ([InboundFrame.proven]): read here only by a direct link's signal.
+        proven: Boolean = false,
     ) {
         // What the source's *plane* is read for: a delivery receipt records which plane it reached us on, so the
         // ✓✓ can say how the message got there (MessageEntity.receivedVia), and a holder's answer to a proof query
@@ -607,7 +609,7 @@ class InboundPipeline(
             FrameType.COMMONS -> {}
 
             FrameType.TALK, FrameType.LINK, FrameType.GROUP_CALL, FrameType.GROUP_TALK -> {
-                handleRawSealed(env, wire, fromNodeId, plane, kind)
+                handleRawSealed(env, wire, fromNodeId, plane, kind, onLink, proven)
             }
 
             else -> {}
@@ -618,17 +620,20 @@ class InboundPipeline(
      * The types sealed raw and never custodied: a walkie chunk ([handleTalk]) and a direct link's signal ([handleLink]), on
      * the DM ratchet, and the group walkie's key beacon ([handleGroupCall]) and chunk ([handleGroupTalk]).
      */
+    @Suppress("LongParameterList") // the frame and each fact about how it arrived
     private suspend fun handleRawSealed(
         env: RelayEnvelope,
         wire: WireEnvelope,
         fromNodeId: String,
         plane: DeliveryPlane,
         kind: TransportKind,
+        onLink: Boolean,
+        proven: Boolean,
     ) {
         val hop = fromNodeId.takeIf { plane.shortRange }
         when (env.type) {
             FrameType.LINK -> {
-                handleLink(env, fromNodeId)
+                handleLink(env, LinkSignalLane.of(wire, env, fromNodeId, kind, onLink, sealed = proven))
             }
 
             // A beacon addressed to one member is the pairwise form; one addressed to nobody, the group's.
@@ -1006,12 +1011,16 @@ class InboundPipeline(
 
     /**
      * A direct link's OFFER or ANSWER (ADR 2026-10.a5yj, experimental): a signed [FrameType.LINK] frame cast to us
-     * through a spool, its payload a [LinkSignal] sealed on the DM ratchet in a [TalkSeal] (or a [ChatContent]). What it
-     * carries is the sender's network addresses and half of a lane's key material, for this phone and the next ten
-     * seconds, so it is taken only from where it can come from and only from whom it may:
-     *  - **A spool's cast alone** ([ScopeSync.isSpoolSource]). No build sends one over the radios and the router never
-     *    relays one, so a radio copy is a stray, dropped unopened. Unsigned, [verifyInbound] has refused it already
-     *    (`UNSIGNED_REFUSED`): the unsigned door is `talk`'s alone, and the ratchet's AAD does not bind the type.
+     * as a spool's sig or over its sender's own sealed radio link, its payload a [LinkSignal] sealed on the DM ratchet in a
+     * [TalkSeal] (or a [ChatContent]). What it carries is the sender's network addresses and half of a lane's key
+     * material, for this phone and the next ten seconds, so it is taken only from where it can come from and only from
+     * whom it may:
+     *  - **A lane** ([LinkSignalLane], `docs/DIRECT_LINKS.md` L-2-8): a spool's sig, or its author's own sealed Bluetooth
+     *    or Wi-Fi Aware link to us, point to point. The router has already dropped a copy by any other way before it
+     *    marked the id ([MeshRouter.handleInbound]), so [lane] is null here only for a caller that is not the router; the
+     *    link's proof stands for its seal (a sealed link is always proven), so this check is never the stricter one. The
+     *    router never relays one. Unsigned, [verifyInbound] has refused it already (`UNSIGNED_REFUSED`): the unsigned door
+     *    is `talk`'s alone, and the ratchet's AAD does not bind the type.
      *  - **Before opening:** addressed to us by someone else, not blocked, an accepted thread ([isAccepted]), a session
      *    with the sender that is confirmed — what `ExportedRoots.confirmed` reports, so never our own first contact or
      *    our own unanswered reset — and a build that wires links. A sender seals one only under its own confirmed
@@ -1035,10 +1044,10 @@ class InboundPipeline(
     @Suppress("ReturnCount") // a ladder of refusals ahead of the one hand-off
     private suspend fun handleLink(
         env: RelayEnvelope,
-        fromNodeId: String,
+        lane: LinkSignalLane.Lane?,
     ) {
         val me = identity.nodeId()
-        if (!mayOpenLink(env, fromNodeId, me)) return
+        if (lane == null || !mayOpenLink(env, me)) return
         val sealed = talkSealOf(env.payload)
         // A sender seals a signal under its confirmed session alone (`confirmedOnly`), so a header that carries an init or
         // the reset flag is not one of ours: a signal never opens, adopts or resets a session.
@@ -1068,17 +1077,15 @@ class InboundPipeline(
             Log.w(TAG, "drop link ${env.id} from ${env.senderId}: sent ${now - env.sentAt} ms from our clock")
             return
         }
-        onLinkSignal(env.senderId, signal, env.sentAt)
+        onLinkSignal(env.senderId, signal, env.sentAt, lane == LinkSignalLane.Lane.RADIO)
     }
 
-    /** [handleLink]'s gate ahead of the open: who may cast this phone a link signal, and from where. */
+    /** [handleLink]'s gate ahead of the open, after its lane: who may send this phone a link signal. */
     private suspend fun mayOpenLink(
         env: RelayEnvelope,
-        fromNodeId: String,
         me: String,
     ): Boolean =
         linksWired &&
-            ScopeSync.isSpoolSource(fromNodeId) &&
             env.group == null &&
             env.recipientId == me &&
             env.senderId != me &&

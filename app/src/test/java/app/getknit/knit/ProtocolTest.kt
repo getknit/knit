@@ -144,6 +144,15 @@ class ProtocolTest {
     }
 
     @Test
+    fun theLinkSignalOverARadioBitIsTheNextFreeOneAndOnlyABuildWithLinksCarriesIt() {
+        // GitLab #237 (docs/DIRECT_LINKS.md L-2-8): the bit after CAP_READ_RECEIPTS, profile-only, and like CAP_INET_LINK
+        // never in LOCAL_CAPABILITIES: a build that wires links ORs it in beside that bit.
+        assertEquals(0x800000L, Protocol.CAP_LINK_SIG_RADIO)
+        assertEquals(Protocol.CAP_GROUP_WALKIE shl 1, Protocol.CAP_LINK_SIG_RADIO)
+        assertEquals(0L, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_LINK_SIG_RADIO)
+    }
+
+    @Test
     fun theLinkSealBitIsTheNextFreeOneAndRidesOnlyBesideTheProofBit() {
         // knit-next #286: the bit after CAP_BLIND_ADVERT. A build carries it only together with CAP_LINK_PROOF, since a
         // sealed link is always a proven link.

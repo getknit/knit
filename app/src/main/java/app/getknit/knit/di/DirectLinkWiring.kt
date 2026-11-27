@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
@@ -49,8 +50,11 @@ import org.koin.dsl.module
  */
 const val DIRECT_LINKS_WIRED: Boolean = BuildConfig.DIRECT_LINKS
 
-/** The capability bit links add to `Protocol.LOCAL_CAPABILITIES` where they are wired; `MeshManager` OR-s it in. */
-val DIRECT_LINK_CAPABILITIES: Long = if (DIRECT_LINKS_WIRED) Protocol.CAP_INET_LINK else 0L
+/**
+ * The capability bits links add to `Protocol.LOCAL_CAPABILITIES` where they are wired, `MeshManager` OR-ing them in: links
+ * themselves, and their signal over a radio (L-2-8).
+ */
+val DIRECT_LINK_CAPABILITIES: Long = if (DIRECT_LINKS_WIRED) Protocol.CAP_INET_LINK or Protocol.CAP_LINK_SIG_RADIO else 0L
 
 /** The direct links' graph, or null in a build without them ([DIRECT_LINKS_WIRED]). */
 fun directLinkModule(): Module? = if (DIRECT_LINKS_WIRED) directLinkGraph() else null
@@ -63,9 +67,10 @@ fun Scope.onLinkSignal(
     sender: String,
     signal: LinkSignal,
     sentAt: Long,
+    viaRadio: Boolean,
 ) {
     if (DIRECT_LINKS_WIRED) {
-        runCatching { getKoin().getOrNull<DirectLinks>()?.onSignal(sender, signal, sentAt) }
+        runCatching { getKoin().getOrNull<DirectLinks>()?.onSignal(sender, signal, sentAt, viaRadio) }
             .onFailure { Log.w(TAG, "link signal dropped: ${it.javaClass.simpleName}") }
     }
 }
@@ -144,9 +149,10 @@ private fun Module.directLinks() =
                 scope = scope,
                 // The person's switch off: a contact's offer gets a DECLINE (L-2-6); low-power and a pause say nothing.
                 declining = { !on.value },
-                // Each signal's `m` and each link's free stamp (L-2-7, L-7-11), and the radios a link beside is made
-                // free for: the composite resolved late, as the demand does.
-                metered = get<InternetGate>()::isMetered,
+                // Each signal's `m` and each link's free stamp (L-2-7, L-7-11), read off the network the link would ride
+                // (a link beside a radio's Wi-Fi, L-4-4), and the radios a link beside is made free for: the composite
+                // resolved late, as the demand does.
+                metered = get<LinkDatagrams>()::metered,
                 radioLinked = { peer -> getKoin().get<MeshTransport>().radioLinked(peer) },
                 clock = System::currentTimeMillis,
                 // Each up link's stream goes to the transport, the offerer writing the first HELLO.
@@ -162,7 +168,9 @@ private fun Module.directLinks() =
             pausedUntil.collect { if (MeshPause.activeDeadline(it, System.currentTimeMillis()) != null) links.stop() }
         }
         scope.launch { lowPower.collect { if (it) links.stop() } }
-        val routeChanges = get<InternetGate>().routeChanges
+        // A Wi-Fi the phone joined or left counts too: a link beside a radio rides one, default or not (L-4-4), and the
+        // watch behind it stays registered only while this collects, so an off phone registers none.
+        val routeChanges = merge(get<InternetGate>().routeChanges, get<AndroidInternetGate>().lanChanges)
         scope.launch {
             on.flatMapLatest { if (it) routeChanges else emptyFlow() }.collect { links.onRouteChanged() }
         }
@@ -224,7 +232,7 @@ private class MeshLinkPeers(
 
     override suspend fun mayOffer(peerId: String) = mesh.mayOfferLink(peerId)
 
-    override fun canSignal(peerId: String) = mesh.canSignalLink(peerId)
+    override suspend fun canSignal(peerId: String) = mesh.canSignalLink(peerId)
 
     override fun queuedAhead(peerId: String) = mesh.linkSignalQueued(peerId)
 

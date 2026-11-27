@@ -11,7 +11,11 @@ behind each lives in `context/mesh-transport.md`, `context/wire-format.md`, and
   path (and its passive `TRANSPORT_WIFI` watch behind `NanInitiatorPolicy`, ADR 2026-09.m8kc — a
   `registerNetworkCallback`, never a request), and `net/AndroidInternetGate.kt`, the validated-Internet seam (ADR: link previews) that answers "is
   the *default* network a route to the Internet right now" and hands that `Network` out for a fetch to bind
-  to. Nothing may call `bindProcessToNetwork`: it is process-global and would move the mesh sockets onto the
+  to. Its one wider door is a direct link's beside a radio alone (ADR 2026-10.a5yj's 2026-11-26 amendment,
+  `docs/DIRECT_LINKS.md` L-4-4): `lanNetwork` / `leaseLan` hand out a Wi-Fi or Ethernet network the phone is on, validated
+  or not, default or not — none while the person's VPN is the default — **requested** for one socket's life and
+  released on its close: the gate's only request. `currentNetwork`, `isOnline`, `online` and `routeKind` stay validated-only, so
+  no fetch, spool, model download or TURN probe ever gets that network. Nothing may call `bindProcessToNetwork`: it is process-global and would move the mesh sockets onto the
   default network.
 - Nothing outside `mesh/bluetooth/` may import `android.bluetooth.*` (the Meshtastic GATT client lives at
   `mesh/bluetooth/meshtastic/MeshtasticGatt` under that boundary; its pure session/codec sit in `mesh/lora/`,

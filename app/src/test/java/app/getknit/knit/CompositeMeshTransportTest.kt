@@ -300,6 +300,23 @@ class CompositeMeshTransportTest {
             _neighbors.value = peers.toSet()
         }
 
+        // Each peer's live link token here ([linkToken]), and the tokens this plane calls sealed ([linkSealed], L-2-8).
+        private val tokens = mutableMapOf<String, Any>()
+        private val sealedTokens = mutableSetOf<Any>()
+
+        /** Gives [nodeId] a live link token here, sealed or plain. */
+        fun setLink(
+            nodeId: String,
+            sealed: Boolean,
+        ) {
+            val token = tokens.getOrPut(nodeId) { Any() }
+            if (sealed) sealedTokens += token else sealedTokens -= token
+        }
+
+        override fun linkToken(nodeId: String): Any? = tokens[nodeId]
+
+        override fun linkSealed(link: Any?): Boolean = link != null && link in sealedTokens
+
         fun setReachable(vararg peers: Peer) {
             _reachable.value = peers.toSet()
         }
@@ -349,6 +366,43 @@ class CompositeMeshTransportTest {
                 mapOf("a" to ArrivingFile("a", 70, 100), "b" to ArrivingFile("b", 5, null), "c" to ArrivingFile("c", 1, 9)),
                 composite.arrivingFiles(),
             )
+        }
+
+    /**
+     * A direct link's signal over the radios (docs/DIRECT_LINKS.md L-2-8) goes on the first phone radio whose own link to
+     * the peer is sealed, read off that child: never [CompositeMeshTransport.send]'s first child holding the peer when its
+     * link is plain, and never LoRa or a contact's direct link, sealed or not. With none, nothing goes and the call says so.
+     */
+    @Test
+    fun aSignalOverTheRadiosGoesOnTheFirstPhoneRadioWhoseOwnLinkIsSealedAndNeverABoardOrADirectLink() =
+        runTest(UnconfinedTestDispatcher()) {
+            val bt = FakeChild(kind = TransportKind.Bluetooth)
+            val nan = FakeChild(kind = TransportKind.WifiAware, highThroughput = true)
+            val lora = FakeChild(kind = TransportKind.LoRa, shortRange = false)
+            val direct = FakeChild(kind = TransportKind.DirectLink, shortRange = false, viaInternet = true)
+            // A plane that keeps the default kind is no phone radio, its link sealed or not: never a lane by omission.
+            val unnamed = FakeChild()
+            val composite = CompositeMeshTransport(listOf(unnamed, bt, nan, lora, direct), backgroundScope)
+            val peer = Peer("bob")
+            for (child in listOf(unnamed, bt, nan, lora, direct)) child.setNeighbors(peer)
+            unnamed.setLink("bob", sealed = true)
+            bt.setLink("bob", sealed = false)
+            lora.setLink("bob", sealed = true)
+            direct.setLink("bob", sealed = true)
+
+            assertFalse(composite.sealedRadioLinked("bob"))
+            assertFalse(composite.sendShortRange(wire(), peer))
+
+            nan.setLink("bob", sealed = true)
+            assertTrue(composite.sealedRadioLinked("bob"))
+            assertTrue(composite.sendShortRange(wire(), peer))
+            assertEquals(listOf<Peer?>(peer), nan.sends.map { it.second })
+
+            bt.setLink("bob", sealed = true)
+            assertTrue(composite.sendShortRange(wire(), peer))
+            assertEquals("Bluetooth first, once its own link is sealed", listOf<Peer?>(peer), bt.sends.map { it.second })
+            assertTrue(lora.sends.isEmpty() && direct.sends.isEmpty() && unnamed.sends.isEmpty())
+            assertTrue("never the coordination plane", bt.fastSends.isEmpty() && nan.fastSends.isEmpty())
         }
 
     @Test

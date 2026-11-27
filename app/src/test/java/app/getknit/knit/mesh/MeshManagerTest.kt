@@ -62,6 +62,7 @@ import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
+import app.getknit.knit.mesh.inet.LinkSignalLanes
 import app.getknit.knit.mesh.link.FileIntake
 import app.getknit.knit.mesh.lora.BoardAddr
 import app.getknit.knit.mesh.lora.BoardKind
@@ -270,6 +271,23 @@ class MeshManagerTest {
         override fun start() = Unit
 
         override fun stop() = Unit
+
+        /** The peers a phone radio holds a sealed link to ([sealedRadioLinked]): none unless a case links one (L-2-8). */
+        val sealedRadio: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        /** Every frame sent over a sealed radio link alone ([sendShortRange]), in order. */
+        val shortRangeSent = CopyOnWriteArrayList<Pair<WireEnvelope, Peer>>()
+
+        override fun sealedRadioLinked(nodeId: String): Boolean = nodeId in sealedRadio
+
+        override suspend fun sendShortRange(
+            wire: WireEnvelope,
+            to: Peer,
+        ): Boolean {
+            if (to.nodeId !in sealedRadio) return false
+            shortRangeSent += wire to to
+            return true
+        }
 
         /** How often the manager poked the radios — every [MeshManager.heal], basket or no basket. */
         val heals = AtomicInteger()
@@ -4438,6 +4456,7 @@ class MeshManagerTest {
      */
     private inner class LinkPair(
         val rig: Rig,
+        extraCapabilities: Long = Protocol.CAP_INET_LINK,
     ) {
         val myIk = RatchetCrypto.generateKeyPair()
         private val mySpk = RatchetCrypto.generateKeyPair()
@@ -4447,7 +4466,7 @@ class MeshManagerTest {
                 dhIdentityPriv = { myIk.priv },
                 spkPrivFor = { if (it == 1) mySpk.priv else null },
             )
-        val manager = rig.build(extraCapabilities = Protocol.CAP_INET_LINK, ratchet = ratchet)
+        val manager = rig.build(extraCapabilities = extraCapabilities, ratchet = ratchet)
         val me = rig.me.nodeId
         val bob = rig.bob.nodeId
         private val bobDb =
@@ -4511,11 +4530,11 @@ class MeshManagerTest {
             assertNull(pair.ratchet.sessionFor(bob))
             pair.confirm()
 
-            // No spool plane in this rig, so sendLinkSignal refuses before anything is sealed. (That a connected spool
-            // without a sig lane is asked before the seal is sendLinkSignal's order; this rig has no spool to ask.)
+            // No spool plane and no radio lane in this rig, so sendLinkSignal refuses before anything is sealed. (That a
+            // connected spool without a sig lane is asked before the seal is sendLinkSignal's order; this rig has no spool.)
             val before = pair.sendCount()
-            assertFalse(pair.manager.sendLinkSignal(bob, linkOffer()))
-            assertEquals("with no spool plane nothing is sealed", before, pair.sendCount())
+            assertNull(pair.manager.sendLinkSignal(bob, linkOffer()))
+            assertEquals("with no lane nothing is sealed", before, pair.sendCount())
 
             // The frame itself: signed, ttl 0, for Bob alone, the pair's DM scope carries it as a sig — never a cast
             // (C-7.8-17) — and it opens to the signal.
@@ -4660,6 +4679,55 @@ class MeshManagerTest {
             assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", FrameId.new(), bob, GroupCallManager.freshKey()) { true })
             assertEquals(steps, pair.sendCount())
             assertTrue(pair.rig.sentFrames().isEmpty())
+            pair.close()
+        }
+
+    /**
+     * The radio lane (docs/DIRECT_LINKS.md L-2-8): with no spool, a signal goes over a phone radio's sealed link to a peer
+     * whose pinned profile takes one there, sealed once and sent on that link alone — never flooded, custodied or fast-sent.
+     * With no such link, toward a profile without the bit (an older build, whose spool-only door would mark the id and
+     * drop it), or from a build without the lane, nothing is sealed and the chain does not move.
+     */
+    @Test
+    fun aLinkSignalWithNoSpoolRidesASealedRadioLinkToAPeerWhoseProfileTakesItAndNothingElse() =
+        runTest(UnconfinedTestDispatcher()) {
+            val both = Protocol.CAP_INET_LINK or Protocol.CAP_LINK_SIG_RADIO
+            val pair = LinkPair(Rig(backgroundScope), extraCapabilities = both)
+            val (rig, bob) = pair.rig to pair.bob
+            pair.pinBob(capabilities = Protocol.LOCAL_CAPABILITIES or both)
+            pair.confirm()
+
+            var before = pair.sendCount()
+            assertFalse("no sealed radio link yet", pair.manager.canSignalLink(bob))
+            assertNull(pair.manager.sendLinkSignal(bob, linkOffer()))
+            assertEquals(before, pair.sendCount())
+
+            rig.transport.sealedRadio += bob
+            assertTrue(pair.manager.canSignalLink(bob))
+            assertEquals(LinkSignalLanes.RADIO, pair.manager.sendLinkSignal(bob, linkOffer()))
+            assertEquals("sealed once", before + 1, pair.sendCount())
+            val (wire, to) = rig.transport.shortRangeSent.single()
+            assertEquals(bob, to.nodeId)
+            assertEquals(0, wire.ttl)
+            assertFalse(wire.relay)
+            assertEquals(FrameType.LINK, checkNotNull(WireCodec.decodeEnvelope(wire.signed)).type)
+            assertTrue(MessageCrypto.verify(rig.me.bundle, wire.sig, wire.signed))
+            assertTrue("never flooded or handed on", rig.transport.sent.isEmpty())
+            assertTrue("never fast-sent", rig.transport.fastSends.isEmpty() && rig.transport.fastFanouts.isEmpty())
+
+            val pinned = checkNotNull(rig.peers.find(bob))
+            coEvery { rig.peers.find(bob) } returns pinned.copy(capabilities = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_INET_LINK)
+            before = pair.sendCount()
+            assertFalse("an older build's profile takes no radio signal", pair.manager.canSignalLink(bob))
+            assertNull(pair.manager.sendLinkSignal(bob, linkOffer()))
+            assertEquals(before, pair.sendCount())
+            coEvery { rig.peers.find(bob) } returns pinned
+
+            val laneless = rig.build(extraCapabilities = Protocol.CAP_INET_LINK, ratchet = pair.ratchet)
+            assertFalse("a build without the lane", laneless.canSignalLink(bob))
+            assertNull(laneless.sendLinkSignal(bob, linkOffer()))
+            assertEquals(before, pair.sendCount())
+            assertEquals(1, rig.transport.shortRangeSent.size)
             pair.close()
         }
 

@@ -509,7 +509,7 @@ class MeshLab {
     private fun labInternet(): LabInternet = internetNet ?: LabInternet().also { internetNet = it }
 
     /** A home network on the lab's Internet that nodes built with `internet` join by `lan` ([LabInternet.Lan]). */
-    internal fun lan(): LabInternet.Lan = labInternet().lan()
+    internal fun lan(offline: Boolean = false): LabInternet.Lan = labInternet().lan(offline)
 
     /** The lab's Internet, for a scenario that isolates the home networks' clients ([LabInternet.lanDown]). */
     internal val internet: LabInternet get() = labInternet()
@@ -1454,6 +1454,12 @@ data class LabLimits(
      */
     val blindAdvert: Boolean = false,
     /**
+     * Whether a node with links ([MeshLab.node]'s `internet`) takes a link's signal over its radio links
+     * (`Protocol.CAP_LINK_SIG_RADIO`, docs/DIRECT_LINKS.md L-2-8), as every build with links does since #237. False models
+     * a build from before it: its profile carries `CAP_INET_LINK` alone, so its signals ride the spools' sigs only.
+     */
+    val linkSignalOverRadio: Boolean = true,
+    /**
      * How many frames the node's router queues before a link frame waits on its pipe for room and a page is dropped, as a
      * phone's Bluetooth plane does ([MeshLab.PHONE_INBOUND_SLOTS], [LabTransport.inboundSlots]). Null, the default, queues
      * every frame at once: a scenario about what crosses a link, not about a router that fell behind.
@@ -1712,8 +1718,15 @@ class LabNode internal constructor(
      * Every lab node wires the group walkie (`groupWalkieWired`), so it says so, as `di/CallWiring` does.
      */
     private fun profileCapabilities(): Long =
-        (if (internet != null) Protocol.CAP_INET_LINK else 0L) or (if (blindAdvert) Protocol.CAP_BLIND_ADVERT else 0L) or
-            Protocol.CAP_GROUP_WALKIE
+        linkCapabilities() or (if (blindAdvert) Protocol.CAP_BLIND_ADVERT else 0L) or Protocol.CAP_GROUP_WALKIE
+
+    // A node with links carries the link bit, and the radio lane's beside it unless it models a build from before (L-2-8).
+    private fun linkCapabilities(): Long =
+        when {
+            internet == null -> 0L
+            limits.linkSignalOverRadio -> Protocol.CAP_INET_LINK or Protocol.CAP_LINK_SIG_RADIO
+            else -> Protocol.CAP_INET_LINK
+        }
 
     // --- persistent across restarts ---
 
@@ -2029,8 +2042,9 @@ class LabNode internal constructor(
                 enabled = { linksOn && !linksQuiet && !meshPaused },
                 scope = scope,
                 declining = { !linksOn },
-                // This node's network as the scenario sets it ([metered]), and its radios, as `di/DirectLinkWiring` reads them.
-                metered = { metered },
+                // This node's network as the scenario sets it ([metered]) — or, beside a radio, the Wi-Fi it is on beside
+                // mobile data (L-4-4) — and its radios, as `di/DirectLinkWiring` reads them.
+                metered = { beside -> metered || phone.datagrams.metered(beside) },
                 radioLinked = mesh::radioLinked,
                 clock = now,
                 streams = phone.streams,
@@ -2073,7 +2087,7 @@ class LabNode internal constructor(
     private inner class ManagerLinkPeers : LinkPeers {
         override suspend fun mayOffer(peerId: String) = manager.mayOfferLink(peerId)
 
-        override fun canSignal(peerId: String) = manager.canSignalLink(peerId)
+        override suspend fun canSignal(peerId: String) = manager.canSignalLink(peerId)
 
         override fun queuedAhead(peerId: String) = manager.linkSignalQueued(peerId)
 
@@ -2472,7 +2486,7 @@ class LabNode internal constructor(
                 },
                 // A node on the lab's Internet takes links as `di/DirectLinkWiring` wires them: the bit in its profile, and
                 // each opened signal handed to its links, resolved late.
-                onLinkSignal = { sender, signal, sentAt -> links?.onSignal(sender, signal, sentAt) },
+                onLinkSignal = { sender, signal, sentAt, viaRadio -> links?.onSignal(sender, signal, sentAt, viaRadio) },
                 extraCapabilities = profileCapabilities(),
                 withheldCapabilities = withheldCapabilities(),
                 // The presence key's engine, as the DI module wires it (ADR 2026-11.xp6d): the direct contacts over this node's

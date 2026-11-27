@@ -94,20 +94,39 @@ object PunchPolicy {
     /**
      * The peer's [remote] candidates this phone sends to, in order — IPv6 only where this phone holds an IPv6 address
      * ([localV6]), IPv4 only where it holds an IPv4 one ([localV4]) — after dropping every candidate [sane] refuses and
-     * every duplicate, and capped at [MAX_TARGETS].
+     * every duplicate, and capped at [MAX_TARGETS]. On a port with no route ([lanReaches], `docs/DIRECT_LINKS.md` L-4-4),
+     * only what [lanSane] keeps and the port reaches: a LAN address or an IPv6 one inside the port's own prefixes.
      */
     fun targets(
         remote: List<LinkCandidate>,
         localV6: Boolean,
         localV4: Boolean,
+        lanReaches: ((ByteArray) -> Boolean)? = null,
     ): List<LinkCandidate> =
         remote
             .asSequence()
-            .filter { sane(it) && if (it.v6) localV6 else localV4 }
+            .filter { if (lanReaches == null) sane(it) else lanSane(it) && lanReaches(it.address) }
+            .filter { if (it.v6) localV6 else localV4 }
             .distinct()
             .sortedBy { it.kind.ordinal }
             .take(MAX_TARGETS)
             .toList()
+
+    /**
+     * Whether [candidate] is an address a port with no route may list or send to (L-4-4): a private IPv4 one
+     * ([LinkCandidate.Kind.HOST]), or an IPv6 one that is global or unique-local (fc00::/7) — never link-local, multicast
+     * or loopback, and never a reflexive one, which only a STUN server past the router could tell. Whether it is on this
+     * port's own network is the port's ([LinkPort.reaches]).
+     */
+    fun lanSane(candidate: LinkCandidate): Boolean {
+        if (candidate.port !in 1..MAX_PORT) return false
+        val a = candidate.address
+        return when (candidate.kind) {
+            LinkCandidate.Kind.V6_TEMPORARY, LinkCandidate.Kind.V6 -> a.size == LinkCandidate.V6_BYTES && (globalV6(a) || uniqueLocalV6(a))
+            LinkCandidate.Kind.HOST -> a.size == LinkCandidate.V4_BYTES && privateV4(a)
+            LinkCandidate.Kind.V4_REFLEXIVE -> false
+        }
+    }
 
     /** Whether [candidate] is an address of its kind's own space, on a real port. */
     @Suppress("ReturnCount") // a ladder of refusals
@@ -175,6 +194,9 @@ object PunchPolicy {
     // 2000::/3 — global unicast. Every other IPv6 space (link-local, ULA, multicast, loopback, mapped) is refused.
     private fun globalV6(a: ByteArray): Boolean = (a[0].toInt() and GLOBAL_MASK) == GLOBAL_PREFIX
 
+    // fc00::/7 — unique-local: a site's own addresses, which only a port with no route lists or sends to (L-4-4).
+    private fun uniqueLocalV6(a: ByteArray): Boolean = (a[0].toInt() and ULA_MASK) == ULA_PREFIX
+
     private fun privateV4(a: ByteArray): Boolean {
         val b0 = a[0].toInt() and BYTE
         val b1 = a[1].toInt() and BYTE
@@ -192,6 +214,8 @@ object PunchPolicy {
     private const val BYTE = 0xFF
     private const val GLOBAL_MASK = 0xE0
     private const val GLOBAL_PREFIX = 0x20
+    private const val ULA_MASK = 0xFE
+    private const val ULA_PREFIX = 0xFC
     private const val TEN = 10
     private const val LOOPBACK = 127
     private const val HUNDRED = 100

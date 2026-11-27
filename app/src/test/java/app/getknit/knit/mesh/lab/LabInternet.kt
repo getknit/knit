@@ -52,10 +52,15 @@ class LabInternet {
      */
     class Lan internal constructor(
         internal val external: ByteArray,
+        // No uplink: its LAN carries, nothing past its router does ([FakeLinkNet.phone]'s `offline`, L-4-4).
+        internal val offline: Boolean = false,
     )
 
-    /** A home network of its own: a public address no node holds yet. */
-    fun lan(): Lan = Lan(address())
+    /**
+     * A home network of its own: a public address no node holds yet. [offline]: one with no uplink at all — a travel router
+     * with its WAN unplugged — where only a link beside a radio opens a port, LAN-only (`docs/DIRECT_LINKS.md` L-4-4).
+     */
+    fun lan(offline: Boolean = false): Lan = Lan(address(), offline)
 
     /**
      * Whether every [Lan]'s access point isolates its clients ([FakeLinkNet.lanDown]): their host candidates answer
@@ -77,7 +82,7 @@ class LabInternet {
             LinkStream { session ->
                 LinkStream.arq(scope) { System.nanoTime() / NANOS_PER_MS }.open(session).also { opened += it as LinkArq }
             }
-        return Phone(net.phone(nat, lan?.external ?: address()), streams)
+        return Phone(net.phone(nat, lan?.external ?: address(), offline = lan?.offline == true), streams)
     }
 
     @Synchronized

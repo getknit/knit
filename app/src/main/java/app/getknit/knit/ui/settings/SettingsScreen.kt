@@ -90,6 +90,8 @@ internal data class SettingsFormState(
     val lowPower: LowPowerSummary = LowPowerSummary(),
     /** Settings › Wi-Fi Aware (GitHub #44): on by default. */
     val wifiAwareOn: Boolean = true,
+    /** Settings › Connect directly to contacts (ADR 2026-10.a5yj): off by default, null in a build without links (no row). */
+    val directLinks: Boolean? = null,
     /** Settings › Watch (ADR 2026-09.wetm's seventh amendment): off by default. */
     val watchOn: Boolean = false,
     /** Settings › Starting point: the preset the defaults come from, and whether the person changed any of them. */
@@ -128,6 +130,7 @@ fun SettingsScreen(
     val cloneVisible by viewModel.cloneVisible.collectAsStateWithLifecycle()
     val lowPower by viewModel.lowPower.collectAsStateWithLifecycle()
     val wifiAwareOn by viewModel.wifiAwareOn.collectAsStateWithLifecycle()
+    val directLinks by viewModel.directLinks.collectAsStateWithLifecycle()
     val watchOn by viewModel.watchOn.collectAsStateWithLifecycle()
     val startingPoint by viewModel.startingPoint.collectAsStateWithLifecycle()
     val secureScreens by viewModel.secureScreens.collectAsStateWithLifecycle()
@@ -156,6 +159,7 @@ fun SettingsScreen(
                 cloneVisible = cloneVisible,
                 lowPower = lowPower,
                 wifiAwareOn = wifiAwareOn,
+                directLinks = directLinks,
                 watchOn = watchOn,
                 startingPoint = startingPoint,
                 secureScreens = secureScreens,
@@ -170,6 +174,7 @@ fun SettingsScreen(
         onToggleDynamicColor = viewModel::setDynamicColor,
         onToggleLowPower = viewModel::setLowPowerMode,
         onToggleWifiAware = viewModel::setWifiAwareOn,
+        onToggleDirectLinks = viewModel::setDirectLinks,
         onToggleWatch = viewModel::setWatchOn,
         onToggleSecureScreens = viewModel::setSecureScreens,
         onOpenRelays = onOpenRelays,
@@ -197,6 +202,7 @@ internal fun SettingsScreenContent(
     onToggleDynamicColor: (Boolean) -> Unit = {},
     onToggleLowPower: (Boolean) -> Unit = {},
     onToggleWifiAware: (Boolean) -> Unit = {},
+    onToggleDirectLinks: (Boolean) -> Unit = {},
     onToggleWatch: (Boolean) -> Unit = {},
     onToggleSecureScreens: (Boolean) -> Unit = {},
     onOpenRelays: () -> Unit,
@@ -324,7 +330,8 @@ internal fun SettingsScreenContent(
 
             // How Knit reaches people beyond Bluetooth, which is always on and so has no row. The Wi-Fi Aware subtitle
             // states its battery trade (GitHub #44).
-            val anyConnection = wifiAware || showInternetRelays || showLoraRadio
+            val directLinks = form.directLinks
+            val anyConnection = wifiAware || directLinks != null || showInternetRelays || showLoraRadio
             if (anyConnection || showLowPower) SettingsSection(stringResource(R.string.settings_section_connections))
             if (wifiAware) {
                 ToggleRow(
@@ -336,6 +343,18 @@ internal fun SettingsScreenContent(
                     enabled = form.wifiAwareOn,
                     onToggle = onToggleWifiAware,
                     modifier = Modifier.testTag("settings_wifi_aware"),
+                )
+            }
+            // A contact's direct link (ADR 2026-10.a5yj), in a build that wires links. Its offer rides Bluetooth and Wi-Fi
+            // Aware as well as the relays, so the row stands whatever the relays' switch says (GitLab #237). It writes
+            // straight through: its line says what a link shows a contact and the network, so it needs no sheet.
+            if (directLinks != null) {
+                ToggleRow(
+                    title = stringResource(R.string.relays_direct_links_title),
+                    subtitle = stringResource(R.string.settings_direct_links_subtitle),
+                    enabled = directLinks,
+                    onToggle = onToggleDirectLinks,
+                    modifier = Modifier.testTag("settings_direct_links_switch"),
                 )
             }
             if (showInternetRelays) InternetRelayRow(summary = form.relay, onClick = onOpenRelays)
@@ -734,6 +753,26 @@ fun SettingsScreenPreview() =
             // The screen a shipped build shows: it has no calls (`CALL_SETTINGS_WIRED` off), and so no Calls row. A
             // shipped build has shown the Watch row under This phone since `WEAR_STATUS` went on in release; it is left
             // out here so the golden keeps its frame.
+            showCalls = false,
+            showWatch = false,
+        )
+    }
+
+// A build that wires direct links (debug today, ADR 2026-10.a5yj): the links switch sits under Wi-Fi Aware, drawn with the
+// relays off, since a link's offer also rides the radios (GitLab #237).
+@Preview(showBackground = true)
+@Composable
+fun SettingsScreenDirectLinksPreview() =
+    KnitPreview {
+        SettingsScreenContent(
+            form =
+                SettingsFormState(
+                    header = ProfileHeader(name = "Ada Lovelace", alias = "GentlyRustlingRabbit"),
+                    directLinks = true,
+                ),
+            battery = BackgroundBattery.Unrestricted,
+            onBack = {},
+            onOpenRelays = {},
             showCalls = false,
             showWatch = false,
         )

@@ -1078,6 +1078,7 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">Les photos et les fichiers circulent rapidement entre téléphones proches. Quand un téléphone qui l’utilise est à proximité, le Wi-Fi et l’audio Bluetooth de ce téléphone peuvent ralentir.</string>
     <string name="settings_wifi_aware_subtitle_off">Désactivé. Le Bluetooth assure le réseau mesh, donc les messages arrivent toujours, mais les photos et les fichiers mettent plus de temps.</string>
+    <string name="settings_direct_links_subtitle">Transfère vos photos et fichiers directement entre votre téléphone et celui d’un contact, via un Wi-Fi que vous partagez ou via Internet. Knit peut vous connecter quand vous êtes à proximité, même avec les relais désactivés, ou quand un relais est lent, si vous avez tous deux activé cette option. Un contact auquel Knit se connecte voit l’adresse IP de votre téléphone, et le gestionnaire du réseau peut voir vos deux téléphones se connecter.</string>
     <string name="settings_watch_title">Montre</string>
     <string name="settings_watch_subtitle_on">Les appareils associés à ce téléphone en Bluetooth, comme une montre Wear OS, peuvent lire l’état du mesh : s’il fonctionne, combien de personnes sont à proximité et par quelles radios, et combien de messages ce téléphone relaie et garde pour les autres.</string>
     <string name="settings_watch_subtitle_off">Désactivé. Activez-le pour voir le mesh sur une montre Wear OS associée à ce téléphone.</string>
@@ -1622,7 +1623,6 @@
     <string name="relays_section_list">Relais</string>
     <string name="relays_off_note">Désactiver cette option arrête les nouveaux envois. Les copies scellées déjà présentes sur un relais lui restent illisibles et expirent sous 48 heures.</string>
     <string name="relays_direct_links_title">Se connecter directement aux contacts</string>
-    <string name="relays_direct_links_subtitle">Quand un relais est lent ou ne transporte pas une photo, Knit peut vous connecter directement à un contact via Internet, si vous avez tous deux activé cette option. Un contact auquel Knit tente de se connecter voit l’adresse IP de votre téléphone.</string>
     <string name="relays_empty">Aucun relais ajouté. Le canal Internet reste désactivé tant que vous n’en ajoutez pas — vos messages circulent toujours par Wi-Fi et Bluetooth.</string>
     <string name="relays_add">Ajouter un relais</string>
     <string name="relays_add_title">Ajouter un relais</string>

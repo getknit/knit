@@ -742,7 +742,8 @@ sealed interface FieldEvent {
      * probe's round trip. [v6], [reflexive] and [host] say which kinds of candidate this phone offered. [why] is the
      * `LinkWhy` that called for an offer of ours, and [sentMs] when, from its start, the offer left for the spools: the
      * rest of [ms] up to the answer is the spools' lanes and the contact's own gathering; [queuedBytes] the bytes queued
-     * ahead of it on the busiest spool socket it could leave through, past whose limit it is refused (NO_SIG). An offer
+     * ahead of it on the busiest spool socket it could leave through, past whose limit it is refused (NO_SIG); [lane] the
+     * `LinkSignalLanes` our offer went by, or the one an offer we answered or held back came by (L-2-8). An offer
      * this phone did not answer is a line too, with no path and no time: declined (links off), or held back (low-power,
      * a pause, the contact's answers spent). Never an address: a candidate is named by its kind alone.
      */
@@ -762,6 +763,7 @@ sealed interface FieldEvent {
         val why: Enum<*>? = null,
         val sentMs: Long? = null,
         val queuedBytes: Long? = null,
+        val lane: Enum<*>? = null,
     ) : FieldEvent {
         override val kind get() = "link_try"
 
@@ -780,6 +782,7 @@ sealed interface FieldEvent {
             why?.let { out.enum("why", it) }
             sentMs?.let { out.num("sent", it) }
             queuedBytes?.let { out.num("queued", it) }
+            lane?.let { out.enum("lane", it) }
         }
     }
 

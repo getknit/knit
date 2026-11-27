@@ -21,8 +21,9 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * How a direct link attempt ended, for the field log and the debug bridge. [NO_SIG]: no connected spool that carries the
- * pair's DM scope advertises sigs, the one lane a signal rides (C-7.8-17), so nothing was sealed or sent. [DECLINED]: the
+ * How a direct link attempt ended, for the field log and the debug bridge. [NO_SIG]: no lane would carry the signal — no
+ * connected spool that carries the pair's DM scope advertises sigs (C-7.8-17), and no phone radio holds a sealed link to a
+ * contact whose profile takes a signal over it (L-2-8) — so nothing was sealed or sent. [DECLINED]: the
  * contact's person has links switched off, and said so (L-2-6) — or, on the answering end, this phone said so. On the
  * answering end, an offer held back is recorded too: [OFF] for low-power mode or a pause, which say nothing back, and
  * [BUDGET] for a contact whose answers this hour came to nothing too often. [METERED]: a radio links the pair and one end's
@@ -37,6 +38,32 @@ enum class LinkOutcome { UP, NO_PATH, NO_ANSWER, NO_SIG, NO_PORT, NOT_QUALIFIED,
  * of ours a radio would carry slowly, beside which a free link carries it ([BULK], L-7-11).
  */
 enum class LinkWhy { MANUAL, TICK, FILE, WANT, WALKIE, BULK }
+
+/**
+ * The lanes a signal went or came by, for the field log (`link_try`'s `lane`, `docs/DIRECT_LINKS.md` L-2-8): a phone
+ * radio's sealed link to the contact ([RADIO]), the spools' sigs ([RELAY]), or both. For an offer of ours, the lanes that
+ * took it; for one we answered or held back, the lane it came by.
+ */
+enum class LinkSignalLanes {
+    RADIO,
+    RELAY,
+    BOTH,
+    ;
+
+    companion object {
+        /** The lanes that took a signal, or null when none did. */
+        fun of(
+            radio: Boolean,
+            relay: Boolean,
+        ): LinkSignalLanes? =
+            when {
+                radio && relay -> BOTH
+                radio -> RADIO
+                relay -> RELAY
+                else -> null
+            }
+    }
+}
 
 /** The path a link came up on: a candidate's kind, or an address the peer never listed. */
 enum class LinkPath { V6_TEMPORARY, V6, HOST, V4_REFLEXIVE, PEER_REFLEXIVE }
@@ -58,7 +85,7 @@ enum class LinkNet {
     }
 }
 
-/** What direct links need from the rest of the app: who qualifies, the spools' sig lane, and their STUN servers. */
+/** What direct links need from the rest of the app: who qualifies, the signal's lanes, and the spools' STUN servers. */
 interface LinkPeers {
     /**
      * Whether [peerId] may be offered a link now: a confirmed DM session (never our own unanswered reset), a contact
@@ -66,17 +93,23 @@ interface LinkPeers {
      */
     suspend fun mayOffer(peerId: String): Boolean
 
-    /** Whether a signal to [peerId] would be taken now, as a sig by a connected spool that advertises sigs (C-7.8-17). */
-    fun canSignal(peerId: String): Boolean
+    /**
+     * Whether a signal to [peerId] would be taken now (L-1-3): as a sig by a connected spool that advertises sigs
+     * (C-7.8-17), or over a phone radio's sealed link to a contact whose profile takes one there (L-2-8).
+     */
+    suspend fun canSignal(peerId: String): Boolean
 
     /** The connected spools' STUN URLs, already narrowed by `call/StunServers`. */
     fun stunUrls(): List<String>
 
-    /** Seals and sends [signal] to [peerId] as a sig; false when nothing took it (nothing is sealed then). */
+    /**
+     * Seals [signal] once and sends it to [peerId] on every lane that takes it, the radio and the spools' sigs; the lanes
+     * that took it, or null when none would (nothing is sealed then).
+     */
     suspend fun send(
         peerId: String,
         signal: LinkSignal,
-    ): Boolean
+    ): LinkSignalLanes?
 
     /**
      * The bytes queued ahead on the busiest socket of the spools a signal to [peerId] would leave through, or null with
@@ -152,9 +185,10 @@ class DirectLinks(
     // Whether an offer gets a DECLINE back (L-2-6): the person has links switched off. Low-power mode and a pause make
     // [enabled] false too, but say nothing: they pass, and the offerer's backoff waits them out.
     private val declining: () -> Boolean = { false },
-    // Whether this phone's network is metered now (`InternetGate.isMetered`): read once per offer and once per answer,
-    // into the signal's `m` (L-2-7) and the link's free stamp, and never again for that link.
-    private val metered: () -> Boolean = { false },
+    // Whether the network a link would ride is metered now (`LinkDatagrams.metered`): for a link beside a radio, the Wi-Fi
+    // the phone is on rather than mobile data beside it (L-4-4). Read once per offer and once per answer, into the signal's
+    // `m` (L-2-7) and the link's free stamp, and never again for that link.
+    private val metered: (besideRadio: Boolean) -> Boolean = { false },
     // Whether a radio links this phone to a peer now (`MeshTransport.radioLinked`): a link beside one is made only free.
     private val radioLinked: (peerId: String) -> Boolean = { false },
     private val clock: () -> Long,
@@ -222,6 +256,8 @@ class DirectLinks(
         val ms: Long,
         val rttMs: Long?,
         val why: LinkWhy? = null,
+        // The lanes our offer went by, or the one the answered offer came by (L-2-8); null when nothing was sent.
+        val lane: LinkSignalLanes? = null,
     )
 
     private val lastTries = ConcurrentHashMap<String, Try>()
@@ -403,7 +439,7 @@ class DirectLinks(
      * An attachment of ours to [peerId] that a radio would carry slowly asks for a free link to carry it (L-7-11, the
      * composite's `raiseFreeLink`): true when one is up, or an attempt to [peerId] is under way, or one starts now —
      * [LinkWhy.BULK], through [offer]'s own rules. False, so the radio carries it at once, when this phone's network is
-     * metered, a link that is not free is up, the contact does not qualify or no sig lane would carry the offer, it is
+     * metered, a link that is not free is up, the contact does not qualify or no lane would carry the offer, it is
      * waiting out a backoff, it declined (L-2-6) or refused as metered in the last [METERED_RETRY_MS], or
      * [LinkDemandPolicy.MAX_LINKS] links are up or being offered. Never waits for the attempt.
      */
@@ -423,9 +459,10 @@ class DirectLinks(
 
     /**
      * Whether the pair qualifies for a link [peerId] may raise for an attachment it holds (L-7-11): the contact may be
-     * offered one and a sig lane would carry the offer. Nothing of this end's own state counts — its network, its
-     * switch, its backoff: the holder raises on its own, and an asker that counts on a link that does not come only
-     * widens later, where one that does not count on one that comes takes a second copy.
+     * offered one and a lane would carry the offer (a spool's sig or the pair's own radio link, L-2-8). Nothing of this
+     * end's own state counts — its network, its switch, its backoff: the holder raises on its own, and an asker that
+     * counts on a link that does not come only widens later, where one that does not count on one that comes takes a
+     * second copy.
      */
     suspend fun mayRaiseBulk(peerId: String): Boolean = peerId != selfId() && peers.mayOffer(peerId) && peers.canSignal(peerId)
 
@@ -438,7 +475,7 @@ class DirectLinks(
     @Suppress("ReturnCount") // a ladder of refusals, each sending the file over the radio at once
     private suspend fun bulkVerdict(peerId: String): Boolean? {
         if (bulkUnderWay(peerId)) return true
-        if (!enabled() || metered() || peerId == selfId()) return false
+        if (!enabled() || metered(true) || peerId == selfId()) return false
         if (links.value.containsKey(peerId) || bulkHeldBack(peerId)) return false
         if (!peers.mayOffer(peerId) || !peers.canSignal(peerId)) return false
         return null
@@ -469,67 +506,79 @@ class DirectLinks(
         val placed = synchronized(crossing) { peerId !in answering && attempts.putIfAbsent(peerId, attempt) == null }
         if (!placed) return LinkOutcome.BUSY
         val started = clock()
-        val port = datagrams.open() ?: return finish(peerId, attempt, LinkOutcome.NO_PORT)
-        val own = LinkGather.candidates(port, peers.stunUrls(), clock, random)
-        val gatheredMs = clock() - started
-        val ownMetered = metered()
-        // Crossed while it gathered: the contact's own offer was answered here, which supersedes this one, or is being.
-        // Sent anyway, it would reach a contact whose link to us may be up by then, and cost it that link.
-        if (synchronized(crossing) { attempt.answer.isCompleted || peerId in answering }) {
-            port.close()
-            return finish(peerId, attempt, LinkOutcome.SUPERSEDED)
-        }
-        val offer = signal(LinkSignal.PHASE_OFFER, attempt.linkId, attempt.kOffer, own, ownMetered)
-        val queued = peers.queuedAhead(peerId)
-        if (!peers.send(peerId, offer)) {
-            // Gathered, and then no spool took it: most likely its socket's queue was past the limit (an upload under
-            // way), which only this line tells a field log from a missing sig lane.
-            port.close()
-            record(peerId, true, LinkOutcome.NO_SIG, null, null, clock() - started, own, why = why, queued = queued)
-            return finish(peerId, attempt, LinkOutcome.NO_SIG)
-        }
-        // Where an attempt's seconds went: gathering, sealing and handing the offer to the spools, then the wait.
-        val sentMs = clock() - started
-        log("link offer → ${peerId.take(SHORT)} gathered in ${gatheredMs}ms (${own.size} candidates), sent at ${sentMs}ms")
-        val answer = withTimeoutOrNull(ANSWER_WAIT_MS) { attempt.answer.await() }
-        if (answer == null) {
-            port.close()
-            val superseded = attempt.answer.isCompleted
-            val outcome = if (superseded) LinkOutcome.SUPERSEDED else LinkOutcome.NO_ANSWER
-            if (!superseded) record(peerId, true, outcome, null, null, clock() - started, own, why = why, sentMs = sentMs, queued = queued)
-            return finish(peerId, attempt, outcome)
-        }
-        log("link answer ← ${peerId.take(SHORT)} at ${clock() - started}ms${meteredTag(answer)}")
-        // Beside a radio, a link is made only free (L-7-11): a metered answer, or this end's network, ends it here.
-        val free = !(ownMetered || answer.m)
-        val refused = refusalOf(peerId, answer, free)
-        if (refused != null) {
-            port.close()
+        // Beside a radio the link may ride any Wi-Fi the phone is on, mobile data or not, Internet or not (L-4-4).
+        val beside = radioLinked(peerId)
+        val port = datagrams.open(beside) ?: return finish(peerId, attempt, LinkOutcome.NO_PORT)
+        // The port is the attempt's until a session takes it: closed on every way out before that, a cancellation too, so
+        // neither its socket nor the Wi-Fi it holds (L-4-4) outlives the attempt.
+        var handed = false
+        try {
+            val own = LinkGather.candidates(port, peers.stunUrls(), clock, random)
+            val gatheredMs = clock() - started
+            val ownMetered = meteredOn(port, beside)
+            // Crossed while it gathered: the contact's own offer was answered here, which supersedes this one, or is being.
+            // Sent anyway, it would reach a contact whose link to us may be up by then, and cost it that link.
+            if (synchronized(crossing) { attempt.answer.isCompleted || peerId in answering }) {
+                return finish(peerId, attempt, LinkOutcome.SUPERSEDED)
+            }
+            val offer = signal(LinkSignal.PHASE_OFFER, attempt.linkId, attempt.kOffer, own, ownMetered, port)
+            val queued = peers.queuedAhead(peerId)
+            val lane = peers.send(peerId, offer)
+            if (lane == null) {
+                // Gathered, and then no lane took it: most likely a spool socket's queue was past the limit (an upload under
+                // way) or the radio link dropped, which only this line tells a field log from a missing lane.
+                record(peerId, true, LinkOutcome.NO_SIG, null, null, clock() - started, own, why = why, queued = queued)
+                return finish(peerId, attempt, LinkOutcome.NO_SIG)
+            }
+            // Where an attempt's seconds went: gathering, sealing and handing the offer to its lanes, then the wait.
+            val sentMs = clock() - started
+            log("link offer → ${peerId.take(SHORT)} gathered in ${gatheredMs}ms (${own.size} candidates), sent at ${sentMs}ms by $lane")
+            val answer = withTimeoutOrNull(ANSWER_WAIT_MS) { attempt.answer.await() }
+            if (answer == null) {
+                val superseded = attempt.answer.isCompleted
+                val outcome = if (superseded) LinkOutcome.SUPERSEDED else LinkOutcome.NO_ANSWER
+                if (!superseded) {
+                    val ms = clock() - started
+                    record(peerId, true, outcome, null, null, ms, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
+                }
+                return finish(peerId, attempt, outcome)
+            }
+            log("link answer ← ${peerId.take(SHORT)} at ${clock() - started}ms${meteredTag(answer)}")
+            // Beside a radio, a link is made only free (L-7-11): a metered answer, or this end's network, ends it here.
+            val free = !(ownMetered || answer.m)
+            val refused = refusalOf(peerId, answer, free)
+            if (refused != null) {
+                attempt.kOffer.fill(0)
+                answer.k.fill(0)
+                noteRefusal(peerId, refused, answer)
+                val net = LinkNet.of(answer.nt)
+                record(peerId, true, refused, null, net, clock() - started, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
+                return finish(peerId, attempt, refused)
+            }
+            val (send, recv) = keys.derive(true, attempt.kOffer, answer.k, attempt.linkId, selfId(), peerId)
             attempt.kOffer.fill(0)
             answer.k.fill(0)
-            noteRefusal(peerId, refused, answer)
-            record(peerId, true, refused, null, LinkNet.of(answer.nt), clock() - started, own, why = why, sentMs = sentMs, queued = queued)
-            return finish(peerId, attempt, refused)
+            val (session, socket) = session(peerId, port, send, recv, attempt.linkId, answer, own)
+            handed = true
+            val outcome =
+                run(
+                    peerId,
+                    session,
+                    socket,
+                    offerer = true,
+                    started,
+                    LinkNet.of(answer.nt),
+                    own,
+                    why = why,
+                    sentMs = sentMs,
+                    queued = queued,
+                    free = free,
+                    lane = lane,
+                )
+            return finish(peerId, attempt, outcome)
+        } finally {
+            if (!handed) port.close()
         }
-        val (send, recv) = keys.derive(true, attempt.kOffer, answer.k, attempt.linkId, selfId(), peerId)
-        attempt.kOffer.fill(0)
-        answer.k.fill(0)
-        val (session, socket) = session(peerId, port, send, recv, attempt.linkId, answer, own)
-        val outcome =
-            run(
-                peerId,
-                session,
-                socket,
-                offerer = true,
-                started,
-                LinkNet.of(answer.nt),
-                own,
-                why = why,
-                sentMs = sentMs,
-                queued = queued,
-                free = free,
-            )
-        return finish(peerId, attempt, outcome)
     }
 
     // An offer to [peerId] refused before its punch: links off (L-2-6) — nothing older than now is offered for again, and
@@ -572,7 +621,7 @@ class DirectLinks(
         if (peerId in answering) return LinkOutcome.BUSY
         if (!force && clock() < (nextTryAt[peerId] ?: 0L)) return LinkOutcome.BACKOFF
         // Beside a radio a link is made only free (L-7-11): from a metered network, nothing to offer.
-        if (metered() && radioLinked(peerId)) return LinkOutcome.METERED
+        if (radioLinked(peerId) && metered(true)) return LinkOutcome.METERED
         if (!peers.mayOffer(peerId)) return LinkOutcome.NOT_QUALIFIED
         if (!peers.canSignal(peerId)) return LinkOutcome.NO_SIG
         return null
@@ -580,19 +629,22 @@ class DirectLinks(
 
     /**
      * One signal from a contact, opened by the pipeline (`onLinkSignal`); never waits. [sentAt] is the frame's stamp by
-     * the sender's clock, logged as the signal's age here: what the spools' lanes took, give or take the clocks' skew.
+     * the sender's clock, logged as the signal's age here: what its lane took, give or take the clocks' skew. [viaRadio]:
+     * it came over the sender's own sealed radio link (L-2-8), not a spool's sig.
      */
     fun onSignal(
         senderId: String,
         signal: LinkSignal,
         sentAt: Long? = null,
+        viaRadio: Boolean = false,
     ) {
         if (signal.id.size != LinkSignal.ID_BYTES) return
-        sentAt?.let { log("link signal ${signal.ph} ← ${senderId.take(SHORT)} ${clock() - it}ms after its stamp") }
+        val lane = if (viaRadio) LinkSignalLanes.RADIO else LinkSignalLanes.RELAY
+        sentAt?.let { log("link signal ${signal.ph} ← ${senderId.take(SHORT)} by $lane ${clock() - it}ms after its stamp") }
         val keyed = signal.k.size == LinkSignal.KEY_BYTES
         when (signal.ph) {
             LinkSignal.PHASE_OFFER -> {
-                if (keyed) scope.launch { answer(senderId, signal) }
+                if (keyed) scope.launch { answer(senderId, signal, lane) }
             }
 
             // An ANSWER or a DECLINE ends the attempt it names; a DECLINE carries no key (L-2-6).
@@ -681,15 +733,17 @@ class DirectLinks(
     private suspend fun answer(
         offererId: String,
         offer: LinkSignal,
+        lane: LinkSignalLanes,
     ) {
         val me = selfId()
         if (offererId == me) return
         // An offer is the contact's word that its links are on: a decline of theirs is history.
         declined.remove(offererId)
-        if (!enabled()) return passOn(offererId, offer)
+        if (!enabled()) return passOn(offererId, offer, lane)
         // Read once for this answer: its `m`, the link's free stamp, and whether it is made at all beside a radio.
-        val ownMetered = metered()
-        if (ownMetered && radioLinked(offererId)) return passMetered(offererId, offer)
+        val beside = radioLinked(offererId)
+        val ownMetered = metered(beside)
+        if (ownMetered && beside) return passMetered(offererId, offer, lane)
         // Two offers crossed: the lower id's stands. Ours stands — theirs is dropped, and they answer ours — whether ours
         // still waits or its link came up in the last [ANSWER_WAIT_MS]: theirs may have left before they answered ours,
         // and answering it would close the link they hold. Later, an offer is a link they lost, and replaces ours.
@@ -701,9 +755,9 @@ class DirectLinks(
                 ours
             }
         try {
-            if (!mayAnswer(offererId)) return held(offererId, offer, LinkOutcome.BUDGET)
+            if (!mayAnswer(offererId)) return held(offererId, offer, LinkOutcome.BUDGET, lane)
             ours?.answer?.complete(null)
-            answerNow(offererId, offer, ownMetered)
+            answerNow(offererId, offer, ownMetered, beside, lane)
         } finally {
             answering.remove(offererId)
         }
@@ -714,12 +768,13 @@ class DirectLinks(
     private suspend fun passOn(
         offererId: String,
         offer: LinkSignal,
+        lane: LinkSignalLanes,
     ) {
-        if (!declining() || !mayDecline(offererId)) return held(offererId, offer, LinkOutcome.OFF)
+        if (!declining() || !mayDecline(offererId)) return held(offererId, offer, LinkOutcome.OFF, lane)
         noteDecline(offererId)
         val decline = LinkSignal(LinkSignal.PHASE_DECLINE, offer.id.copyOf(), ByteArray(0), nt = datagrams.networkKind())
-        val sent = peers.send(offererId, decline)
-        held(offererId, offer, if (sent) LinkOutcome.DECLINED else LinkOutcome.NO_SIG)
+        val sent = peers.send(offererId, decline) != null
+        held(offererId, offer, if (sent) LinkOutcome.DECLINED else LinkOutcome.NO_SIG, lane)
     }
 
     // An offer from a contact a radio links, while this phone's network is metered: no link is made beside the radio
@@ -728,12 +783,13 @@ class DirectLinks(
     private suspend fun passMetered(
         offererId: String,
         offer: LinkSignal,
+        lane: LinkSignalLanes,
     ) {
-        if (!mayDecline(offererId)) return held(offererId, offer, LinkOutcome.METERED)
+        if (!mayDecline(offererId)) return held(offererId, offer, LinkOutcome.METERED, lane)
         noteDecline(offererId)
         val decline = LinkSignal(LinkSignal.PHASE_DECLINE, offer.id.copyOf(), ByteArray(0), nt = datagrams.networkKind(), m = true)
-        val sent = peers.send(offererId, decline)
-        held(offererId, offer, if (sent) LinkOutcome.METERED else LinkOutcome.NO_SIG)
+        val sent = peers.send(offererId, decline) != null
+        held(offererId, offer, if (sent) LinkOutcome.METERED else LinkOutcome.NO_SIG, lane)
     }
 
     // An offer this phone did not answer, recorded as its `link_try` line: no candidates offered, no time spent.
@@ -741,9 +797,10 @@ class DirectLinks(
         offererId: String,
         offer: LinkSignal,
         outcome: LinkOutcome,
+        lane: LinkSignalLanes,
     ) {
         offer.k.fill(0)
-        record(offererId, false, outcome, null, LinkNet.of(offer.nt), 0L, emptyList())
+        record(offererId, false, outcome, null, LinkNet.of(offer.nt), 0L, emptyList(), lane = lane)
     }
 
     // Whether the link up to [peerId] is one this end offered, up for less than [ANSWER_WAIT_MS].
@@ -751,29 +808,43 @@ class DirectLinks(
         links.value.containsKey(peerId) && offeredUpAt[peerId]?.let { clock() - it < ANSWER_WAIT_MS } == true
 
     // The answer itself, once [answer] has let it through: gather, derive, start punching, send the ANSWER, run.
+    @Suppress("LongParameterList") // the offer and what this end read once for its answer
     private suspend fun answerNow(
         offererId: String,
         offer: LinkSignal,
         ownMetered: Boolean,
+        beside: Boolean,
+        lane: LinkSignalLanes,
     ) {
         links.value[offererId]?.close(LinkSession.EndReason.LOCAL, sayBye = false)
         val started = clock()
-        val port = datagrams.open() ?: return
-        val own = LinkGather.candidates(port, peers.stunUrls(), clock, random)
+        val port = datagrams.open(beside) ?: return held(offererId, offer, LinkOutcome.NO_PORT, lane)
+        // The port is this answer's until its session takes it: closed if the gather is cut short, so neither its socket nor
+        // the Wi-Fi it holds (L-4-4) outlives the answer.
+        var gathered: List<LinkCandidate>? = null
+        try {
+            gathered = LinkGather.candidates(port, peers.stunUrls(), clock, random)
+        } finally {
+            if (gathered == null) port.close()
+        }
+        val own = checkNotNull(gathered)
+        // What the reply's `m` and the link's free stamp say: the network the port is on, as it was bound (L-2-7).
+        val metered = port.metered ?: ownMetered
         val kAnswer = bytes(LinkSignal.KEY_BYTES)
         val (send, recv) = keys.derive(false, offer.k, kAnswer, offer.id, offererId, selfId())
         offer.k.fill(0)
         val (session, socket) = session(offererId, port, send, recv, offer.id, offer, own)
-        val reply = signal(LinkSignal.PHASE_ANSWER, offer.id, kAnswer, own, ownMetered)
+        val reply = signal(LinkSignal.PHASE_ANSWER, offer.id, kAnswer, own, metered, port)
         kAnswer.fill(0)
         session.start()
-        if (!peers.send(offererId, reply)) {
+        if (peers.send(offererId, reply) == null) {
             session.close(LinkSession.EndReason.LOCAL, sayBye = false)
-            record(offererId, false, LinkOutcome.NO_SIG, null, LinkNet.of(offer.nt), clock() - started, own)
+            record(offererId, false, LinkOutcome.NO_SIG, null, LinkNet.of(offer.nt), clock() - started, own, lane = lane)
             return
         }
-        val free = !ownMetered && !offer.m
-        run(offererId, session, socket, offerer = false, started, LinkNet.of(offer.nt), own, alreadyStarted = true, free = free)
+        val free = !metered && !offer.m
+        val net = LinkNet.of(offer.nt)
+        run(offererId, session, socket, offerer = false, started, net, own, alreadyStarted = true, free = free, lane = lane)
     }
 
     @Suppress("LongParameterList") // the attempt's parts, each from a different step of it
@@ -787,7 +858,9 @@ class DirectLinks(
         own: List<LinkCandidate>,
     ): Pair<LinkSession, LinkSocket> {
         val theirs = peerSignal.c.mapNotNull(::candidate)
-        val targets = PunchPolicy.targets(theirs, localV6 = own.any { it.v6 }, localV4 = own.any { !it.v6 })
+        // A port with no route sends only where it reaches (L-4-4): the one filter its session's datagrams pass too.
+        val lanReaches = port.takeIf { it.lanOnly }?.let { lan -> lan::reaches }
+        val targets = PunchPolicy.targets(theirs, localV6 = own.any { it.v6 }, localV4 = own.any { !it.v6 }, lanReaches)
         val lane = LinkLane(send, recv, LinkLane.aad(linkId, selfId(), peerId))
         send.fill(0)
         recv.fill(0)
@@ -865,17 +938,18 @@ class DirectLinks(
         sentMs: Long? = null,
         queued: Long? = null,
         free: Boolean = false,
+        lane: LinkSignalLanes? = null,
     ): LinkOutcome {
         if (!alreadyStarted) session.start()
         val outcome = session.awaitOutcome()
         if (outcome !is LinkSession.Outcome.Up) {
             val ms = clock() - startedAt
-            record(peerId, offerer, LinkOutcome.NO_PATH, null, peerNet, ms, own, why = why, sentMs = sentMs, queued = queued)
+            record(peerId, offerer, LinkOutcome.NO_PATH, null, peerNet, ms, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
             if (!offerer) noteEmpty(peerId)
             return LinkOutcome.NO_PATH
         }
         val path = pathOf(outcome.kind)
-        record(peerId, offerer, LinkOutcome.UP, path, peerNet, clock() - startedAt, own, outcome.rttMs, why, sentMs, queued)
+        record(peerId, offerer, LinkOutcome.UP, path, peerNet, clock() - startedAt, own, outcome.rttMs, why, sentMs, queued, lane)
         val upAt = clock()
         sockets[peerId] = socket
         if (offerer) offeredUpAt[peerId] = upAt else offeredUpAt.remove(peerId)
@@ -999,10 +1073,11 @@ class DirectLinks(
         why: LinkWhy? = null,
         sentMs: Long? = null,
         queued: Long? = null,
+        lane: LinkSignalLanes? = null,
     ) {
         val rtt = rttMs?.let { " rtt ${it}ms" }.orEmpty()
-        log("link $outcome ${if (offerer) "→" else "←"} ${peerId.take(SHORT)} ${path ?: ""} ${ms}ms$rtt ${why ?: ""}")
-        lastTries[peerId] = Try(clock(), offerer, outcome, path, peerNet, ms, rttMs, why)
+        log("link $outcome ${if (offerer) "→" else "←"} ${peerId.take(SHORT)} ${path ?: ""} ${ms}ms$rtt ${why ?: ""} ${lane ?: ""}")
+        lastTries[peerId] = Try(clock(), offerer, outcome, path, peerNet, ms, rttMs, why, lane)
         fieldLog.record(
             FieldEvent.LinkTry(
                 peer = peerId,
@@ -1019,22 +1094,33 @@ class DirectLinks(
                 why = why,
                 sentMs = sentMs,
                 queuedBytes = queued,
+                lane = lane,
             ),
         )
     }
 
+    // Whether the network [port] is on is metered: as it was bound, where the port can say (L-2-7), else as [metered] reads
+    // the network a port beside a radio, or not, would take.
+    private fun meteredOn(
+        port: LinkPort,
+        beside: Boolean,
+    ): Boolean = port.metered ?: metered(beside)
+
+    @Suppress("LongParameterList") // one argument per field of the signal
     private fun signal(
         phase: Int,
         linkId: ByteArray,
         k: ByteArray,
         own: List<LinkCandidate>,
         meteredNow: Boolean,
+        port: LinkPort,
     ) = LinkSignal(
         ph = phase,
         id = linkId.copyOf(),
         k = k.copyOf(),
         c = own.map { LinkCand(it.address, it.port, it.kind.code) },
-        nt = datagrams.networkKind(),
+        // The network the link's port is on: a Wi-Fi beside mobile data says Wi-Fi (L-4-4).
+        nt = port.networkKind ?: datagrams.networkKind(),
         m = meteredNow,
     )
 

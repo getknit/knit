@@ -6,6 +6,7 @@ import app.getknit.knit.ui.settings.BatteryOptimizationRowPreview
 import app.getknit.knit.ui.settings.ChatSettingsScreenPreview
 import app.getknit.knit.ui.settings.ChatSettingsTranslationPreview
 import app.getknit.knit.ui.settings.SettingsScreenClonePreview
+import app.getknit.knit.ui.settings.SettingsScreenDirectLinksPreview
 import app.getknit.knit.ui.settings.SettingsScreenNewUserPreview
 import app.getknit.knit.ui.settings.SettingsScreenPreview
 import app.getknit.knit.ui.settings.SupervisionRowPreview
@@ -54,6 +55,11 @@ fun ThemeModeRow() = ThemeModeRowPreview()
 @ScreenShots
 @Composable
 fun SettingsScreen() = SettingsScreenPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun SettingsScreenDirectLinks() = SettingsScreenDirectLinksPreview()
 
 @PreviewTest
 @ScreenShots

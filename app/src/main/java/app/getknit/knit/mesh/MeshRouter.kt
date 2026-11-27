@@ -123,7 +123,7 @@ class MeshRouter(
             // Deliberately not destructured: a positional destructuring silently drops any component past
             // the ones named, and the frame's kind (the plane it arrived on) would read as Other for every frame.
             transport.inbound.collect { frame ->
-                handleInbound(frame.wire, frame.envelope, frame.fromNodeId, frame.kind, frame.onLink, frame.proven)
+                handleInbound(frame.wire, frame.envelope, frame.fromNodeId, frame.kind, frame.onLink, frame.proven, frame.link)
                 onHandled?.invoke(frame)
             }
         }
@@ -135,13 +135,15 @@ class MeshRouter(
      * indirect-reach tracker only — dedup, relay scheduling and split horizon never read it. Defaulted so a source with no radio (the
      * Internet plane's `ScopeSync` bridge) calls the three-argument form. [onLink] is [InboundFrame.onLink], handed on to
      * [onDeliver] alone (the unsigned blob control is acted on only from its sender's own link, ADR 2026-11.264w); false
-     * for every source that is not a link. [proven] is [InboundFrame.proven], handed on to [onDeliver] alone.
+     * for every source that is not a link. [proven] is [InboundFrame.proven], handed on to [onDeliver] alone. [link] is
+     * [InboundFrame.link], the delivering link's token, read only for a direct link's signal ([LinkSignalLane]).
      *
      * Returns true only when this copy was admitted and [onDeliver] ran it to the end; false for a duplicate, a refusal,
      * or a copy under a reopen guard (delivered or not, it is not this call's to vouch for). The spool reads it (ADR
      * 2026-11.p76f): a copy the dedup dropped says nothing about whether the frame under its id was ever opened, since the
      * copy that won may have been another sender's junk under the same cleartext id, or may still be decrypting.
      */
+    @Suppress("LongParameterList") // the frame and each fact about how it arrived
     suspend fun handleInbound(
         wire: WireEnvelope,
         envelope: RelayEnvelope,
@@ -149,12 +151,22 @@ class MeshRouter(
         kind: TransportKind = TransportKind.Other,
         onLink: Boolean = false,
         proven: Boolean = false,
+        link: Any? = null,
     ): Boolean {
         // Before the dedup, the meter and the verify: Android's database drops a leading U+FEFF from every id it binds,
         // so a twin under "\uFEFF" + X would pass the in-memory SeenSet and then take X's custody and message rows
         // (#178). Not marked seen, never relayed.
         if (!FrameId.admits(envelope)) {
             metrics.onDropped(DropReason.NONCANONICAL_ID)
+            return false
+        }
+        // A direct link's signal comes by a spool's sig or its author's own sealed radio link, and by nothing else
+        // (docs/DIRECT_LINKS.md L-2-8). A copy by any other way is dropped here, ahead of the reopen guard, the meter and the
+        // mark: both lanes carry one seal under one id, so a stray that marked it would cost the honest copy behind it.
+        if (envelope.type == FrameType.LINK &&
+            LinkSignalLane.of(wire, envelope, fromNodeId, kind, onLink, sealed = transport.radioLinkSealed(link)) == null
+        ) {
+            metrics.onDropped(DropReason.LINK_NOT_FROM_LINK)
             return false
         }
         // A reopened id stays unmarked until a copy of it opens (#347): ahead of the meter and the mark, a guarded copy is
@@ -308,6 +320,23 @@ class MeshRouter(
         if (live && to != null) transport.sendLive(wire, to) else transport.send(wire, to)
     }
 
+    /**
+     * Sends a locally-originated direct link signal to [to] over a phone radio's sealed link to it, and nothing else
+     * ([MeshTransport.sendShortRange], L-2-8), marking [id] seen as [sendOwn] does. True when such a link took it; false,
+     * with nothing sent, marked or counted, when none holds [to].
+     */
+    suspend fun sendOwnShortRange(
+        wire: WireEnvelope,
+        id: String,
+        to: Peer,
+    ): Boolean {
+        if (!transport.sealedRadioLinked(to.nodeId)) return false
+        seen.add(id)
+        val sent = transport.sendShortRange(wire, to)
+        if (sent) metrics.onOriginated()
+        return sent
+    }
+
     /** Cancels all pending relays and clears bookkeeping. Call from [MeshManager.stop]. */
     suspend fun stop() {
         val jobs =
@@ -337,8 +366,8 @@ class MeshRouter(
         // flooded ask would have every node it reached serve or pull the blob for the neighbour that handed it on
         // (`InboundPipeline.verifyInbound` refuses that copy). The iOS port's router does the same.
         if (FrameType.isUnsignedPointToPoint(envelope.type)) return
-        // A direct link's signal is cast-only (ADR 2026-10.a5yj): it carries its sender's addresses for one contact, so
-        // a copy met anywhere is delivered or dropped here and never handed on, whatever its wrapper says.
+        // A direct link's signal is for its addressee alone (ADR 2026-10.a5yj, L-2-2): it carries its sender's addresses for
+        // one contact, so a copy met anywhere is delivered or dropped here and never handed on, whatever its wrapper says.
         if (envelope.type == FrameType.LINK) return
         // Point-to-point control frames are never flooded; they propagate hop-by-hop, and [handOn] is the
         // one hop this node can take on their behalf.

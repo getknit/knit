@@ -415,11 +415,14 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   `refused`, the frames its pair rule dropped either way) and `tries` (the last attempt with each peer: `out` when this
   phone offered, `outcome`, `path`
   V6_TEMPORARY / V6 / HOST / V4_REFLEXIVE / PEER_REFLEXIVE, `peerNet`, `ms`, `rtt`, `why` MANUAL / TICK / FILE / WANT /
-  WALKIE for an offer of ours, and `declinedAt` while that peer's last answer to us was a DECLINE). An offer this phone
+  WALKIE / BULK for an offer of ours, `lane` RADIO / RELAY / BOTH — the lanes the offer went by, or the one an answered
+  offer came by (`docs/DIRECT_LINKS.md` L-2-8) — and `declinedAt` while that peer's last answer to us was a DECLINE). An offer this phone
   did not answer is a try too: DECLINED (switch off, a DECLINE sent), OFF (low-power or paused) or BUDGET. Never an address: the oracle
   for a trial is `tries` on both phones plus their `link_try` / `link_end` field-log lines. Both phones need the switch
-  on, a confirmed DM session, a connected spool that advertises `sig` (no ticket needed), and each other's
-  `CAP_INET_LINK`; a `try` that answers NOT_QUALIFIED or NO_SIG (no spool with `sig` carries the pair) names which. Negative control: `op off` on the answerer, then `try` — DECLINED at once, and the answerer's `tries` shows it
+  on, a confirmed DM session, a lane for the signal — a connected spool that advertises `sig` (no ticket needed), or a
+  sealed Bluetooth / Wi-Fi Aware link between them with each other's `CAP_LINK_SIG_RADIO` (L-2-8) — and each other's
+  `CAP_INET_LINK`; a `try` that answers NOT_QUALIFIED or NO_SIG (no lane carries the pair) names which. Beside a radio
+  the link rides any Wi-Fi the phone is on, Internet or not, mobile data or not (L-4-4). Negative control: `op off` on the answerer, then `try` — DECLINED at once, and the answerer's `tries` shows it
   declined (`out` false). **How long an idle path lives** (the keepalive question): `--es op
   quiet --ez on true` on **both** phones before the link is made (memory only; links made after it never idle out, send
   no keepalive and never close for silence), `try`, then `--es op gaps --es peer <nodeId> [--es gaps 15,30,60,120,240]` (seconds) on the

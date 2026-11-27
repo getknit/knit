@@ -142,6 +142,7 @@ internal val CAPABILITY_BITS: List<Pair<String, Long>> =
         "CAP_LINK_SEAL" to Protocol.CAP_LINK_SEAL,
         "CAP_READ_RECEIPTS" to Protocol.CAP_READ_RECEIPTS,
         "CAP_GROUP_WALKIE" to Protocol.CAP_GROUP_WALKIE,
+        "CAP_LINK_SIG_RADIO" to Protocol.CAP_LINK_SIG_RADIO,
     )
 
 /** The bits [mask] holds with their names, lowest first; a bit with no name is named by its hex value. */

@@ -137,6 +137,15 @@ class SwitchableTransport(
         if (innerUp) inner.send(wire, to)
     }
 
+    // A direct link's signal over the radio (L-2-8): gated as [send] is, and reported untaken while the plane is down, so
+    // the caller never counts a lane that sent nothing.
+    override suspend fun sendShortRange(
+        wire: WireEnvelope,
+        to: Peer,
+    ): Boolean = innerUp && inner.sendShortRange(wire, to)
+
+    override fun sealedRadioLinked(nodeId: String): Boolean = innerUp && inner.sealedRadioLinked(nodeId)
+
     override fun fastFanout(wire: WireEnvelope) {
         if (innerUp) inner.fastFanout(wire)
     }

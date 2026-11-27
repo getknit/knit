@@ -317,8 +317,10 @@ class LinkSession(
         }
     }
 
-    // One datagram in: dropped unless it opens, else acted on by its type.
+    // One datagram in: dropped unless it opens, else acted on by its type. On a port with no route (L-4-4), a datagram from
+    // anywhere it does not reach is dropped first: nothing such a source says is learnt, answered or followed.
     private fun take(datagram: Datagram) {
+        if (!port.reaches(datagram.address)) return
         val plain = lane.open(datagram.data)?.takeIf { it.isNotEmpty() } ?: return
         bytesIn.addAndGet(datagram.data.size.toLong())
         lastHeard = clock()

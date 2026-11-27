@@ -986,3 +986,71 @@ never memoed. Only a proven link has a memo, and a contact's direct link always 
 lists only the pair's view, so it feeds the ledger additively and never replaces a radio answer's digest. Its answer
 keeps the view filter and gains the direct link's pace (256 KiB a second). The 2026-10-29 device trial's oracle (a link
 that idles out because the memo holds the gap) still applies; `DirectLinkPushLabTest` keeps it.
+
+## Amendment 2026-11-26 — a link's signal rides the pair's own radio link, and a link beside a radio rides any Wi-Fi
+
+Status: Accepted (2026-11-26), the maintainer's call. GitLab #237, GitHub #66. Amends `docs/DIRECT_LINKS.md` L-1-3, L-2-2,
+L-2-7, L-3-2, L-3-3, L-4-2 and L-7-11, and adds L-2-8 and L-4-4. Design-passed by the crypto and security reviewers (no
+blocking finding). Built and checked on the JVM and in the lab (`LinkOverRadioLabTest`; `LinkSignalLaneTest`;
+`MeshRouterTest.aLinkSignalByNoLaneIsDroppedBeforeItsIdIsMarkedSoTheHonestCopyStillLands`;
+`InboundPipelineTest.aLinkSignalReachesTheLinkLayerFromASpoolOrItsAuthorsOwnProvenRadioLinkAlone`;
+`MeshManagerTest.aLinkSignalWithNoSpoolRidesASealedRadioLinkToAPeerWhoseProfileTakesItAndNothingElse`;
+`CompositeMeshTransportTest`'s sealed-radio case; `DirectLinksTest`'s L-4-4 cases; `LinkSessionTest`'s and
+`PunchPolicyTest`'s no-route cases). Device trial owed.
+
+Two contacts in Bluetooth range on one Wi-Fi, with relays off or a LAN whose uplink is down, never got the link that
+would move their photos at LAN speed. Every attempt stopped at `NO_SIG`, since the signal rode spool sigs alone (this
+ADR's 2026-10-28 amendment, and the receive rule in its 2026-10-27 seal amendment: "a signal only from a spool's cast").
+Past that it would have stopped at `NO_PORT`, since a socket bound only to the validated default network. The
+beside-a-radio amendment named the gap as a trap. The issue's reporter asked for a LAN plane; the maintainer narrowed it
+to the offer.
+
+- **The radio is a second lane, one hop only** (L-2-8). One seal goes on every lane that takes it, under one id: the pair's
+  own sealed Bluetooth or Wi-Fi Aware link, point to point, and every spool's sig as before. The receiver keeps the first
+  copy by id, and the radio's usually lands first. It is never flooded, relayed, handed on, custodied or fast-planed, and
+  a multi-hop signal stays deferred. The link the radio picks is read off the child that sends it, sealed and so proven,
+  never inferred from the peer's proof capability. The receiver's router takes a radio copy only from its author on a
+  sealed link, `ttl = 0`, from a phone radio (`MeshTransport.phoneRadio`: Bluetooth or Wi-Fi Aware by kind, so a plane
+  that keeps the default kind is never a lane by omission; the lab's radio says so explicitly). It asks this through one predicate (`LinkSignalLane`), the same one the
+  pipeline's door asks, before the reopen guard, the meter and the seen mark, so a stray never spends the honest copy's
+  id.
+- **A capability bit gates the send** (`CAP_LINK_SIG_RADIO`, `0x800000`, renumbered from `0x400000` when it reached main, where `CAP_GROUP_WALKIE` held that bit; profile-only, beside `CAP_INET_LINK`). A
+  released build marks a radio copy's id seen before its spool-only door drops it, which would cost the spool copy
+  behind it and break links that work today.
+- **Beside a radio, any Wi-Fi** (L-4-4; the maintainer's direction during the build, "irrespective of mobile data"). A
+  link beside a radio is the one #236 makes only free, for attachments. It binds a Wi-Fi or Ethernet network the phone is
+  on: the default or one beside mobile data, validated or not, never a VPN, Wi-Fi Aware or a captive portal, and none at
+  all while the person's VPN is the default (the code review's blocking finding: a bypassable VPN would have let the
+  socket leave outside the tunnel). The gate requests the Wi-Fi for every such socket's life
+  (`AndroidInternetGate.leaseLan`): a Wi-Fi beside mobile data is a background network no app may bind, and a default one
+  turns into one when mobile data takes over. That is the gate's one request, it makes nothing the default, a
+  cancelled attempt leaves none behind, and a bind it refuses falls back to the default. A Wi-Fi with no
+  validated route gives a port with no route: its own network's addresses alone, listed, targeted, learnt and followed;
+  no STUN; no reflexive candidate; a temporary IPv6 address in place of the stable one. Metering is read off that Wi-Fi,
+  as the lease was granted.
+  A link with no radio beside it is unchanged.
+- **The switch moves to Settings › Connections**, drawn whenever the build wires links. It no longer sits on the relays
+  screen behind the relay switch. Its copy says a link works without relays, over the local network or the Internet.
+  Someone who turned it on under the relay-scoped copy keeps it on without seeing the new copy. The audience is still
+  accepted contacts, and the switch still defaults off.
+
+**The costs and the traps:**
+
+- **What the network operator sees.** On a hotel, campus or company Wi-Fi, whoever runs it sees the two phones' flow,
+  which pairs two logins. The copy says so. The spool, for its part, sees no new signal.
+- **A stray from a linked phone.** A phone with its own sealed link to this one can still send a `link` frame under an
+  id it learnt. The router marks that id before the contact gate refuses the frame, and the honest copy under it is
+  lost: one attempt, on this phone alone. This is the id-keyed seen set's open class, narrowed from every radio copy.
+- **Picking the link.** A link replaced between the sender's pick and its send can carry the frame on a link the
+  receiver refuses (`LINK_NOT_FROM_LINK`). The attempt waits out its answer and backs off. No id is burned, because the
+  router drops the copy before the mark.
+- **Crossing offers on unequal lanes.** If one end's offer rides the instant radio and the other's a spool lagging past
+  `ANSWER_WAIT_MS`, the late offer reads as a link lost and can close the link the radio's offer just made (L-2-5). This
+  needs a lane mismatch plus a relay lag over 15 s. It is owed a lab scenario, and has no fix until one shows it.
+- **The background Wi-Fi.** That a `requestNetwork` for Wi-Fi with the Internet not required keeps an unvalidated Wi-Fi
+  bindable beside mobile data is platform behaviour, owed a device trial with mobile data on and off.
+- **Two ends that read the radio differently.** As #236 accepted, an answerer that does not see the radio binds its
+  default. A metered default makes that end decline with `m`.
+- **The blob plane's fast route** (L-7-10) still reads the default network's metering. A receiver on mobile data beside
+  an unmetered Wi-Fi waits for the tap on a download over its limit, though the link would be free. This is a follow-up.
+- **The slim APK** still wires no links, though the radio now carries their offer. This is a follow-up decision.

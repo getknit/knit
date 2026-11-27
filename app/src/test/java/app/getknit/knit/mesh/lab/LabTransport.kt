@@ -775,6 +775,12 @@ class LabTransport(
     /** Whether this node's live link to [nodeId] proved both ends' ids ([LabLinkToken.proven]). */
     override fun linkProven(nodeId: String): Boolean = pipes[nodeId]?.link?.proven == true
 
+    /** Whether [link] is one of this lab's sealed links ([LabLinkToken.sealed]): the lane a link signal takes (L-2-8). */
+    override fun linkSealed(link: Any?): Boolean = (link as? LabLinkToken)?.sealed == true
+
+    /** The lab's radio stands in for a phone's: a link signal crosses its sealed links (L-2-8), though its kind is `Other`. */
+    override val phoneRadio: Boolean = true
+
     /**
      * The link a send to [nodeId] would go over, as the default reads it, but on the plane its air says ([LinkAir.plane]):
      * a simulator pipe on a Wi-Fi Aware data path is paced as Aware's, and on Bluetooth as Bluetooth's, re-read at each
@@ -2450,8 +2456,10 @@ class AiredRecord(
 /**
  * One lab link's identity, shared by its two directions ([LabTransport.connect]): stamped on every frame and digest it
  * delivers and answered by [LabTransport.linkToken], compared by identity. [proven] says the link proved both ends' node
- * ids, as every lab radio link between two current builds does.
+ * ids, as every lab radio link between two current builds does; [sealed] that its bytes ride the link seal, which every
+ * proven lab link between two current builds does too (a sealed link is always proven, ADR 2026-11.8mhs).
  */
 class LabLinkToken(
     val proven: Boolean,
+    val sealed: Boolean = proven,
 )

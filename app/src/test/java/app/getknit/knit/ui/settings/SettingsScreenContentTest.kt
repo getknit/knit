@@ -74,6 +74,8 @@ class SettingsScreenContentTest {
         onSignOut: () -> Unit = {},
         wifiAwareOn: Boolean = true,
         onToggleWifiAware: (Boolean) -> Unit = {},
+        directLinks: Boolean? = null,
+        onToggleDirectLinks: (Boolean) -> Unit = {},
         watchOn: Boolean = false,
         onToggleWatch: (Boolean) -> Unit = {},
         showWatch: Boolean = true,
@@ -91,6 +93,7 @@ class SettingsScreenContentTest {
                             lora = lora,
                             cloneVisible = cloneVisible,
                             wifiAwareOn = wifiAwareOn,
+                            directLinks = directLinks,
                             watchOn = watchOn,
                         ),
                     battery = battery,
@@ -101,6 +104,7 @@ class SettingsScreenContentTest {
                     showThemeMode = showThemeMode,
                     wifiAware = wifiAware,
                     onToggleWifiAware = onToggleWifiAware,
+                    onToggleDirectLinks = onToggleDirectLinks,
                     onToggleWatch = onToggleWatch,
                     showWatch = showWatch,
                     onOpenCalls = onOpenCalls,
@@ -181,6 +185,54 @@ class SettingsScreenContentTest {
     fun theWifiAwareRowIsAbsentOnAPhoneWithoutIt() {
         render(wifiAware = false)
         compose.onNodeWithTag("settings_wifi_aware").assertDoesNotExist()
+    }
+
+    /**
+     * GitLab #237: a link's offer rides Bluetooth and Wi-Fi Aware as well as the relays, so in a build with links the switch
+     * stands under Connections with the relays off, its line saying what a link shows (ADR 2026-10.a5yj).
+     */
+    @Test
+    fun theDirectLinksRowShowsWithTheRelaysOffAndSaysWhatALinkShows() {
+        render(directLinks = false, relay = RelaySummary(enabled = false))
+        compose.onNodeWithTag("settings_direct_links_switch").performScrollTo().assertIsOff()
+        compose.onNodeWithText(context.getString(R.string.relays_direct_links_title)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.settings_direct_links_subtitle)).assertIsDisplayed()
+    }
+
+    /** A build whose Internet plane is dark has no relays screen at all; the links switch stays, with its section heading. */
+    @Test
+    fun theDirectLinksRowKeepsItsHeadingWithEveryOtherConnectionAbsent() {
+        render(directLinks = true, wifiAware = false, showInternetRelays = false, showLoraRadio = false)
+        compose.onNodeWithText(context.getString(R.string.settings_section_connections)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("settings_direct_links_switch").performScrollTo().assertIsOn()
+    }
+
+    @Test
+    fun theDirectLinksRowReportsTheRequestedState() {
+        var requested: Boolean? = null
+        render(directLinks = false, onToggleDirectLinks = { requested = it })
+        compose.onNodeWithTag("settings_direct_links_switch").performScrollTo().performClick()
+        assertEquals(true, requested)
+    }
+
+    @Test
+    fun theDirectLinksRowOnReportsOff() {
+        var requested: Boolean? = null
+        render(directLinks = true, onToggleDirectLinks = { requested = it })
+        compose
+            .onNodeWithTag("settings_direct_links_switch")
+            .performScrollTo()
+            .assertIsOn()
+            .performClick()
+        assertEquals(false, requested)
+    }
+
+    @Test
+    fun theDirectLinksRowIsAbsentInABuildWithoutLinks() {
+        render(directLinks = null)
+        // The row it would sit under is drawn, so the composition reached this group.
+        compose.onNodeWithTag("settings_wifi_aware").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("settings_direct_links_switch").assertDoesNotExist()
     }
 
     /** ADR 2026-09.wetm's seventh amendment: Settings › Watch off says how to turn it on, and toggles (its default: SettingsStoreTest). */

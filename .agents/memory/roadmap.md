@@ -143,6 +143,21 @@ doc). **Don't start a deferred item without explicit direction.**
 
 ## Still deferred (by design)
 
+- **Direct links past one hop, and a LAN of their own** (2026-11-26, GitLab #237 / GitHub #66; ADR 2026-10.a5yj's
+  2026-11-26 amendment). A link's offer now rides the pair's own sealed radio link, one hop, and a link beside a radio
+  rides any Wi-Fi the phone is on, Internet or not. Still deferred:
+  - a **multi-hop** signal through other phones (a TTL-bounded flood, never custodied), for contacts on one LAN out of
+    each other's radio range;
+  - a **LAN broadcast of the sealed OFFER** (both the limited and the subnet's directed broadcast, sent only on
+    `NO_SIG`, never a standing beacon), for the same case with no mesh path;
+  - a **LAN plane** (`LanMeshTransport` in the composite, so Wi-Fi Aware could go dormant beside a shared router), held
+    back by custody's cost at hundreds of peers and cheap Sybils on one network;
+  - the **blob plane's fast-route metering** (L-7-10) reading the Wi-Fi a link beside a radio rides, not the mobile data
+    beside it;
+  - an **IPv6-only LAN with no ULA**, where a port with no route lists nothing;
+  - the **slim APK**, which still wires no links though the radio now carries their offer;
+  - a `FrameTranscoder` code for `link`, which crosses a radio link as text.
+
 - **Stories, and the stitched ring that marks them** (2026-11-09; designed 2026-11-14 in ADR 2026-11.7527, Proposed,
   for GitHub #20). Knit has no stories or status posts yet. The design: a story to contacts is one DM-form `chat`
   frame addressed to an audience tag and sealed under an audience sender key, which the poster hands each member

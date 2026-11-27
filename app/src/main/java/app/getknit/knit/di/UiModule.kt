@@ -270,6 +270,8 @@ val uiModule =
                 meshCalls = WALKIE_WIRED,
                 awareSwitch = get(),
                 presets = get(),
+                // Settings › Connections draws the direct links switch only in a build that wires links.
+                directLinksWired = DIRECT_LINKS_WIRED,
             )
         }
         viewModel { StartingPointViewModel(get(), get<SettingsStore>().spoolConsented) }
@@ -387,7 +389,6 @@ val uiModule =
                 // wired, and its free tickets' switch only where Knit Anywhere is.
                 spoolTickets = if (CALLS_WIRED || ANYWHERE_WIRED) get<SettingsStore>() else null,
                 freeUploads = if (ANYWHERE_WIRED) get<FreeUploads>() else null,
-                directLinks = DIRECT_LINKS_WIRED,
             )
         }
         // The radio screen drives the bound board: Meshtastic's plane, and MeshCore's with its Forget only where the build

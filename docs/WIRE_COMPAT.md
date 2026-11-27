@@ -127,7 +127,16 @@ L-2-7): `LinkSignal.m`, defaulted false and so absent from every signal sent on 
 byte-for-byte what it was (`vectors/wire-v1.json` pins the OFFER and DECLINE unchanged and adds a DECLINE with `m`).
 An older build ignores the key, and reads a DECLINE that carries it as links switched off: it offers again only for
 something newer, which costs nothing but a link it would not have been answered for. Links run only between builds
-that advertise `Protocol.CAP_INET_LINK` (`0x20000`, the bit after `CAP_LORA_DIRECT`), which no release build does yet.
+that advertise `Protocol.CAP_INET_LINK` (`0x20000`, the bit after `CAP_LORA_DIRECT`), which every release build with
+links does since 2.11.0.
+
+**A direct-link signal may ride the pair's own radio link** (ADR 2026-10.a5yj's 2026-11-26 amendment,
+`docs/DIRECT_LINKS.md` L-2-8, GitLab #237): the same signed `link` frame, byte for byte, point to point over a sealed
+Bluetooth or Wi-Fi Aware link, beside the spool sigs it rode alone. No byte of `LinkSignal` moves, so no vector does. It
+goes only toward a profile carrying `Protocol.CAP_LINK_SIG_RADIO` (`0x800000`, the bit after `CAP_GROUP_WALKIE`,
+profile-only, OR-ed in beside `CAP_INET_LINK` by a build that wires links): an older build's router marks a radio copy's
+id seen before its spool-only door drops it, which would cost the spool copy behind it. iOS has no links, and registers
+the bit's name only.
 
 A change that genuinely needs a break does **not** get to schedule one. Park it in
 `docs/NEXT_WIRE_BREAK.md` — the staging list of everything waiting on the next coordinated break, so that

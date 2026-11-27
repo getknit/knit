@@ -223,4 +223,116 @@ class AndroidInternetGateTest {
             online.cancel()
             routes.cancel()
         }
+
+    // --- A link beside a radio: any Wi-Fi the phone is on, never under the person's VPN (docs/DIRECT_LINKS.md L-4-4) ---
+
+    // A Wi-Fi network's capabilities as the platform gives them, [extra] beside them; a second network needs its own id.
+    private fun wifiCaps(vararg extra: Int): NetworkCapabilities =
+        ShadowNetworkCapabilities.newInstance().also { caps ->
+            shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            (intArrayOf(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED, NetworkCapabilities.NET_CAPABILITY_NOT_VPN) + extra)
+                .forEach { shadowOf(caps).addCapability(it) }
+        }
+
+    @Test
+    fun aDefaultWifiWithNoInternetIsALinkBesideARadiosNetworkThoughNoFetchGetsIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val gate = AndroidInternetGate(context, backgroundScope)
+            activate(NetworkCapabilities.NET_CAPABILITY_INTERNET, NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            shadowOf(connectivity).setNetworkCapabilities(network, wifiCaps(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+
+            assertEquals(network, gate.lanNetwork()?.first)
+            assertNull("no fetch, spool or probe is handed it", gate.currentNetwork())
+            assertFalse(gate.isOnline())
+        }
+
+    /**
+     * Under the person's VPN no Wi-Fi is a link's, the one under the tunnel included, which a bypassable VPN would let a
+     * socket reach: the link rides the VPN default as everything else does, and its metering is the default's.
+     */
+    @Test
+    @Suppress("DEPRECATION") // ShadowNetwork keys a network by an int id, the legacy type's slot
+    fun underTheUsersVpnNoWifiIsALinksNetworkNotEvenTheOneUnderTheTunnel() =
+        runTest(UnconfinedTestDispatcher()) {
+            val gate = AndroidInternetGate(context, backgroundScope)
+            val watching = backgroundScope.launch { gate.lanChanges.collect { } }
+            activate(*validated)
+            val vpn = ShadowNetworkCapabilities.newInstance()
+            validated.forEach { shadowOf(vpn).addCapability(it) }
+            shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            shadowOf(connectivity).setNetworkCapabilities(network, vpn)
+            val underneath = ShadowNetwork.newInstance(101)
+            shadowOf(connectivity).setNetworkCapabilities(underneath, wifiCaps(*validated))
+            shadowOf(connectivity).networkCallbacks.forEach {
+                it.onCapabilitiesChanged(underneath, requireNotNull(connectivity.getNetworkCapabilities(underneath)))
+            }
+
+            assertNull(gate.lanNetwork())
+            assertNull(gate.lanMetered())
+            val callbacks = shadowOf(connectivity).networkCallbacks.size
+            assertNull(gate.leaseLan())
+            assertEquals("and no request is made for it", callbacks, shadowOf(connectivity).networkCallbacks.size)
+            watching.cancel()
+        }
+
+    /** A captive portal nobody passed, a restricted network and a Wi-Fi Aware data path are no link's network. */
+    @Test
+    fun aCaptivePortalARestrictedNetworkOrAnAwareDataPathIsNoLinksNetwork() =
+        runTest(UnconfinedTestDispatcher()) {
+            val gate = AndroidInternetGate(context, backgroundScope)
+            activate(NetworkCapabilities.NET_CAPABILITY_INTERNET, NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+
+            shadowOf(connectivity).setNetworkCapabilities(network, wifiCaps(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL))
+            assertNull("captive", gate.lanNetwork())
+
+            val restricted = wifiCaps()
+            shadowOf(restricted).removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            shadowOf(connectivity).setNetworkCapabilities(network, restricted)
+            assertNull("restricted", gate.lanNetwork())
+
+            val aware = wifiCaps()
+            shadowOf(aware).addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+            shadowOf(connectivity).setNetworkCapabilities(network, aware)
+            assertNull("Wi-Fi Aware", gate.lanNetwork())
+
+            shadowOf(connectivity).setNetworkCapabilities(network, wifiCaps())
+            assertEquals("the control: a plain Wi-Fi is", network, gate.lanNetwork()?.first)
+        }
+
+    /**
+     * Beside mobile data, the Wi-Fi the watch sees is a link's network, read for its own metering; its lease requests it
+     * for the socket's life and drops the request once released.
+     */
+    @Test
+    @Suppress("DEPRECATION") // ShadowNetwork and the active network are keyed by the legacy types, as above
+    fun besideMobileDataTheWifiTheWatchSeesIsLeasedForTheSocketsLifeAndReleased() =
+        runTest(UnconfinedTestDispatcher()) {
+            val gate = AndroidInternetGate(context, backgroundScope)
+            val watching = backgroundScope.launch { gate.lanChanges.collect { } }
+            val cellular = ShadowNetwork.newInstance(ConnectivityManager.TYPE_MOBILE)
+            activate(ConnectivityManager.TYPE_MOBILE, cellular, *validated)
+            shadowOf(connectivity).setNetworkCapabilities(network, wifiCaps(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+            shadowOf(connectivity).networkCallbacks.forEach {
+                it.onCapabilitiesChanged(network, requireNotNull(connectivity.getNetworkCapabilities(network)))
+            }
+            assertEquals(network, gate.lanNetwork()?.first)
+            assertEquals("read off the Wi-Fi, not the mobile data", false, gate.lanMetered())
+            val watchOnly = shadowOf(connectivity).networkCallbacks.size
+
+            val leasing = backgroundScope.launch { checkNotNull(gate.leaseLan()).also { lease -> leased = lease } }
+            assertEquals("the lease's request", watchOnly + 1, shadowOf(connectivity).networkCallbacks.size)
+            shadowOf(connectivity).networkCallbacks.forEach {
+                it.onCapabilitiesChanged(network, requireNotNull(connectivity.getNetworkCapabilities(network)))
+            }
+            leasing.join()
+            val lease = checkNotNull(leased)
+            assertEquals(network, lease.network)
+            assertFalse(lease.validated || lease.metered)
+            lease.release()
+            assertEquals("released with the socket", watchOnly, shadowOf(connectivity).networkCallbacks.size)
+            watching.cancel()
+        }
+
+    private var leased: AndroidInternetGate.LanLease? = null
 }

@@ -18,6 +18,7 @@ import app.getknit.knit.mesh.inet.LinkNet
 import app.getknit.knit.mesh.inet.LinkOutcome
 import app.getknit.knit.mesh.inet.LinkPath
 import app.getknit.knit.mesh.inet.LinkSession
+import app.getknit.knit.mesh.inet.LinkSignalLanes
 import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.lora.LoraLinkEnd
 import app.getknit.knit.mesh.lora.LoraRegion
@@ -200,7 +201,7 @@ class FieldEventSchemaTest {
         )
         assertEquals(
             """{"t":42,"e":"link_try","peer":"$p","out":false,"outcome":"NO_PATH","net":"WIFI","ms":10200,"v6":false,""" +
-                """"reflexive":true,"host":true}""",
+                """"reflexive":true,"host":true,"lane":"RADIO"}""",
             line(
                 FieldEvent.LinkTry(
                     peer,
@@ -213,6 +214,7 @@ class FieldEventSchemaTest {
                     v6 = false,
                     reflexive = true,
                     host = true,
+                    lane = LinkSignalLanes.RADIO,
                 ),
             ),
         )

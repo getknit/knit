@@ -11,7 +11,8 @@ import java.security.SecureRandom
  * (`ScopeSync.stunUrls`, already narrowed by `call/StunServers`). The mapping a server sees is the one the peer's
  * probes then meet, which a query from any other socket would not tell. One request to each of at most
  * [MAX_SERVERS] servers, the first answer taken, nothing waited past [WAIT_MS]: an attempt without a reflexive address
- * still has its IPv6 and LAN ones.
+ * still has its IPv6 and LAN ones. A port with no route ([LinkPort.lanOnly], L-4-4) asks none: no server past its router
+ * would answer, and its candidates are its own network's alone.
  */
 object LinkGather {
     const val MAX_SERVERS = 2
@@ -24,7 +25,7 @@ object LinkGather {
         clock: () -> Long,
         random: java.util.Random = SecureRandom(),
     ): List<LinkCandidate> {
-        val reflexive = reflexive(port, stunUrls, clock, random)
+        val reflexive = if (port.lanOnly) null else reflexive(port, stunUrls, clock, random)
         return port.candidates + listOfNotNull(reflexive)
     }
 

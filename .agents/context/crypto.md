@@ -390,13 +390,15 @@ LoRa plane (2026-09.ggq4).
   retiring scope until it drains. None of it runs while `restorePending`.
   Regression: `RatchetSessionsExportTest`, `ScopeRegistryTest`'s restore cases, `DmScopeAnchorsTest`, `MeshManagerTest`'s
   restore-anchor cases, `RestoreOverRelayLabTest`.
-- **When touching `mesh/crypto/LinkKeys` / `LinkSignals`, `MeshManager.sendLinkSignal` / `linkSignalFrame`, or
-  `InboundPipeline.handleLink` / `mayOpenLink`:** READ ADR 2026-10.a5yj and its 2026-10-27 amendment (draft), then
-  `docs/DIRECT_LINKS.md` §2 and §5 (`.agents/context/direct-links.md` routes the rest of the link). A `link` signal is a
-  raw `LinkSignal` sealed on the DM ratchet with `confirmedOnly`, after `ScopeSync.canCast` says a spool would take it —
-  never by opening a session, never over our own unanswered reset, and no fallback. It is taken only from a spool's
-  signed cast, from an accepted, unblocked sender over a session confirmed here, in a build that wires links; a failed
-  open is never reset evidence. Lane keys come from both sides' fresh `k`, salted by the link id and bound to both ids
+- **When touching `mesh/crypto/LinkKeys` / `LinkSignals`, `MeshManager.sendLinkSignal` / `linkSignalFrame` /
+  `radioSignalLane`, `LinkSignalLane`, or `InboundPipeline.handleLink` / `mayOpenLink`:** READ ADR 2026-10.a5yj, its
+  2026-10-27 seal amendment and its 2026-11-26 radio-lane amendment, then `docs/DIRECT_LINKS.md` §2 and §5
+  (`.agents/context/direct-links.md` routes the rest of the link). A `link` signal is a raw `LinkSignal` sealed once on
+  the DM ratchet with `confirmedOnly`, after a lane says it would take it (a spool's sig, or the pair's own sealed radio
+  link toward a profile with `CAP_LINK_SIG_RADIO`, L-2-8) — never by opening a session, never over our own unanswered
+  reset, and no fallback. It is taken only by a lane (`LinkSignalLane`, asked by the router before the seen mark and by
+  the pipeline again), from an accepted, unblocked sender over a session confirmed here, in a build that wires links; a
+  failed open is never reset evidence. Lane keys come from both sides' fresh `k`, salted by the link id and bound to both ids
   in role order — never the pairwise root. Regression: `LinkKeysTest`, `LinkSignalsTest`, `InboundPipelineTest`'s link
   cases, `MeshManagerTest.aLinkSignalIsSealedOnly…`, `KeyedVectorTest`'s `linkKeys`.
 - **When touching `mesh/crypto/LinkProof` / `LinkProver`, `LinkHandshake.dialPlain` / `answerPlain`, `mesh/link/LinkClaims`,

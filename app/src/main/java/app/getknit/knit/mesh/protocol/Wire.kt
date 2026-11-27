@@ -94,11 +94,12 @@ object FrameType {
     /**
      * A direct link's OFFER or ANSWER between two contacts (experimental, ADR 2026-10.a5yj): a [LinkSignal] sealed on
      * the DM ratchet, the payload laid out as a [TALK]'s is ([TalkSeal], or a [ChatContent] for a header that form cannot
-     * carry). Cast-only: it is signed, cast through a spool in the pair's DM scope (`ScopeFrames.castEligible`) and
-     * never sent over the radios, custodied, parked or relayed, since what it carries — the sender's addresses — is
-     * for the one contact and for the next ten seconds. Never in the unsigned door (`isTalkShape` stays `talk` alone):
-     * the ratchet's AAD does not bind the frame type, so only the signature keeps a `link` from passing as a `talk`.
-     * An older build's cast door drops it unanswered; an offer goes only toward a profile carrying
+     * carry). Signed, it rides two lanes only (`docs/DIRECT_LINKS.md` L-2-2, L-2-8): a sig through every spool in the
+     * pair's DM scope (`ScopeFrames.sigEligible`), and the pair's own sealed radio link, point to point (`LinkSignalLane`,
+     * toward a profile carrying `Protocol.CAP_LINK_SIG_RADIO`). It is never flooded, custodied, parked, relayed or
+     * fast-planed, since what it carries — the sender's addresses — is for the one contact and for the next ten seconds.
+     * Never in the unsigned door (`isTalkShape` stays `talk` alone): the ratchet's AAD does not bind the frame type, so
+     * only the signature keeps a `link` from passing as a `talk`. An offer goes only toward a profile carrying
      * `Protocol.CAP_INET_LINK`.
      */
     const val LINK = "link"

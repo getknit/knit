@@ -29,6 +29,7 @@ import kotlin.random.Random
  * budget, on virtual time.
  */
 @OptIn(ExperimentalCoroutinesApi::class) // the test scheduler's clock and advanceTimeBy
+@Suppress("LargeClass") // one SUT over one two-phone harness; its cases share the harness's private helpers
 class DirectLinksTest {
     private val stunAt = byteArrayOf(198.toByte(), 51, 100, 7)
     private val aliceId = NodeId.derive("alice")
@@ -51,7 +52,8 @@ class DirectLinksTest {
         var busy = false // a transport moving a file over the link
         var metered = false // this phone's network
         var radio = false // a radio links it to the other phone
-        val sent = mutableListOf<LinkSignal>() // every signal it handed the spools
+        var lane = LinkSignalLanes.RELAY // the lanes its signals go by (L-2-8)
+        val sent = mutableListOf<LinkSignal>() // every signal it handed its lanes
     }
 
     private fun TestScope.pair(
@@ -66,7 +68,7 @@ class DirectLinksTest {
                 object : LinkPeers {
                     override suspend fun mayOffer(peerId: String) = me.qualifies
 
-                    override fun canSignal(peerId: String) = me.signalOk
+                    override suspend fun canSignal(peerId: String) = me.signalOk
 
                     override fun stunUrls() = me.stun
 
@@ -75,16 +77,17 @@ class DirectLinksTest {
                     override suspend fun send(
                         peerId: String,
                         signal: LinkSignal,
-                    ): Boolean {
-                        if (!me.signalOk || me.sendRefused) return false
+                    ): LinkSignalLanes? {
+                        if (!me.signalOk || me.sendRefused) return null
                         me.signals++
                         me.sent += signal
                         val bytes = checkNotNull(LinkSignals.encode(signal)) { "a well-formed signal" }
+                        val viaRadio = me.lane != LinkSignalLanes.RELAY
                         scope.launch {
                             delay(SIG_MS)
-                            them.links.onSignal(me.id, checkNotNull(LinkSignals.decode(bytes)))
+                            them.links.onSignal(me.id, checkNotNull(LinkSignals.decode(bytes)), viaRadio = viaRadio)
                         }
-                        return true
+                        return me.lane
                     }
                 }
             me.links =
@@ -95,7 +98,8 @@ class DirectLinksTest {
                     enabled = { me.enabled },
                     scope = scope,
                     declining = { me.declining },
-                    metered = { me.metered },
+                    // This phone's network as a case sets it, or beside a radio the Wi-Fi it is on beside mobile data (L-4-4).
+                    metered = { beside -> me.metered || me.net.metered(beside) },
                     radioLinked = { me.radio },
                     clock = { testScheduler.currentTime },
                     linkBusy = { me.busy },
@@ -143,6 +147,78 @@ class DirectLinksTest {
             assertTrue(aTry.out && aTry.reflexive && !aTry.v6)
             assertEquals(LinkOutcome.UP, tries(b).single().outcome)
             assertFalse(tries(b).single().out)
+        }
+
+    // --- Beside a radio, any Wi-Fi the phone is on, Internet or not (L-4-4, #237) ---
+
+    /**
+     * Two phones a radio links, on a home network with no uplink and no relay, link over their LAN addresses alone: a port
+     * with no route lists only its own network's address, asks no STUN server (so the attempt never waits out a gather),
+     * says it is on Wi-Fi, and the link is free. Each end records the lane its signals took.
+     */
+    @Test
+    fun besideARadioTwoPhonesOnALanWithNoUplinkLinkOverTheirLanAddressesAlone() =
+        runTest {
+            val net = FakeLinkNet().withStun()
+            val home = v4(81, 2, 3, 4)
+            val (a, b) = pair(net.phone(Nat.PORT_RESTRICTED, home, offline = true), net.phone(Nat.PORT_RESTRICTED, home, offline = true))
+            for (phone in listOf(a, b)) {
+                phone.radio = true
+                phone.lane = LinkSignalLanes.RADIO
+            }
+            val started = testScheduler.currentTime
+
+            assertEquals(LinkOutcome.UP, a.links.offer(b.id, why = LinkWhy.BULK))
+            b.links.links.first { a.id in it }
+
+            assertTrue("well inside one gather's wait: no STUN asked", testScheduler.currentTime - started < LinkGather.WAIT_MS)
+            assertTrue(a.links.freeLinkTo(b.id) && b.links.freeLinkTo(a.id))
+            val aTry = tries(a).single()
+            assertEquals(LinkPath.HOST, aTry.path)
+            assertTrue("its LAN address alone", aTry.host && !aTry.v6 && !aTry.reflexive)
+            assertEquals(LinkSignalLanes.RADIO, aTry.lane)
+            assertEquals(LinkSignalLanes.RADIO, tries(b).single().lane)
+            assertEquals(listOf(LinkSignal.NET_WIFI), (a.sent + b.sent).map { it.nt }.distinct())
+        }
+
+    /** With no radio between them, a network with no uplink gives a link no port: only a link beside a radio rides it. */
+    @Test
+    fun withNoRadioBetweenThemALanWithNoUplinkOpensNoPort() =
+        runTest {
+            val net = FakeLinkNet().withStun()
+            val home = v4(81, 2, 3, 4)
+            val (a, b) = pair(net.phone(Nat.PORT_RESTRICTED, home, offline = true), net.phone(Nat.PORT_RESTRICTED, home, offline = true))
+            assertEquals(LinkOutcome.NO_PORT, a.links.offer(b.id))
+            assertEquals(0, a.signals)
+        }
+
+    /**
+     * A phone on mobile data whose Wi-Fi has no Internet links beside a radio over that Wi-Fi, not the mobile data: its
+     * offer says Wi-Fi and unmetered, the link is free, and leaving the Wi-Fi closes it as a new network would (ROUTE).
+     */
+    @Test
+    fun besideARadioAPhoneOnMobileDataLinksOverTheWifiItIsAlsoOnAndLosesTheLinkWithIt() =
+        runTest {
+            val net = FakeLinkNet().withStun()
+            val home = v4(81, 2, 3, 4)
+            val onMobile = net.phone(Nat.SYMMETRIC, v4(92, 1, 1, 1), kind = LinkSignal.NET_CELLULAR)
+            onMobile.alsoOnWifi(Nat.PORT_RESTRICTED, home, offline = true)
+            val (a, b) = pair(onMobile, net.phone(Nat.PORT_RESTRICTED, home, offline = true))
+            a.radio = true
+            b.radio = true
+            assertTrue("mobile data is metered", onMobile.metered(besideRadio = false))
+
+            assertEquals(LinkOutcome.UP, a.links.offer(b.id, why = LinkWhy.BULK))
+            b.links.links.first { a.id in it }
+            assertTrue(a.links.freeLinkTo(b.id))
+            assertEquals(LinkSignal.NET_WIFI to false, a.sent.single().let { it.nt to it.m })
+            assertEquals(LinkPath.HOST, tries(a).single().path)
+
+            onMobile.leaveWifi()
+            a.links.onRouteChanged()
+            a.links.links.first { it.isEmpty() }
+            testScheduler.runCurrent()
+            assertEquals(LinkSession.EndReason.ROUTE, ends(a).single().reason)
         }
 
     // --- Beside a radio, a link only free (L-2-7, L-7-11, #236) ---

@@ -88,6 +88,9 @@ document:
 - Mesh calls now have a Hands-free switch. While it is on, your phone sends whenever you speak, without holding
   the talk button. It starts off in every call, and Settings › Calls › Hands-free sensitivity sets how quiet a
   voice can be and still send.
+- Connect directly to contacts now works with Internet relays off. Two phones in Bluetooth range on the same
+  Wi-Fi send each other photos and files over that Wi-Fi instead of Bluetooth, even when it has no Internet.
+  The switch has moved to Settings › Connections, and both phones need this version.
 
 ### Changed
 

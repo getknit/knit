@@ -137,6 +137,8 @@ class SettingsViewModel(
     private val awareSwitch: AwareSwitch? = null,
     // The starting point the person picked (Settings › Starting point); null reads Standard (tests that skip it).
     presets: PresetStore? = null,
+    // Whether this build wires direct links (`DIRECT_LINKS_WIRED`); without them Settings draws no links switch.
+    directLinksWired: Boolean = false,
 ) : ViewModel() {
     private val nodeId = MutableStateFlow("")
     private val alias = MutableStateFlow("")
@@ -228,6 +230,15 @@ class SettingsViewModel(
         (awareSwitch?.on ?: flowOf(true))
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
 
+    /**
+     * This phone's direct links switch (Settings › Connections, ADR 2026-10.a5yj), off by default, or null in a build that
+     * wires no links, which draws no row. A link's offer rides Bluetooth and Wi-Fi Aware as well as the relays, so the
+     * switch stands whatever the relays' own switch says.
+     */
+    val directLinks: StateFlow<Boolean?> =
+        (if (directLinksWired) settings.directLinksEnabled else flowOf(null))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), if (directLinksWired) false else null)
+
     init {
         viewModelScope.launch {
             val id = identity.nodeId()
@@ -262,6 +273,14 @@ class SettingsViewModel(
     fun setWifiAwareOn(value: Boolean) {
         val switch = awareSwitch ?: return
         viewModelScope.launch { switch.set(value) }
+    }
+
+    /**
+     * The direct links switch, written straight through either way: it needs no sheet of its own, since its line says
+     * what a link shows a contact and the network (ADR 2026-10.a5yj).
+     */
+    fun setDirectLinks(on: Boolean) {
+        viewModelScope.launch { settings.setDirectLinksEnabled(on) }
     }
 
     fun setDynamicColor(value: Boolean) {

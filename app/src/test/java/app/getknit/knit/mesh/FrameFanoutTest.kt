@@ -44,6 +44,19 @@ class FrameFanoutTest {
             }
         }
 
+    /**
+     * A direct link's signal never rides the coordination plane, either arm (docs/DIRECT_LINKS.md L-2-8): a fast frame
+     * arrives off any link, so the receiver's router drops it as a stray — and a copy that marked the id would cost the
+     * honest one behind it. It goes only on the author's own sealed radio link, or a spool's sig.
+     */
+    @Test
+    fun aLinkSignalRidesNeitherCoordinationArm() {
+        for (signal in listOf(env(FrameType.LINK), env(FrameType.LINK, recipientId = "bob"), env(FrameType.LINK, group = group))) {
+            assertFalse(shouldFastSend(signal))
+            assertFalse(shouldFastFanout(signal))
+        }
+    }
+
     @Test
     fun aDmFormChatRidesTheTargetedCoordinationArm() {
         val dm = env(FrameType.CHAT, recipientId = "bob")

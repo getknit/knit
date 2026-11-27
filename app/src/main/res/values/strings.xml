@@ -1313,6 +1313,12 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">Photos and files travel fast between nearby phones. While a phone that uses it is near, this phone\'s Wi-Fi and Bluetooth audio can slow down.</string>
     <string name="settings_wifi_aware_subtitle_off">Off. Bluetooth carries the mesh, so messages still arrive, but photos and files take longer.</string>
+    <!-- Settings › Connections, under the direct links switch (relays_direct_links_title, ADR 2026-10.a5yj): a
+         phone-to-phone connection to a contact, no relay in between. "This" is the switch itself. "Wi-Fi you share" is
+         one local network both phones are on; "relays" are the Internet relays. A link's offer can ride Bluetooth or
+         Wi-Fi Aware, so it works near each other with relays off. "Whoever runs the network" is whoever operates the
+         Wi-Fi or Internet connection the link crosses. -->
+    <string name="settings_direct_links_subtitle">Moves photos and files straight between your phone and a contact\'s, over Wi-Fi you share or the Internet. Knit can connect you when you\'re near each other, even with relays off, or when a relay is slow, if you both have this on. A contact Knit connects with learns your phone\'s IP address, and whoever runs the network can see your two phones connect.</string>
     <!-- Settings › Watch (ADR 2026-09.wetm). Whether a device paired with this phone (a Wear OS watch, but any bonded device can ask) may read the mesh status: counts and radios, never messages or names. The subtitle says what it reads, or how to turn it on. -->
     <string name="settings_watch_title">Watch</string>
     <string name="settings_watch_subtitle_on">Devices paired with this phone over Bluetooth, such as a Wear OS watch, can read the mesh status: whether it is running, how many people are nearby and over which radios, and how many messages this phone relays and holds for others.</string>
@@ -1967,9 +1973,10 @@
     <string name="relays_summary_none_active">On · no relays in use</string>
     <string name="relays_section_list">Relays</string>
     <string name="relays_off_note">Turning this off stops new uploads. Sealed copies already on a relay are unreadable to it and expire within 48 hours.</string>
-    <!-- The direct links switch (ADR 2026-10.a5yj): a phone-to-phone Internet connection to a contact, no relay in between. "This" is the switch itself. -->
+    <!-- The direct links switch in Settings › Connections (ADR 2026-10.a5yj): a phone-to-phone connection to a contact, over
+         a shared Wi-Fi or the Internet, no relay in between. The key keeps its relays_ prefix from when the switch sat on
+         the relays screen; chat_relay_direct_link_note quotes it. -->
     <string name="relays_direct_links_title">Connect directly to contacts</string>
-    <string name="relays_direct_links_subtitle">When a relay is slow, or won\'t carry a photo, Knit can connect you straight to a contact over the Internet, if you both have this on. A contact Knit tries to connect with learns your phone\'s IP address.</string>
     <string name="relays_empty">No relays added. The Internet plane stays off until you add one — your messages still travel by Wi-Fi and Bluetooth.</string>
     <string name="relays_add">Add relay</string>
     <string name="relays_add_title">Add a relay</string>

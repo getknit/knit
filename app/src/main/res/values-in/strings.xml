@@ -1040,6 +1040,7 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">Foto dan file berpindah cepat antara ponsel yang berdekatan. Selama ada ponsel yang memakainya di dekat Anda, Wi-Fi dan audio Bluetooth ponsel ini bisa melambat.</string>
     <string name="settings_wifi_aware_subtitle_off">Nonaktif. Bluetooth membawa jaringan mesh, jadi pesan tetap sampai, tetapi foto dan file lebih lama.</string>
+    <string name="settings_direct_links_subtitle">Mengirim foto dan file langsung antara ponsel Anda dan ponsel kontak, lewat Wi-Fi yang sama atau internet. Knit bisa menghubungkan Anda berdua saat berdekatan, bahkan saat relai nonaktif, atau saat relai lambat, jika Anda dan kontak sama-sama mengaktifkan ini. Kontak yang dihubungkan Knit dengan Anda akan mengetahui alamat IP ponsel Anda, dan pengelola jaringan dapat melihat ponsel Anda berdua terhubung.</string>
     <string name="settings_watch_title">Jam tangan</string>
     <string name="settings_watch_subtitle_on">Perangkat yang disambungkan dengan ponsel ini lewat Bluetooth, seperti jam tangan Wear OS, bisa membaca status mesh: apakah sedang berjalan, berapa orang di sekitar dan lewat radio apa, serta berapa pesan yang diteruskan dan disimpan ponsel ini untuk orang lain.</string>
     <string name="settings_watch_subtitle_off">Nonaktif. Aktifkan untuk melihat mesh di jam tangan Wear OS yang disambungkan dengan ponsel ini.</string>
@@ -1556,7 +1557,6 @@
     <string name="relays_section_list">Relai</string>
     <string name="relays_off_note">Menonaktifkan ini menghentikan unggahan baru. Salinan tersegel yang sudah ada di relai tidak bisa dibaca oleh relai itu dan kedaluwarsa dalam 48 jam.</string>
     <string name="relays_direct_links_title">Hubungkan langsung ke kontak</string>
-    <string name="relays_direct_links_subtitle">Saat relai lambat, atau tidak mau membawa foto, Knit bisa menghubungkan Anda langsung ke kontak lewat internet, jika Anda berdua mengaktifkan ini. Kontak yang coba dihubungi Knit akan mengetahui alamat IP ponsel Anda.</string>
     <string name="relays_empty">Belum ada relai. Jalur internet tetap nonaktif sampai Anda menambahkannya — pesan Anda tetap dikirim lewat Wi-Fi dan Bluetooth.</string>
     <string name="relays_add">Tambahkan relai</string>
     <string name="relays_add_title">Tambahkan relai</string>

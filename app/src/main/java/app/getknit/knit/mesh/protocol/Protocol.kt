@@ -266,6 +266,16 @@ object Protocol {
      */
     const val CAP_GROUP_WALKIE = 0x400000L
 
+    /**
+     * A direct link's signal over a radio (GitLab #237, ADR 2026-10.a5yj's 2026-11-26 amendment, `docs/DIRECT_LINKS.md`
+     * L-2-8): this build takes a `link` frame its author hands it on their own sealed Bluetooth or Wi-Fi Aware link, beside
+     * the spools' sigs. A send-time input like [CAP_INET_LINK], OR-ed in with it by a build that wires links
+     * (`di/DirectLinkWiring`), never in [LOCAL_CAPABILITIES], and read off the **pinned** profile only: an older build marks
+     * a radio copy's id seen before its spool-only door drops it, so the spool copy that follows would be dropped as a
+     * duplicate and a link that works today would not. Profile-only: above the 8 bits a BLE advert carries.
+     */
+    const val CAP_LINK_SIG_RADIO = 0x800000L
+
     /** This build's advertised capability bitfield. */
     const val LOCAL_CAPABILITIES: Long =
         CAP_E2E or CAP_GROUPS or CAP_REACTIONS or CAP_STORE_FORWARD or CAP_RATCHET or CAP_FAST_COMPACT or

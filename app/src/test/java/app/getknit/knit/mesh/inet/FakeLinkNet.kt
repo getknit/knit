@@ -12,7 +12,10 @@ import kotlin.random.Random
  * address behind a stateful firewall where asked, a LAN shared by phones behind one NAT, and STUN servers that answer
  * with the mapping they saw. Datagrams cross at once (or are lost, at [loss]), so a session runs on the test's virtual
  * time. A phone can move to another network ([Phone.move]), and the one it is on can go dark under it
- * ([Phone.darkAfter]). Nothing here is Android: it implements the [LinkDatagrams] seam the real link uses.
+ * ([Phone.darkAfter]). A home network can have no uplink at all ([phone]'s `offline`): its LAN carries, nothing leaves it,
+ * and a phone on it has no validated route, so only a link beside a radio opens a port there, LAN-only (L-4-4). A phone on
+ * mobile data can be on a Wi-Fi beside it too ([Phone.alsoOnWifi]). Nothing here is Android: it implements the
+ * [LinkDatagrams] seam the real link uses.
  */
 @OptIn(ExperimentalCoroutinesApi::class) // select's onTimeout
 class FakeLinkNet(
@@ -41,6 +44,8 @@ class FakeLinkNet(
     private class Nat4(
         val kind: Nat,
         val external: ByteArray,
+        // A home network with no uplink: its LAN carries, nothing reaches it or leaves it past its router.
+        val offline: Boolean = false,
     ) {
         var nextPort = 40_000
         val mappings = HashMap<String, Int>() // key → external port
@@ -111,7 +116,8 @@ class FakeLinkNet(
         external: ByteArray,
         v6: ByteArray? = null,
         kind: Int = LinkSignal.NET_WIFI,
-    ): Phone = Phone(nat, external, v6, kind)
+        offline: Boolean = false,
+    ): Phone = Phone(nat, external, v6, kind, offline)
 
     /**
      * One phone on this Internet: the network it is on now, where every port it [open]s is bound, as a socket is bound to
@@ -122,8 +128,12 @@ class FakeLinkNet(
         external: ByteArray,
         v6: ByteArray?,
         private val kind: Int,
+        offline: Boolean,
     ) : LinkDatagrams {
-        private var at: Attachment = attach(nat, external, v6)
+        private var at: Attachment = attach(nat, external, v6, offline)
+
+        // A Wi-Fi the phone is on beside its default mobile data ([alsoOnWifi]), or null.
+        private var wifi: Attachment? = null
 
         /** The external address of the network it is on now. */
         val external: ByteArray get() = synchronized(this@FakeLinkNet) { at.gateway.external }
@@ -131,10 +141,52 @@ class FakeLinkNet(
         /** Whether the network it is on now has gone dark ([darkAfter]). */
         val dark: Boolean get() = synchronized(this@FakeLinkNet) { at.dark }
 
-        // Never null here, but typed as the seam is, so a test that opens one reads as it would against Android.
-        override fun open(): LinkPort? = synchronized(this@FakeLinkNet) { open(at) }
+        /** Whether the phone's default network is metered (mobile data), for [metered]; its Wi-Fi never is. */
+        @Volatile var meteredDefault = kind == LinkSignal.NET_CELLULAR
+
+        /**
+         * A port as Android opens one: on the default network while it has a route; [besideRadio], on the Wi-Fi the phone
+         * is on first — its default or the one beside mobile data — LAN-only where that Wi-Fi has no uplink (L-4-4). Null
+         * only where nothing would carry it: no route, and no Wi-Fi for a link beside a radio.
+         */
+        override suspend fun open(besideRadio: Boolean): LinkPort? =
+            synchronized(this@FakeLinkNet) {
+                val lan = if (kind == LinkSignal.NET_WIFI) at else wifi
+                when {
+                    besideRadio && lan != null && !lan.left -> open(lan, beside = true)
+                    at.gateway.offline -> null
+                    else -> open(at, beside = false)
+                }
+            }
 
         override fun networkKind(): Int = kind
+
+        override fun metered(besideRadio: Boolean): Boolean =
+            synchronized(this@FakeLinkNet) {
+                val onWifi = kind == LinkSignal.NET_WIFI || wifi?.left == false
+                if (besideRadio && onWifi) false else meteredDefault
+            }
+
+        /**
+         * Joins a Wi-Fi beside the phone's default mobile data, behind a NAT of [nat] at [external] — with no uplink when
+         * [offline] — as a phone whose Wi-Fi has no Internet keeps it while mobile data carries the rest: only a link beside
+         * a radio opens a port on it. [leaveWifi] drops it.
+         */
+        fun alsoOnWifi(
+            nat: Nat,
+            external: ByteArray,
+            offline: Boolean = false,
+        ) {
+            synchronized(this@FakeLinkNet) { wifi = attach(nat, external, null, offline) }
+        }
+
+        /** Leaves the Wi-Fi beside mobile data: a port on it sends nothing, and is off its network. */
+        fun leaveWifi() {
+            synchronized(this@FakeLinkNet) {
+                wifi?.left = true
+                wifi = null
+            }
+        }
 
         /**
          * Moves the phone to another network, behind a NAT of [nat] at [external], with [v6] if given: the network it was
@@ -148,7 +200,7 @@ class FakeLinkNet(
         ) {
             synchronized(this@FakeLinkNet) {
                 at.left = true
-                at = attach(nat, external, v6)
+                at = attach(nat, external, v6, offline = false)
             }
         }
 
@@ -166,18 +218,24 @@ class FakeLinkNet(
         nat: Nat,
         external: ByteArray,
         v6: ByteArray?,
+        offline: Boolean,
     ): Attachment {
-        val gateway = nats.firstOrNull { it.external.contentEquals(external) } ?: Nat4(nat, external).also { nats += it }
+        val gateway = nats.firstOrNull { it.external.contentEquals(external) } ?: Nat4(nat, external, offline).also { nats += it }
         val lan = if (nat == Nat.NONE) external else byteArrayOf(192.toByte(), 168.toByte(), 1, (nextHost++).toByte())
         return Attachment(gateway, lan, v6)
     }
 
-    private fun open(attachment: Attachment): LinkPort = FakePort(this, attachment, 50_000 + ports.size).also { ports += it }
+    private fun open(
+        attachment: Attachment,
+        beside: Boolean,
+    ): LinkPort = FakePort(this, attachment, 50_000 + ports.size, beside).also { ports += it }
 
     private class FakePort(
         val net: FakeLinkNet,
         val attachment: Attachment,
         override val localPort: Int,
+        // A Wi-Fi port of a link beside a radio (L-4-4): it says Wi-Fi whatever the phone's default is.
+        beside: Boolean,
     ) : LinkPort {
         val gateway: Nat4 get() = attachment.gateway
         val lan: ByteArray get() = attachment.lan
@@ -187,11 +245,19 @@ class FakeLinkNet(
 
         @Volatile var closed = false
 
+        override val lanOnly: Boolean = attachment.gateway.offline
+
+        override val networkKind: Int? = if (beside) LinkSignal.NET_WIFI else null
+
         override val candidates: List<LinkCandidate> =
             listOfNotNull(
-                v6?.let { LinkCandidate(it, localPort, LinkCandidate.Kind.V6) },
+                v6?.let { LinkCandidate(it, localPort, LinkCandidate.Kind.V6) }?.takeIf { !lanOnly },
                 LinkCandidate(lan, localPort, LinkCandidate.Kind.HOST).takeIf { gateway.kind != Nat.NONE },
             )
+
+        // The LAN behind a NAT is one /24 (192.168.1.0/24), as [attach] numbers it.
+        override fun onLink(address: ByteArray): Boolean =
+            gateway.kind != Nat.NONE && address.size == lan.size && (0 until LAN_PREFIX_BYTES).all { address[it] == lan[it] }
 
         override fun send(
             address: ByteArray,
@@ -229,6 +295,12 @@ class FakeLinkNet(
         data: ByteArray,
     ): Boolean {
         if (lost(from, address)) return true
+        // No uplink: only another phone on the LAN hears it, and nothing past the router answers.
+        if (from.gateway.offline) {
+            carry(from.attachment, data.size)
+            onLan(from, address, port, data)
+            return true
+        }
         if (address.size == V6) return routeV6(from, address, port, data).also { carry(from.attachment, data.size) }
         stun.entries.firstOrNull { it.value.contentEquals(address) }?.let { (_, server) ->
             val (srcAddr, srcPort) = outbound(from, server, port)
@@ -238,7 +310,7 @@ class FakeLinkNet(
         carry(from.attachment, data.size)
         if (onLan(from, address, port, data)) return true
         val (srcAddr, srcPort) = outbound(from, address, port)
-        val gateway = nats.firstOrNull { it.external.contentEquals(address) } ?: return true
+        val gateway = nats.firstOrNull { it.external.contentEquals(address) && !it.offline } ?: return true
         val to =
             if (gateway.kind == Nat.NONE) {
                 ports.firstOrNull { it.gateway === gateway && it.localPort == port }
@@ -379,6 +451,7 @@ class FakeLinkNet(
     private companion object {
         const val V6 = 16
         const val STUN_HEADER = 20
+        const val LAN_PREFIX_BYTES = 3
 
         fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
     }

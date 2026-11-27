@@ -50,7 +50,6 @@ class InternetRelayScreenContentTest {
         state: InternetRelayUiState,
         showConsent: Boolean = false,
         onToggle: (Boolean) -> Unit = {},
-        onSetDirectLinks: (Boolean) -> Unit = {},
         onAddRelay: (String) -> Unit = {},
         onOpenRelay: (String) -> Unit = {},
         onSetRelayEnabled: (String, Boolean) -> Unit = { _, _ -> },
@@ -66,7 +65,6 @@ class InternetRelayScreenContentTest {
                     showConsent = showConsent,
                     onBack = {},
                     onToggle = onToggle,
-                    onSetDirectLinks = onSetDirectLinks,
                     onAcceptConsent = onAcceptConsent,
                     onAddRelay = onAddRelay,
                     onOpenRelay = onOpenRelay,
@@ -164,30 +162,12 @@ class InternetRelayScreenContentTest {
     }
 
     @Test
-    fun theLinksSwitchShowsTheStoredChoiceWhileTheRelaysAreOn() {
-        render(InternetRelayUiState(enabled = true, directLinks = true, relays = listOf(relay())))
-        compose.onNodeWithTag("relays_direct_links_switch").assertIsOn()
-    }
-
-    @Test
-    fun theLinksSwitchReportsTheRequestedState() {
-        var requested: Boolean? = null
-        render(InternetRelayUiState(enabled = true, directLinks = false), onSetDirectLinks = { requested = it })
-        compose.onNodeWithTag("relays_direct_links_switch").assertIsOff().performClick()
-        assertEquals(true, requested)
-    }
-
-    @Test
-    fun noLinksSwitchWhileTheRelaysAreOff() {
-        // A link's offer rides the relays: with them off the switch would do nothing, so it is not drawn.
-        render(InternetRelayUiState(enabled = false, directLinks = true))
-        compose.onAllNodesWithTag("relays_direct_links_switch").assertCountEquals(0)
-    }
-
-    @Test
-    fun noLinksSwitchInABuildWithoutLinks() {
-        render(InternetRelayUiState(enabled = true, directLinks = null))
-        compose.onAllNodesWithTag("relays_direct_links_switch").assertCountEquals(0)
+    fun theDirectLinksSwitchIsNotOnThisScreen() {
+        // GitLab #237: a link's offer also rides the radios, so its switch moved to Settings › Connections
+        // (SettingsScreenContentTest), where it stands whatever the relays say. The master switch is the barrier.
+        render(InternetRelayUiState(enabled = true, relays = listOf(relay())))
+        compose.onNodeWithTag("relays_switch").assertIsOn()
+        compose.onAllNodesWithText("Connect directly to contacts").assertCountEquals(0)
     }
 
     @Test

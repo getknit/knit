@@ -53,6 +53,7 @@ import kotlin.time.TimeSource
  * free from its flapping ephemeral links), so `MeshManager.reofferToNeighborsPeriodically` re-runs those hooks
  * on a timer for currently-linked neighbors — the anti-entropy a non-flapping link needs.
  */
+@Suppress("TooManyFunctions", "LargeClass") // one override per MeshTransport member, each a merge or a route over the children
 class CompositeMeshTransport(
     private val children: List<MeshTransport>,
     private val scope: CoroutineScope,
@@ -813,6 +814,23 @@ class CompositeMeshTransport(
         val fast = liveChildFor(to.nodeId)
         if (fast != null) fast.send(wire, to) else send(wire, to)
     }
+
+    // A direct link's signal (L-2-8) goes on the first phone radio whose own link to [to] is sealed, read off that child and
+    // sent on it in one step — never [send]'s first child holding the peer, which may be a link the receiver refuses.
+    override suspend fun sendShortRange(
+        wire: WireEnvelope,
+        to: Peer,
+    ): Boolean {
+        val child = sealedRadioChildFor(to.nodeId) ?: return false
+        child.send(wire, to)
+        return true
+    }
+
+    override fun sealedRadioLinked(nodeId: String): Boolean = sealedRadioChildFor(nodeId) != null
+
+    override fun radioLinkSealed(link: Any?): Boolean = link != null && children.any { it.radioLinkSealed(link) }
+
+    private fun sealedRadioChildFor(nodeId: String): MeshTransport? = children.firstOrNull { it.sealedRadioLinked(nodeId) }
 
     /** The link of the child [send] uses for [nodeId], Bluetooth first ([childHoldingLinkTo]). */
     override fun linkToken(nodeId: String): Any? = childHoldingLinkTo(nodeId)?.linkToken(nodeId)

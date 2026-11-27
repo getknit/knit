@@ -1078,6 +1078,7 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">Fotos e arquivos vão rápido entre celulares por perto. Enquanto um celular que o usa estiver por perto, o Wi-Fi e o áudio Bluetooth deste celular podem ficar mais lentos.</string>
     <string name="settings_wifi_aware_subtitle_off">Desligado. O Bluetooth mantém a mesh, então as mensagens continuam chegando, mas fotos e arquivos demoram mais.</string>
+    <string name="settings_direct_links_subtitle">Leva fotos e arquivos direto entre o seu celular e o de um contato, por uma rede Wi-Fi que vocês compartilham ou pela internet. O Knit pode conectar vocês quando estiverem por perto, mesmo com os retransmissores desativados, ou quando um retransmissor estiver lento, se vocês dois tiverem isto ativado. Um contato com quem o Knit se conecta vê o endereço IP do seu celular, e quem administra a rede pode ver os dois celulares se conectando.</string>
     <string name="settings_watch_title">Relógio</string>
     <string name="settings_watch_subtitle_on">Dispositivos pareados com este celular por Bluetooth, como um relógio Wear OS, podem ler o status da mesh: se ela está funcionando, quantas pessoas estão por perto e por quais rádios, e quantas mensagens este celular retransmite e guarda para outras pessoas.</string>
     <string name="settings_watch_subtitle_off">Desligado. Ative para ver a mesh em um relógio Wear OS pareado com este celular.</string>
@@ -1622,7 +1623,6 @@
     <string name="relays_section_list">Retransmissores</string>
     <string name="relays_off_note">Desativar isto interrompe novos envios. As cópias lacradas que já estão em um retransmissor são ilegíveis para ele e expiram em até 48 horas.</string>
     <string name="relays_direct_links_title">Conectar direto aos seus contatos</string>
-    <string name="relays_direct_links_subtitle">Quando um retransmissor está lento ou não leva uma foto, o Knit pode conectar você direto a um contato pela internet, se vocês dois tiverem isto ativado. Um contato com quem o Knit tenta se conectar vê o endereço IP do seu celular.</string>
     <string name="relays_empty">Nenhum retransmissor adicionado. O Knit não usa a internet até você adicionar um — suas mensagens continuam indo por Wi-Fi e Bluetooth.</string>
     <string name="relays_add">Adicionar retransmissor</string>
     <string name="relays_add_title">Adicionar um retransmissor</string>

@@ -1059,6 +1059,7 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">Fotos und Dateien werden schnell zwischen Smartphones in der Nähe übertragen. Solange ein Smartphone in der Nähe ist, das Wi-Fi Aware nutzt, können WLAN und Bluetooth-Audio auf diesem Smartphone langsamer werden.</string>
     <string name="settings_wifi_aware_subtitle_off">Aus. Das Mesh läuft über Bluetooth, Nachrichten kommen also weiter an, aber Fotos und Dateien brauchen länger.</string>
+    <string name="settings_direct_links_subtitle">Überträgt Fotos und Dateien direkt zwischen deinem Smartphone und dem eines Kontakts, über ein gemeinsames WLAN oder das Internet. Knit kann euch verbinden, wenn ihr nah beieinander seid, auch bei ausgeschalteten Relays, oder wenn ein Relay langsam ist, sofern ihr beide dies eingeschaltet habt. Ein Kontakt, mit dem Knit eine Verbindung herstellt, erfährt die IP-Adresse deines Smartphones, und wer das Netzwerk betreibt, kann sehen, dass sich eure beiden Smartphones verbinden.</string>
     <string name="settings_watch_title">Uhr</string>
     <string name="settings_watch_subtitle_on">Mit diesem Smartphone über Bluetooth gekoppelte Geräte, etwa eine Wear-OS-Uhr, können den Mesh-Status abfragen: ob das Mesh läuft, wie viele Personen in der Nähe sind und über welche Funkverbindungen, und wie viele Nachrichten dieses Smartphone weitergibt und für andere aufbewahrt.</string>
     <string name="settings_watch_subtitle_off">Aus. Schalte es ein, um das Mesh auf einer mit diesem Smartphone gekoppelten Wear-OS-Uhr zu sehen.</string>
@@ -1589,7 +1590,6 @@
     <string name="relays_section_list">Relays</string>
     <string name="relays_off_note">Beim Ausschalten wird nichts Neues mehr hochgeladen. Versiegelte Kopien, die schon auf einem Relay liegen, kann es nicht lesen, und sie laufen innerhalb von 48 Stunden ab.</string>
     <string name="relays_direct_links_title">Direkt mit Kontakten verbinden</string>
-    <string name="relays_direct_links_subtitle">Wenn ein Relay langsam ist oder ein Foto nicht überträgt, kann Knit dich direkt über das Internet mit einem Kontakt verbinden, sofern ihr beide dies eingeschaltet habt. Ein Kontakt, mit dem Knit eine Verbindung versucht, erfährt die IP-Adresse deines Smartphones.</string>
     <string name="relays_empty">Keine Relays hinzugefügt. Der Weg übers Internet bleibt aus, bis du eines hinzufügst – deine Nachrichten laufen weiterhin über WLAN und Bluetooth.</string>
     <string name="relays_add">Relay hinzufügen</string>
     <string name="relays_add_title">Relay hinzufügen</string>

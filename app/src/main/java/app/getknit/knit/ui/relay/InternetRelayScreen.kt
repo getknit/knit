@@ -89,7 +89,6 @@ fun InternetRelayScreen(
         snackbarHostState = snackbarHostState,
         onBack = onBack,
         onToggle = viewModel::onToggle,
-        onSetDirectLinks = viewModel::setDirectLinks,
         onAcceptConsent = viewModel::acceptConsent,
         onDismissConsent = viewModel::dismissConsent,
         onAddRelay = viewModel::addRelay,
@@ -111,7 +110,6 @@ internal fun InternetRelayScreenContent(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onBack: () -> Unit,
     onToggle: (Boolean) -> Unit,
-    onSetDirectLinks: (Boolean) -> Unit = {},
     onAcceptConsent: () -> Unit = {},
     onDismissConsent: () -> Unit = {},
     onAddRelay: (String) -> Unit = {},
@@ -163,18 +161,6 @@ internal fun InternetRelayScreenContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-
-            // A link's offer and answer ride the relays, so the switch shows only while they are on; the stored choice
-            // keeps either way (ADR 2026-10.a5yj).
-            if (state.enabled && state.directLinks != null) {
-                SwitchRow(
-                    title = stringResource(R.string.relays_direct_links_title),
-                    subtitle = stringResource(R.string.relays_direct_links_subtitle),
-                    checked = state.directLinks,
-                    onToggle = onSetDirectLinks,
-                    tag = "relays_direct_links_switch",
-                )
-            }
 
             Text(
                 text = stringResource(R.string.relays_section_list),
@@ -239,7 +225,7 @@ internal fun InternetRelayScreenContent(
 }
 
 /**
- * A screen-wide switch: the master switch and the direct links one. Same shape as the Profile screen's toggle rows:
+ * The screen-wide master switch. Same shape as the Profile screen's toggle rows:
  * the row owns the `toggleable` and the `Switch` takes a null handler, so a screen reader announces one labelled
  * switch rather than an unlabelled control next to some text.
  */
@@ -404,7 +390,6 @@ fun InternetRelayScreenOnPreview() =
             state =
                 InternetRelayUiState(
                     enabled = true,
-                    directLinks = false,
                     relays =
                         listOf(
                             RelayRow(

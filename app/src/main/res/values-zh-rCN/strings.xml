@@ -1040,6 +1040,7 @@
     <string name="settings_wifi_aware_title">Wi-Fi Aware</string>
     <string name="settings_wifi_aware_subtitle_on">附近的手机可以快速互传照片和文件。附近有手机使用 Wi-Fi Aware 时，本机的 WLAN 连接可能变慢，Bluetooth 音频也可能受影响。</string>
     <string name="settings_wifi_aware_subtitle_off">已关闭。Bluetooth 承载 Mesh 网络，消息仍能送达，但照片和文件需要更长时间。</string>
+    <string name="settings_direct_links_subtitle">通过你们共用的 WLAN 或互联网，在你的手机和联系人的手机之间直接传送照片和文件。如果你们都开启了此功能，Knit 可以在你们彼此靠近时（即使中继已关闭）或中继速度较慢时将你们连接起来。Knit 连接的联系人会得知你手机的 IP 地址，管理该网络的人也能看到你们的两部手机相互连接。</string>
     <string name="settings_watch_title">手表</string>
     <string name="settings_watch_subtitle_on">通过 Bluetooth 与这部手机配对的设备（例如 Wear OS 手表）可以读取 Mesh 状态：Mesh 是否在运行、附近有多少人及通过哪些无线连接，以及这部手机代传和为他人保存了多少条消息。</string>
     <string name="settings_watch_subtitle_off">已关闭。开启后，可在与这部手机配对的 Wear OS 手表上查看 Mesh 网络。</string>
@@ -1556,7 +1557,6 @@
     <string name="relays_section_list">中继</string>
     <string name="relays_off_note">关闭后将停止新的上传。已存放在中继上的密封副本，中继无法读取，并会在 48 小时内过期。</string>
     <string name="relays_direct_links_title">直接连接联系人</string>
-    <string name="relays_direct_links_subtitle">当中继速度较慢或不传送照片时，如果你和联系人都开启了此功能，Knit 可以通过互联网将你们直接连接起来。Knit 尝试连接的联系人会得知你手机的 IP 地址。</string>
     <string name="relays_empty">未添加中继。添加中继之前，互联网通道会一直关闭，你的消息仍会通过 WLAN 和 Bluetooth 传送。</string>
     <string name="relays_add">添加中继</string>
     <string name="relays_add_title">添加中继</string>

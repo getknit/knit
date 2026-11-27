@@ -84,19 +84,42 @@ and the entry is fixed.
 - **When touching `FrameType.LINK`, `LinkSignal` / `LinkCand`, `MeshManager.sendLinkSignal` / `canSignalLink`,
   `ScopeSync.sig` / `canSig`, `LinkPeers.canSignal`, `LinkOutcome.NO_SIG`, `InboundPipeline`'s `link` arm or
   `onLinkSignal`, `mesh/crypto/LinkKeys` or the `link` half of `ScopeFrames.sigEligible`:** READ ADR 2026-10.a5yj (its
-  lane-key and 2026-10-28 signal-lane amendments), `docs/DIRECT_LINKS.md` §2 and §5 and spec §7.8 (C-7.8-13,
-  C-7.8-17). The signal rides spool sigs alone and is signed (`MeshRouter` never relays or hands one on): never a
-  cast — the cast set is the walkie's `talk` — so no ticket decides who links, and a spool without `sig` carries no
-  offer (NO_SIG). Sealed on the DM ratchet with `confirmedOnly` — never under our own unanswered reset, and nothing is
-  sealed while no sig lane would take it — and a failed open is never reset evidence. Lane keys come from both sides' fresh `k`, bound to the attempt id and both ids
+  lane-key, 2026-10-28 signal-lane and 2026-11-26 radio-lane amendments), `docs/DIRECT_LINKS.md` §2 and §5 and spec §7.8
+  (C-7.8-13, C-7.8-15, C-7.8-17). The signal is signed and rides two lanes, one seal under one id on every lane that takes
+  it: spool sigs, and the pair's own sealed radio link (L-2-8). It is never a cast — the cast set is the walkie's `talk` —
+  so no ticket decides who links; never flooded, handed on (`MeshRouter` never relays one), custodied or fast-planed. No
+  lane is NO_SIG. Sealed on the DM ratchet with `confirmedOnly` — never under our own unanswered reset, and nothing is
+  sealed while no lane would take it — and a failed open is never reset evidence.
+- **When touching `LinkSignalLane`, `Protocol.CAP_LINK_SIG_RADIO`, `MeshManager.radioSignalLane`,
+  `MeshTransport.sendShortRange` / `sealedRadioLinked` / `radioLinkSealed` / `linkSealed` / `phoneRadio`, `MeshRouter.sendOwnShortRange` or the `link`
+  pre-check in `MeshRouter.handleInbound`, `DropReason.LINK_NOT_FROM_LINK`, `LinkSignalLanes` or `link_try`'s `lane`:**
+  READ ADR 2026-10.a5yj's 2026-11-26 amendment and `docs/DIRECT_LINKS.md` L-2-8. One hop only: the sender picks the
+  first phone radio whose own link to the peer is sealed and sends on it in one step, never `send`'s first child and
+  never `isProofCapable` as a stand-in, and only toward a pinned profile with the bit (an older build marks a radio
+  copy's id and then drops it, costing the spool copy). The receiver's router asks the one predicate before the reopen
+  guard, the meter and the seen mark; the pipeline asks it again with the proof standing for the seal, never stricter. A
+  multi-hop signal, a LAN broadcast of the offer and a LAN plane are deferred (`.agents/memory/roadmap.md`). Only a
+  `phoneRadio` plane's sealed link is a lane, never one that merely keeps the default kind.
+- **When touching `LinkDatagrams.open(besideRadio)` / `metered`, `LinkPort.lanOnly` / `reaches` / `networkKind` / `metered`,
+  `PunchPolicy.lanSane` / `targets`' `lanReaches`, `LinkGather`'s no-route skip, `LinkSession.take`'s source filter,
+  `AndroidInternetGate.lanNetwork` / `leaseLan` / `LanLease` / `lanMetered` / `stillOnLan` / `lanChanges`, or `FakeLinkNet`'s
+  `offline` / `alsoOnWifi`:** READ ADR 2026-10.a5yj's 2026-11-26 amendment and `docs/DIRECT_LINKS.md` L-3-2, L-3-3, L-4-4.
+  Only a link beside a radio rides a Wi-Fi other than the validated default: any Wi-Fi or Ethernet the phone is on,
+  default or beside mobile data, validated or not, never a VPN, Wi-Fi Aware or a captive portal, and none while the
+  person's VPN is the default (the link rides the VPN). Every lease requests its Wi-Fi for the socket's life and releases
+  it on close, a cancelled attempt included (the gate's one request); a refused bind falls back to the default. A port with no route lists,
+  targets, learns and follows its own network's prefixes alone, IPv4 and IPv6, asks no STUN server and offers no stable
+  IPv6 address beside a temporary one. `currentNetwork` / `isOnline` / `online` / `routeKind` stay validated-only. The
+  blob plane's fast-route metering still reads the default (a follow-up). Lane keys come from both sides' fresh `k`, bound to the attempt id and both ids
   by role, never from the pairwise root. One lane per attempt, its counter shared by every path; a retry is a new id.
 - **When touching `di/DirectLinkWiring` (`directLinkModule`, `onLinkSignal`, `MeshLinkPeers`),
-  `SettingsStore.directLinksEnabled` / `KEY_DIRECT_LINKS`, `InternetRelayViewModel.setDirectLinks` /
-  `InternetRelayUiState.directLinks`, `MeshManager.mayOfferLink`, `DropReason.LINK_STALE` or `…debug.LINK`:** READ ADR
-  2026-10.a5yj. The switch is off by default and per phone (`direct_links_` is backup-transient); off or paused, every
-  link closes and nothing is offered or answered. Its row is on the relays screen, drawn only while the relays are on
-  (a link's offer rides them) and only in a build with links; it writes straight through, with no sheet, because its
-  line is the disclosure (a contact Knit tries to connect with learns the phone's IP address). The copy never says
+  `SettingsStore.directLinksEnabled` / `KEY_DIRECT_LINKS`, the Settings › Connections row (`SettingsViewModel.directLinks` / `setDirectLinks`,
+  `SettingsFormState.directLinks`, `settings_direct_links_switch`, `settings_direct_links_subtitle`), `MeshManager.mayOfferLink`, `DropReason.LINK_STALE` or `…debug.LINK`:** READ ADR
+  2026-10.a5yj and its 2026-11-26 amendment. The switch is off by default and per phone (`direct_links_` is
+  backup-transient); off or paused, every link closes and nothing is offered or answered. Its row is in Settings ›
+  Connections, drawn whenever the build has links, relays on or off (the radio carries an offer too); it writes straight
+  through, with no sheet, because its line is the disclosure (a contact Knit tries to connect with learns the phone's IP
+  address, and the network's operator can see the two phones connect). The copy never says
   every phone can start a link, nor names the cast ticket that decides it today. `mayOfferLink` is the
   offerer's consent rule (a confirmed session, a contact written to or verified, the peer's bit, not blocked) and is
   never asked at receipt. The links' graph is resolved late from the mesh's inbound hook, and the mesh's half

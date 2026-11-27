@@ -706,6 +706,33 @@ interface MeshTransport {
     fun linkProven(nodeId: String): Boolean = false
 
     /**
+     * Whether this plane is a phone radio whose links a direct link's signal may cross (`docs/DIRECT_LINKS.md` L-2-8):
+     * Bluetooth or Wi-Fi Aware, by [kind]. Never a plane that only keeps the default kind, so a new child is no radio lane
+     * until it says so; a fake or the mesh lab's radio, which stand in for a phone's, override it.
+     */
+    val phoneRadio: Boolean get() = kind == TransportKind.Bluetooth || kind == TransportKind.WifiAware
+
+    /**
+     * Whether [link] — a token this plane stamps ([InboundFrame.link]) or hands out ([linkToken]) — is a link whose bytes
+     * ride the link seal (ADR 2026-11.8mhs), which also proved its peer. Default: a [app.getknit.knit.mesh.link.FramedLink]
+     * that says so; a fake whose tokens are its own answers for them.
+     */
+    fun linkSealed(link: Any?): Boolean = (link as? app.getknit.knit.mesh.link.FramedLink)?.sealed == true
+
+    /**
+     * Whether [link] is a sealed link of this plane's and this plane a phone radio ([phoneRadio], [linkSealed]): the one
+     * kind of link a direct link's signal crosses (`LinkSignalLane`, L-2-8), as the router reads it off the delivering link.
+     * The composite asks its children.
+     */
+    fun radioLinkSealed(link: Any?): Boolean = phoneRadio && linkSealed(link)
+
+    /**
+     * Whether a phone radio holds a sealed link to [nodeId] now ([radioLinkSealed] of its [linkToken]): what
+     * [sendShortRange] would carry a direct link's signal on (L-2-8). Default: this plane, when it is one holding such a link.
+     */
+    fun sealedRadioLinked(nodeId: String): Boolean = shortRange && !viaInternet && radioLinkSealed(linkToken(nodeId))
+
+    /**
      * Whether a plane of [kind] still holds [link] as its live link to [nodeId]: false once that link ended or was replaced.
      * Lock-free, and never calls into custody, as [linkToken].
      */
@@ -930,6 +957,21 @@ interface MeshTransport {
         wire: WireEnvelope,
         to: Peer,
     ) = send(wire, to)
+
+    /**
+     * Sends [wire] to [to] over a phone radio's sealed link to it ([sealedRadioLinked]), and over nothing else: never a
+     * contact's direct link, LoRa, a side channel or the coordination plane. A direct link's signal (L-2-8), point to point
+     * and never custodied. True when such a link took it; false, sending nothing, when none holds [to]. The pick and the
+     * send are one step, so a caller never asks first and sends on another link after.
+     */
+    suspend fun sendShortRange(
+        wire: WireEnvelope,
+        to: Peer,
+    ): Boolean {
+        if (!sealedRadioLinked(to.nodeId)) return false
+        send(wire, to)
+        return true
+    }
 
     /**
      * True while the link [sendLive] would carry a frame to [nodeId] on is near its floor: its link-RSSI reads put it at

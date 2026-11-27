@@ -7,15 +7,21 @@ import app.getknit.knit.mesh.inet.LinkSession.Outcome
 import app.getknit.knit.mesh.inet.LinkSession.State
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
 
 /**
@@ -92,6 +98,88 @@ class LinkSessionTest {
         c: Int,
         d: Int,
     ) = byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte())
+
+    /**
+     * A port with no route (L-4-4) on 192.168.1.0/24, driven by hand: what it hears is what a case hands it, and it keeps
+     * every datagram it sends with its destination. A select, as [FakeLinkNet]'s port, so a timeout never loses a datagram.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class) // select's onTimeout
+    private class LanPort : LinkPort {
+        val inbound = Channel<Datagram>(Channel.UNLIMITED)
+        val sent = CopyOnWriteArrayList<kotlin.Pair<ByteArray, ByteArray>>() // destination, datagram
+
+        override val localPort = 50_000
+        override val candidates = emptyList<LinkCandidate>()
+        override val lanOnly = true
+
+        override fun onLink(address: ByteArray): Boolean =
+            address.size == 4 && address[0] == 192.toByte() && address[1] == 168.toByte() && address[2] == 1.toByte()
+
+        override fun send(
+            address: ByteArray,
+            port: Int,
+            data: ByteArray,
+        ): Boolean {
+            sent += address to data
+            return true
+        }
+
+        override suspend fun receive(timeoutMs: Int): Datagram? =
+            select {
+                inbound.onReceiveCatching { it.getOrNull() }
+                onTimeout(timeoutMs.toLong()) { null }
+            }
+
+        override fun resolveV4(host: String): List<ByteArray> = emptyList()
+
+        override fun close() {
+            inbound.close()
+        }
+    }
+
+    /**
+     * A port with no route (L-4-4) takes nothing from outside its own network, though it opens under the lane — an on-path
+     * box rewriting the source, or a contact steering the punch: a PROBE from there is neither answered nor learnt, an ACK
+     * from there brings no link up, and once up the link never follows a datagram from there. The same from the peer's
+     * LAN address does each.
+     */
+    @Test
+    fun aPortWithNoRouteNeitherAnswersLearnsNorFollowsASourceOutsideItsNetwork() =
+        runTest {
+            val rng = Random(5)
+            val aToB = rng.nextBytes(32)
+            val bToA = rng.nextBytes(32)
+            val aad = LinkLane.aad(rng.nextBytes(16), alice, bob)
+            val port = LanPort()
+            val peerHost = v4(192, 168, 1, 9)
+            val outside = v4(81, 2, 3, 4)
+            val targets = listOf(LinkCandidate(peerHost, 40_000, LinkCandidate.Kind.HOST))
+            val session = LinkSession(bob, port, LinkLane(aToB, bToA, aad), targets, backgroundScope, { testScheduler.currentTime })
+            val peer = LinkLane(bToA, aToB, aad)
+            session.start()
+            advanceTimeBy(300)
+            val (to, firstProbe) = port.sent.first()
+            assertArrayEquals(peerHost, to)
+            val probed = checkNotNull(peer.open(firstProbe))
+            val ack = byteArrayOf(2) + probed.copyOfRange(1, probed.size)
+
+            port.inbound.send(Datagram(peer.seal(byteArrayOf(1) + ByteArray(8) { 7 }), outside, 40_000))
+            port.inbound.send(Datagram(peer.seal(ack), outside, 40_000))
+            advanceTimeBy(1_000)
+            assertTrue("nothing sent outside its network", port.sent.none { it.first.contentEquals(outside) })
+            assertEquals("no link from outside", State.PUNCHING, session.state.value)
+
+            port.inbound.send(Datagram(peer.seal(ack), peerHost, 40_000))
+            advanceTimeBy(300)
+            assertEquals(State.UP, session.state.value)
+            // Past the sticky window, so only the source filter, not the preferred path, keeps the link off `outside`.
+            advanceTimeBy(PunchPolicy.STICKY_MS + 100)
+            port.inbound.send(Datagram(peer.seal(byteArrayOf(3)), outside, 40_000))
+            advanceTimeBy(5_000)
+            session.close()
+            advanceTimeBy(100)
+            assertTrue("never followed outside its network", port.sent.none { it.first.contentEquals(outside) })
+        }
 
     private fun v6(last: Int) =
         ByteArray(16).also {

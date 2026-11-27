@@ -420,6 +420,9 @@ class InboundPipelineTest {
         // What the direct-link hook saw (handleLink): each signal's author, the signal and its stamp.
         val linkSignals = mutableListOf<Triple<String, LinkSignal, Long>>()
 
+        // Whether each signal in [linkSignals] came over its sender's own sealed radio link (L-2-8), not a spool's sig.
+        val linkViaRadio = mutableListOf<Boolean>()
+
         // The publish stamps of our own profile looping back — what the clone watch is handed (ADR 2026-09.ypcc).
         val selfProfileStamps = mutableListOf<Long>()
 
@@ -762,7 +765,10 @@ class InboundPipelineTest {
                     groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
                     onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
                     linksWired = linksWired,
-                    onLinkSignal = { sender, signal, at -> linkSignals += Triple(sender, signal, at) },
+                    onLinkSignal = { sender, signal, at, viaRadio ->
+                        linkSignals += Triple(sender, signal, at)
+                        linkViaRadio += viaRadio
+                    },
                     onSelfProfile = { selfProfileStamps += it },
                     linkClaims = linkClaims,
                     contactRequests = contactRequests,
@@ -804,6 +810,23 @@ class InboundPipelineTest {
             from: String = author.nodeId,
             kind: TransportKind = TransportKind.Other,
         ) = pipeline.onDeliver(author.sign(env), env, from, kind)
+
+        /** [env] signed by [author] and handed in point to point (`ttl = 0`, unflooded), as a radio link delivers it. */
+        @Suppress("LongParameterList") // each fact about how the copy arrived
+        suspend fun deliverOnLink(
+            author: Party,
+            env: RelayEnvelope,
+            kind: TransportKind,
+            from: String = author.nodeId,
+            onLink: Boolean = true,
+            proven: Boolean = true,
+            ttl: Int = 0,
+            relay: Boolean = false,
+        ) {
+            val signed = author.sign(env, relay = relay)
+            val wire = WireEnvelope(ttl = ttl, relay = relay, sig = signed.sig, signed = signed.signed)
+            pipeline.onDeliver(wire, env, from, kind, onLink, proven)
+        }
 
         fun drops(reason: DropReason): Long = metrics.frames().dropsByReason[reason] ?: 0L
 
@@ -12379,18 +12402,50 @@ class InboundPipelineTest {
         }
 
     /**
-     * Every refusal ahead of the hand-off: a radio copy (no build sends one), an unsigned copy (the unsigned door is
-     * `talk`'s alone), an OFFER stamped outside the skew bound either way, and a plaintext that is not a signal. The first two are
-     * dropped unopened, so the sender's chain has a hole there — and the well-formed signal after them still opens.
+     * The radio lane (L-2-8): a signal its author hands us on their own proven Bluetooth or Wi-Fi Aware link, point to
+     * point, reaches the link layer marked as such. Every other way off a spool is refused unopened — off a link (a
+     * side-channel page, a fast frame), an unproven link, a hop that is not the author, a flooded or relayable wrapper,
+     * LoRa or a contact's direct link — leaving a hole in the sender's chain that the next good signal opens past.
      */
     @Test
-    fun aLinkSignalOffTheSpoolUnsignedStaleOrMalformedNeverReachesTheLinkLayer() =
+    fun aLinkSignalReachesTheLinkLayerFromASpoolOrItsAuthorsOwnProvenRadioLinkAlone() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val carol = party()
+            val author = rig.confirmedContact(alice)
+
+            rig.deliverOnLink(alice, author.link("l-off-link", linkOffer(), sentAt = LINK_NOW), TransportKind.WifiAware, onLink = false)
+            rig.deliverOnLink(alice, author.link("l-unproven", linkOffer(), sentAt = LINK_NOW), TransportKind.Bluetooth, proven = false)
+            val handedOn = author.link("l-hop", linkOffer(), sentAt = LINK_NOW)
+            rig.deliverOnLink(alice, handedOn, TransportKind.Bluetooth, from = carol.nodeId)
+            rig.deliverOnLink(alice, author.link("l-flood", linkOffer(), sentAt = LINK_NOW), TransportKind.Bluetooth, ttl = 3, relay = true)
+            rig.deliverOnLink(alice, author.link("l-ttl", linkOffer(), sentAt = LINK_NOW), TransportKind.Bluetooth, ttl = 1)
+            rig.deliverOnLink(alice, author.link("l-lora", linkOffer(), sentAt = LINK_NOW), TransportKind.LoRa)
+            rig.deliverOnLink(alice, author.link("l-direct", linkOffer(), sentAt = LINK_NOW), TransportKind.DirectLink)
+            assertTrue(rig.linkSignals.isEmpty())
+            val openFailures = rig.drops(DropReason.RATCHET_AEAD_FAIL) + rig.drops(DropReason.RATCHET_NO_SESSION)
+            assertEquals("each was refused unopened", 0L, openFailures)
+
+            rig.deliverOnLink(alice, author.link("l-wifi", linkOffer(k = 4), sentAt = LINK_NOW), TransportKind.WifiAware)
+            rig.deliverOnLink(alice, author.link("l-bt", linkOffer(k = 5), sentAt = LINK_NOW), TransportKind.Bluetooth)
+            rig.deliver(alice, author.link("l-spool", linkOffer(k = 6), sentAt = LINK_NOW), from = linkSpool)
+            assertEquals(listOf(4, 5, 6), rig.linkSignals.map { (_, signal, _) -> signal.k.first().toInt() })
+            assertEquals("the radio's two, then the spool's", listOf(true, true, false), rig.linkViaRadio)
+        }
+
+    /**
+     * Every refusal ahead of the hand-off on the spool's lane: an unsigned copy (the unsigned door is `talk`'s alone), an
+     * OFFER stamped outside the skew bound either way, and a plaintext that is not a signal. The unsigned one is dropped
+     * unopened, so the sender's chain has a hole there — and the well-formed signal after them still opens.
+     */
+    @Test
+    fun aLinkSignalUnsignedStaleOrMalformedNeverReachesTheLinkLayer() =
         runTest {
             val rig = Rig(backgroundScope)
             val alice = party()
             val author = rig.confirmedContact(alice)
 
-            rig.deliver(alice, author.link("l-radio", linkOffer(), sentAt = LINK_NOW), from = alice.nodeId, kind = TransportKind.WifiAware)
             val unsigned = author.link("l-unsigned", linkOffer(), sentAt = LINK_NOW)
             rig.pipeline.onDeliver(
                 WireEnvelope(ttl = 0, relay = false, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(unsigned)),

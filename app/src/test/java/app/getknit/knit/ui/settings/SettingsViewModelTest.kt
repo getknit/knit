@@ -16,9 +16,11 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -51,6 +53,7 @@ class SettingsViewModelTest {
     private val loraEnabledFlow = MutableStateFlow(false)
     private val loraDeviceNameFlow = MutableStateFlow<String?>(null)
     private val boundBoardKindFlow = MutableStateFlow<BoardKind?>(null)
+    private val directLinksFlow = MutableStateFlow(false)
 
     private val relayFacts = MutableStateFlow(RelayFacts())
     private val loraFacts = MutableStateFlow(LoraFacts())
@@ -67,6 +70,7 @@ class SettingsViewModelTest {
         every { settings.loraEnabled } returns loraEnabledFlow
         every { settings.loraDeviceName } returns loraDeviceNameFlow
         every { settings.boundBoardKind } returns boundBoardKindFlow
+        every { settings.directLinksEnabled } returns directLinksFlow
     }
 
     @After
@@ -74,8 +78,17 @@ class SettingsViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun vm() =
-        SettingsViewModel(settings, identity, relayFacts, loraFacts, ownIceFlow, mockk(relaxed = true), flowOf(LowPowerPosture.OFF))
+    private fun vm(directLinksWired: Boolean = false) =
+        SettingsViewModel(
+            settings,
+            identity,
+            relayFacts,
+            loraFacts,
+            ownIceFlow,
+            mockk(relaxed = true),
+            flowOf(LowPowerPosture.OFF),
+            directLinksWired = directLinksWired,
+        )
 
     /**
      * The load-bearing one. This ViewModel outlives a trip to the profile editor — Save there pops straight
@@ -164,6 +177,51 @@ class SettingsViewModelTest {
             vm.setThemeMode(ThemeMode.Light)
             advanceUntilIdle()
             coVerify { settings.setThemeMode(ThemeMode.Light) }
+        }
+
+    /**
+     * Settings › Connections' direct links switch (ADR 2026-10.a5yj): in a build with links it follows the stored choice
+     * both ways, and the relays being off changes nothing, since a link's offer also rides the radios (GitLab #237).
+     */
+    @Test
+    fun aBuildWithLinksFollowsTheStoredChoiceWithTheRelaysOff() =
+        runTest {
+            relayFacts.value = RelayFacts(enabled = false)
+            directLinksFlow.value = true
+            val vm = vm(directLinksWired = true)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.directLinks.collect {} }
+            // The state starts off, so only the store's answer reads on.
+            assertEquals(true, vm.directLinks.first { it != false })
+
+            directLinksFlow.value = false
+            assertEquals(false, vm.directLinks.first { it != true })
+        }
+
+    @Test
+    fun aBuildWithoutLinksDrawsNoSwitchWhateverIsStored() =
+        runTest {
+            directLinksFlow.value = true
+            val vm = vm(directLinksWired = false)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.directLinks.collect {} }
+            advanceUntilIdle()
+            assertNull(vm.directLinks.value)
+            // Not read and hidden, but never read: the state's source is picked when the ViewModel is built.
+            verify(exactly = 0) { settings.directLinksEnabled }
+        }
+
+    /** No sheet, unlike the relays' own switch: the row's line is the disclosure. */
+    @Test
+    fun theDirectLinksSwitchWritesStraightThroughEitherWay() =
+        runTest {
+            val vm = vm(directLinksWired = true)
+
+            vm.setDirectLinks(true)
+            advanceUntilIdle()
+            coVerify { settings.setDirectLinksEnabled(true) }
+
+            vm.setDirectLinks(false)
+            advanceUntilIdle()
+            coVerify { settings.setDirectLinksEnabled(false) }
         }
 
     /** The relay row's subtitle is driven straight off the plane's facts. */

@@ -5,6 +5,7 @@ import app.getknit.knit.mesh.FakeLoopTransport
 import app.getknit.knit.mesh.FileMeta
 import app.getknit.knit.mesh.InboundFrame
 import app.getknit.knit.mesh.IngressBudget
+import app.getknit.knit.mesh.LinkSignalLane
 import app.getknit.knit.mesh.MeshMetrics
 import app.getknit.knit.mesh.MeshRouter
 import app.getknit.knit.mesh.MeshTransport
@@ -77,6 +78,14 @@ class MeshRouterTest {
             to: Peer,
             meta: FileMeta,
         ): Boolean = true
+
+        /** The link tokens this transport calls sealed ([linkSealed], L-2-8): none unless a case seals one. */
+        val sealedLinks = mutableSetOf<Any>()
+
+        // A phone radio, as the plane a router sits on is (L-2-8).
+        override val phoneRadio = true
+
+        override fun linkSealed(link: Any?): Boolean = link != null && link in sealedLinks
     }
 
     /** Builds a (wrapper, envelope) pair for an addressed-or-broadcast frame, chat by default, under [label]'s id. */
@@ -634,17 +643,65 @@ class MeshRouterTest {
     @Test
     fun neverHandsOnALinkSignalWhateverItsWrapperSays() =
         runTest {
-            val transport = RecordingTransport(setOf("b", "c", "z"))
+            val transport = RecordingTransport(setOf("a", "b", "c", "z"))
             val delivered = mutableListOf<String>()
             val router = MeshRouter(transport, this, jitter = { 0L }) { _, env, _, _, _, _ -> delivered += env.id }
+            val spool = "${ScopeSync.SPOOL_SOURCE_PREFIX}wss://relay.example"
+            val sealed = Any().also { transport.sealedLinks += it }
 
+            // A spool's copy is taken whatever its wrapper says (its sig is opened to ttl 0); it is still never handed on.
             val (flooded, floodedEnv) = frame("link-flood", relay = true, type = FrameType.LINK)
-            router.handleInbound(flooded, floodedEnv, fromNodeId = "b")
+            router.handleInbound(flooded, floodedEnv, fromNodeId = spool)
             val (direct, directEnv) = frame("link-hop", recipientId = "z", relay = false, type = FrameType.LINK)
-            router.handleInbound(direct, directEnv, fromNodeId = "b")
+            router.handleInbound(direct, directEnv, fromNodeId = spool)
+            // Nor is a radio copy its author handed us on their own sealed link, addressed to someone this phone links.
+            val (radio, radioEnv) = frame("link-radio", ttl = 0, recipientId = "z", relay = false, type = FrameType.LINK)
+            router.handleInbound(radio, radioEnv, fromNodeId = "a", TransportKind.Bluetooth, onLink = true, proven = true, link = sealed)
             advanceUntilIdle()
 
-            assertEquals(listOf(frameIdOf("link-flood"), frameIdOf("link-hop")), delivered)
+            assertEquals(listOf(frameIdOf("link-flood"), frameIdOf("link-hop"), frameIdOf("link-radio")), delivered)
+            assertEquals(0, transport.sent.size)
+        }
+
+    /**
+     * A direct link's signal by no lane (docs/DIRECT_LINKS.md L-2-8) — off a link, on a plain link, from a hop that is
+     * not its author, over LoRa or a direct link, or in a flooded wrapper — is dropped ahead of the seen mark, so the
+     * honest copy under the same id, from the spool or the author's own sealed radio link, still lands, once.
+     */
+    @Test
+    fun aLinkSignalByNoLaneIsDroppedBeforeItsIdIsMarkedSoTheHonestCopyStillLands() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "b"))
+            val metrics = MeshMetrics()
+            val delivered = mutableListOf<Pair<String, String>>()
+            // What the pipeline's link arm asks again, with the link's proof standing for its seal: a copy the router let
+            // through must pass it, or the router would have marked an id the pipeline then refuses.
+            val pipelineLanes = mutableListOf<LinkSignalLane.Lane?>()
+            val router =
+                MeshRouter(transport, this, metrics = metrics, jitter = { 0L }) { w, env, from, kind, onLink, proven ->
+                    delivered += env.id to from
+                    pipelineLanes += LinkSignalLane.of(w, env, from, kind, onLink, sealed = proven)
+                }
+            val sealed = Any().also { transport.sealedLinks += it }
+            val plain = Any()
+            val (wire, env) = frame("link-1", ttl = 0, recipientId = "me", relay = false, type = FrameType.LINK)
+            val (flood, _) = frame("link-1", ttl = 3, recipientId = "me", relay = true, type = FrameType.LINK)
+
+            router.handleInbound(wire, env, "a", TransportKind.Bluetooth, onLink = false, proven = false, link = null)
+            router.handleInbound(wire, env, "a", TransportKind.Bluetooth, onLink = true, proven = true, link = plain)
+            router.handleInbound(wire, env, "b", TransportKind.WifiAware, onLink = true, proven = true, link = sealed)
+            router.handleInbound(wire, env, "a", TransportKind.LoRa, onLink = true, proven = true, link = sealed)
+            router.handleInbound(wire, env, "a", TransportKind.DirectLink, onLink = true, proven = true, link = sealed)
+            router.handleInbound(flood, env, "a", TransportKind.Bluetooth, onLink = true, proven = true, link = sealed)
+            assertEquals(6L, metrics.frames().dropsByReason[DropReason.LINK_NOT_FROM_LINK])
+            assertTrue(delivered.isEmpty())
+
+            router.handleInbound(wire, env, "a", TransportKind.WifiAware, onLink = true, proven = true, link = sealed)
+            router.handleInbound(wire, env, "${ScopeSync.SPOOL_SOURCE_PREFIX}wss://relay.example")
+            advanceUntilIdle()
+
+            assertEquals("the radio's copy, and the spool's deduped behind it", listOf(env.id to "a"), delivered)
+            assertEquals(listOf(LinkSignalLane.Lane.RADIO), pipelineLanes)
             assertEquals(0, transport.sent.size)
         }
 
