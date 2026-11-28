@@ -4211,6 +4211,71 @@ class ScopeSyncTest {
         }
 
     @Test
+    fun `a proved attachment is proved once per connection, not at every recheck`() =
+        runTest {
+            // #369: the proof settled into the same map as a pushed photo, so every timed round past the ten-minute
+            // recheck read the proof again, counted it again and logged it again — 144 times a day per scope. A
+            // photo never uploaded has nothing a spool could evict; the proof is asked once per connection.
+            val spool = FakeSpool()
+            val (proved, provedBytes) = image()
+            val (pushed, pushedBytes) = image(size = 30_000)
+            val provedAsks = mutableListOf<Long>()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(proved to provedBytes, pushed to pushedBytes),
+                    provedAttachment = { _, ref ->
+                        if (ref.aHash == proved) provedAsks += testScheduler.currentTime
+                        ref.aHash == proved
+                    },
+                    // The recheck's horizon is read on this clock: the fixture's fixed `now` would never pass it.
+                    clock = { now + testScheduler.currentTime },
+                )
+            sender.custody.store(
+                dmFrame(fid("m1"), from = alice, to = bob, sentAt = now, attachmentHash = proved),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.custody.store(
+                dmFrame(fid("m2"), from = alice, to = bob, sentAt = now, attachmentHash = pushed),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            val provedAid = aidHex(alice, bob, proved)
+            val pushedAid = aidHex(alice, bob, pushed)
+
+            sender.sync.start(backgroundScope)
+            pump(rounds = 12)
+            assertEquals(
+                "the pushed one went up whole",
+                ScopeAttachments.chunkCount(pushedBytes.size),
+                spool.chunkCount(scopeHex(alice, bob), pushedAid),
+            )
+            assertEquals(1, provedAsks.size)
+            val pushedAsksBefore = spool.presenceAsks.count { it == pushedAid }
+
+            pump(rounds = 35 * 60) // past three timed rechecks on one connection
+
+            assertEquals("the proof is read once per connection", 1, provedAsks.size)
+            assertEquals("counted once: the count says how many uploads it spared", 1L, sender.metrics.spool().spoolAttachProved)
+            assertFalse("never asked about at the spool", provedAid in spool.presenceAsks)
+            assertTrue(
+                "the recheck still asks after a pushed one, which the spool may have evicted",
+                spool.presenceAsks.count { it == pushedAid } > pushedAsksBefore,
+            )
+
+            // A new connection settles nothing it did not see: the proof is read once more, and only once.
+            spool.dropSockets()
+            pump(rounds = 12)
+            assertEquals(2, provedAsks.size)
+            assertEquals(2L, sender.metrics.spool().spoolAttachProved)
+            assertFalse(provedAid in spool.presenceAsks)
+            sender.sync.stop()
+        }
+
+    @Test
     fun `a deferral never blocks the fetch half`() =
         runTest {
             val spool = FakeSpool()

@@ -148,8 +148,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   files `entGates: 11`, `uploads: locked:missing`. Logcat under `ScopeSync`: `<host>: ticket presented|accepted|refused:
   <word>`, `<host>: uploads refused: <word>`, per call `<host>: TURN ask (ticketed): …` or `TURN ask skipped,
   no ticket (ent)`, and per attachment of ours `<host>: attachment <hash8>… in <scope label>: uploaded <n>/<total>
-  chunks` or `…: proved, not uploaded` (ADR 2026-10.vy27) — which photo went up, where `spoolAttachPushed` counts only
-  chunks. Each scope under a spool (`of` is the DM peer) carries two presence stamps (ADR 2026-11.b9q8):
+  chunks` or `…: proved, not uploaded` (ADR 2026-10.vy27; once per scope per connection, #369) — which photo went
+  up, where `spoolAttachPushed` counts only chunks. Each scope under a spool (`of` is the DM peer) carries two
+  presence stamps (ADR 2026-11.b9q8):
   `peerSeenAgoMs`, the presence dot's, and `peerLiveAgoMs`, the one the LoRa cover, `AckSync` and `ReadSync` read at
   15 min (a frame the peer pushed this moment, or one under 15 min old); each is `-1` for never. `ownUploads` counts
   the blobs the peer wrote that this phone uploaded there itself, which never count as the peer's presence. Logcat

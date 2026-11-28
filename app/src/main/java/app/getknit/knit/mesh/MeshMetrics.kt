@@ -1829,8 +1829,9 @@ class MeshMetrics {
 
     /**
      * A DM photo we hold was settled for good without asking a spool, because its recipient provably holds the bytes
-     * over a short-range radio (`AttachmentDeferPolicy.proved`, ADR 2026-10.vy27). Counted per round that passes it, like
-     * a deferral, so an upload that never happens on purpose never reads like a broken one.
+     * over a short-range radio (`AttachmentDeferPolicy.proved`, ADR 2026-10.vy27). Counted once per photo, scope and
+     * relay connection (#369: the timed recheck never asks about it again), so the count says how many uploads the
+     * proof spared and an upload that never happens on purpose never reads like a broken one.
      */
     fun onSpoolAttachmentProved() {
         spoolAttachProved.incrementAndGet()

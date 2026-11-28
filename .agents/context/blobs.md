@@ -53,8 +53,9 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   serves a fresh ask; there is no negative answer on the wire, so never make it one-at-a-time without one. A link-up
   clears its newcomer's asks (`BlobExchange.linked`), since an ask can die with a link. Lab: `BlobFirstAskLabTest`.
 - **Before touching the proof query — `BlobExchange.confirmHeld` / `onPeerHolds` / `PROOF_FLOOR_MS`, the proof branch
-  of `onHaveAnswer` (its `plane`), `onReceived`'s result, `MeshManager.askHolder`, `DeliveryPlane.provesHold` or what
-  writes `attachment_holders` (`BlobRepository.recordHolder`):** READ ADR 2026-10.vy27 (amending ADR 021). A DM
+  of `onHaveAnswer` (its `plane`), `onReceived`'s result, `MeshManager.askHolder`, `DeliveryPlane.provesHold`, what
+  writes `attachment_holders` (`BlobRepository.recordHolder`) or how `ScopeSync` settles a proof (`LocalPass.PROVED`,
+  `provedUploads`, outside the timed recheck, #369):** READ ADR 2026-10.vy27 (amending ADR 021). A DM
   photo's sender asks its linked recipient with the ordinary holder query whether it holds a photo of ours; a
   `HAVE`/`SENDING` answering that query over a radio or a contact's direct link (`DeliveryPlane.provesHold`, ADR
   2026-10.a5yj) is the proof that keeps the photo off every spool for good. Proof queries never touch a want, and a want's answer never proves; the recipient's own proof is written only after

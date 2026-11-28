@@ -1023,7 +1023,8 @@ class ScopeSync(
 
         /**
          * Ours, in a DM whose recipient provably holds the bytes over a short-range radio (C-9.5-6's exception, ADR
-         * 2026-10.vy27): settled, owed nothing, and never pushed — a timed recheck only proves it again.
+         * 2026-10.vy27): settled, owed nothing, and never pushed. Settled outside the timed recheck, which looks for
+         * an eviction a photo never uploaded cannot have, so it is proved once per scope per connection (#369).
          */
         PROVED(0),
 
@@ -1170,8 +1171,15 @@ class ScopeSync(
 
         // scopeHex → attachment hash → when a round last found nothing left to do for it: fetched, pushed
         // whole, dead, or past its frame's TTL. Skipped until a timed round finds the entry older than
-        // ATTACHMENT_RECHECK_MS (the spool may have evicted it since), and dropped with the connection.
+        // ATTACHMENT_RECHECK_MS (the spool may have evicted it since), and dropped with the connection. A proved
+        // photo is not here but in [provedUploads], which no recheck ages out.
         private val settledAttachments = ConcurrentHashMap<String, LinkedHashMap<String, Long>>()
+
+        // scopeHex → the attachments of ours whose DM recipient provably holds the bytes ([LocalPass.PROVED], ADR
+        // 2026-10.vy27). Never pushed, so the spool has nothing to evict and the proof never lapses: no timed recheck
+        // asks again (#369). Guarded by [settledAttachments]' lock; kept until the frame naming one leaves the scope's
+        // custody or the connection ends, so each is proved, counted and logged once per scope per connection.
+        private val provedUploads = HashMap<String, MutableSet<String>>()
 
         // scopeHex → the attachments of ours a round settled without asking because this connection may not take
         // our uploads ([LocalPass.LOCKED]). Guarded by [settledAttachments]' lock; what [reopenUploads] un-settles
@@ -1319,6 +1327,7 @@ class ScopeSync(
             dirty.retainAll(live)
             synchronized(settledAttachments) {
                 settledAttachments.keys.retainAll(live)
+                provedUploads.keys.retainAll(live)
                 lockedUploads.keys.retainAll(live)
                 tooLargeUploads.keys.retainAll(live)
             }
@@ -1947,6 +1956,7 @@ class ScopeSync(
             // What a round settled was settled against THIS spool's chunk store; the next session asks again.
             synchronized(settledAttachments) {
                 settledAttachments.clear()
+                provedUploads.clear()
                 lockedUploads.clear()
                 tooLargeUploads.clear()
                 sizeRefused.clear()
@@ -2654,11 +2664,13 @@ class ScopeSync(
             timed: Boolean,
             blobStore: ScopeBlobs,
         ): Pair<List<Pair<ScopeAttachments.Ref, ByteArray>>, Set<String>> {
-            val skip = quarantinedAttachments(scope) + settledAttachmentsFor(scope, recheckOlder = timed)
+            val refs = ScopeAttachments.references(frames, scope, selfId())
+            val skip =
+                quarantinedAttachments(scope) + settledAttachmentsFor(scope, recheckOlder = timed) + provedFor(scope, refs)
             // A request's scope alone may hold any: one question per round, then one per attachment it names.
             val request = (scope.peerId ?: scope.groupId)?.takeUnless { blobStore.accepted(it) }
             val ours =
-                ScopeAttachments.references(frames, scope, selfId()).filterNot { ref ->
+                refs.filterNot { ref ->
                     request != null && ref.aHash !in skip && !blobStore.has(ref.aHash) && blobStore.held(ref.aHash, request)
                 }
             val theirs = scope.commonsId?.let { commonsTheirs(scope, it, ours, skip) }.orEmpty()
@@ -2727,8 +2739,8 @@ class ScopeSync(
          *   dropped again (the radios skip it the same way). Settled like a fetched one, so it leaves the scan
          *   window until the timed recheck asks again.
          * - **Proved**: an attachment we hold whose DM recipient provably holds the bytes (C-9.5-6's exception): no
-         *   `ahave`, no `aput`, settled for good — the peers parting changes nothing, so it goes ahead of the gates that
-         *   might otherwise owe it a later look.
+         *   `ahave`, no `aput`, settled for good in [provedUploads], which no timed recheck ages out — the peers parting
+         *   changes nothing, so it goes ahead of the gates that might otherwise owe it a later look.
          * - **Held for proof**: ours, on a connection that may not take this phone's uploads, while its DM recipient is
          *   still answering the holder query ([holdsForProof]): deferred, owed a look, and not yet locked — locking it
          *   would wake the ticket refresher for an upload the proof may yet spare. The round's end lets it lock.
@@ -2763,7 +2775,7 @@ class ScopeSync(
 
                 mine && provedAttachment(scope, ref) -> {
                     metrics.onSpoolAttachmentProved()
-                    settleAttachment(scope, ref.aHash)
+                    settleProved(scope, ref.aHash)
                     log("${SpoolUrl.host(url)}: attachment ${ref.aHash.take(LOG_HASH_CHARS)}… in ${scope.label}: proved, not uploaded")
                     LocalPass.PROVED
                 }
@@ -2854,6 +2866,34 @@ class ScopeSync(
                 val set = settledAttachments.getOrPut(scope.idHex) { LinkedHashMap() }
                 set[aHash] = clock()
                 while (set.size > BLOB_SET_MAX) set.remove(set.keys.first())
+            }
+        }
+
+        /**
+         * The attachments of [scope] already settled as proved on this connection ([provedUploads]), dropping the ones
+         * no frame in [refs] names any more: once custody has aged a frame out, the hash it named is no candidate, and
+         * keeping it would only grow the set over a long connection.
+         */
+        private fun provedFor(
+            scope: Scope,
+            refs: List<ScopeAttachments.Ref>,
+        ): Set<String> =
+            synchronized(settledAttachments) {
+                val set = provedUploads[scope.idHex] ?: return emptySet()
+                val named = refs.mapTo(HashSet()) { it.aHash }
+                set.retainAll(named)
+                set.toSet()
+            }
+
+        /** Settles [aHash] as proved held by its DM recipient ([LocalPass.PROVED]): out of every round on this connection. */
+        private fun settleProved(
+            scope: Scope,
+            aHash: String,
+        ) {
+            synchronized(settledAttachments) {
+                val set = provedUploads.getOrPut(scope.idHex) { LinkedHashSet() }
+                set += aHash
+                if (set.size > BLOB_SET_MAX) set.remove(set.first())
             }
         }
 
