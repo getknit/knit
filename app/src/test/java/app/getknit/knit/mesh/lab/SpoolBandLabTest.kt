@@ -5,6 +5,7 @@ import app.getknit.knit.mesh.spool.FakeSpool
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -79,8 +80,8 @@ class SpoolBandLabTest {
             listOf(alice to bob, bob to alice).forEach { (node, peer) ->
                 node.manager.refreshRelays()
                 assertTrue(
-                    "${node.name} never settled the band of ${band.size}: ${bandRow(node, peer)} ${node.metrics.spool()}",
-                    lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(node, peer, band)) 1 else 0 },
+                    "${node.name} never settled the band of ${band.size}: ${bandRow(node, peer.nodeId)} ${node.metrics.spool()}",
+                    lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(node, peer.nodeId, band)) 1 else 0 },
                 )
             }
             // What Bob's ledger kept: the band, but for a copy his router dropped as a duplicate (the link's copy of the
@@ -95,7 +96,7 @@ class SpoolBandLabTest {
 
             bob.restart()
             bob.manager.refreshRelays()
-            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, alice, band)) 1 else 0 }
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, alice.nodeId, band)) 1 else 0 }
             // Alice has settled, so a band blob pulled now is Bob's.
             val again = synchronized(spool) { spool.pulled.drop(pulledBefore) }.filter { it in kept }
             assertEquals("the restart pulled back what the ledger kept", emptyList<String>(), again)
@@ -109,6 +110,161 @@ class SpoolBandLabTest {
             lab.assertConverged(listOf(alice, bob), atLeast = 2, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { alice.dmThreadWith(bob)(it) }
         }
 
+    /**
+     * #367: a group frame that met no seed is one the ledger must not keep. Carol writes to the group under a new chain
+     * while Bob is off the relay and on no radio. A day later Bob comes back to a relay slow to answer his DM scope with
+     * Carol, where her seed waits, and pulls her frame from the group scope in the band: custody refuses it as dead on
+     * arrival, it fails `GROUP_RATCHET_NO_KEY`, and `InboundPipeline.mayOpenLater` keeps its accounted id off disk (ADR
+     * 2026-11.p76f). Bob restarts and Carol's seed lands over a radio. No custody anywhere holds the frame by then, so
+     * only the spool's re-pull can open it, and a row written for it would have lost the message for good.
+     */
+    @Test
+    fun aGroupFramePulledAheadOfItsSeedOpensOnTheRestartsRePull() =
+        runBlocking {
+            val spool = FakeSpool()
+            val (alice, bob, carol) = lab.threeOnOneRelay(spool, rounds)
+            val groupId = alice.createGroup(bob, carol)
+            assertTrue(alice.sendGroup(groupId, "founded"))
+            lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
+            lab.unlink(alice, bob)
+            lab.unlink(alice, carol)
+            lab.unlink(bob, carol)
+            listOf(alice, bob, carol).forEach { lab.awaitGroupScope(it, groupId) }
+            lab.awaitDmScope(bob, carol)
+            val groupScope = checkNotNull(bob.scopeStatus(groupId)).scopeHex
+            val seedScope = checkNotNull(bob.dmScopeStatus(carol)).scopeHex
+
+            // Bob off every path while Carol mints her chain: her seed to him rides only her custody and their DM scope.
+            lab.leaveRelay(bob)
+            val groupBefore = spool.pushedTo(groupScope).toSet()
+            assertTrue(carol.sendGroup(groupId, "ahead of my seed"))
+            val newInGroup = { spool.pushedTo(groupScope).toSet() - groupBefore }
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (newInGroup().isNotEmpty()) 1 else 0 }
+            // Carol's frames to the group, each sealed under the chain her seed carries.
+            val carols = newInGroup()
+
+            // The band, taken before the jump: what a node republishes after it is fresh, and custody keeps it.
+            val band = spool.pushedTo(groupScope).toSet()
+            // A day on, every custody copy is gone: Carol's, and Alice's of the frame and of the seed she carried. Alice and
+            // Carol settle the band first: each pulls back what she pushed before the jump, and her router relays a copy
+            // it admits onto whatever radio she has, so Carol's own pass must be over before Bob links to her.
+            lab.clock.advance(BAND_AGE_MS)
+            listOf(alice, carol).forEach { node ->
+                node.manager.refreshRelays()
+                assertTrue(
+                    "${node.name} never settled the group's band of ${band.size}: ${bandRow(node, groupId)} ${node.metrics.spool()}",
+                    lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(node, groupId, band)) 1 else 0 },
+                )
+            }
+            // The relay holds Bob's SUB of the pair scope (Carol's was answered long ago), so his group scope is pulled
+            // first, and Carol's outbox re-sending the seed when Bob reappears cannot race it.
+            spool.holdSubscriptions(seedScope)
+            lab.rejoinRelay(bob)
+            assertTrue(
+                "bob never settled the group's band of ${band.size}: ${bandRow(bob, groupId)} ${bob.metrics.spool()}",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, groupId, band)) 1 else 0 },
+            )
+            assertTrue("bob never met Carol's frame keyless", bob.drops(DropReason.GROUP_RATCHET_NO_KEY) > 0)
+            assertFalse("bob read Carol's frame with no seed", bob.reads(groupId, "ahead of my seed"))
+            val kept = bob.accountedRows()
+            assertTrue("the ledger kept the rest of the band", (band - carols).any { it in kept })
+            assertEquals("the ledger kept a frame that may open later", emptySet<String>(), carols intersect kept)
+
+            // A restart off the relay, then the seed: Carol's outbox re-sends it when Bob appears on her radio, and with the
+            // frame in no custody, nothing opens it yet.
+            lab.leaveRelay(bob)
+            spool.releaseSubscriptions(seedScope)
+            bob.restart()
+            lab.link(bob, carol)
+            assertTrue(
+                "carol's seed never reached bob",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bob.holdsGroupChainFrom(groupId, carol)) 1 else 0 },
+            )
+            bob.transport.awaitInboundDrained()
+            assertFalse("bob read Carol's frame from a copy other than the spool's", bob.reads(groupId, "ahead of my seed"))
+
+            lab.rejoinRelay(bob)
+            assertTrue(
+                "the restart's re-pull never opened Carol's frame",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bob.reads(groupId, "ahead of my seed")) 1 else 0 },
+            )
+
+            lab.linkAll(alice to bob, alice to carol)
+            lab.assertConverged(listOf(alice, bob, carol), atLeast = 2, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { groupId }
+        }
+
+    /**
+     * #367 with #301's squat: a fork that read Alice's DM id floods junk under it to Bob over a radio before his spool
+     * pulls the real DM, in the band. The router marks the id on the junk and dedups the spool's copy, so
+     * `MeshRouter.handleInbound` answers false and the ledger keeps no row for it (ADR 2026-11.p76f): the copy that won
+     * the dedup said nothing about Alice's frame. Custody refuses both copies as a day old, so after a restart the
+     * spool's re-pull is the real DM's one way in, and it opens.
+     */
+    @Test
+    fun aDmIdSquattedAheadOfTheSpoolPullOpensOnTheRestartsRePull() =
+        runBlocking {
+            val spool = FakeSpool()
+            val alice = lab.node("alice", rounds, spool = spool).apply { setDisplayName("Alice") }
+            val bob = lab.node("bob", rounds, spool = spool).apply { setDisplayName("Bob") }
+            val mallory = lab.node("mallory").apply { setDisplayName("Mallory") }
+            lab.meetOnTheRelay(alice, bob)
+            val scope = checkNotNull(bob.dmScopeStatus(alice)).scopeHex
+
+            lab.leaveRelay(bob)
+            val sentAt = lab.clock.now()
+            assertTrue(alice.sendDm(bob, "the real one"))
+            val real = alice.decrypted(alice.dmWith(bob)).single { it.second == "the real one" }.first
+            // The real DM's own blob, named by opening what the scope holds: other frames of Alice's may land beside it.
+            val realBlobs: suspend () -> Set<String> = { alice.dmScopeFrameIds(bob, spool).filterValues { it == real }.keys }
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (realBlobs().isNotEmpty()) 1 else 0 }
+            val realBlob = realBlobs()
+
+            // The band, taken before the jump: what a node republishes after it is fresh, and custody keeps it.
+            val band = spool.pushedTo(scope).toSet()
+            lab.clock.advance(BAND_AGE_MS)
+            // The fork stamps its junk with the real DM's time, so custody refuses it too and only the router's mark holds.
+            val fork = LabSybil(seed = 3_670, name = "Squatter")
+            lab.link(mallory, bob)
+            mallory.flood(fork.profile(lab.clock.now()))
+            mallory.flood(fork.dm(to = bob.nodeId, sentAt = sentAt, id = real))
+            bob.transport.awaitInboundDrained()
+            lab.unlink(mallory, bob)
+            val deduped = bob.metrics.frames().framesDeduped
+
+            lab.rejoinRelay(bob)
+            assertTrue(
+                "bob never settled the band of ${band.size}: ${bandRow(bob, alice.nodeId)} ${bob.metrics.spool()}",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, alice.nodeId, band)) 1 else 0 },
+            )
+            assertTrue("the router let the real DM past the squat", bob.metrics.frames().framesDeduped > deduped)
+            assertFalse("bob read the real DM past the squat", bob.holdsOpened(bob.dmWith(alice), real))
+            val kept = bob.accountedRows()
+            assertTrue("the ledger kept the rest of the band", (band - realBlob).any { it in kept })
+            assertEquals("the ledger kept a copy the router dropped", emptySet<String>(), realBlob intersect kept)
+
+            bob.restart()
+            bob.manager.refreshRelays()
+            assertTrue(
+                "the restart's re-pull never opened the real DM",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bob.holdsOpened(bob.dmWith(alice), real)) 1 else 0 },
+            )
+
+            lab.link(alice, bob)
+            lab.assertConverged(listOf(alice, bob), atLeast = 3, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { alice.dmThreadWith(bob)(it) }
+        }
+
+    /** Whether [this] node holds an opened message reading [body] in [conversationId]. */
+    private suspend fun LabNode.reads(
+        conversationId: String,
+        body: String,
+    ): Boolean = decrypted(conversationId).any { it.second == body }
+
+    /** Whether [this] node holds the message [id] opened in [conversationId]. */
+    private suspend fun LabNode.holdsOpened(
+        conversationId: String,
+        id: String,
+    ): Boolean = decrypted(conversationId).any { it.first == id }
+
     /** The blob ids [this] node's accounted ledger holds now, every spool and scope. */
     private suspend fun LabNode.accountedRows(): Set<String> =
         db
@@ -116,15 +272,15 @@ class SpoolBandLabTest {
             .live(lab.clock.now())
             .mapTo(HashSet()) { it.blobIdHex }
 
-    /** [node]'s scopes with [peer], as the debug bridge reads them: the failure message's evidence. */
+    /** [node]'s scopes labelled [label] (a DM peer's id, a group's), as the debug bridge reads them: the failure message's evidence. */
     private fun bandRow(
         node: LabNode,
-        peer: LabNode,
+        label: String,
     ): List<String> =
         node.manager
             .spoolStatus()
             .flatMap { it.scopes }
-            .filter { it.label == peer.nodeId }
+            .filter { it.label == label }
             .map { "${it.label} conv=${it.converged} local=${it.localCount} spool=${it.spoolCount} acc=${it.accountedCount}" }
 
     /** [node]'s DM scope with [peer], as its relay status names it. */
@@ -139,20 +295,22 @@ class SpoolBandLabTest {
             .scopeHex
 
     /**
-     * Whether [node]'s scope with [peer] has accounted the whole [band] and reads converged. The count is what makes it a
-     * fact about the band: `converged` alone still holds the last round's answer until the first round after the jump
-     * runs, and every band blob is past custody's 24 h, so each one is accounted once its round is done. That round has
-     * written them to the ledger before the next one can read converged.
+     * Whether [node]'s scope labelled [label] (a DM peer's id, a group's) has accounted the whole [band] and reads
+     * converged. The count is what makes it a fact about the band: `converged` alone still holds the last round's answer
+     * until the first round after the jump runs, and every band blob is past custody's 24 h, so each one is accounted once
+     * its round is done. That round has written them to the ledger, as far as each may be written, before the next one
+     * can read converged. [band] is taken before the jump: a frame published after it is fresh, custody keeps it, and it
+     * is never accounted.
      */
     private fun bandSettled(
         node: LabNode,
-        peer: LabNode,
+        label: String,
         band: Set<String>,
     ): Boolean =
         node.manager
             .spoolStatus()
             .flatMap { it.scopes }
-            .filter { it.label == peer.nodeId }
+            .filter { it.label == label }
             .let { scopes -> scopes.isNotEmpty() && scopes.all { it.converged } && scopes.any { it.accountedCount >= band.size } }
 
     private companion object {

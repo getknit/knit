@@ -64,15 +64,15 @@ class LabSybil(
 
     /**
      * A DM to [to] stamped [sentAt], which the fork picks: a custodial frame every carrier holds for a day. With
-     * [signedBytes], its noise is sized so the frame's `signed` is exactly that long (custody's byte cap, #227).
+     * [signedBytes], its noise is sized so the frame's `signed` is exactly that long (custody's byte cap, #227). With
+     * [id], it squats another author's frame id, read off the air or a carried envelope (#301).
      */
     fun dm(
         to: String,
         sentAt: Long,
         signedBytes: Int? = null,
+        id: String = FrameId.new(),
     ): WireEnvelope {
-        val id = FrameId.new()
-
         fun frame(ct: Int) =
             RelayEnvelope(
                 type = FrameType.CHAT,

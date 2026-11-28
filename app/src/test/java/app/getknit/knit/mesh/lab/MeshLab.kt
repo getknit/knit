@@ -129,6 +129,7 @@ import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.inet.DirectLinkTransport
 import app.getknit.knit.mesh.inet.DirectLinks
 import app.getknit.knit.mesh.inet.FakeLinkNet
@@ -194,6 +195,7 @@ import app.getknit.knit.mesh.spool.RelayInvite
 import app.getknit.knit.mesh.spool.ScopeConfig
 import app.getknit.knit.mesh.spool.ScopeStatus
 import app.getknit.knit.mesh.spool.ScopeSync
+import app.getknit.knit.mesh.spool.hex
 import app.getknit.knit.mesh.spool.spoolRoutePeers
 import app.getknit.knit.moderation.ImageModerator
 import app.getknit.knit.moderation.ImageScreeningService
@@ -1627,6 +1629,28 @@ class LabNode internal constructor(
 
     /** The [app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto.rootTag] of the session this node holds with [peer] now. */
     suspend fun rootTagFor(peer: LabNode): Long? = ratchetSessions.rootTagFor(peer.nodeId)
+
+    /**
+     * The envelope id of each blob [spool] took into the live DM scope this node shares with [peer], by blob id, each
+     * opened with the pair's own keys (`ScopeRegistry`'s derivation from the exported root). The spool cannot say whose a
+     * blob is, so a scenario that must name one frame's blob opens them; a blob the keys do not open is left out.
+     */
+    suspend fun dmScopeFrameIds(
+        peer: LabNode,
+        spool: FakeSpool,
+    ): Map<String, String> {
+        val root = ratchetSessions.exportedRoots().firstOrNull { it.peerId == peer.nodeId }?.pairwiseRoot ?: return emptyMap()
+        val scopeId = ScopeCrypto.dmScopeId(root, nodeId, peer.nodeId)
+        val keys = ScopeCrypto.dmSealKeys(root, nodeId, peer.nodeId)
+        return spool
+            .pushedTo(hex(scopeId))
+            .toSet()
+            .mapNotNull { blobId ->
+                val blob = spool.pushedData[blobId] ?: return@mapNotNull null
+                val unsealed = runCatching { ScopeCrypto.open(keys, scopeId, blob) }.getOrNull() ?: return@mapNotNull null
+                WireCodec.decodeEnvelope(unsealed.signed)?.let { blobId to it.id }
+            }.toMap()
+    }
 
     /** Whether our session with [peer] is our own unanswered flagged reset (`RatchetSessions.ownPendingResets`). */
     suspend fun holdsOwnPendingResetTo(peer: LabNode): Boolean = ratchetSessions.ownPendingResets().any { it.peerId == peer.nodeId }

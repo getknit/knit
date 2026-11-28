@@ -118,6 +118,11 @@ Kept true by:
   - `a scope's accounted rows go when it leaves the table, never because a table lacks it yet`.
 - `CommonsSyncTest.a commons is never written to the accounted ledger, so a restart pulls the room again`.
 - `RoomSpoolAccountedLedgerTest` and `KnitDatabaseMigrationTest`'s 40 → 41 case.
+- `SpoolBandLabTest` (#367), each failing when every pulled id is written:
+  - `aGroupFramePulledAheadOfItsSeedOpensOnTheRestartsRePull`: a band group frame pulled before its seed keeps no
+    row, and after a restart and the seed, the re-pull opens it;
+  - `aDmIdSquattedAheadOfTheSpoolPullOpensOnTheRestartsRePull`: a band DM whose id a fork squatted on the radio
+    first keeps no row, and the re-pull after a restart opens it.
 
 ## Amended by ADR 2026-11.jkmw (2026-11-26)
 
