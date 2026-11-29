@@ -1846,6 +1846,12 @@ runs the `blepair/` classes on both at once, and tears down. (`up [a|b]` / `inst
 one at a time; `KNIT_PAIR_CLASSES=<fqcn>[#method],…` runs a subset.) The classes run in one order on both sides,
 each on the shared `BlePairTest` base:
 
+- `BlePairFirstContactTest`, first: two fresh identities, the smaller adds the larger by link only (`ble-pair-test.sh`
+  mints the peer's `knit://c/…` link and passes it as `knitBlePeerCard`). The larger shows one request with no thread
+  and answers nothing; the smaller's line waits with no confirmed session; after the larger's Add both confirm and a
+  DM goes each way (ADR 2026-11.sc3w). First because every later class DMs, and a DM accepts; it skips on a
+  `KNIT_PAIR_KEEP` run, whose identities already accept each other. Each side logs its turn on the wall clock (B's
+  `adding A back at`, A's `connected at`), so the run log shows A confirmed only after B's Add.
 - `BlePairMessagingTest`: the link, a DM with its ✓✓, a Nearby post, a quoted reply, a reaction, typing, a DM at
   `TextLimits.MESSAGE` in more than ASCII, and a formatted DM and post whose styles land as sent (ADR 2026-10.p95v).
 - `BlePairAttachmentTest`: a photo, and a file through the file door under its own name.

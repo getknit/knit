@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Two emulators meshing over real Bluetooth, with each other and nobody else, and the blepair instrumented classes
-# (BlePairMessagingTest, …Attachment…, …Profile…, …Group…, …Link…) run on both at once.
+# (BlePairFirstContactTest, …Messaging…, …Attachment…, …Profile…, …Group…, …Link…) run on both at once.
 #
 # Each emulator's host stack drives one of knit-ios's nRF52840 dongles through scripts/hci-bridge.py (the route
 # scripts/emulator-hci-bridge.sh sets up), and both bridges run --isolate: Knit's advert UUIDs go out where only the
@@ -61,7 +61,8 @@ IMAGE="system-images;android-34;aosp_atd;x86_64"
 # The classes, in the order both sides run them (the same list on both is what keeps them in step); the link faults
 # go last, so a failure there leaves nothing after it waiting on a link.
 P=app.getknit.knit.blepair
-CLASSES=${KNIT_PAIR_CLASSES:-$P.BlePairMessagingTest,$P.BlePairAttachmentTest,$P.BlePairProfileTest,$P.BlePairGroupTest,$P.BlePairLinkTest}
+# BlePairFirstContactTest goes first: it needs two identities nothing has accepted yet, and every later class DMs.
+CLASSES=${KNIT_PAIR_CLASSES:-$P.BlePairFirstContactTest,$P.BlePairMessagingTest,$P.BlePairAttachmentTest,$P.BlePairProfileTest,$P.BlePairGroupTest,$P.BlePairLinkTest}
 OUT="$ROOT/build/ble-pair"
 # Side → console port and bridge control port (the control port is emulator-hci-bridge.sh's table; the console
 # port is moved out of adb's scan range, above).
@@ -121,6 +122,13 @@ node_id() {
     sed -n 's/.*data="//;s/"$//p' | python3 -c 'import json, sys; print(json.load(sys.stdin)["self"]["nodeId"])'
 }
 
+# The contact link the app on that side mints (`…debug.INTRO --ez card true`), in its `knit://c/…` form: no `#`, so it
+# passes through `adb shell` unquoted. Local only: minting sends nothing, so the pair has exchanged nothing but profiles.
+card_of() {
+  on "$1" shell "am broadcast -f 0x20 -p $PKG -a $PKG.debug.INTRO --ez card true" |
+    sed -n 's/.*data="//;s/"$//p' | python3 -c 'import json, sys; print(json.load(sys.stdin)["schemeUrl"])'
+}
+
 # Debug builds blind their advert by default (ADR 2026-11.xp6d, step 6), and the tests' one-sided faults go by the
 # classic dial order (BlePairTest.isSmaller: the smaller id never dials). So the switch goes off on both sides before a
 # run and back to the default after it (the emulators air on real dongles, and a kept identity would keep an id in the
@@ -178,7 +186,7 @@ cmd_run() {
   dir="$OUT/$stamp"
   mkdir -p "$dir"; ln -sfn "$dir" "$OUT/latest"
 
-  declare -A ids
+  declare -A ids cards
   local dialer=${KNIT_PAIR_DIALER:-} mints=0
   case $dialer in "" | a | b) ;; *) die "KNIT_PAIR_DIALER is a or b, not $dialer" ;; esac
   while :; do
@@ -204,13 +212,18 @@ cmd_run() {
     [ -n "$(runner_of "$side")" ] || die "no instrumentation for $PKG on $(serial_of "$side") (install first)"
   done
   [ "${ids[a]}" != "${ids[b]}" ] || die "both emulators hold the same identity ${ids[a]} (drop KNIT_PAIR_KEEP)"
+  for side in "${SIDES[@]}"; do
+    cards[$side]=$(card_of "$side")
+    [ -n "${cards[$side]}" ] || die "no contact link from $(serial_of "$side")"
+  done
   say "run $stamp: a ${ids[a]} on $(serial_of a), b ${ids[b]} on $(serial_of b)${dialer:+, $dialer dials} (logs: $dir)"
 
   for side in "${SIDES[@]}"; do
     on "$side" logcat -c || true
     ln -sfn "$(readlink -f "$ROOT/build/hci-bridge/latest-$side")" "$dir/bridge-$side"
     timeout 1800 "$ADB" -s "$(serial_of "$side")" shell am instrument -w -e class "$CLASSES" \
-      -e knitBlePeer "${ids[$(other "$side")]}" -e knitBleRun "$stamp" -e knitBleBridge "$(control_of "$side")" \
+      -e knitBlePeer "${ids[$(other "$side")]}" -e knitBlePeerCard "${cards[$(other "$side")]}" \
+      -e knitBleRun "$stamp" -e knitBleBridge "$(control_of "$side")" \
       "$@" "$(runner_of "$side")" >"$dir/$side.instrument.txt" 2>&1 &
     pids+=($!)
   done
