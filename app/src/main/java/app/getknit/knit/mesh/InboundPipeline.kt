@@ -43,6 +43,8 @@ import app.getknit.knit.data.ratchet.LoraDirectSeenRepository
 import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.scopeconfig.ScopeConfigRepository
 import app.getknit.knit.data.settings.BlockListState
+import app.getknit.knit.data.settings.ContactRequestBook
+import app.getknit.knit.data.settings.ContactRequests
 import app.getknit.knit.data.settings.InboundSettings
 import app.getknit.knit.data.video.VideoAttachment
 import app.getknit.knit.data.video.VideoFrames
@@ -352,6 +354,9 @@ class InboundPipeline(
     // Read receipts (ADR 2026-11.z6jw): the read bits and owed riders the instant DM receipt carries — MeshManager's
     // `ReadSync`. The rigs' default reads nothing, so their receipts are byte-identical to before.
     private val reads: ReadRiding = ReadRiding.NONE,
+    // The requests to add someone back (ADR 2026-11.sc3w): a marked intro from a sender whose DM is not accepted records
+    // one, post-commit. Null in a rig that keeps none, which records nothing.
+    private val contactRequests: ContactRequests? = null,
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -2098,7 +2103,7 @@ class InboundPipeline(
             committed
         }
         if (plain.ctl != null) {
-            handleCtlDm(env, plain, me, now, plane, commit, source)
+            handleCtlDm(env, plain, me, now, plane, commit, source, wireHeader.init?.eph)
             return
         }
         deliverChat(
@@ -2233,9 +2238,14 @@ class InboundPipeline(
         commit: suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean,
         // The frame as it arrived, for the one ctl that must have come over its sender's own link (CTL_APP_UPDATE).
         source: InboundFrame? = null,
+        // The X3DH init ephemeral the frame's ratchet header carried, if any: what a request to add us back is keyed by.
+        initEph: ByteArray? = null,
     ) {
         var outcome = CtlOutcome()
-        val committed = commit { under -> outcome = applyCtlInTxn(env, plain, me, now, plane, under) }
+        // Read before the transaction (DataStore cannot enrol in it): a sealed profile from a sender whose DM we have not
+        // accepted keeps the row's photo as it stands (ADR 2026-11.sc3w), see [applySealedProfile].
+        val holdPhoto = plain.ctl == MessageContent.CTL_PROFILE && env.senderId != me && !isAccepted(env.senderId, me)
+        val committed = commit { under -> outcome = applyCtlInTxn(env, plain, me, now, plane, under, holdPhoto) }
         if (!committed) return
         when (plain.ctl) {
             MessageContent.CTL_SESSION_RESET -> {
@@ -2274,6 +2284,7 @@ class InboundPipeline(
                 // before this commit wrote it again (#271, ADR 2026-11.nsbf): re-read it now, as the cleartext path's
                 // [settleBlockMovedMidProfile] does. A block landing after this read is the watch's own to act on.
                 if (env.senderId in settings.blockedNodeIds.first()) onBlocked(env.senderId)
+                if (plain.pr?.contactRequest == true && outcome.openedActive) noteContactRequest(env, initEph, me)
             }
 
             MessageContent.CTL_REACTION -> {
@@ -2303,6 +2314,33 @@ class InboundPipeline(
         }
     }
 
+    /**
+     * A sealed profile marked `contactRequest` opened and committed (ADR 2026-11.sc3w): its sender added us. From a sender
+     * that is not us, not blocked and whose DM we have not accepted, it records a request to add them back, keyed by the
+     * init it rode under, and refreshes the coalesced requests heads-up when one was raised where none stood: a re-send of
+     * the same pending intro (same init) changes nothing, a new init replaces the standing request in silence (a modified
+     * client can mint one per frame), and an init the user dismissed raises nothing. A marked
+     * frame with no init is not an intro (an honest sender marks only while its session is unconfirmed, so every copy
+     * carries one) and records nothing, and so does one that opened under a drained root or as a stale init's remnant
+     * (the caller checks): a custodied copy of an intro from before the sender's reinstall carries the dead init, and
+     * standing it in for the live one would notify again and key a later Dismiss on an init nobody sends any more.
+     * Post-commit and outside the ratchet lock: the store is DataStore. Never a row,
+     * never an ack, never a custody or relay input — the frame was carried before this ran, whatever it decides.
+     */
+    private suspend fun noteContactRequest(
+        env: RelayEnvelope,
+        initEph: ByteArray?,
+        me: String,
+    ) {
+        val store = contactRequests ?: return
+        if (initEph == null || env.senderId == me) return
+        if (env.senderId in settings.blockedNodeIds.first() || isAccepted(env.senderId, me)) return
+        if (store.record(env.senderId, initEph, clock()) == ContactRequestBook.Recorded.RAISED) {
+            metrics.onContactRequestRaised()
+            notifyPendingRequests(me)
+        }
+    }
+
     /** What a ctl DM's in-transaction half changed, for the post-commit actions that answer it. */
     private class CtlOutcome(
         /** The highest seed epoch worth acknowledging (`CTL_GROUP_KEY` only), else null. */
@@ -2320,6 +2358,8 @@ class InboundPipeline(
         val reaction: ReactionEntity? = null,
         /** What a presence key did to the keys held for its sender (`CTL_PRESENCE_KEY` only), else null. */
         val presenceKey: PresenceKeyPolicy.Verdict? = null,
+        /** Whether the frame opened under the active root rather than a drain or a stale init's remnant (`CTL_PROFILE` only). */
+        val openedActive: Boolean = false,
     )
 
     /**
@@ -2336,6 +2376,7 @@ class InboundPipeline(
         now: Long,
         plane: DeliveryPlane,
         under: RatchetSessions.OpenedUnder,
+        holdPhoto: Boolean = false,
     ): CtlOutcome {
         when (plain.ctl) {
             MessageContent.CTL_GROUP_KEY -> {
@@ -2365,7 +2406,10 @@ class InboundPipeline(
             }
 
             MessageContent.CTL_PROFILE -> {
-                return applySealedProfile(env, plain.pr)?.let { CtlOutcome(avatarToPull = it.pull, released = it.release) } ?: CtlOutcome()
+                // Whether it opened under the active root: only the live era's init may stand as a request (ADR 2026-11.sc3w).
+                return applySealedProfile(env, plain.pr, holdPhoto)
+                    ?.let { CtlOutcome(avatarToPull = it.pull, released = it.release, openedActive = under.active) }
+                    ?: CtlOutcome(openedActive = under.active)
             }
 
             MessageContent.CTL_SCOPE_CONFIG -> {
@@ -2623,6 +2667,7 @@ class InboundPipeline(
     private suspend fun applySealedProfile(
         env: RelayEnvelope,
         pr: ProfilePayload?,
+        holdPhoto: Boolean = false,
     ): SealedProfile? {
         val payload = pr ?: return null
         // No pinned peer row means we have never seen their cleartext profile, which cannot happen for a
@@ -2635,7 +2680,12 @@ class InboundPipeline(
         // A payload predating this build's version field reads 0 and is ignored rather than treated as
         // ancient-but-valid — an unversioned update cannot be ordered, so it must not be applied.
         if (version <= 0L || version < existing.updatedAt) return null
-        val advertised = payload.avatarHash
+        // From a sender whose DM we have not accepted (an intro asking to be added back, a stranger's fan-out), the photo
+        // stays as the row has it (ADR 2026-11.sc3w): the sealed copy alone may name a hash, and a want for it would tell
+        // its sender this intro opened here — the one thing a held answer keeps from them. The cleartext profile's photo,
+        // which every carrier sees anyway, still lands by its own path; the sealed one comes with the first sealed
+        // profile after the user adds them back.
+        val advertised = if (holdPhoto) existing.advertisedAvatar else payload.avatarHash
         // Held decides the pull (a held blob is never asked for again); adoptable decides the row.
         val haveAvatar = advertised != null && blobStore.has(advertised)
         val name = TextLimits.cleanReceived(payload.name, TextLimits.DISPLAY_NAME)
@@ -2648,10 +2698,19 @@ class InboundPipeline(
                 // Clean inbound, as the cleartext path does: our own cap and line rules bound only what we originate.
                 name = name,
                 status = TextLimits.cleanReceived(payload.status, TextLimits.STATUS),
-                avatarHash = resolveAvatarHash(advertised, avatarAdoptable(advertised), existing.avatarHash),
+                avatarHash =
+                    if (holdPhoto) {
+                        existing.avatarHash
+                    } else {
+                        resolveAvatarHash(
+                            advertised,
+                            avatarAdoptable(advertised),
+                            existing.avatarHash,
+                        )
+                    },
                 // Decided at once, as the cleartext writer does (ADR 2026-11.4ckq): the durable want of a sealed photo.
                 advertisedAvatar = advertised,
-                advertisedKnown = true,
+                advertisedKnown = existing.advertisedKnown || !holdPhoto,
                 updatedAt = version,
                 // The whole presentation set moves together (see ProfilePayload): a field this path did not
                 // copy would be reverted by every sealed update after the cleartext frame that set it.
@@ -2684,6 +2743,7 @@ class InboundPipeline(
         // wire: the change is a pure function of two values both ends already hold.
         peerPresentationNotices(env.senderId, existing, name, advertised, version)
         // Released after the commit, in [handleCtlDm]'s CTL_PROFILE branch: never from inside it (the ratchet lock is held).
+        if (holdPhoto) return SealedProfile(pull = null, release = emptyList())
         return SealedProfile(pull = advertised?.takeIf { !haveAvatar }, release = releasedByProfile(existing, advertised))
     }
 
@@ -4429,8 +4489,16 @@ class InboundPipeline(
     private suspend fun notifyPendingRequests(me: String) {
         val acceptance = acceptance(me)
         val blocked = settings.blockedNodeIds.first()
+        // A standing request to add someone back is a request too, one per sender: with a thread from that sender it is
+        // that thread's row, so the union counts each once (a DM's conversation id is its peer's node id).
+        val requesters =
+            contactRequests
+                ?.standing
+                ?.first()
+                .orEmpty()
+                .map { it.nodeId }
         val count =
-            messages.distinctConversations().count { id ->
+            (messages.distinctConversations() + requesters).toSet().count { id ->
                 id != Conversations.NEARBY && id !in blocked && !acceptance.isAccepted(id)
             }
         notifier.notifyMessageRequests(count)

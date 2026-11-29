@@ -166,6 +166,10 @@ object SettingsKeys {
     const val MESHCORE_SEALED_VERSION = "meshcore_sealed_version"
     const val MESHCORE_PUBLISHED = "meshcore_published"
 
+    // The requests to add someone back that stand here, and the ones dismissed (ADR 2026-11.sc3w, `ContactRequestStore`):
+    // one JSON value. Rides a backup, as the accepted set it feeds does; matches no [TRANSIENT_PREFIXES] entry.
+    const val CONTACT_REQUESTS = "contact_requests"
+
     /**
      * Keys a backup never carries: state about *this phone's* radios and ROM (the Aware give-up and
      * initiator-hold journals, the model poison-pill latch), and the paired LoRa board's address, names and

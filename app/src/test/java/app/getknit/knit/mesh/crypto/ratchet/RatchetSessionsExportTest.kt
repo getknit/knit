@@ -41,6 +41,14 @@ class RatchetSessionsExportTest {
     ) {
         val ik = RatchetCrypto.generateKeyPair()
         val spks = mutableMapOf(1 to RatchetCrypto.generateKeyPair())
+
+        // The DM acceptance a never-sealed responder's export waits on (ADR 2026-11.sc3w): every peer unless a case
+        // turns [acceptsAll] off, then only [accepted].
+        var acceptsAll = true
+
+        // Each batch the facade asked [accepted] about, in order.
+        val quietAsks = mutableListOf<Set<String>>()
+        val accepted = mutableSetOf<String>()
         val db: KnitDatabase =
             Room
                 .inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), KnitDatabase::class.java)
@@ -51,6 +59,10 @@ class RatchetSessionsExportTest {
                 store = RatchetRepository(db.ratchetDao(), clock = { T }),
                 dhIdentityPriv = { ik.priv },
                 spkPrivFor = { spks[it]?.priv },
+                exportsQuiet = { ids ->
+                    quietAsks += ids
+                    if (acceptsAll) ids else ids.intersect(accepted)
+                },
             )
         val changes = mutableListOf<String>()
         lateinit var peer: Side
@@ -554,6 +566,167 @@ class RatchetSessionsExportTest {
             RatchetSessions.RestoreReRoot.NOT_OWED,
             RatchetSessions.restoreReRoot(onPkid3, gone - 1, sentAt + floor, reRootsSoFar = 0),
         )
+    }
+
+    // ---- A never-sealed responder of a peer not accepted exports nothing (ADR 2026-11.sc3w, #290) ----
+
+    /** One seal path of the facade, as a responder would make it to the peer that started the session. */
+    private enum class SealPath { DM, DM_TAGGED, ANSWER, CTL_ANSWER, CTL_DM }
+
+    private suspend fun Side.sealVia(
+        path: SealPath,
+        now: Long,
+    ) {
+        val spk = RatchetEngine.PeerPrekey(id = 1, pub = peer.spks.getValue(1).pub)
+        val text = "receipt".toByteArray()
+        val ok =
+            when (path) {
+                SealPath.DM -> {
+                    sessions.sealDm(peer.nodeId, peer.ik.pub, spk, text, AAD, now) != null
+                }
+
+                SealPath.DM_TAGGED -> {
+                    sessions.sealDmTagged(peer.nodeId, peer.ik.pub, spk, text, AAD, now) != null
+                }
+
+                SealPath.ANSWER -> {
+                    sessions.sealAnswer(peer.nodeId, peer.ik.pub, spk, text, AAD, now) is RatchetSessions.AnswerSeal.Sealed
+                }
+
+                SealPath.CTL_ANSWER -> {
+                    sessions.sealCtl(true, peer.nodeId, peer.ik.pub, spk, text, AAD, now, EncEnvelope.VERSION_RATCHET) is
+                        RatchetSessions.AnswerSeal.Sealed
+                }
+
+                SealPath.CTL_DM -> {
+                    sessions.sealCtl(false, peer.nodeId, peer.ik.pub, spk, text, AAD, now, EncEnvelope.VERSION_RATCHET) is
+                        RatchetSessions.AnswerSeal.Sealed
+                }
+            }
+        assertTrue("$path sealed", ok)
+    }
+
+    @Test
+    fun aNeverSealedResponderOfAPeerNotAcceptedExportsNothingUntilAccepted() =
+        runTest {
+            val (a, b) = pair()
+            b.acceptsAll = false
+            b.open(a.seal("an intro", T), T)
+            assertTrue("the responder holds a confirmed session", checkNotNull(b.sessions.sessionFor(a.nodeId)).confirmed)
+            assertNull("but tells no relay so", b.export())
+            assertNull("and the initiator, unanswered, exports nothing either: symmetric", a.export())
+
+            b.accepted += a.nodeId
+            val changes = b.changes.size
+            b.sessions.exportPolicyChanged(a.nodeId)
+            assertEquals("the accept is reported", changes + 1, b.changes.size)
+            assertEquals(a.nodeId, b.changes.last())
+            assertTrue(checkNotNull(b.export()).confirmed)
+        }
+
+    @Test
+    fun theFirstSealOnEveryPathExportsAndReportsOnce() =
+        runTest {
+            for ((i, path) in SealPath.entries.withIndex()) {
+                val (a, b) = pair()
+                b.acceptsAll = false
+                val at = T + i * 10L
+                b.open(a.seal("an intro", at), at)
+                assertNull("$path: quiet before", b.export())
+                val changes = b.changes.size
+
+                b.sealVia(path, at + 1)
+                assertNotNull("$path: a peer we have revealed ourselves to exports", b.export())
+                assertEquals("$path: the first seal is reported", changes + 1, b.changes.size)
+
+                b.sealVia(path, at + 2)
+                assertEquals("$path: once per row", changes + 1, b.changes.size)
+            }
+        }
+
+    /** The same first seal to a peer the user accepted moved nothing a collector can see, so nothing is reported. */
+    @Test
+    fun theFirstSealToAnAcceptedPeerReportsNothing() =
+        runTest {
+            for ((i, path) in SealPath.entries.withIndex()) {
+                val (a, b) = pair()
+                val at = T + i * 10L
+                b.open(a.seal("an intro", at), at)
+                val view = checkNotNull(b.export())
+                val changes = b.changes.size
+                b.sealVia(path, at + 1)
+                assertEquals("$path: nothing moved", changes, b.changes.size)
+                assertArrayEquals(view.pairwiseRoot, checkNotNull(b.export()).pairwiseRoot)
+            }
+        }
+
+    /** Acceptance is read once per derivation, for the quiet sessions alone, and not at all when there are none. */
+    @Test
+    fun theExportAsksAboutQuietSessionsInOneBatchAndOnlyWhenThereAreSome() =
+        runTest {
+            val (a, b) = established()
+            // The responder's first seal asked once, to know whether ending its quiet moved anything (reportSealChange).
+            assertEquals(listOf(setOf(a.nodeId)), b.quietAsks)
+            b.quietAsks.clear()
+            a.export()
+            b.export()
+            assertTrue("no quiet session, no read", a.quietAsks.isEmpty() && b.quietAsks.isEmpty())
+
+            val (c, d) = pair()
+            d.acceptsAll = false
+            d.open(c.seal("an intro", T), T)
+            d.export()
+            assertEquals(listOf(setOf(c.nodeId)), d.quietAsks)
+        }
+
+    @Test
+    fun anInitiatorAndAnAnsweredResponderExportWhateverTheAcceptance() =
+        runTest {
+            val (a, b) = established()
+            a.acceptsAll = false
+            b.acceptsAll = false
+            assertTrue(checkNotNull(a.export()).confirmed)
+            assertTrue("it sealed its answer", checkNotNull(b.export()).confirmed)
+        }
+
+    /**
+     * The design pass's finding 2: a per-root test made the responder quiet again once it adopted the peer's reset
+     * (a replacement nulls the send chain), so a pair on the relay alone lost the scope the reset's answer had to ride
+     * while the answer was held — a deadlock. Per row, the peer we have sealed to keeps its scope through it.
+     */
+    @Test
+    fun aReRootedResponderThatSealedUnderAnEarlierRootKeepsExporting() =
+        runTest {
+            val (a, b) = established()
+            b.acceptsAll = false
+            val reset = sealed(a.reset(T1))
+            b.open(reset.envelope, T1 + 1)
+            val state = checkNotNull(b.sessions.sessionFor(a.nodeId))
+            assertFalse(state.weAreInitiator)
+            assertNull("nothing sealed under the new root yet", state.sendChainKey)
+            val view = checkNotNull(b.export()) { "the scope stays" }
+            assertArrayEquals(exported(b.root()), view.pairwiseRoot)
+        }
+
+    @Test
+    fun aResponderThatNeverSealedStaysQuietThroughThePeersReset() =
+        runTest {
+            val (a, b) = pair()
+            b.acceptsAll = false
+            b.open(a.seal("an intro", T), T)
+            // The peer's reset over its own unanswered init (a marker under it, ADR 2026-09.qerd): still nothing of ours.
+            val reset = sealed(a.reset(T1 + RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS, RatchetSessions.ResetCause.ON_DEMAND))
+            b.open(reset.envelope, T1 + RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS + 1)
+            assertNull(b.export())
+        }
+
+    @Test
+    fun neverSealedReadsTheRowAlone() {
+        val responder =
+            RatchetEngine.SessionState(peerId = "p", confirmed = true, weAreInitiator = false, root = ByteArray(32), establishedAt = 1L)
+        assertTrue(RatchetSessions.neverSealed(responder))
+        assertFalse("sealed once, under any root", RatchetSessions.neverSealed(responder.copy(sendEpoch = 1, sendChainKey = null)))
+        assertFalse("our own init", RatchetSessions.neverSealed(responder.copy(weAreInitiator = true, confirmed = false)))
     }
 
     private companion object {

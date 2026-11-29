@@ -763,6 +763,10 @@
     <string name="message_requests_block_confirm_body">Anda tidak akan menerima pesan darinya, dan permintaan ini dihapus.</string>
     <string name="message_requests_delete_confirm_title">Hapus permintaan?</string>
     <string name="message_requests_delete_confirm_body">Percakapan ini hanya akan dihapus dari perangkat ini.</string>
+    <string name="message_requests_added_you">Menambahkan Anda</string>
+    <string name="message_requests_add">Tambah</string>
+    <string name="message_requests_add_desc">Tambahkan %1$s juga</string>
+    <string name="message_requests_dismiss">Abaikan</string>
     <string name="donate_title">Dukung Knit</string>
     <string name="donate_blurb">Knit gratis, tanpa iklan dan tanpa pelacakan, dan didanai oleh para pendukungnya. Knit adalah pekerjaan penuh waktu developernya. Para pendukung membantu membayar tagihannya dan menjaga server Knit tetap berjalan.</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1073,7 +1077,7 @@
     <string name="add_contact_title">Tambah kontak</string>
     <string name="add_contact_link_title">Tambah lewat tautan</string>
     <string name="add_contact_clip_label">Tautan kontak Knit</string>
-    <string name="add_contact_caption">Tempel tautan kontak yang dikirim seseorang, atau buka dari pesan tempat tautan itu datang. Kirim juga tautan Anda — Anda baru terhubung setelah Anda berdua saling menambahkan tautan.</string>
+    <string name="add_contact_caption">Tempel tautan kontak yang dikirim seseorang, atau buka dari pesan tempat tautan itu datang. Setelah ponsel Anda berdua bisa saling menjangkau lewat Bluetooth atau Wi-Fi, langsung atau melalui ponsel lain, dia akan menerima permintaan untuk menambahkan Anda juga. Jika Anda berdua berjauhan, kirim juga tautan Anda.</string>
     <string name="add_contact_input_label">Tautan kontak</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Tempel</string>
@@ -1085,13 +1089,13 @@
     <string name="add_contact_importing">Menambahkan…</string>
     <string name="add_contact_already">%1$s sudah ada di kontak Anda. Menambahkan lagi hanya menyegarkan koneksi.</string>
     <string name="add_contact_blocked">Anda telah memblokir orang ini.</string>
-    <string name="add_contact_relays_off">Relai internet nonaktif, jadi Anda akan terhubung saat berdekatan atau lewat LoRa. Aktifkan relai di Setelan untuk terhubung lewat internet.</string>
+    <string name="add_contact_relays_off">Relai internet nonaktif, jadi Anda akan terhubung setelah ponsel Anda berdua bisa saling menjangkau dari dekat. Aktifkan relai di Setelan untuk terhubung lewat internet juga.</string>
     <string name="add_contact_relay_hint">%1$s memakai relai yang tidak Anda pakai. Tambahkan untuk tetap terhubung lewat internet saat Anda berdua di luar jangkauan radio.</string>
     <string name="add_contact_relay_add">Tambahkan</string>
     <string name="add_contact_mismatch">Kunci tautan ini tidak cocok dengan kunci yang sudah Anda miliki untuk %1$s. Minta dia memastikan nomor keamanannya.</string>
     <string name="add_contact_invalid">Itu bukan tautan kontak Knit.</string>
-    <string name="intro_status_awaiting_key">Menunggu bisa menjangkau %1$s — terhubung setelah perangkatnya terdengar di sekitar, lewat LoRa, atau lewat relai. Jika Anda menambahkannya dari tautan, dia juga perlu menambahkan tautan Anda.</string>
-    <string name="intro_status_waiting">Menunggu jawaban dari perangkat %1$s.</string>
+    <string name="intro_status_awaiting_key">Menunggu bisa menjangkau %1$s. Setelah ponsel Anda berdua bisa saling menjangkau lewat Bluetooth atau Wi-Fi, langsung atau melalui ponsel lain, dia akan menerima permintaan untuk menambahkan Anda juga. Jika Anda berdua berjauhan, kirim juga tautan Anda.</string>
+    <string name="intro_status_waiting">Menunggu %1$s menambahkan Anda juga. Permintaan Anda sampai saat ponsel Anda berdua bisa saling menjangkau lewat Bluetooth atau Wi-Fi, langsung atau melalui ponsel lain. Jika Anda berdua berjauhan, kirim juga tautan Anda.</string>
     <string name="intro_status_connected">Terhubung — Anda berdua bisa saling mengirim pesan lewat jalur apa pun yang sama-sama tersedia.</string>
     <string name="scan_hint">Arahkan kamera ke kode orang lain.</string>
     <string name="scan_permission_denied">Knit memerlukan akses kamera untuk memindai kode kontak. Anda bisa mengaktifkannya di Setelan.</string>

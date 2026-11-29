@@ -65,7 +65,11 @@ the link on them), and a plain link whose two HELLOs both carry the bit is refus
 presentation field rides all three, except the sealed-only ones, which `ProfileContent` must never gain: the supporter
 badges (label 8) and the MeshCore board's key (label 9, `meshcoreKey`, ADR 2026-11.gsqu's Stage 4 amendment: no capability
 bit, its presence is the claim). A receiver keeps each where the cleartext writer cannot reach it, and only a sealed profile
-that passes the version gate replaces it (`docs/WIRE_COMPAT.md`).
+that passes the version gate replaces it (`docs/WIRE_COMPAT.md`). `contactRequest` (label 11, ADR 2026-11.sc3w) is
+sealed-only too, but it is a property of the frame and not presentation: `true` on every copy of an intro its sender sent
+because its user added the recipient (`IntroSync`'s `IntroPurpose.REQUEST`), absent otherwise, and never stored on the
+peer row. It raises a request to add the sender back (`ContactRequestStore`) when it opens, under the active root, from a
+sender whose DM is not accepted.
 
 `WireCodec` exposes `encodeWire`/`decodeWire` (WireEnvelope), `encodeEnvelope`/`decodeEnvelope`
 (RelayEnvelope), and `encodePayload`/`decodePayload<T>` (content) — see `docs/WIRE_COMPAT.md`.

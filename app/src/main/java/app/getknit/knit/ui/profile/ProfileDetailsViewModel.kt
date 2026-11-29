@@ -191,7 +191,7 @@ class ProfileDetailsViewModel(
     private val peers: PeerRepository,
     groups: GroupRepository,
     metPeers: MetPeerRepository,
-    meshManager: MeshController,
+    private val meshManager: MeshController,
     private val settings: SettingsStore,
     identity: Identity,
     messages: MessageRepository,
@@ -474,10 +474,18 @@ class ProfileDetailsViewModel(
         viewModelScope.launch { peers.setVerified(nodeId, false) }
     }
 
-    /** Compares a scanned identity QR with the pinned key; marks verified on an exact match. */
+    /**
+     * Compares a scanned identity QR with the pinned key; on an exact match marks verified and registers the intro that
+     * asks them to add us back, as Add contact's scan does (ADR 2026-11.sc3w).
+     */
     fun onScanned(payload: String) {
         val matches = scannedMatchesPinned(payload)
-        if (matches) markVerified()
+        if (matches) {
+            viewModelScope.launch {
+                peers.setVerified(nodeId, true)
+                meshManager.importContact(nodeId)
+            }
+        }
         _scanResult.value = if (matches) VerifyScanResult.MATCH else VerifyScanResult.MISMATCH
     }
 

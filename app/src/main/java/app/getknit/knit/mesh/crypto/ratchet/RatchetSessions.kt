@@ -32,6 +32,7 @@ import java.security.GeneralSecurityException
  * duplicate delivery on another link) simply makes the commit re-derive or report false — never a
  * lost update, never a double-spent chain step.
  */
+@Suppress("LargeClass") // the one facade every locked block of the DM ratchet goes through: its lock order is kept here
 class RatchetSessions(
     private val store: RatchetStore,
     private val dhIdentityPriv: () -> ByteArray,
@@ -53,6 +54,11 @@ class RatchetSessions(
     // `mesh/lab` shortens it for a scenario that must outwait it, since the open path stamps it on the wall clock. Read on
     // every use, so a unit test can hold the full minute while a reset is refused and then open it without waiting.
     private val resetFloorMs: () -> Long = { RESET_REPLACEMENT_MIN_INTERVAL_MS },
+    // Of the peers given, those whose never-sealed sessions ([neverSealed]) may still export (ADR 2026-11.sc3w, #290):
+    // production keeps the ones whose DM is accepted, over one acceptance snapshot per call. Batched so N quiet
+    // sessions cost one read of the acceptance inputs, not N; asked only when a quiet candidate exists. Read outside
+    // the lock — acceptance reads DataStore and Room, and nothing that slow (or that takes the DB) runs under the mutex.
+    private val exportsQuiet: suspend (peerIds: Set<String>) -> Set<String> = { it },
 ) {
     /**
      * One critical section, in the one global order: transaction OUTER, [mutex] INNER. Every locked
@@ -70,11 +76,14 @@ class RatchetSessions(
      * re-derive its scope table now rather than on its poll. Emitted after the critical section that made
      * the change, never under [mutex]; the collector runs on its own coroutine and reads through [locked],
      * so what it sees is the state the enclosing write transaction committed. Every writer of the session
-     * row reports here except [sealDm] (an initiation from nothing exports nothing, and a seal never moves the
-     * root — the initiator confirms in [commitOpen], when the peer's reply seals against one of our epochs) and
-     * [sweep] (a drain window lapsing is the calendar's, which the poll covers). Our own reset is a writer: it
+     * row reports here except [sweep] (a drain window lapsing is the calendar's, which the poll covers). A seal
+     * ([sealDmTagged], [sealAnswer]) never moves the root — an initiation from nothing exports nothing, and the
+     * initiator confirms in [commitOpen] — but the first seal a responder ever makes ends [neverSealed], which brings
+     * a session [exportsQuiet] held back onto the table (ADR 2026-11.sc3w): reported then, once per row, and only when
+     * it was held back. Our own reset is a writer: it
      * moves a confirmed peer to the reset's view ([pendingResetInit]), and the answer moves it back to the
-     * ordinary one. The emitted value is the peer id; a collector that only wants "something moved" may ignore it.
+     * ordinary one. [exportPolicyChanged] reports a peer whose [exportsQuiet] answer moved, which no session write
+     * shows. The emitted value is the peer id; a collector that only wants "something moved" may ignore it.
      */
     val rootChanges: SharedFlow<String> = rootChangesFlow.asSharedFlow()
 
@@ -89,8 +98,13 @@ class RatchetSessions(
         val prevRoot: ByteArray?,
         val prevRootExpiresAt: Long,
         val pendingResetInit: ByteArray?,
+        // [neverSealed]: whether the export waits on [exportsQuiet], which the first seal ends.
+        val quiet: Boolean,
     ) {
-        fun sameAs(other: ScopeView?): Boolean =
+        fun sameAs(other: ScopeView?): Boolean = sameRoots(other) && quiet == other?.quiet
+
+        /** The same scope roots, whatever [quiet] says: only the export rule could tell the two apart. */
+        fun sameRoots(other: ScopeView?): Boolean =
             other != null &&
                 root.contentEquals(other.root) &&
                 sameBytes(prevRoot, other.prevRoot) &&
@@ -104,7 +118,36 @@ class RatchetSessions(
     }
 
     private fun scopeView(state: RatchetEngine.SessionState?): ScopeView? =
-        state?.takeIf { exports(it) }?.let { ScopeView(it.root, it.prevRoot, it.prevRootExpiresAt, pendingResetInit(it)) }
+        state?.takeIf { exports(it) }?.let { ScopeView(it.root, it.prevRoot, it.prevRootExpiresAt, pendingResetInit(it), neverSealed(it)) }
+
+    /**
+     * Reports [peerId] on [rootChanges] because whether a [neverSealed] session with it may export ([exportsQuiet])
+     * changed — the user accepted the peer's DM, say. Not a session write, so no before/after compare can see it; the
+     * caller that moved the acceptance calls this, after the move is visible, and every collector re-derives. Emitted
+     * outside [mutex], like every report.
+     */
+    fun exportPolicyChanged(peerId: String) {
+        rootChangesFlow.tryEmit(peerId)
+    }
+
+    /**
+     * [reportRootChange] for a seal. A seal moves the view only by ending [neverSealed] (a responder's first frame), and
+     * that changes what [exportedRoots] hands out only when [exportsQuiet] was holding the session back — so then, and
+     * only then, it is reported: a first receipt to an accepted contact moved nothing a collector can see. Read after the
+     * lock, like [exportedRoots]' own read of it.
+     */
+    private suspend fun reportSealChange(
+        peerId: String,
+        before: ScopeView?,
+        after: ScopeView?,
+    ) {
+        val onlyQuietEnded = before != null && before.quiet && after != null && !after.quiet && before.sameRoots(after)
+        if (!onlyQuietEnded) {
+            reportRootChange(peerId, before, after)
+        } else if (peerId !in exportsQuiet(setOf(peerId))) {
+            rootChangesFlow.tryEmit(peerId)
+        }
+    }
 
     /** Reports [peerId] on [rootChanges] when its scope view moved between [before] and [after]. */
     private fun reportRootChange(
@@ -379,12 +422,22 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         confirmedOnly: Boolean = false,
-    ): TaggedSeal? =
-        locked {
-            val existing = store.session(peerId)
-            if (confirmedOnly && existing?.confirmed != true) return@locked null
-            sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)
-        }
+    ): TaggedSeal? {
+        var before: ScopeView? = null
+        var after: ScopeView? = null
+        val sealed =
+            locked {
+                val existing = store.session(peerId)
+                if (confirmedOnly && existing?.confirmed != true) return@locked null
+                sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.also {
+                    before = scopeView(existing)
+                    after = scopeView(it.session)
+                }
+            }
+        // A responder's first ever seal ends [neverSealed]: the one way a seal moves the view.
+        if (sealed != null) reportSealChange(peerId, before, after)
+        return sealed?.tagged
+    }
 
     /** What [sealAnswer] made of one ctl: sealed, declined (nothing to answer under yet), or impossible as [sealDm]'s null. */
     sealed interface AnswerSeal {
@@ -427,13 +480,23 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         rideOwnFirstContact: Boolean = false,
-    ): AnswerSeal =
-        locked {
-            val existing = store.session(peerId)
-            if (existing == null || declinesOwnInit(existing, rideOwnFirstContact)) return@locked AnswerSeal.Declined
-            sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)
-                ?.let { AnswerSeal.Sealed(it.envelope, it.rootTag) } ?: AnswerSeal.CannotSeal
-        }
+    ): AnswerSeal {
+        var before: ScopeView? = null
+        var after: ScopeView? = null
+        val answer =
+            locked {
+                val existing = store.session(peerId)
+                if (existing == null || declinesOwnInit(existing, rideOwnFirstContact)) return@locked AnswerSeal.Declined
+                val sealed =
+                    sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme) ?: return@locked AnswerSeal.CannotSeal
+                before = scopeView(existing)
+                after = scopeView(sealed.session)
+                AnswerSeal.Sealed(sealed.tagged.envelope, sealed.tagged.rootTag)
+            }
+        // A receipt is usually a responder's first seal (ADR 2026-11.sc3w): it ends [neverSealed] and moves the view.
+        if (answer is AnswerSeal.Sealed) reportSealChange(peerId, before, after)
+        return answer
+    }
 
     /**
      * Whether [sealAnswer] declines under [existing], a session we hold: only while our own init is unanswered. With
@@ -469,6 +532,12 @@ class RatchetSessions(
                 ?: AnswerSeal.CannotSeal
         }
 
+    /** What [sealUnderLock] committed: the caller's [TaggedSeal] and the session row as it now stands, for the view compare. */
+    private class Committed(
+        val tagged: TaggedSeal,
+        val session: RatchetEngine.SessionState,
+    )
+
     /** [sealDmTagged]'s body, the caller holding [locked] and having read [existing]: the envelope and the root it committed under. */
     @Suppress("ReturnCount") // each refusal is its own early return, as the body read inline under `locked` before
     private suspend fun sealUnderLock(
@@ -480,7 +549,7 @@ class RatchetSessions(
         aad: ByteArray,
         now: Long,
         scheme: Int,
-    ): TaggedSeal? {
+    ): Committed? {
         require(EncEnvelope.isDmRatchetVersion(scheme)) { "not a DM ratchet scheme: $scheme" }
         val initiation =
             if (existing == null) {
@@ -516,7 +585,7 @@ class RatchetSessions(
                     ),
             )
         // Read from the seal itself, inside the lock that committed it (ADR 2026-10.8hn6): never from a later sessionFor.
-        return TaggedSeal(envelope, RatchetCrypto.rootTag(sealed.session.root), confirmed = session.confirmed)
+        return Committed(TaggedSeal(envelope, RatchetCrypto.rootTag(sealed.session.root), confirmed = session.confirmed), sealed.session)
     }
 
     /**
@@ -973,20 +1042,36 @@ class RatchetSessions(
      * which the pair scope (§3.5) carries — is skipped: the two sides may still be resolving a race, and a scope
      * derived from a root that may be discarded is churn with no continuity value. A caller that wants the
      * confirmed peers alone reads [ExportedRoots.confirmed].
+     *
+     * And one confirmed kind is held back: a session the peer started that we have **never sealed anything on**
+     * ([neverSealed]), whose peer [exportsQuiet] refuses — a stranger whose DM the user has not accepted (ADR
+     * 2026-11.sc3w, #290's option 2 narrowed by acceptance). Its scope would tell every relay we hold the session,
+     * and the sealed-profile fan-out reading this list would seal our presentation to someone the user never
+     * answered. The initiator is unconfirmed until we seal, so it exports nothing for the pair either: the two ends
+     * stay symmetric (ADR 032). Per row, never per root: a peer we have sealed to under any root keeps its scope
+     * through a reset of theirs, or a relay-only pair deadlocks with the answer held (the design pass's finding 2).
+     * The state is read under the lock; [exportsQuiet] runs after it, outside.
      */
-    suspend fun exportedRoots(): List<ExportedRoots> =
-        locked {
-            store.sessionPeerIds().mapNotNull { peerId ->
-                val state = store.session(peerId)?.takeIf { exports(it) } ?: return@mapNotNull null
-                ExportedRoots(
-                    peerId = peerId,
-                    pairwiseRoot = RatchetCrypto.exportRoot(state.root),
-                    prevPairwiseRoot = state.prevRoot?.let { RatchetCrypto.exportRoot(it) },
-                    prevRootExpiresAt = state.prevRootExpiresAt,
-                    pendingResetInit = pendingResetInit(state),
-                )
+    suspend fun exportedRoots(): List<ExportedRoots> {
+        val candidates =
+            locked {
+                store.sessionPeerIds().mapNotNull { peerId ->
+                    val state = store.session(peerId)?.takeIf { exports(it) } ?: return@mapNotNull null
+                    val roots =
+                        ExportedRoots(
+                            peerId = peerId,
+                            pairwiseRoot = RatchetCrypto.exportRoot(state.root),
+                            prevPairwiseRoot = state.prevRoot?.let { RatchetCrypto.exportRoot(it) },
+                            prevRootExpiresAt = state.prevRootExpiresAt,
+                            pendingResetInit = pendingResetInit(state),
+                        )
+                    roots to neverSealed(state)
+                }
             }
-        }
+        val quiet = candidates.filter { it.second }.mapTo(HashSet()) { it.first.peerId }
+        val allowed = if (quiet.isEmpty()) emptySet() else exportsQuiet(quiet)
+        return candidates.mapNotNull { (roots, isQuiet) -> roots.takeIf { !isQuiet || it.peerId in allowed } }
+    }
 
     /**
      * Our own **unanswered flagged reset** to each peer, whatever root it replaced: the read a restore's anchors join
@@ -1037,7 +1122,13 @@ class RatchetSessions(
         val prevRootExpiresAt: Long,
         val pendingResetInit: ByteArray? = null,
     ) {
-        /** Whether the session behind this export is confirmed — every one is, but our unanswered reset. */
+        /**
+         * Whether the session behind this export is confirmed — every one is, but our unanswered reset. Read over
+         * [exportedRoots]' list, `confirmed` is not "every confirmed session": a never-sealed responder of a peer not
+         * accepted is left out of the list (ADR 2026-11.sc3w), so a consumer that means "a seal to this peer carries no
+         * init" sees fewer peers than hold one. Every consumer today wants that (the fan-out, the anchors, the scope
+         * config's DM peers); one that needs every confirmed session reads `sessionFor(peer).confirmed`.
+         */
         val confirmed: Boolean get() = pendingResetInit == null
     }
 
@@ -1097,6 +1188,15 @@ class RatchetSessions(
          * its answer over a root it replaced ([pendingResetInit]). See [exportedRoots].
          */
         fun exports(state: RatchetEngine.SessionState): Boolean = state.confirmed || pendingResetInit(state) != null
+
+        /**
+         * Whether we hold [state] as responder and have **never** sealed a frame on the row, under any root (ADR
+         * 2026-11.sc3w): [exportedRoots] exports it only while `exportsQuiet` allows. `sendEpoch` only rises — a
+         * replacement or a lost race nulls the send chain, never the count — so the test is per row, not per root.
+         * A per-root test (`sendChainKey == null`) made a peer we had revealed ourselves to quiet again the moment we
+         * adopted its reset, dropping the scope its post-reset DMs, and the acks that would end the wait, ride on.
+         */
+        fun neverSealed(state: RatchetEngine.SessionState): Boolean = !state.weAreInitiator && state.sendEpoch == 0
 
         /**
          * The init ephemeral of **our own reset, still unanswered, over a root it replaced** — null for every other

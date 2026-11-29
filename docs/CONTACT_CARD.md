@@ -5,7 +5,7 @@
 |                    |                                                                                              |
 |--------------------|----------------------------------------------------------------------------------------------|
 | Layout version     | 1                                                                                            |
-| Status             | Shipped 2026-08-25 (ADR 042)                                                                 |
+| Status             | Shipped 2026-08-25 (ADR 042); one-sided adds 2026-11 (ADR 2026-11.sc3w)                       |
 | Reference          | `mesh/crypto/ContactCard.kt` (codec), `contacts/ContactCards` (minter), `contacts/ContactImporter` (import rules), `mesh/IntroSync` (the handshake driver) |
 | Executable anchors | `ContactCardTest` (golden vectors below), `ContactImporterTest`, `ContactCardsTest`, `IntroSyncTest`, `ScopeVectorTest` (the pair scope) |
 
@@ -14,11 +14,23 @@
 Two people who can only pass each other a short string — an SMS, an e-mail, a call, another messenger —
 pin each other's key and become contacts without a chat message and without a camera. Each shares their
 card; each imports the other's. Import pins the key, makes the peer a contact, and starts the **intro**:
-a sealed `CTL_PROFILE` DM whose X3DH init rides every copy until the peer answers. The peers' ratchet
-sessions confirm — the responder's on receipt, the initiator's on the answer — and from that moment the
-ordinary spool DM scope exists on both sides (`docs/SPOOL_PROTOCOL.md` §3.1). Until then, when both run
-the Internet plane, the pair meets at a **pair scope** derived from the two identities (§3.5 there).
-Over the radios and LoRa the same intro rides as any DM would; the driver only decides *when* to send.
+a sealed `CTL_PROFILE` DM whose X3DH init rides every copy until the peer answers. Scanning someone's code
+starts the same intro (ADR 2026-11.sc3w). The peers' ratchet sessions confirm — the responder's on
+receipt, the initiator's on the answer — and from that moment the ordinary spool DM scope exists on both
+sides (`docs/SPOOL_PROTOCOL.md` §3.1). Until then, when both run the Internet plane, the pair meets at a
+**pair scope** derived from the two identities (§3.5 there). Over the radios the same intro rides as any DM
+would; it never rides LoRa (an intro is never offered to the compact door). The driver only decides *when*
+to send.
+
+**One side adds, the other is asked (ADR 2026-11.sc3w).** An intro sent because its user added the peer —
+a link imported or a code scanned, and every re-send of it — is marked `ProfilePayload.contactRequest`. The
+peer answers an init only once the sender's DM counts as accepted there (accepted, verified or written to)
+and the sender isn't blocked. A marked intro from a sender it hasn't accepted raises "added you" in Message
+Requests (Add / Block / Dismiss), and Add sends the answer at once. So within radio reach — directly or
+through other phones and custody — a one-sided add reaches the other person as a request, and the adder's
+line stays at "waiting for them to add you back" until they do. At a distance the peer is not subscribed to
+the pair scope until it imports the adder's card, which is why the adder is told to send their link too: the
+token invite that would close that gap is still deferred (§7).
 
 Precedent: Briar's "add contact at a distance" (exchange `briar://` links, then rendezvous).
 
@@ -67,15 +79,30 @@ the first time, nothing stored before the tap.
   carries `CAP_RATCHET` and a prekey — from a radio flood, a LoRa beacon, `KeyExchange`, or a pull from
   the pair scope — and again every 20 h while the session stays unconfirmed (under the 24 h custody TTL,
   so a live copy always exists). A re-send carries the same init; the peer's engine treats it as resolved.
-- **Answer an unconfirmed peer.** A v2 frame whose header still carries the X3DH init proves its sender
-  has seen nothing of ours; one sealed frame back (at most hourly per peer) confirms them. An init that
-  opens before the sender's profile has pinned its prekey (a spool listing is unordered, so a pulled intro
-  can overtake it) is owed, and answered when that profile pins. This also cures the older gap where a
-  wiped initiator stayed unconfirmed until the responder edited its profile.
+- **Answer an unconfirmed peer — once we have added them.** A v2 frame whose header still carries the X3DH
+  init proves its sender has seen nothing of ours; one sealed frame back (at most hourly per init) confirms
+  them. It goes only when the sender isn't blocked and its DM is accepted here, or it shares a group we accept, or we
+  have sealed to it before (ADR 2026-11.sc3w); otherwise the init is owed, and answered the moment the user adds them back by any path (Add on the
+  request, accepting a message request, importing their link, scanning their code, verifying, writing to
+  them), after a restart too: on the held responder session when one stands, through an intro of our own when
+  a restore left none. An init that opens before the sender's profile has pinned its prekey (a spool listing
+  is unordered, so a pulled intro can overtake it) is owed the same way, and answered when that profile pins.
+  A stranger's ordinary DM still confirms its sender's session through our sealed ✓✓, which is never held.
+- **Mark what the user asked for.** Every copy of an intro registered because the user added the peer
+  carries `contactRequest = true`; an answer, the sealed fan-out and a commons member's intro never do.
 - **Grace.** After our own session confirms, the pair scope stays subscribed and pushed into for 48 h so
   the peer — who holds no DM scope yet — can still pull the answer; then it is dropped.
-- State is two sets in the settings store (`pending_intros`, `intro_grace`, `"<peerId>|<millis>"`);
-  at most 8 intros pending at once, oldest evicted.
+- State is three sets in the settings store (`pending_intros`, `intro_grace`, `"<peerId>|<millis>"`, and
+  `pending_intro_requests`, the pending peers the user added); at most 8 intros pending at once, oldest
+  evicted. A pending intro never expires: one the peer never accepts is re-sent every 20 h until 8 newer
+  ones push it out (ADR 2026-11.sc3w's accepted cost). A blocked peer is never registered, and a block
+  withdraws a pending intro.
+- **The request store** (`ContactRequestStore`, the `contact_requests` key) keeps at most 32 standing requests,
+  one per sender, keyed by the init that raised them, and at most 32 dismissed `(sender, init)` pairs. A re-send
+  of the same intro changes nothing; a new init replaces a standing request's init silently, keeping its first-seen
+  time, and raises one where none stood; past the cap a request whose init was replaced goes first; a dismissed init
+  never raises one again. It clears on accept and block, and a requester's peer row is
+  kept from the stranger sweep.
 
 ## 5. Golden vectors
 
@@ -106,7 +133,7 @@ needs the same treatment. Lab devices (debug-signed) never verify — use
 
 ## 7. Deferred
 
-A one-sided invite (a token-derived, profile-only rendezvous plus a contact-request inbox), a prekey in the
-card (gated on `iat`, so an importer can seal the intro without waiting for the peer's profile), a
+A one-sided invite at a distance (a token-derived, profile-only rendezvous; the contact-request inbox it needed
+shipped with ADR 2026-11.sc3w), a prekey in the card (gated on `iat`, so an importer can seal the intro without waiting for the peer's profile), a
 node-id-only import over the radios (`KeyExchange.want`), and session recovery over the pair scope for
 existing contacts — all recorded in `.agents/memory/roadmap.md`.

@@ -83,6 +83,7 @@ import app.getknit.knit.di.postToMeshcorePublic
 import app.getknit.knit.di.writeMeshcoreClaim
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CARRIER_BLOB_BUDGET_BYTES
 import app.getknit.knit.mesh.CarriedFrame
@@ -862,7 +863,7 @@ class MeshLab {
         timeoutMs: Long,
     ) {
         val unordered = nodes.indices.flatMap { i -> (i + 1 until nodes.size).map { j -> nodes[i] to nodes[j] } }
-        val oneSession = tryAwait(1, timeoutMs) { if (unordered.all { (a, b) -> sessionsAgree(a.session(b), b.session(a)) }) 1 else 0 }
+        val oneSession = tryAwait(1, timeoutMs) { if (unordered.all { (a, b) -> pairAgrees(a, b) }) 1 else 0 }
         assertTrue(
             "DM sessions disagree across ${nodes.map { it.name }} within ${timeoutMs}ms:\n" +
                 unordered
@@ -870,20 +871,6 @@ class MeshLab {
                     .joinToString("\n"),
             oneSession,
         )
-    }
-
-    /**
-     * Two sides of one DM session agree when both are confirmed on the same root and era with opposite roles.
-     * A pair with no session on either side (a room-only acquaintance) or on one side only (an init still in
-     * flight, or a peer that only ever received) has nothing to disagree about.
-     */
-    private fun sessionsAgree(
-        a: RatchetPeerState?,
-        b: RatchetPeerState?,
-    ): Boolean {
-        if (a?.hasSession != true || b?.hasSession != true) return true
-        return a.confirmed && b.confirmed && a.rootHash == b.rootHash && a.establishedAt == b.establishedAt &&
-            a.weAreInitiator != b.weAreInitiator
     }
 
     private fun RatchetPeerState?.describe(): String =
@@ -1625,6 +1612,11 @@ class LabNode internal constructor(
             transact = transactor,
             onReclaimed = { metrics.onRatchetReclaimed() },
             resetFloorMs = { limits.resetFloorMs },
+            // As `di/MeshModule` wires it (ADR 2026-11.sc3w): a responder we never sealed on exports only for an accepted DM.
+            exportsQuiet = { ids ->
+                val acceptance = AcceptanceSnapshot.of(settings, peers, messages, nodeId)
+                ids.filterTo(HashSet()) { acceptance.isAccepted(it) }
+            },
         ).also { ratchetSessions = it }
 
     /** The [app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto.rootTag] of the session this node holds with [peer] now. */
@@ -4730,6 +4722,46 @@ class LabNode internal constructor(
     /** Where the intro toward [peer] stands, or null when none is pending. */
     suspend fun introState(peer: LabNode): IntroState? = manager.introState(peer.nodeId).first()
 
+    /**
+     * Whether this node's intro driver answers an init from [peer] (ADR 2026-11.sc3w): not blocked, and their DM accepted
+     * or they share a group this node accepts. The third clause of the gate, a row this node ever sealed on, is the
+     * oracle's own `sendEpoch == 0` test (`LabSessionOracle.heldAnswer`).
+     */
+    suspend fun answersInitsFrom(peer: LabNode): Boolean {
+        if (peer.nodeId in settings.blockedNodeIds.first()) return false
+        val acceptance = AcceptanceSnapshot.of(settings, peers, messages, nodeId)
+        if (acceptance.isAccepted(peer.nodeId)) return true
+        return groups.active().any { acceptance.isAccepted(it.groupId) && peer.nodeId in GroupMembersStore.decode(it.members) }
+    }
+
+    /** Who stands asking this node to add them back (ADR 2026-11.sc3w), as Message Requests lists them. */
+    suspend fun contactRequesters(): Set<String> =
+        settings.contactRequests.standing
+            .first()
+            .mapTo(HashSet()) { it.nodeId }
+
+    /** Dismisses [peer]'s request to be added back, as Message Requests' Dismiss does. */
+    suspend fun dismissRequest(peer: LabNode) = settings.contactRequests.dismiss(peer.nodeId, now())
+
+    /** The DM scope root this node exports for [peer] (`RatchetSessions.exportedRoots`), or null when it exports none. */
+    suspend fun dmExportRoot(peer: LabNode): ByteArray? =
+        ratchetSessions.exportedRoots().firstOrNull { it.peerId == peer.nodeId }?.pairwiseRoot
+
+    /**
+     * Scans [card] as Add contact's scanner does on a `VERIFIED` result (`AddContactViewModel.onScanned`): pins the key and
+     * marks it verified, then registers the intro that asks the code's owner to add us back (ADR 2026-11.sc3w).
+     */
+    suspend fun scanCode(card: String) {
+        val parsed = checkNotNull(ContactCard.parse(card) as? ContactCard.Parsed.Card) { "$name could not scan the code" }
+        val existing = peers.find(parsed.nodeId)
+        when (existing?.pubKey) {
+            null -> peers.upsert((existing ?: PeerEntity(parsed.nodeId)).copy(pubKey = parsed.bundle, verified = true))
+            parsed.bundle -> peers.setVerified(parsed.nodeId, true)
+            else -> error("$name holds another key for ${parsed.nodeId}")
+        }
+        ContactImporter(peers, settings, identity, manager, internetPlane = spool != null).registerScanned(parsed.nodeId)
+    }
+
     private companion object {
         const val IMAGE_MIME = "image/jpeg"
         const val VIDEO_MIME = "video/mp4"
@@ -4789,15 +4821,29 @@ private suspend fun presentsAsItIs(
     val held = a.presentationOf(b) ?: return false
     // The key the newest copy sealed to [a] carried, which the presentation does not show (the 5b-1 mesh-lab review).
     if (sealed != null && a.peer(b)?.meshcoreKey != sealed.meshcoreKey) return false
-    val sealedVersion = sealed?.version
-    // A spared session holds [b]'s presentation at the newest version [b] sealed it (ADR 2026-11.gsqu, Stage 5b-1).
-    val newest = b.ownPresentation()
-    val own = if (sealedVersion != null && sealedVersion < newest.version) newest.copy(version = sealedVersion) else newest
+    val own = expectedPresentation(a, b, sealed?.version)
     val avatar = own.avatarHash
     val flagged = avatar != null && a.settings.contentFilteringEnabled.first() && a.imageFlagged(avatar)
     val overCeiling = avatar != null && (b.blobs.sizes(listOf(avatar))[avatar] ?: 0L) > FileIntake.MAX_AVATAR_BYTES
     val refused = flagged || overCeiling
     return if (refused) held.avatarHash != avatar && held.copy(avatarHash = null) == own.copy(avatarHash = null) else held == own
+}
+
+/**
+ * How [a] should hold [b]: [b]'s own presentation, at the version [a] can have been told. A spared session holds it at the
+ * newest version [b] sealed it ([sealedVersion], ADR 2026-11.gsqu, Stage 5b-1). And [b] seals its profile only to the
+ * sessions it exports (ADR 2026-11.sc3w): a stranger whose init [b] holds unanswered gets the cleartext profile alone, so
+ * it holds [b] at the cleartext version past a sealed-only one (a badge's).
+ */
+private suspend fun expectedPresentation(
+    a: LabNode,
+    b: LabNode,
+    sealedVersion: Long?,
+): Presentation {
+    val newest = b.ownPresentation()
+    if (sealedVersion != null) return if (sealedVersion < newest.version) newest.copy(version = sealedVersion) else newest
+    val cleartext = b.settings.profileVersion.first()
+    return if (newest.version > cleartext && b.dmExportRoot(a) == null) newest.copy(version = cleartext) else newest
 }
 
 /** The coding rate every lab MeshCore board reports: 4/5 (the denominator). */

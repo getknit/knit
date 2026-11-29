@@ -608,6 +608,8 @@ class MeshMetrics {
     private val keyRequestsSent = AtomicLong()
     private val introsSent = AtomicLong()
     private val introsAnswered = AtomicLong()
+    private val introAnswersHeld = AtomicLong()
+    private val contactRequestsRaised = AtomicLong()
     private val ratchetSwappedBack = AtomicLong()
     private val presenceKeysSent = AtomicLong()
     private val presenceKeysStored = AtomicLong()
@@ -907,6 +909,19 @@ class MeshMetrics {
     /** A sealed frame we sent to confirm a still-unconfirmed peer's session (the intro driver's answer). */
     fun onIntroAnswered() {
         introsAnswered.incrementAndGet()
+    }
+
+    /**
+     * An init the intro driver could have answered and held instead, because its sender's DM is not accepted here or the
+     * sender is blocked (ADR 2026-11.sc3w): owed until the user adds them back.
+     */
+    fun onIntroAnswerHeld() {
+        introAnswersHeld.incrementAndGet()
+    }
+
+    /** A marked intro raised a request to add its sender back, or replaced one under an older init (ADR 2026-11.sc3w). */
+    fun onContactRequestRaised() {
+        contactRequestsRaised.incrementAndGet()
     }
 
     /**
@@ -2291,6 +2306,8 @@ class MeshMetrics {
             framesReplayed = framesReplayed.get(),
             introsSent = introsSent.get(),
             introsAnswered = introsAnswered.get(),
+            introAnswersHeld = introAnswersHeld.get(),
+            contactRequestsRaised = contactRequestsRaised.get(),
             ratchetSwappedBack = ratchetSwappedBack.get(),
             presenceKeysSent = presenceKeysSent.get(),
             presenceKeysStored = presenceKeysStored.get(),
@@ -2638,6 +2655,9 @@ class MeshMetrics {
             val framesReplayed: Long = 0,
             val introsSent: Long = 0,
             val introsAnswered: Long = 0,
+            // ADR 2026-11.sc3w: inits held unanswered for want of acceptance, and requests to add someone back raised.
+            val introAnswersHeld: Long = 0,
+            val contactRequestsRaised: Long = 0,
             // ADR 2026-10.4mjm: a race loser moved back onto its own init, which the peer had answered.
             val ratchetSwappedBack: Long = 0,
             // ADR 2026-11.xp6d: presence keys sent and stored, eras replaced, our own rotations, a restored generation

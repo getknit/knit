@@ -686,6 +686,29 @@ class GoldenVectorTest {
                     pr = ProfilePayload(name = "Ann", status = "hiking", avatarHash = "av1", version = 1700L),
                     pad = 52,
                 ).encode(),
+            // A request to add the sender back (ADR 2026-11.sc3w): label 11 on the compact layout, "contactRequest" on the
+            // named one, emitted only as true. Every profile fixture above stays byte-identical: absent unless set.
+            "messageContentV2ProfileContactRequest" to
+                compact(
+                    MessageContent(
+                        body = "",
+                        ctl = MessageContent.CTL_PROFILE,
+                        pr =
+                            ProfilePayload(
+                                name = "Ann",
+                                status = "hiking",
+                                avatarHash = hex(bytes(32, 7)),
+                                version = 1700L,
+                                contactRequest = true,
+                            ),
+                    ),
+                ),
+            "messageContentProfileContactRequest" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_PROFILE,
+                    pr = ProfilePayload(name = "Ann", status = "hiking", avatarHash = "av1", version = 1700L, contactRequest = true),
+                ).encode(),
             // Arbitrary-file attachments (ADR 2026-09.qq2r): the sealed name/size, in both plaintext layouts.
             // Every fixture above stays byte-identical — the two fields are additive and absent unless set,
             // which is what makes an image or a voice note's frame the same bytes it was before files existed.

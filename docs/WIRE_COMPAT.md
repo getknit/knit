@@ -1051,6 +1051,22 @@ shortest grows a byte for some read patterns, so the first cut leaked which ids 
 compact ✓✓ until review caught it. Bits past the list are ignored, so from 5 to 62 ids the sender sets the first bit
 past the list, and at 64 ids Kotlin's shift wraps (`-1L shl 64 == -1L`); `ReadMaskTest` pins one length per n.
 
+**Precedent — a field rather than a ctl, and a property of the frame rather than the profile (one-sided adds, ADR
+2026-11.sc3w).** `ProfilePayload.contactRequest: Boolean?` (named `"contactRequest"`, compact `ProfileV2` label 11) marks
+the intro a sender sent because its user added the recipient: emitted only as `true`, on every copy of that pending intro,
+re-sends included, and absent on an answer, the sealed fan-out and a commons intro. Rule 1: absent everywhere else, so
+every other profile's bytes are unchanged; `vectors/wire-v1.json` gained `messageContentProfileContactRequest` and
+`messageContentV2ProfileContactRequest` and no vector moved. Sealed-only, like the badges and `meshcoreKey`: never on
+`ProfileContent`, never named by the cleartext writer, so a carrier never learns who asked whom. Unlike them it is never
+stored: the receiver reads it once, after the commit, and records a request in a store of its own (never the peer row,
+never a message). Why not a new ctl: the intro already is a `CTL_PROFILE` every build opens, and its X3DH init is what
+the request is keyed by; a new ctl would be a second frame whose only job is to name the first. An older receiver skips the
+key or label and opens the intro as before. An older sender's intro is unmarked, so a new receiver raises no request for
+it and holds its answer until its user adds the sender some other way — the accepted cost the ADR records. *Metadata
+cost:* two bytes on the compact layout (sixteen named) on the marked intro alone; the intro is already told apart by
+the X3DH init its header carries, so the two bytes tell a carrier only that the intro was a user's add rather than a commons
+member's, which it is accepted to learn.
+
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that
 tests the version (`InboundPipeline.decryptAndDeliver`, `MeshManager`'s inline-ack give-back,

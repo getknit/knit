@@ -156,10 +156,11 @@ internal class ChatListAssembler(
     /**
      * Count of threads moved to the requests inbox (mirrors exactly what `visibleConversations` drops). Groups
      * are counted from the groups table alone: a group's messages with no roster row behind them (a group we
-     * were never seeded into) show nowhere, so they are no request either.
+     * were never seeded into) show nowhere, so they are no request either. A request to add someone back counts
+     * once per sender, as its row in the inbox does: with their thread, as that thread (ADR 2026-11.sc3w).
      */
     private fun requestCount(): Int =
-        table.conversations.count {
+        (table.conversations + s.inputs.requesters).toSet().count {
             it != Conversations.NEARBY &&
                 !Conversations.isBridgedRoom(it) &&
                 Conversations.kindFor(it) != ConversationKind.GROUP &&

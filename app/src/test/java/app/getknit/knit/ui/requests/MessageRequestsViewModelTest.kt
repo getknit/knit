@@ -9,6 +9,8 @@ import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.draft.DraftRepository
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.settings.ContactRequestBook
+import app.getknit.knit.data.settings.FakeContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.ui.InMemoryMessages
@@ -83,7 +85,75 @@ class MessageRequestsViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun vm() = MessageRequestsViewModel(messages, settings, peers, groups, drafts, identity, context)
+    private val contactRequests = FakeContactRequests()
+
+    private fun vm() =
+        MessageRequestsViewModel(messages, settings, peers, groups, drafts, identity, context, contactRequests, clock = { 500L })
+
+    private fun init(seed: Int) = ByteArray(32) { (it + seed).toByte() }
+
+    /** ADR 2026-11.sc3w: a request to add someone back with no message is a row of its own, Add and Dismiss on it. */
+    @Test
+    fun aRequestToAddSomeoneBackWithNoMessageIsARowOfItsOwn() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.requests.collect {} }
+            contactRequests.record("b", init(1), now = 300L)
+            advanceUntilIdle()
+
+            val row = vm.requests.value.single()
+            assertEquals("b", row.conversationId)
+            assertTrue(row.addedYou)
+            assertFalse("no thread behind it", row.hasThread)
+            assertNull(row.lastPreview)
+            assertEquals("it sorts by when it was first seen", 300L, row.lastMessageAt)
+
+            vm.dismiss("b")
+            advanceUntilIdle()
+            assertTrue(vm.requests.value.isEmpty())
+            assertEquals(
+                "the dismissed intro raises nothing again",
+                ContactRequestBook.Recorded.DISMISSED,
+                contactRequests.record("b", init(1), now = 600L),
+            )
+        }
+
+    /** One row per sender: a request from someone whose thread is already a request marks that thread's row. */
+    @Test
+    fun aRequestFromASenderWithAThreadMarksThatThreadsRowOnce() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.requests.collect {} }
+            store.set(msg(senderId = "b", sentAt = 100, conversationId = "b", recipientId = "me", body = "hi there"))
+            contactRequests.record("b", init(1), now = 300L)
+            advanceUntilIdle()
+
+            val row = vm.requests.value.single()
+            assertTrue(row.addedYou)
+            assertTrue(row.hasThread)
+            assertEquals("hi there", row.lastPreview)
+            assertEquals("the thread's own time", 100L, row.lastMessageAt)
+
+            // Its Delete dismisses the request too.
+            vm.delete("b")
+            advanceUntilIdle()
+            assertTrue(contactRequests.requesters.isEmpty())
+        }
+
+    /** An accepted or blocked sender's request shows nowhere, though the store may not have cleared it yet. */
+    @Test
+    fun anAcceptedOrBlockedSendersRequestIsNoRow() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.requests.collect {} }
+            contactRequests.record("b", init(1), now = 300L)
+            contactRequests.record("c", init(2), now = 301L)
+            acceptedFlow.value = setOf("b")
+            blockedFlow.value = setOf("c")
+            advanceUntilIdle()
+
+            assertTrue(vm.requests.value.isEmpty())
+        }
 
     @Test
     fun aStrangerDmIsAPendingRequest() =

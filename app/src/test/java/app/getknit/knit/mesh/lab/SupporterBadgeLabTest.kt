@@ -75,10 +75,15 @@ class SupporterBadgeLabTest {
             // A badge change moves the sealed path's version alone: no carrier sees Alice's cleartext version move.
             assertEquals("the cleartext profile version never moved", before, alice.settings.profileVersion.first())
 
-            // Carol only shares the room with Alice, but the room's sealed ticks give the two a session, so Alice's sealed
-            // profile reaches her too and she draws the badge: every recipient gets the same bytes.
+            // Carol only shares the room with Alice. Her sealed tick for Alice's post opens a session as its initiator, but
+            // Alice never added Carol and has sealed nothing to her, so Alice holds her answer and her sealed profile,
+            // badges and all, stays with her contacts (ADR 2026-11.sc3w): Carol holds the cleartext one, which the oracle
+            // checks.
             assertTrue(alice.sendRoom("hello room"))
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { Conversations.NEARBY }
+            assertTrue("a stranger is never sealed the badge", carol.badgesShownFor(alice).isEmpty())
+            // Alice adds Carol back: the answer she held is her sealed profile, and every recipient gets the same bytes.
+            alice.accept(carol.nodeId)
             awaitShown(carol, alice, shown = true)
 
             // A rename republishes both layouts; the cleartext copy must not clear what the sealed one carries.

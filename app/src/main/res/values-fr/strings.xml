@@ -791,6 +791,10 @@
     <string name="message_requests_block_confirm_body">Vous ne recevrez plus ses messages, et cette demande sera supprimée.</string>
     <string name="message_requests_delete_confirm_title">Supprimer la demande ?</string>
     <string name="message_requests_delete_confirm_body">Cette conversation sera supprimée de cet appareil uniquement.</string>
+    <string name="message_requests_added_you">Vous a ajouté</string>
+    <string name="message_requests_add">Ajouter</string>
+    <string name="message_requests_add_desc">Ajouter %1$s en retour</string>
+    <string name="message_requests_dismiss">Ignorer</string>
     <string name="donate_title">Soutenir Knit</string>
     <string name="donate_blurb">Knit est gratuit, sans publicité ni pistage, et financé par ses soutiens. Knit est le travail à plein temps de son développeur. Les soutiens l’aident à payer ses factures et à faire tourner les serveurs de Knit.</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1107,7 +1111,7 @@
     <string name="add_contact_title">Ajouter un contact</string>
     <string name="add_contact_link_title">Ajouter par lien</string>
     <string name="add_contact_clip_label">Lien de contact Knit</string>
-    <string name="add_contact_caption">Collez un lien de contact qu’on vous a envoyé, ou ouvrez-le depuis le message qui le contenait. Envoyez aussi le vôtre — la connexion ne s’établit qu’une fois que chacun a ajouté le lien de l’autre.</string>
+    <string name="add_contact_caption">Collez un lien de contact qu’on vous a envoyé, ou ouvrez-le depuis le message qui le contenait. Dès que vos téléphones peuvent se joindre par Bluetooth ou Wi-Fi, directement ou via d’autres téléphones, cette personne reçoit une demande pour vous ajouter en retour. Si vous êtes loin l’un de l’autre, envoyez-lui aussi votre lien.</string>
     <string name="add_contact_input_label">Lien de contact</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Coller</string>
@@ -1119,13 +1123,13 @@
     <string name="add_contact_importing">Ajout…</string>
     <string name="add_contact_already">%1$s fait déjà partie de vos contacts. L’ajouter à nouveau actualise simplement la connexion.</string>
     <string name="add_contact_blocked">Vous avez bloqué cette personne.</string>
-    <string name="add_contact_relays_off">Les relais Internet sont désactivés, vous vous connecterez donc à proximité ou via LoRa. Activez les relais dans les Paramètres pour vous connecter via Internet.</string>
+    <string name="add_contact_relays_off">Les relais Internet sont désactivés, vous vous connecterez donc dès que vos téléphones pourront se joindre à proximité. Activez les relais dans les Paramètres pour vous connecter aussi via Internet.</string>
     <string name="add_contact_relay_hint">%1$s utilise un relais que vous n’utilisez pas. Ajoutez-le pour rester en contact via Internet quand aucun de vous deux n’est à portée radio.</string>
     <string name="add_contact_relay_add">Ajouter</string>
     <string name="add_contact_mismatch">La clé de ce lien ne correspond pas à celle que vous avez déjà pour %1$s. Demandez à cette personne de confirmer son numéro de sécurité.</string>
     <string name="add_contact_invalid">Ce n’est pas un lien de contact Knit.</string>
-    <string name="intro_status_awaiting_key">En attente de %1$s — la connexion s’établit dès que son appareil est détecté à proximité, via LoRa ou via un relais. Si vous avez ajouté cette personne depuis un lien, elle doit aussi ajouter le vôtre.</string>
-    <string name="intro_status_waiting">En attente de la réponse de l’appareil de %1$s.</string>
+    <string name="intro_status_awaiting_key">En attente de %1$s. Dès que vos téléphones pourront se joindre par Bluetooth ou Wi-Fi, directement ou via d’autres téléphones, cette personne recevra une demande pour vous ajouter en retour. Si vous êtes loin l’un de l’autre, envoyez-lui aussi votre lien.</string>
+    <string name="intro_status_waiting">En attente que %1$s vous ajoute en retour. Votre demande passe quand vos téléphones peuvent se joindre par Bluetooth ou Wi-Fi, directement ou via d’autres téléphones. Si vous êtes loin l’un de l’autre, envoyez-lui aussi votre lien.</string>
     <string name="intro_status_connected">Connexion établie — vous pouvez vous écrire par n’importe quel canal que vous partagez.</string>
     <string name="scan_hint">Pointez l’appareil photo vers le code de l’autre personne.</string>
     <string name="scan_permission_denied">Knit a besoin d’accéder à l’appareil photo pour scanner le code d’un contact. Vous pouvez l’autoriser dans les Paramètres.</string>

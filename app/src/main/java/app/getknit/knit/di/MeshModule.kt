@@ -16,6 +16,7 @@ import app.getknit.knit.crash.ProcessExitReasons
 import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.meshcore.MeshcoreSetupStore
@@ -42,6 +43,7 @@ import app.getknit.knit.fieldlog.batteryEdges
 import app.getknit.knit.fieldlog.netEdges
 import app.getknit.knit.fieldlog.readBattery
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CarryLedger
 import app.getknit.knit.mesh.CompositeMeshTransport
@@ -417,6 +419,18 @@ val meshModule =
                 transact = get(),
                 log = { line -> Log.w("RatchetSessions", line) },
                 onReclaimed = { metrics.onRatchetReclaimed() },
+                // A session the peer started and we never sealed on exports only for a DM the user accepted (ADR
+                // 2026-11.sc3w): the same predicate the intro answer gate reads. Resolved at call time, like the rest.
+                exportsQuiet = { peerIds ->
+                    val acceptance =
+                        AcceptanceSnapshot.of(
+                            get<SettingsStore>(),
+                            get<PeerRepository>(),
+                            get<MessageRepository>(),
+                            get<Identity>().nodeId(),
+                        )
+                    peerIds.filterTo(HashSet()) { acceptance.isAccepted(it) }
+                },
             )
         }
         // The group sender-key session service (crypto scheme v2's group form, docs/GROUP_FORWARD_SECRECY.md).

@@ -102,6 +102,8 @@ internal object MessageContentV2 {
                         badges = it.badges?.map { badge -> BadgeV2(w = badge.w, r = badge.r) },
                         meshcoreKey = it.meshcoreKey?.let(::keyBytes),
                         meshcoreSig = it.meshcoreSig?.let(::keyBytes),
+                        // Written only as true: a false would spend a byte saying what absence already says.
+                        contactRequest = it.contactRequest?.takeIf { flag -> flag },
                     )
                 },
             st = StyleSpans.pack(content.styles),
@@ -170,6 +172,7 @@ internal object MessageContentV2 {
                             meshcoreKey = it.meshcoreKey?.let(::b64),
                             // Any length decodes; `MessageContent.normalized` drops all but 64 bytes beside a key.
                             meshcoreSig = it.meshcoreSig?.let(::b64),
+                            contactRequest = it.contactRequest?.takeIf { flag -> flag },
                         )
                     },
                 styles = StyleSpans.unpack(w.st),
@@ -213,6 +216,9 @@ internal object MessageContentV2 {
      * Label 10 is that board's signature over the bind (ADR 2026-11.gsqu, Stage 5d, `MeshcoreBind`): sealed-only, 64 raw
      * bytes here and canonical base64 on `ProfilePayload`, nullable and elided while unclaimed. One that is not exactly 64
      * bytes, or rides beside no key, is dropped alone by [MessageContent.normalized], which both decoders apply.
+     * Label 11 is the contact-request mark (ADR 2026-11.sc3w, `ProfilePayload.contactRequest`): sealed-only, a CBOR
+     * boolean written only as `true` on an intro its sender's user asked for (a link imported, a code scanned), elided
+     * otherwise, so every other profile's bytes are unchanged; `false` and absent read alike.
      */
     @Serializable
     @Suppress("MagicNumber") // the CBOR labels are the layout itself, pinned by GoldenVectorTest
@@ -329,9 +335,12 @@ internal object MessageContentV2 {
         val meshcoreKey: ByteArray? = null,
         @CborLabel(10)
         val meshcoreSig: ByteArray? = null,
+        @CborLabel(11)
+        val contactRequest: Boolean? = null,
     ) {
         /** Names neither the key nor the signature (security N4): a decode failure's message never carries them. */
-        override fun toString(): String = "ProfileV2(v=$version, meshcoreKey=${meshcoreKey != null}, meshcoreSig=${meshcoreSig != null})"
+        override fun toString(): String =
+            "ProfileV2(v=$version, meshcoreKey=${meshcoreKey != null}, meshcoreSig=${meshcoreSig != null}, contactRequest=$contactRequest)"
     }
 
     @Serializable

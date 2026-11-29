@@ -1,5 +1,9 @@
 package app.getknit.knit.mesh
 
+import app.getknit.knit.mesh.IntroIds.BOB
+import app.getknit.knit.mesh.IntroIds.CAROL
+import app.getknit.knit.mesh.IntroIds.INIT_1
+import app.getknit.knit.mesh.IntroIds.INIT_2
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -13,67 +17,10 @@ import org.junit.Test
  * after confirmation) and the bounds, without a transport, a ratchet or a database.
  */
 class IntroSyncTest {
-    private class FakeStore : IntroStore {
-        var pending = mapOf<String, Long>()
-        var grace = mapOf<String, Long>()
-        var writes = 0
-
-        override suspend fun pending(): Map<String, Long> = pending
-
-        override suspend fun grace(): Map<String, Long> = grace
-
-        override suspend fun write(
-            pending: Map<String, Long>,
-            grace: Map<String, Long>,
-        ) {
-            this.pending = pending
-            this.grace = grace
-            writes++
-        }
-    }
-
-    private class Rig(
-        maxPending: Int = IntroSync.MAX_PENDING,
-    ) {
-        var now = 1_000_000L
-        val store = FakeStore()
-        val sealable = mutableSetOf<String>()
-        val confirmed = mutableSetOf<String>()
-
-        // Peers whose pinned profile lacks CAP_RATCHET — an iPhone's.
-        val ratchetless = mutableSetOf<String>()
-        val sent = mutableListOf<String>()
-        var refuseSend = false
-        var pairsChanged = 0
-
-        // Runs after a sealability read and before its answer is used: a concurrent pin landing in that gap.
-        var afterSealCheck: suspend (String) -> Unit = {}
-        val metrics = MeshMetrics()
-        val sync =
-            IntroSync(
-                store = store,
-                canSeal = { peer -> (peer in sealable).also { afterSealCheck(peer) } },
-                sendIntro = { peer ->
-                    if (refuseSend) {
-                        false
-                    } else {
-                        sent += peer
-                        true
-                    }
-                },
-                sessionConfirmed = { it in confirmed },
-                ratchetless = { it in ratchetless },
-                onPairsChanged = { pairsChanged++ },
-                metrics = metrics,
-                clock = { now },
-                maxPending = maxPending,
-            )
-    }
-
     @Test
     fun `an intro waits for the prekey, then goes out exactly once`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             assertEquals(emptyList<String>(), rig.sent)
             assertEquals(IntroState.AWAITING_PREKEY, rig.sync.state(BOB).first())
@@ -93,7 +40,7 @@ class IntroSyncTest {
     @Test
     fun `a pinned peer is introduced at import time`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.sync.want(BOB)
             assertEquals(listOf(BOB), rig.sent)
@@ -102,7 +49,7 @@ class IntroSyncTest {
     @Test
     fun `an unconfirmed intro is re-sent only once the floor has elapsed`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.sync.want(BOB)
             rig.now += IntroSync.RESEND_FLOOR_MS - 1
@@ -116,7 +63,7 @@ class IntroSyncTest {
     @Test
     fun `a refused seal records no floor, so the next cue tries again`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.refuseSend = true
             rig.sync.want(BOB)
@@ -129,7 +76,7 @@ class IntroSyncTest {
     @Test
     fun `confirmation moves the peer into grace and the pair scope outlives it by the grace window`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.sync.want(BOB)
             rig.confirmed += BOB
@@ -152,7 +99,7 @@ class IntroSyncTest {
     @Test
     fun `an init-bearing frame is answered once per floor, and only when sealable`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.onPeerFrameOpened(CAROL, initEph = INIT_1)
             assertEquals(emptyList<String>(), rig.sent) // no prekey yet — nothing to answer with
 
@@ -178,7 +125,7 @@ class IntroSyncTest {
             // We imported Bob's card, so his intro opens and confirms our responder session — but the pull listed
             // it ahead of his cleartext profile, so his prekey is not pinned yet. The open settles our pending
             // intro, so nothing else would ever answer him: his side stayed unconfirmed until his 20 h re-send.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             rig.confirmed += BOB
             rig.sync.onPeerFrameOpened(BOB, initEph = INIT_1)
@@ -202,7 +149,7 @@ class IntroSyncTest {
             // The intro and the profile arrive on separate coroutines: the open reads "not sealable", and the pin
             // runs to completion before the open acts on that read. The pin must find the debt, and only one of the
             // two may answer.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             rig.confirmed += BOB
             var pinned = false
@@ -222,7 +169,7 @@ class IntroSyncTest {
     fun `an open that loses the debt to a concurrent pin leaves the answer to the pin`() =
         runTest {
             // The same race with a fresh read: both sides could answer, and the claim lets only one.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             rig.confirmed += BOB
             rig.sealable += BOB
@@ -243,7 +190,7 @@ class IntroSyncTest {
         runTest {
             // Carol re-floods her first init, then resets: the reset is a new init, and only our answer
             // under it can confirm her side — however recently we answered the old one.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += CAROL
             rig.sync.onPeerFrameOpened(CAROL, initEph = INIT_1)
             rig.sync.onPeerFrameOpened(CAROL, initEph = INIT_2)
@@ -261,7 +208,7 @@ class IntroSyncTest {
             // Carol's plain init reached us first (read as a race remnant, say, so our answer went out under the
             // old session); she then seals her reset under that same init (ADR 2026-09.qerd), and the marked frame
             // is the one we adopt. It earns its own answer, once.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += CAROL
             rig.sync.onPeerFrameOpened(CAROL, initEph = INIT_1)
             rig.sync.onPeerFrameOpened(CAROL, initEph = INIT_1, resetFlagged = true)
@@ -277,7 +224,7 @@ class IntroSyncTest {
         runTest {
             // Us: pending intro to Bob, Bob's prekey known → sent. Bob's own intro then arrives with its
             // init (both initiated); the engine resolved the race and our session is confirmed.
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.sync.want(BOB)
             rig.confirmed += BOB
@@ -292,7 +239,7 @@ class IntroSyncTest {
     @Test
     fun `an already-confirmed peer needs no intro`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.confirmed += BOB
             rig.sealable += BOB
             rig.sync.want(BOB)
@@ -304,7 +251,7 @@ class IntroSyncTest {
     @Test
     fun `pending intros are capped, oldest first`() =
         runTest {
-            val rig = Rig(maxPending = 2)
+            val rig = IntroSyncRig(maxPending = 2)
             rig.sync.want("a-peer")
             rig.now += 1
             rig.sync.want("b-peer")
@@ -317,7 +264,7 @@ class IntroSyncTest {
     @Test
     fun `wantIfRoom fills the free slots and never evicts what was asked for`() =
         runTest {
-            val rig = Rig(maxPending = 2)
+            val rig = IntroSyncRig(maxPending = 2)
             rig.sync.want("a-peer")
             rig.now += 1
             rig.sync.wantIfRoom("b-peer")
@@ -339,9 +286,9 @@ class IntroSyncTest {
     @Test
     fun `the store is the source of truth across a restart`() =
         runTest {
-            val first = Rig()
+            val first = IntroSyncRig()
             first.sync.want(BOB)
-            val second = Rig().also { it.store.pending = first.store.pending }
+            val second = IntroSyncRig().also { it.store.pending = first.store.pending }
             second.sync.prime()
             assertEquals(IntroState.AWAITING_PREKEY, second.sync.state(BOB).first())
             second.sealable += BOB
@@ -357,7 +304,7 @@ class IntroSyncTest {
     @Test
     fun `the pair set reports each move to the scope table and nothing else`() =
         runTest {
-            val rig = Rig(maxPending = 2)
+            val rig = IntroSyncRig(maxPending = 2)
             rig.sync.prime()
             assertEquals("a restart is not a change", 0, rig.pairsChanged)
 
@@ -396,7 +343,7 @@ class IntroSyncTest {
     @Test
     fun `before prime the pair set is unknown, so nothing reports`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             assertEquals(0, rig.pairsChanged)
             rig.sync.prime()
@@ -408,7 +355,7 @@ class IntroSyncTest {
     @Test
     fun `cancel withdraws a pending intro, stops its re-sends and reports the pair set once`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.prime()
             rig.sealable += BOB
             rig.sync.want(BOB)
@@ -428,7 +375,7 @@ class IntroSyncTest {
     @Test
     fun `cancel with nothing pending writes nothing and reports nothing`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.prime()
             val writes = rig.store.writes
             rig.sync.cancel(BOB)
@@ -439,7 +386,7 @@ class IntroSyncTest {
     @Test
     fun `cancel leaves a confirmed peer's grace alone`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.prime()
             rig.sealable += BOB
             rig.sync.want(BOB)
@@ -455,7 +402,7 @@ class IntroSyncTest {
     @Test
     fun `a withdrawn peer can be wanted again and is introduced at once`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sealable += BOB
             rig.sync.want(BOB)
             rig.sync.cancel(BOB)
@@ -467,7 +414,7 @@ class IntroSyncTest {
     @Test
     fun `a peer whose profile lacks the ratchet is never registered`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.ratchetless += BOB
             rig.sync.want(BOB)
             rig.sync.wantIfRoom(BOB)
@@ -480,7 +427,7 @@ class IntroSyncTest {
     @Test
     fun `a pending intro is withdrawn when the peer's profile arrives without the ratchet`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.sync.want(BOB)
             assertEquals(IntroState.AWAITING_PREKEY, rig.sync.state(BOB).first())
 
@@ -495,7 +442,7 @@ class IntroSyncTest {
     @Test
     fun `an intro an older build registered to a ratchetless peer is withdrawn on the heal`() =
         runTest {
-            val rig = Rig()
+            val rig = IntroSyncRig()
             rig.store.pending = mapOf(BOB to rig.now, CAROL to rig.now)
             rig.sync.prime()
             rig.ratchetless += BOB
@@ -504,11 +451,4 @@ class IntroSyncTest {
             assertNull(rig.sync.state(BOB).first())
             assertEquals(IntroState.AWAITING_PREKEY, rig.sync.state(CAROL).first())
         }
-
-    private companion object {
-        const val BOB = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
-        const val CAROL = "cccccccccccccccccccccccccc"
-        val INIT_1 = ByteArray(32) { 1 }
-        val INIT_2 = ByteArray(32) { 2 }
-    }
 }

@@ -47,9 +47,11 @@ class KeyExchangeLabTest {
      * Bob for the key; Bob serves Alice's profile; Carol pins it, replays the post, and the three custodies
      * agree — the served profile is a frame like any other.
      *
-     * "Only the post" takes two knobs, because Alice sends Bob a second chat frame the scenario never asked
-     * for: Bob's tick for her post is his first sealed frame to her, it carries the X3DH init, and she answers
-     * it with a sealed profile (`IntroSync`) that Bob relays toward Carol some jitter after the post. The hold
+     * "Only the post" took two knobs, because Alice used to send Bob a second chat frame the scenario never asked
+     * for: Bob's tick for her post is his first sealed frame to her, it carries the X3DH init, and she answered
+     * it with a sealed profile (`IntroSync`) that Bob relayed toward Carol some jitter after the post. Since ADR
+     * 2026-11.sc3w she holds that answer, Bob being no contact of hers; the knobs stay, so a frame of hers that
+     * would park beside the post still cannot. The hold
      * is released on the post alone, and from that moment until the re-link the pipe *loses* every flood
      * relay — the answer, whenever Bob's jitter puts it — and passes only the point-to-point frames, which is
      * what the served key is. Otherwise the answer reaches Carol before the key does and parks beside the
@@ -234,10 +236,10 @@ class KeyExchangeLabTest {
     }
 
     /**
-     * Alice answers Bob's tick for her post (his first sealed frame to her) with a sealed profile addressed to Bob, the
-     * KDoc's second chat frame. Bob keeps it and floods it no further, so Carol's carrier copy comes from a digest
-     * exchange: the re-link's when it has reached Bob by then, else the 60 s re-offer, past the oracle (boards seed
-     * 747986550). Waits until it is in Bob's custody.
+     * Alice holds her answer to Bob's tick for her post (his first sealed frame to her, ADR 2026-11.sc3w): Bob is no contact
+     * of hers, so the intro driver counts the hold and sends nothing. Then waits until Alice's own frames are in Bob's
+     * custody, so Carol's carrier copies come from the re-link's digest exchange rather than the 60 s re-offer, past the
+     * oracle (boards seed 747986550).
      */
     private suspend fun awaitIntroAnswerHeld(
         alice: LabNode,
@@ -246,9 +248,10 @@ class KeyExchangeLabTest {
         lab.await(1) {
             alice.metrics
                 .keys()
-                .introsAnswered
+                .introAnswersHeld
                 .toInt()
         }
+        assertEquals("alice answers no stranger's tick", 0L, alice.metrics.keys().introsAnswered)
         lab.await(1) { if (bob.custodyIds().containsAll(alice.custodyIdsFrom(alice))) 1 else 0 }
     }
 

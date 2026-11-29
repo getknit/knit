@@ -899,6 +899,13 @@ class PresenceKeyPayload(
  * the way in (`MessageContent.normalized`): not exactly 64 bytes, not canonical, or beside no key, and it is dropped alone.
  * Nullable, elided while unclaimed.
  *
+ * [contactRequest] is the third sealed-only field (ADR 2026-11.sc3w): `true` on every copy of an intro the
+ * sender sends because its user added the recipient — imported their contact link or scanned their code — re-sends
+ * included, and absent on everything else (an answer to an init, the sealed fan-out, a commons intro). It is a property
+ * of the frame, never presentation: a receiver that opens it from a sender whose DM it has not accepted records a request
+ * to add them back, and stores nothing on the peer row. Emitted only as `true`; absent and `false` read alike. Never on
+ * [ProfileContent] and never named by the cleartext writer. Label 11 on the compact layout.
+ *
  * Its [toString] names neither the key nor the signature, only whether each is set.
  */
 @Serializable
@@ -913,11 +920,12 @@ data class ProfilePayload(
     val badges: List<BadgeEntry>? = null,
     val meshcoreKey: String? = null,
     val meshcoreSig: String? = null,
+    val contactRequest: Boolean? = null,
 ) {
     override fun toString(): String =
         "ProfilePayload(name=$name, status=$status, avatarHash=$avatarHash, version=$version, openToChat=$openToChat, " +
             "loraNode=$loraNode, loraKey=$loraKey, badges=$badges, meshcoreKey=${setOrUnset(meshcoreKey)}, " +
-            "meshcoreSig=${setOrUnset(meshcoreSig)})"
+            "meshcoreSig=${setOrUnset(meshcoreSig)}, contactRequest=$contactRequest)"
 
     private fun setOrUnset(value: String?): String = if (value != null) "set" else "unset"
 }

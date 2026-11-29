@@ -40,6 +40,7 @@ import app.getknit.knit.data.ratchet.RatchetRepository
 import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.receipt.ReadMarkEntity
 import app.getknit.knit.data.scopeanchor.DmScopeAnchorEntity
+import app.getknit.knit.data.settings.FakeContactRequests
 import app.getknit.knit.data.settings.LoraBoard
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
@@ -548,7 +549,10 @@ class MeshManagerTest {
         val blobs = mockk<BlobRepository>(relaxed = true)
         val groups = mockk<GroupRepository>(relaxed = true)
         val reactions = mockk<ReactionRepository>(relaxed = true)
-        val settings = mockk<SettingsStore>(relaxed = true)
+
+        // The requests to add someone back (ADR 2026-11.sc3w), in memory: a relaxed store's would never emit.
+        val contactRequests = FakeContactRequests()
+        val settings = mockk<SettingsStore>(relaxed = true).also { every { it.contactRequests } returns contactRequests }
         val imageScreening = mockk<ImageScreeningService>(relaxed = true)
         val blobStore = mockk<MeshBlobStore>(relaxed = true)
         val notifier = mockk<Notifier>(relaxed = true)
@@ -846,6 +850,7 @@ class MeshManagerTest {
             coEvery { settings.restorePending } returns MutableStateFlow(false)
             coEvery { settings.pendingIntros } returns MutableStateFlow(emptySet())
             coEvery { settings.introGrace } returns MutableStateFlow(emptySet())
+            coEvery { settings.pendingIntroRequests } returns MutableStateFlow(emptySet())
         }
 
         /**
@@ -1820,10 +1825,11 @@ class MeshManagerTest {
             val carolId = "c".repeat(8)
             coEvery { rig.settings.pendingIntros } returns MutableStateFlow(setOf("${rig.bob.nodeId}|1000"))
             coEvery { rig.settings.introGrace } returns MutableStateFlow(setOf("$carolId|${Long.MAX_VALUE}"))
+            coEvery { rig.settings.pendingIntroRequests } returns MutableStateFlow(emptySet())
 
             rig.manager.cancelIntro(rig.bob.nodeId)
 
-            coVerify(exactly = 1) { rig.settings.setIntroState(emptySet(), setOf("$carolId|${Long.MAX_VALUE}")) }
+            coVerify(exactly = 1) { rig.settings.setIntroState(emptySet(), setOf("$carolId|${Long.MAX_VALUE}"), emptySet()) }
         }
 
     @Test
@@ -1832,6 +1838,7 @@ class MeshManagerTest {
             val rig = Rig(backgroundScope)
             coEvery { rig.settings.pendingIntros } returns MutableStateFlow(emptySet())
             coEvery { rig.settings.introGrace } returns MutableStateFlow(emptySet())
+            coEvery { rig.settings.pendingIntroRequests } returns MutableStateFlow(emptySet())
             // Met over the radios first: its profile pinned E2E | GROUPS | REACTIONS | STORE_FORWARD, no ratchet.
             coEvery { rig.peers.find(rig.bob.nodeId) } returns
                 PeerEntity(
@@ -1844,7 +1851,7 @@ class MeshManagerTest {
 
             rig.manager.importContact(rig.bob.nodeId)
 
-            coVerify(exactly = 0) { rig.settings.setIntroState(any(), any()) }
+            coVerify(exactly = 0) { rig.settings.setIntroState(any(), any(), any()) }
             assertNull(rig.manager.introState(rig.bob.nodeId).first())
         }
 
@@ -1854,11 +1861,15 @@ class MeshManagerTest {
             val rig = Rig(backgroundScope)
             coEvery { rig.settings.pendingIntros } returns MutableStateFlow(emptySet())
             coEvery { rig.settings.introGrace } returns MutableStateFlow(emptySet())
+            coEvery { rig.settings.pendingIntroRequests } returns MutableStateFlow(emptySet())
             rig.pin(rig.bob) // the card's bundle alone: no version, no bits
 
             rig.manager.importContact(rig.bob.nodeId)
 
-            coVerify(exactly = 1) { rig.settings.setIntroState(match { set -> set.single().startsWith(rig.bob.nodeId) }, emptySet()) }
+            // Registered as the user's add (ADR 2026-11.sc3w): every copy will ask Bob to add us back.
+            coVerify(exactly = 1) {
+                rig.settings.setIntroState(match { set -> set.single().startsWith(rig.bob.nodeId) }, emptySet(), setOf(rig.bob.nodeId))
+            }
         }
 
     @Test

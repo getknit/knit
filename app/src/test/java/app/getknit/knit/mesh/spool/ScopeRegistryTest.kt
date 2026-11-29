@@ -64,9 +64,14 @@ class ScopeRegistryTest {
      * reported a connected spool, no error and an empty invalid set — and the DMs only ever landed when
      * the two came back into radio range. The scope table must depend on the session, never on a local
      * presentation decision (ADR 009).
+     *
+     * ADR 2026-11.sc3w narrows the input, not this rule: `RatchetSessions.exportedRoots` leaves out a session the
+     * peer started that we have never sealed on, until the user accepts the peer — and then the sender is unanswered
+     * and exports nothing either, so the two ends still agree. A request thread we have acked a DM in has sealed (the
+     * receipt), so it exports as here, accepted or not; the registry derives whatever roots it is handed.
      */
     @Test
-    fun `a peer that is still a message request gets a scope anyway, symmetric with the sender's`() =
+    fun `a peer that is still a message request gets a scope once the ratchet exports it, symmetric with the sender's`() =
         runTest {
             // Bob has never authored in this thread; me has. Both must still derive the same scope.
             val receiver = registry(listOf(ScopeRoots(bob, root(1)))).scopes(0L)

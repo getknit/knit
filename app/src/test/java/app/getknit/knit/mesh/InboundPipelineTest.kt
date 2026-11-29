@@ -45,6 +45,8 @@ import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.receipt.MessageReceiptEntity
 import app.getknit.knit.data.scopeconfig.ScopeConfigRepository
 import app.getknit.knit.data.settings.ChatMutes
+import app.getknit.knit.data.settings.ContactRequestBook
+import app.getknit.knit.data.settings.FakeContactRequests
 import app.getknit.knit.data.settings.InboundSettings
 import app.getknit.knit.identity.Alias
 import app.getknit.knit.identity.IdentitySource
@@ -377,6 +379,9 @@ class InboundPipelineTest {
         val notifier = mockk<Notifier>(relaxed = true)
         val settings = FakeSettings()
         val blockList = MemoryBlockListState()
+
+        // The requests to add someone back a marked intro records (ADR 2026-11.sc3w).
+        val contactRequests = FakeContactRequests()
 
         // What the direct-transfer hook saw, and what it answers (true = a live incoming offer was admitted).
         val transferSignals = mutableListOf<Triple<String, TransferPayload, Long>>()
@@ -715,6 +720,7 @@ class InboundPipelineTest {
                     onLinkSignal = { sender, signal, at -> linkSignals += Triple(sender, signal, at) },
                     onSelfProfile = { selfProfileStamps += it },
                     linkClaims = linkClaims,
+                    contactRequests = contactRequests,
                 )
         }
 
@@ -8110,6 +8116,8 @@ class InboundPipelineTest {
             val rig = Rig(backgroundScope)
             val alice = party()
             rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            // A contact's sealed profile: a stranger's keeps the row's photo (ADR 2026-11.sc3w).
+            rig.settings.accepted.value = setOf(alice.nodeId)
             val author = V2Author(alice, rig)
             rig.deliver(
                 alice,
@@ -8124,6 +8132,136 @@ class InboundPipelineTest {
             assertTrue(rig.peerMap.getValue(alice.nodeId).advertisedKnown)
         }
 
+    /** A sealed profile from [author], marked as a request to add its sender back when [request] (ADR 2026-11.sc3w). */
+    private fun V2Author.intro(
+        id: String,
+        request: Boolean = true,
+        version: Long = 20L,
+        avatarHash: String? = null,
+    ): RelayEnvelope =
+        dm(
+            id,
+            "",
+            ctl = MessageContent.CTL_PROFILE,
+            pr =
+                ProfilePayload(
+                    name = "Ann",
+                    status = "",
+                    version = version,
+                    avatarHash = avatarHash,
+                    contactRequest = true.takeIf { request },
+                ),
+        )
+
+    @Test
+    fun aMarkedIntroFromAStrangerRaisesOneRequestAndItsResendNeverNotifiesAgain() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            val author = V2Author(alice, rig)
+
+            rig.deliver(alice, author.intro("intro-1"))
+            assertEquals(setOf(alice.nodeId), rig.contactRequests.requesters)
+            assertEquals(1L, rig.metrics.keys().contactRequestsRaised)
+            coVerify(exactly = 1) { rig.notifier.notifyMessageRequests(1) }
+            assertNull("an intro is never a message row", rig.msgMap["intro-1"])
+
+            // The re-send of the same pending intro: a new frame, the same init.
+            rig.deliver(alice, author.intro("intro-2", version = 21L))
+            assertEquals(1, rig.contactRequests.book.value.requests.size)
+            assertEquals(1L, rig.metrics.keys().contactRequestsRaised)
+            coVerify(exactly = 1) { rig.notifier.notifyMessageRequests(any()) }
+        }
+
+    @Test
+    fun anUnmarkedIntroRaisesNoRequest() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+
+            rig.deliver(alice, V2Author(alice, rig).intro("intro-plain", request = false))
+
+            assertTrue(rig.contactRequests.requesters.isEmpty())
+            coVerify(exactly = 0) { rig.notifier.notifyMessageRequests(any()) }
+            assertEquals("the presentation still applies", "Ann", rig.peerMap[alice.nodeId]?.name)
+        }
+
+    /** An accepted sender's marked intro raises nothing (a blocked one's never opens: `handleChat` drops it first). */
+    @Test
+    fun aMarkedIntroFromAnAcceptedSenderRaisesNoRequest() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            rig.settings.accepted.value = setOf(alice.nodeId)
+
+            rig.deliver(alice, V2Author(alice, rig).intro("intro-accepted"))
+
+            assertTrue(rig.contactRequests.requesters.isEmpty())
+            coVerify(exactly = 0) { rig.notifier.notifyMessageRequests(any()) }
+        }
+
+    @Test
+    fun aDismissedInitRaisesNothingAndANewInitRaisesANewRequest() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.intro("intro-a1"))
+            rig.contactRequests.dismiss(alice.nodeId, now = 50L)
+
+            rig.deliver(alice, author.intro("intro-a2", version = 21L))
+            assertTrue("the dismissed intro's re-send raises nothing", rig.contactRequests.requesters.isEmpty())
+
+            // A reinstall or a reset: a new init from the same sender.
+            val again = V2Author(alice, rig, at = 40L)
+            rig.deliver(alice, again.intro("intro-b1", version = 22L))
+            assertEquals(setOf(alice.nodeId), rig.contactRequests.requesters)
+            coVerify(exactly = 2) { rig.notifier.notifyMessageRequests(1) }
+        }
+
+    @Test
+    fun theStandingRequestsAreCappedOldestFirst() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val senders = List(ContactRequestBook.MAX_REQUESTS + 1) { party() }
+            senders.forEachIndexed { i, sender ->
+                rig.deliver(sender, rig.profileWithPrekey(sender, sentAt = 10L, prekey = null, version = 10L))
+                rig.nowMs = 1_000L + i
+                rig.deliver(sender, V2Author(sender, rig).intro("intro-cap-$i"))
+            }
+            assertEquals(ContactRequestBook.MAX_REQUESTS, rig.contactRequests.requesters.size)
+            assertTrue("the first seen went", senders.first().nodeId !in rig.contactRequests.requesters)
+        }
+
+    /**
+     * A sealed profile from a sender whose DM we have not accepted keeps the row's photo (ADR 2026-11.sc3w): a hash only
+     * the sealed copy names would otherwise be wanted, and the want would tell the sender its intro opened here.
+     */
+    @Test
+    fun aStrangersSealedProfileKeepsTheRowsPhotoAndAnAcceptedOnesMovesIt() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            val author = V2Author(alice, rig)
+
+            rig.deliver(alice, author.intro("intro-photo-1", avatarHash = "sealed-only"))
+            val held = rig.peerMap.getValue(alice.nodeId)
+            assertNull(held.advertisedAvatar)
+            assertEquals("the rest of the presentation still applies", "Ann", held.name)
+            coVerify(
+                exactly = 0,
+            ) { rig.blobExchange.want("sealed-only", any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            rig.deliver(alice, author.intro("intro-photo-2", version = 21L, avatarHash = "sealed-only"))
+            assertEquals("sealed-only", rig.peerMap.getValue(alice.nodeId).advertisedAvatar)
+        }
+
     /**
      * #271: a sealed profile that passed `handleChat`'s block read is still being opened when the block lands and the
      * block-list watch clears the face; its commit then writes the face again. The CTL_PROFILE branch re-reads the block
@@ -8135,6 +8273,8 @@ class InboundPipelineTest {
             val rig = Rig(backgroundScope)
             val alice = party()
             rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            // A contact's sealed profile: a stranger's keeps the row's photo (ADR 2026-11.sc3w).
+            rig.settings.accepted.value = setOf(alice.nodeId)
             // A face showing, for the block to clear.
             rig.heldBlobs += "old"
             rig.peerMap[alice.nodeId] = rig.peerMap.getValue(alice.nodeId).copy(avatarHash = "old")
@@ -8490,6 +8630,8 @@ class InboundPipelineTest {
             val rig = Rig(backgroundScope)
             val alice = party()
             rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            // A contact's sealed profile: a stranger's keeps the row's photo (ADR 2026-11.sc3w).
+            rig.settings.accepted.value = setOf(alice.nodeId)
             val author = V2Author(alice, rig)
             coEvery { rig.blobStore.has("av4") } returns true
             coEvery { rig.imageScreening.isImageFlagged("av4") } returns true

@@ -777,6 +777,10 @@
     <string name="message_requests_block_confirm_body">Du erhältst keine Nachrichten mehr von dieser Person, und die Anfrage wird entfernt.</string>
     <string name="message_requests_delete_confirm_title">Anfrage löschen?</string>
     <string name="message_requests_delete_confirm_body">Diese Unterhaltung wird nur von diesem Gerät entfernt.</string>
+    <string name="message_requests_added_you">Hat dich hinzugefügt</string>
+    <string name="message_requests_add">Hinzufügen</string>
+    <string name="message_requests_add_desc">%1$s auch hinzufügen</string>
+    <string name="message_requests_dismiss">Verwerfen</string>
     <string name="donate_title">Knit unterstützen</string>
     <string name="donate_blurb">Knit ist kostenlos, ohne Werbung und ohne Tracking, und wird von seinen Unterstützenden finanziert. Knit ist der Vollzeitjob der Person, die es entwickelt. Unterstützende helfen, die Rechnungen dieser Person zu bezahlen und Knits Server am Laufen zu halten.</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1090,7 +1094,7 @@
     <string name="add_contact_title">Kontakt hinzufügen</string>
     <string name="add_contact_link_title">Per Link hinzufügen</string>
     <string name="add_contact_clip_label">Knit-Kontaktlink</string>
-    <string name="add_contact_caption">Füge einen Kontaktlink ein, den dir jemand geschickt hat, oder öffne ihn aus der Nachricht, mit der er kam. Schick der Person auch deinen – die Verbindung entsteht erst, wenn beide Seiten den Link der anderen hinzugefügt haben.</string>
+    <string name="add_contact_caption">Füge einen Kontaktlink ein, den dir jemand geschickt hat, oder öffne ihn aus der Nachricht, mit der er kam. Sobald sich eure Smartphones über Bluetooth oder WLAN erreichen, direkt oder über andere Smartphones, bekommt die Person eine Anfrage, dich ebenfalls hinzuzufügen. Seid ihr weit voneinander entfernt, schick der Person auch deinen Link.</string>
     <string name="add_contact_input_label">Kontaktlink</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Einfügen</string>
@@ -1102,13 +1106,13 @@
     <string name="add_contact_importing">Wird hinzugefügt…</string>
     <string name="add_contact_already">%1$s ist schon in deinen Kontakten. Erneutes Hinzufügen frischt nur die Verbindung auf.</string>
     <string name="add_contact_blocked">Du hast diese Person blockiert.</string>
-    <string name="add_contact_relays_off">Internet-Relays sind aus, daher entsteht die Verbindung nur in der Nähe oder über LoRa. Aktiviere Relays in den Einstellungen, um dich über das Internet zu verbinden.</string>
+    <string name="add_contact_relays_off">Internet-Relays sind aus, daher entsteht die Verbindung, sobald sich eure Smartphones in der Nähe erreichen. Aktiviere Relays in den Einstellungen, um dich auch über das Internet zu verbinden.</string>
     <string name="add_contact_relay_hint">%1$s nutzt ein Relay, das du nicht nutzt. Füge es hinzu, um über das Internet in Kontakt zu bleiben, wenn ihr außer Funkreichweite seid.</string>
     <string name="add_contact_relay_add">Hinzufügen</string>
     <string name="add_contact_mismatch">Der Schlüssel dieses Links passt nicht zu dem, den du für %1$s schon hast. Bitte diese Person, die Sicherheitsnummer zu bestätigen.</string>
     <string name="add_contact_invalid">Das ist kein Knit-Kontaktlink.</string>
-    <string name="intro_status_awaiting_key">Warten auf %1$s – die Verbindung steht, sobald das Gerät dieser Person in der Nähe, über LoRa oder über ein Relay empfangen wird. Hast du die Person über einen Link hinzugefügt, muss sie auch deinen hinzufügen.</string>
-    <string name="intro_status_waiting">Warten auf eine Antwort vom Gerät von %1$s.</string>
+    <string name="intro_status_awaiting_key">Warten auf %1$s. Sobald sich eure Smartphones über Bluetooth oder WLAN erreichen, direkt oder über andere Smartphones, bekommt die Person eine Anfrage, dich ebenfalls hinzuzufügen. Seid ihr weit voneinander entfernt, schick der Person auch deinen Link.</string>
+    <string name="intro_status_waiting">Warten darauf, dass %1$s dich ebenfalls hinzufügt. Deine Anfrage kommt an, sobald sich eure Smartphones über Bluetooth oder WLAN erreichen, direkt oder über andere Smartphones. Seid ihr weit voneinander entfernt, schick der Person auch deinen Link.</string>
     <string name="intro_status_connected">Verbunden – ihr könnt euch jetzt über jeden gemeinsamen Weg schreiben.</string>
     <string name="scan_hint">Richte die Kamera auf den Code der anderen Person.</string>
     <string name="scan_permission_denied">Knit braucht Zugriff auf die Kamera, um den Code eines Kontakts zu scannen. Du kannst das in den Einstellungen erlauben.</string>

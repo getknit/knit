@@ -22,6 +22,9 @@ document:
 
 ### Added
 
+- Adding someone from their contact link or code now sends them a request to add you back. It shows in their
+  Message requests once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other
+  phones, and they tap Add instead of scanning your code.
 - A Wear OS watch paired with your phone can now show the mesh: how many people are nearby, over which radios,
   and how many messages your phone relays for others. Turn it on in Settings › Watch; the Knit watch app is
   coming to Google Play.

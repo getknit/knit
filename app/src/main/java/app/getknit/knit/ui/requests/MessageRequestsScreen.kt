@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
@@ -87,6 +88,7 @@ fun MessageRequestsScreen(
         onDelete = viewModel::delete,
         onOpenProfile = onOpenProfile,
         onBack = onBack,
+        onDismiss = viewModel::dismiss,
     )
 }
 
@@ -98,6 +100,7 @@ internal fun MessageRequestsScreenContent(
     onDelete: (conversationId: String) -> Unit,
     onOpenProfile: (nodeId: String) -> Unit,
     onBack: () -> Unit,
+    onDismiss: (nodeId: String) -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -136,6 +139,7 @@ internal fun MessageRequestsScreenContent(
                         onAccept = { onAccept(row.conversationId) },
                         onBlock = { onBlock(row.conversationId) },
                         onDelete = { onDelete(row.conversationId) },
+                        onDismiss = { onDismiss(row.conversationId) },
                         // A DM's conversationId is the peer's node id; a group has no single peer, so
                         // its glyph stays non-interactive (RequestLeadingVisual ignores this then).
                         onOpenProfile = { onOpenProfile(row.conversationId) },
@@ -153,6 +157,7 @@ private fun RequestRowItem(
     onBlock: () -> Unit,
     onDelete: () -> Unit,
     onOpenProfile: () -> Unit,
+    onDismiss: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var showBlockConfirm by remember { mutableStateOf(false) }
@@ -174,6 +179,19 @@ private fun RequestRowItem(
                 discriminator = row.discriminator,
                 style = MaterialTheme.typography.titleMedium,
             )
+            // A request to add them back (ADR 2026-11.sc3w): the row alone when no message came with it, and a line on the
+            // sender's thread's row when one did.
+            if (row.addedYou) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = stringResource(R.string.message_requests_added_you),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("request_added_you_${row.conversationId}"),
+                )
+            }
             row.lastPreview?.let { preview ->
                 Spacer(Modifier.height(2.dp))
                 Text(
@@ -188,7 +206,9 @@ private fun RequestRowItem(
         Spacer(Modifier.width(4.dp))
         // Every row has an Accept and a More options, so each names its request: announced bare, a
         // screen reader user hears the same two buttons once per row with nothing to tell them apart.
-        val acceptLabel = stringResource(R.string.message_requests_accept_desc, row.title)
+        // Someone who added us is added back, and the button says so: Add is Accept for them.
+        val acceptLabel =
+            stringResource(if (row.addedYou) R.string.message_requests_add_desc else R.string.message_requests_accept_desc, row.title)
         TextButton(
             onClick = onAccept,
             modifier =
@@ -196,7 +216,7 @@ private fun RequestRowItem(
                     .testTag("request_accept_${row.conversationId}")
                     .semantics { contentDescription = acceptLabel },
         ) {
-            Text(stringResource(R.string.message_requests_accept))
+            Text(stringResource(if (row.addedYou) R.string.message_requests_add else R.string.message_requests_accept))
         }
         Box {
             IconButton(onClick = { menuOpen = true }) {
@@ -217,25 +237,23 @@ private fun RequestRowItem(
                         },
                     )
                 }
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = stringResource(R.string.chat_list_delete_action),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Filled.Delete,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    onClick = {
+                // A request with no thread has nothing to delete: Dismiss forgets it (ADR 2026-11.sc3w).
+                if (!row.hasThread) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.message_requests_dismiss)) },
+                        leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null) },
+                        modifier = Modifier.testTag("request_dismiss_${row.conversationId}"),
+                        onClick = {
+                            menuOpen = false
+                            onDismiss()
+                        },
+                    )
+                } else {
+                    DeleteItem {
                         menuOpen = false
                         showDeleteConfirm = true
-                    },
-                )
+                    }
+                }
             }
         }
     }
@@ -288,6 +306,27 @@ private fun RequestRowItem(
     }
 }
 
+/** The overflow's Delete, in the error colour: a thread goes with it. */
+@Composable
+private fun DeleteItem(onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = stringResource(R.string.chat_list_delete_action),
+                color = MaterialTheme.colorScheme.error,
+            )
+        },
+        leadingIcon = {
+            Icon(
+                Icons.Filled.Delete,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        onClick = onClick,
+    )
+}
+
 /**
  * Leading glyph: the group photo (or its members' cluster) for a group request, an [Avatar] for a DM request.
  * The DM avatar is tappable — it opens the sender's profile (where Message accepts the request and opens
@@ -336,6 +375,42 @@ fun MessageRequestsScreenContentPreview() =
                         isGroup = true,
                         lastPreview = "Alice: welcome to the group!",
                         lastMessageAt = 0L,
+                    ),
+                ),
+            onAccept = {},
+            onBlock = {},
+            onDelete = {},
+            onOpenProfile = {},
+            onBack = {},
+        )
+    }
+
+/** Requests to add someone back (ADR 2026-11.sc3w): one with no message, and one on a thread. */
+@Preview(showBackground = true)
+@Composable
+fun MessageRequestsScreenContentAddedYouPreview() =
+    KnitPreview {
+        MessageRequestsScreenContent(
+            requests =
+                listOf(
+                    RequestRow(
+                        conversationId = "8f3a2b1c9d4e",
+                        title = "Ana",
+                        avatarHash = null,
+                        isGroup = false,
+                        lastPreview = null,
+                        lastMessageAt = 0L,
+                        addedYou = true,
+                        hasThread = false,
+                    ),
+                    RequestRow(
+                        conversationId = "4d2c7e9a1b3f",
+                        title = "Marco",
+                        avatarHash = null,
+                        isGroup = false,
+                        lastPreview = "it's Marco from the trail",
+                        lastMessageAt = 0L,
+                        addedYou = true,
                     ),
                 ),
             onAccept = {},

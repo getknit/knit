@@ -763,6 +763,10 @@
     <string name="message_requests_block_confirm_body">你将不会再收到对方的消息，此请求也会移除。</string>
     <string name="message_requests_delete_confirm_title">删除请求？</string>
     <string name="message_requests_delete_confirm_body">此对话仅会从此设备上移除。</string>
+    <string name="message_requests_added_you">添加了你</string>
+    <string name="message_requests_add">添加</string>
+    <string name="message_requests_add_desc">也添加 %1$s</string>
+    <string name="message_requests_dismiss">忽略</string>
     <string name="donate_title">支持 Knit</string>
     <string name="donate_blurb">Knit 免费，无广告，不跟踪，由支持者资助。Knit 是开发者的全职工作。支持者帮开发者支付生活开销，并维持 Knit 服务器的运行。</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1073,7 +1077,7 @@
     <string name="add_contact_title">添加联系人</string>
     <string name="add_contact_link_title">通过链接添加</string>
     <string name="add_contact_clip_label">Knit 联系人链接</string>
-    <string name="add_contact_caption">粘贴别人发给你的联系人链接，或从收到它的消息中直接打开。也把你的链接发给对方：只有双方都添加了对方的链接后才会连接。</string>
+    <string name="add_contact_caption">粘贴别人发给你的联系人链接，或从收到它的消息中直接打开。当你们的手机可以通过蓝牙或 Wi-Fi 直接或经由其他手机互相连通时，对方会收到添加你的请求。如果你们相距较远，也把你的链接发给对方。</string>
     <string name="add_contact_input_label">联系人链接</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">粘贴</string>
@@ -1085,13 +1089,13 @@
     <string name="add_contact_importing">正在添加…</string>
     <string name="add_contact_already">%1$s 已在你的联系人中。再次添加只会刷新连接。</string>
     <string name="add_contact_blocked">你已屏蔽此人。</string>
-    <string name="add_contact_relays_off">互联网中继已关闭，因此你们会在彼此靠近时或通过 LoRa 连接。在“设置”中开启中继，即可通过互联网连接。</string>
+    <string name="add_contact_relays_off">互联网中继已关闭，因此你们的手机在附近能互相连通时就会连接。在“设置”中开启中继，也可以通过互联网连接。</string>
     <string name="add_contact_relay_hint">%1$s 使用了一个你没有使用的中继。添加该中继后，即使你们不在彼此的无线范围内，也能通过互联网保持联系。</string>
     <string name="add_contact_relay_add">添加</string>
     <string name="add_contact_mismatch">此链接中的密钥与你已有的 %1$s 的密钥不一致。请让对方确认其安全码。</string>
     <string name="add_contact_invalid">这不是 Knit 联系人链接。</string>
-    <string name="intro_status_awaiting_key">正在等待联系 %1$s：在附近、通过 LoRa 或经由中继收到对方设备的信号后即可连接。如果你是通过链接添加对方的，对方也需要添加你的链接。</string>
-    <string name="intro_status_waiting">正在等待 %1$s 的设备响应。</string>
+    <string name="intro_status_awaiting_key">正在等待联系 %1$s。当你们的手机可以通过蓝牙或 Wi-Fi 直接或经由其他手机互相连通时，对方会收到添加你的请求。如果你们相距较远，也把你的链接发给对方。</string>
+    <string name="intro_status_waiting">正在等待 %1$s 添加你。当你们的手机可以通过蓝牙或 Wi-Fi 直接或经由其他手机互相连通时，你的请求就会送达。如果你们相距较远，也把你的链接发给对方。</string>
     <string name="intro_status_connected">已连接，你们可以通过任何共有的路径互发消息。</string>
     <string name="scan_hint">将相机对准对方的二维码。</string>
     <string name="scan_permission_denied">Knit 需要相机权限才能扫描联系人的二维码。你可以在“设置”中开启。</string>

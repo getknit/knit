@@ -455,6 +455,13 @@ Every other unconfirmed session exports nothing: a first-contact init (the spool
 §3.5, carries it), and a reset that replaced no root (a restore's, or one toward a peer we never held a session with). A
 change to what a session exports is an event the plane re-derives on, our own reset and its answer included.
 
+One confirmed kind exports nothing either (ADR 2026-11.sc3w, #290 for intros): a session the **peer** started that we
+have **never sealed on** (`!weAreInitiator && sendEpoch == 0`, `RatchetSessions.neverSealed`) while the peer's DM is not
+accepted. Anyone who pinned our profile can make us hold one by sending an init, so it buys no scope until the user adds
+them or we seal anything to them (a ✓✓ included). `sendEpoch` only rises, so a peer we have revealed ourselves to keeps
+its scope across its resets. Acceptance is read outside the ratchet lock; its change is reported as a root change
+(`exportPolicyChanged`), as is the first seal on such a session.
+
 ## 9. Security claim (honest, epoch-granular)
 
 Full compromise of a device at time T exposes, per DM conversation:

@@ -805,6 +805,10 @@
     <string name="message_requests_block_confirm_body">Ви не отримуватимете від неї повідомлень, а цей запит буде видалено.</string>
     <string name="message_requests_delete_confirm_title">Видалити запит?</string>
     <string name="message_requests_delete_confirm_body">Цю розмову буде видалено лише з цього пристрою.</string>
+    <string name="message_requests_added_you">Вас додано</string>
+    <string name="message_requests_add">Додати</string>
+    <string name="message_requests_add_desc">Додати контакт %1$s у відповідь</string>
+    <string name="message_requests_dismiss">Приховати</string>
     <string name="donate_title">Підтримати Knit</string>
     <string name="donate_blurb">Knit безплатний, без реклами й стеження, і існує завдяки тим, хто його підтримує. Knit — основна робота його розробника. Ваша підтримка допомагає розробнику оплачувати рахунки, а серверам Knit — працювати.</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1124,7 +1128,7 @@
     <string name="add_contact_title">Додати контакт</string>
     <string name="add_contact_link_title">Додати за посиланням</string>
     <string name="add_contact_clip_label">Посилання на контакт Knit</string>
-    <string name="add_contact_caption">Вставте посилання на контакт, яке вам надіслали, або відкрийте його з повідомлення, у якому воно прийшло. Надішліть і своє — з’єднання встановиться, лише коли ви обоє додасте посилання одне одного.</string>
+    <string name="add_contact_caption">Вставте посилання на контакт, яке вам надіслали, або відкрийте його з повідомлення, у якому воно прийшло. Щойно ваші телефони зможуть зв’язатися через Bluetooth або Wi-Fi — напряму чи через інші телефони, — ця людина отримає запит додати вас у відповідь. Якщо ви далеко одне від одного, надішліть їй і своє посилання.</string>
     <string name="add_contact_input_label">Посилання на контакт</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Вставити</string>
@@ -1136,13 +1140,13 @@
     <string name="add_contact_importing">Додавання…</string>
     <string name="add_contact_already">%1$s вже є у ваших контактах. Повторне додавання лише оновить з’єднання.</string>
     <string name="add_contact_blocked">Ви заблокували цю людину.</string>
-    <string name="add_contact_relays_off">Інтернет-ретранслятори вимкнено, тож ви з’єднаєтеся, коли будете поруч або через LoRa. Увімкніть ретранслятори в Налаштуваннях, щоб з’єднуватися через інтернет.</string>
+    <string name="add_contact_relays_off">Інтернет-ретранслятори вимкнено, тож ви з’єднаєтеся, щойно ваші телефони зможуть зв’язатися поруч. Увімкніть ретранслятори в Налаштуваннях, щоб з’єднуватися й через інтернет.</string>
     <string name="add_contact_relay_hint">%1$s використовує ретранслятор, якого у вас немає. Додайте його, щоб залишатися на зв’язку через інтернет, коли ви обоє поза зоною радіозв’язку.</string>
     <string name="add_contact_relay_add">Додати</string>
     <string name="add_contact_mismatch">Ключ у цьому посиланні не збігається з тим, що у вас уже є для контакту %1$s. Попросіть цю людину підтвердити код безпеки.</string>
     <string name="add_contact_invalid">Це не посилання на контакт Knit.</string>
-    <string name="intro_status_awaiting_key">Очікування зв’язку з контактом %1$s — з’єднання встановиться, щойно його пристрій буде почуто поруч, через LoRa або через ретранслятор. Якщо ви додали цю людину за посиланням, їй теж треба додати ваше.</string>
-    <string name="intro_status_waiting">Очікування відповіді від пристрою контакту %1$s.</string>
+    <string name="intro_status_awaiting_key">Очікування зв’язку з контактом %1$s. Щойно ваші телефони зможуть зв’язатися через Bluetooth або Wi-Fi — напряму чи через інші телефони, — ця людина отримає запит додати вас у відповідь. Якщо ви далеко одне від одного, надішліть їй і своє посилання.</string>
+    <string name="intro_status_waiting">Очікування, поки контакт %1$s додасть вас у відповідь. Ваш запит дійде, коли ваші телефони зможуть зв’язатися через Bluetooth або Wi-Fi — напряму чи через інші телефони. Якщо ви далеко одне від одного, надішліть і своє посилання.</string>
     <string name="intro_status_connected">З’єднано — ви можете писати одне одному будь-яким спільним шляхом.</string>
     <string name="scan_hint">Наведіть камеру на код іншої людини.</string>
     <string name="scan_permission_denied">Knit потрібен доступ до камери, щоб сканувати код контакту. Його можна ввімкнути в Налаштуваннях.</string>

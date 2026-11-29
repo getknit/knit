@@ -18,8 +18,11 @@ import app.getknit.knit.data.message.GroupFace
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.groupFaces
 import app.getknit.knit.data.message.groupTitle
+import app.getknit.knit.data.settings.ContactRequest
+import app.getknit.knit.data.settings.ContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.ui.ConversationTable
 import app.getknit.knit.ui.chat.messagePreview
 import app.getknit.knit.ui.observeConversationTable
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -49,6 +53,12 @@ data class RequestRow(
     val discriminator: String? = null,
     // The other members a photo-less group request draws as its glyph (`groupFaces`, ADR 2026-09.zapp); empty for a DM.
     val faces: List<GroupFace> = emptyList(),
+    // This DM's peer added us — imported our link or scanned our code — and asked to be added back (ADR 2026-11.sc3w).
+    // Without a thread ([lastPreview] null) the row is the request alone; with one, the thread's row says so too.
+    val addedYou: Boolean = false,
+    // Whether a thread stands behind the row: false for a request to add someone back that came with no message, whose
+    // overflow offers Dismiss rather than Delete.
+    val hasThread: Boolean = true,
 )
 
 /**
@@ -59,6 +69,11 @@ data class RequestRow(
  * Per row: **Accept** (persist to the accepted set), **Block** (DM only — a DM's conversationId is the
  * peer node id), or **Delete** (clear a DM's thread / hard-delete a group). All local — nothing here
  * touches the mesh relay/custody seam.
+ *
+ * A standing request to add someone back ([ContactRequests], ADR 2026-11.sc3w) is a row too, at most one per sender:
+ * the sender's thread's row when one exists, marked [RequestRow.addedYou], else a row of its own with no message. Its
+ * **Add** is Accept (the mesh's accept watcher answers the sender's intro); **Dismiss** forgets it for that intro; a
+ * thread row's **Delete** dismisses it too.
  */
 class MessageRequestsViewModel(
     private val messages: MessageRepository,
@@ -69,6 +84,10 @@ class MessageRequestsViewModel(
     identity: Identity,
     // StaticFieldLeak: Koin hands every ViewModel the application context (`androidContext()`), never an Activity.
     @field:SuppressLint("StaticFieldLeak") private val context: Context,
+    // The standing requests to add someone back (ADR 2026-11.sc3w); SettingsStore's own in the app. Null, in a rig
+    // that wires none, shows none and dismisses nothing.
+    private val contactRequests: ContactRequests? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
     private val myNodeId = MutableStateFlow<String?>(null)
 
@@ -83,42 +102,69 @@ class MessageRequestsViewModel(
     private val table =
         messages.observeConversationTable(setOf(MessageEntity.KIND_NORMAL), settings.blockedNodeIds, myNodeId)
 
+    // Paired before the combine below, which stays on the typed five-flow overload: the filter and the standing requests.
+    private val filterAndRequests =
+        combine(
+            settings.contentFilteringEnabled.distinctUntilChanged(),
+            contactRequests?.standing ?: flowOf(emptyList()),
+        ) { hideFlagged, standing -> hideFlagged to standing }
+
     val requests: StateFlow<List<RequestRow>> =
         combine(
             table,
             settings.acceptedConversations.distinctUntilChanged(),
             peers.observeDirectory(),
             groups.observeGroups(),
-            settings.contentFilteringEnabled.distinctUntilChanged(),
-        ) { t, accepted, directory, groupList, hideFlagged ->
-            // Until our own id resolves we can't compute "self-authored", so surface nothing rather than
-            // mis-classifying our own threads as requests during the ~1s cold-start gap.
-            val me = t.me ?: return@combine emptyList<RequestRow>()
-            val groupsById = groupList.associateBy { it.groupId }
-            val verified =
-                directory.peers
-                    .filter { it.verified }
-                    .map { it.nodeId }
-                    .toSet()
-
-            // A conversation is a pending request when it isn't Nearby, isn't blocked, and the shared
-            // predicate says it's not yet accepted — matching the notify gate exactly. The group-senders
-            // half is who has posted an *ordinary* message there, as MessageDao.sendersIn counts it: a
-            // notice's senderId is the event's subject, not an author, so counting one would let a peer
-            // who merely renamed themselves or left promote a stranger's group out of this list.
-            fun isRequest(id: String): Boolean =
-                id != Conversations.NEARBY &&
-                    id !in t.blocked &&
-                    !Conversations.isAccepted(id, accepted, verified, t.authored, t.groupSenders[id].orEmpty())
-
-            // Every active group too, not only the threads with a message: a stranger's group can arrive (or be
-            // left) with no row in it yet, and the chat list's badge counts it, so the inbox must offer it.
-            val activeGroupIds = groupList.filter { !it.left }.map { it.groupId }
-            (t.conversations + activeGroupIds)
-                .filter(::isRequest)
-                .mapNotNull { id -> requestRowFor(id, t.heads[id], groupsById[id], directory, me, hideFlagged) }
-                .sortedByDescending { it.lastMessageAt ?: 0L }
+            filterAndRequests,
+        ) { t, accepted, directory, groupList, (hideFlagged, standing) ->
+            rowsOf(t, accepted, directory, groupList, hideFlagged, standing)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    @Suppress("LongParameterList") // the six inputs of [requests], one pass over them
+    private fun rowsOf(
+        t: ConversationTable,
+        accepted: Set<String>,
+        directory: PeerDirectory,
+        groupList: List<GroupEntity>,
+        hideFlagged: Boolean,
+        standing: List<ContactRequest>,
+    ): List<RequestRow> {
+        // Until our own id resolves we can't compute "self-authored", so surface nothing rather than
+        // mis-classifying our own threads as requests during the ~1s cold-start gap.
+        val me = t.me ?: return emptyList()
+        val groupsById = groupList.associateBy { it.groupId }
+        val verified =
+            directory.peers
+                .filter { it.verified }
+                .map { it.nodeId }
+                .toSet()
+
+        // A conversation is a pending request when it isn't Nearby, isn't blocked, and the shared
+        // predicate says it's not yet accepted — matching the notify gate exactly. The group-senders
+        // half is who has posted an *ordinary* message there, as MessageDao.sendersIn counts it: a
+        // notice's senderId is the event's subject, not an author, so counting one would let a peer
+        // who merely renamed themselves or left promote a stranger's group out of this list.
+        fun isRequest(id: String): Boolean =
+            id != Conversations.NEARBY &&
+                id !in t.blocked &&
+                !Conversations.isAccepted(id, accepted, verified, t.authored, t.groupSenders[id].orEmpty())
+
+        // Every active group too, not only the threads with a message: a stranger's group can arrive (or be
+        // left) with no row in it yet, and the chat list's badge counts it, so the inbox must offer it. And every
+        // standing request to add someone back, one row per sender: a DM's conversation id is its peer's node id,
+        // so the union folds a request into its sender's thread.
+        val activeGroupIds = groupList.filter { !it.left }.map { it.groupId }
+        val requestedAt = standing.associate { it.nodeId to it.firstSeenAt }
+        return (t.conversations + activeGroupIds + requestedAt.keys)
+            .distinct()
+            .filter(::isRequest)
+            .mapNotNull { id ->
+                requestRowFor(id, t.heads[id], groupsById[id], directory, me, hideFlagged)?.let { row ->
+                    val at = requestedAt[id] ?: return@let row
+                    row.copy(addedYou = true, hasThread = t.heads[id] != null, lastMessageAt = row.lastMessageAt ?: at)
+                }
+            }.sortedByDescending { it.lastMessageAt ?: 0L }
+    }
 
     /** The inbox row for one pending thread, or null for a group we have left or hold no roster row for. */
     private fun requestRowFor(
@@ -183,19 +229,35 @@ class MessageRequestsViewModel(
         viewModelScope.launch { settings.block(nodeId, peers.find(nodeId)?.deviceTag) }
     }
 
-    /** Decline: clear a DM's messages, or hard-delete a group so it leaves the list. Local only. */
+    /**
+     * Dismiss a request to add someone back that has no thread (ADR 2026-11.sc3w): the row goes, and the intro it came
+     * from never raises one again; a new intro from the same person (after a reinstall or a reset) does. Local only.
+     */
+    fun dismiss(nodeId: String) {
+        viewModelScope.launch { contactRequests?.dismiss(nodeId, clock()) }
+    }
+
+    /**
+     * Decline: clear a DM's messages, or hard-delete a group so it leaves the list. A DM's request to add its sender back
+     * is dismissed with it. Local only.
+     */
     fun delete(conversationId: String) {
         viewModelScope.launch {
             // Whatever was typed at the stranger goes with the thread it was typed in.
             drafts.clear(conversationId)
             when (Conversations.kindFor(conversationId)) {
-                ConversationKind.GROUP -> groups.delete(conversationId)
+                ConversationKind.GROUP -> {
+                    groups.delete(conversationId)
+                }
 
-                ConversationKind.DM -> messages.deleteByConversation(conversationId)
+                ConversationKind.DM -> {
+                    contactRequests?.dismiss(conversationId, clock())
+                    messages.deleteByConversation(conversationId)
+                }
 
                 // No room is ever a request (Conversations.isAccepted), so none can be declined here; the
                 // arms exist so the compiler keeps saying so.
-                ConversationKind.NEARBY, ConversationKind.MESHTASTIC, ConversationKind.MESHCORE, ConversationKind.COMMONS -> Unit
+                ConversationKind.NEARBY, ConversationKind.MESHTASTIC, ConversationKind.MESHCORE, ConversationKind.COMMONS -> {}
             }
         }
     }

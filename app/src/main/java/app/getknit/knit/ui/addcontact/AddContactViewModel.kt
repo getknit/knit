@@ -215,8 +215,9 @@ class AddContactViewModel(
     }
 
     /**
-     * Parses and validates a scanned identity code, then pins + verifies the peer. Emits the outcome as a
-     * one-shot [AddContactEvent.Scanned] for the screen's snackbar.
+     * Parses and validates a scanned identity code, then pins + verifies the peer and registers the intro that asks them
+     * to add us back (ADR 2026-11.sc3w). Emits the outcome as a one-shot [AddContactEvent.Scanned] for the screen's
+     * snackbar.
      */
     fun onScanned(payload: String) {
         // The codec applies the self-certifying check (a code whose key doesn't derive back to its claimed
@@ -262,6 +263,8 @@ class AddContactViewModel(
                         VerifyResult.MISMATCH
                     }
                 }
+            // A scan adds them as a link does (ADR 2026-11.sc3w): the intro, marked, asks them to add us back.
+            if (result == VerifyResult.VERIFIED) importer.registerScanned(parsed.nodeId)
             _events.tryEmit(AddContactEvent.Scanned(result))
         }
     }

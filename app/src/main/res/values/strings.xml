@@ -960,6 +960,14 @@
     <string name="message_requests_block_confirm_body">You won\'t receive messages from them, and this request is removed.</string>
     <string name="message_requests_delete_confirm_title">Delete request?</string>
     <string name="message_requests_delete_confirm_body">This conversation will be removed from this device only.</string>
+    <!-- Under a person's name in Message requests: they added you (from your contact link or code) and are asking you to add them back. -->
+    <string name="message_requests_added_you">Added you</string>
+    <!-- The button that adds back someone who added you; it takes the place of Accept on their request. -->
+    <string name="message_requests_add">Add</string>
+    <!-- Spoken label of the Add button; %1$s is the person's name. -->
+    <string name="message_requests_add_desc">Add %1$s back</string>
+    <!-- Overflow action on a request to add someone back that came with no message: removes it without blocking them. -->
+    <string name="message_requests_dismiss">Dismiss</string>
 
     <!-- Support Knit. People who give money are supporters: never "donate" or "donation". This screen names no
          badge, relay or file size, and the supporter perks never sit beside these links (ADR 2026-10.fm8z). -->
@@ -1349,7 +1357,7 @@
     <string name="add_contact_link_title">Add by link</string>
     <!-- The clipboard's label for a copied contact link; some keyboards and launchers show it. -->
     <string name="add_contact_clip_label">Knit contact link</string>
-    <string name="add_contact_caption">Paste a contact link someone sent you, or open it from the message it arrived in. Send them yours too — it only connects once you\'ve both added the other\'s link.</string>
+    <string name="add_contact_caption">Paste a contact link someone sent you, or open it from the message it arrived in. Once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other phones, they get a request to add you back. If you\'re far apart, send them your link too.</string>
     <string name="add_contact_input_label">Contact link</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Paste</string>
@@ -1361,13 +1369,13 @@
     <string name="add_contact_importing">Adding…</string>
     <string name="add_contact_already">%1$s is already in your contacts. Adding again just refreshes the connection.</string>
     <string name="add_contact_blocked">You\'ve blocked this person.</string>
-    <string name="add_contact_relays_off">Internet relays are off, so you\'ll connect when you\'re nearby or over LoRa. Turn relays on in Settings to connect over the Internet.</string>
+    <string name="add_contact_relays_off">Internet relays are off, so you\'ll connect once your phones can reach each other nearby. Turn relays on in Settings to connect over the Internet too.</string>
     <string name="add_contact_relay_hint">%1$s uses a relay you don\'t. Add it to stay in touch over the Internet when neither of you is in radio range.</string>
     <string name="add_contact_relay_add">Add</string>
     <string name="add_contact_mismatch">This link\'s key doesn\'t match the one you already have for %1$s. Ask them to confirm their safety number.</string>
     <string name="add_contact_invalid">That\'s not a Knit contact link.</string>
-    <string name="intro_status_awaiting_key">Waiting to reach %1$s — connects once their device is heard nearby, over LoRa, or through a relay. If you added them from a link, they need to add yours too.</string>
-    <string name="intro_status_waiting">Waiting for %1$s\'s device to answer.</string>
+    <string name="intro_status_awaiting_key">Waiting to reach %1$s. Once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other phones, they\'ll get a request to add you back. If you\'re far apart, send them your link too.</string>
+    <string name="intro_status_waiting">Waiting for %1$s to add you back. Your request goes through when your phones can reach each other over Bluetooth or Wi-Fi, directly or through other phones. If you\'re far apart, send them your link too.</string>
     <string name="intro_status_connected">Connected — you can message each other over any path you share.</string>
 
     <!-- QR scanner (camera) -->

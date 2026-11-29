@@ -190,6 +190,7 @@ val uiModule =
                 receipts = get<MessageReceiptRepository>(),
                 loraRooms = get<LoraStatusRepository>().perKind,
                 mutes = get<ChatMutes>(),
+                contactRequests = get<SettingsStore>().contactRequests,
             )
         }
         viewModel { ContactsViewModel(get(), get(), get(), get(), get(), get()) }
@@ -349,7 +350,9 @@ val uiModule =
             )
         }
         viewModel { BlockedUsersViewModel(get(), get()) }
-        viewModel { MessageRequestsViewModel(get(), get(), get(), get(), get(), get(), androidContext()) }
+        viewModel {
+            MessageRequestsViewModel(get(), get(), get(), get(), get(), get(), androidContext(), get<SettingsStore>().contactRequests)
+        }
         viewModel { AddContactViewModel(get(), get(), get(), get(), get(), relays = get()) }
         // Same seam as the mesh's: no store while the commons is hidden, so the relay editor draws no room.
         viewModel {

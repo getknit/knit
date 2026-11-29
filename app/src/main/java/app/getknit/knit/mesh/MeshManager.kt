@@ -774,11 +774,14 @@ class MeshManager(
 
                     override suspend fun grace(): Map<String, Long> = decodeStamped(settings.introGrace.first())
 
+                    override suspend fun requests(): Set<String> = settings.pendingIntroRequests.first()
+
                     override suspend fun write(
                         pending: Map<String, Long>,
                         grace: Map<String, Long>,
+                        requests: Set<String>,
                     ) {
-                        settings.setIntroState(encodeStamped(pending), encodeStamped(grace))
+                        settings.setIntroState(encodeStamped(pending), encodeStamped(grace), requests)
                     }
                 },
             canSeal = { peerId -> canSealTickTo(peerId) && ratchetPrekeyOf(peers.find(peerId)) != null },
@@ -792,6 +795,32 @@ class MeshManager(
                         (peer.capabilities ?: 0L) and Protocol.CAP_RATCHET == 0L
                 } == true
             },
+            // The answer gate (ADR 2026-11.sc3w): never a blocked peer; otherwise a peer whose session row we have already
+            // sealed on (a race loser's adopted root, which it exports), one whose DM the user accepted (accepted set,
+            // commons accepts included, verified, or authored in), or a member of a group the user accepted (a
+            // co-member's root-only first contact adopts no seed, so nothing else would answer it). Cheapest read first.
+            mayAnswer = { peerId ->
+                // One snapshot for both acceptance clauses, built only if the sealed-row clause did not decide.
+                var snapshot: AcceptanceSnapshot? = null
+                val snapshotOnce: suspend () -> AcceptanceSnapshot = { snapshot ?: acceptance().also { snapshot = it } }
+                IntroSync.answerGate(
+                    blocked = peerId in settings.blockedNodeIds.first(),
+                    sealedBefore = { ratchet.sessionFor(peerId)?.let { !RatchetSessions.neverSealed(it) } == true },
+                    dmAccepted = { snapshotOnce().isAccepted(peerId) },
+                    acceptedGroupMember = {
+                        groups.active().any { peerId in GroupMembersStore.decode(it.members) && snapshotOnce().isAccepted(it.groupId) }
+                    },
+                )
+            },
+            // A session the peer started with nothing sealed under its current root: its init, still unanswered. A row
+            // from before the init was recorded answers with an empty one, which no re-serve can match.
+            unansweredResponder = { peerId ->
+                ratchet
+                    .sessionFor(peerId)
+                    ?.takeIf { !it.weAreInitiator && it.sendChainKey == null }
+                    ?.let { it.peerInitEphPub ?: ByteArray(0) }
+            },
+            blocked = { peerId -> peerId in settings.blockedNodeIds.first() },
             // A pair peer named, evicted, lapsed or pinned is a scope-table input landing (ADR 2026-09.dcah).
             // `scopeSync` is declared below; the lambda reads it at call time, like `reopenFrame`.
             onPairsChanged = { scopeSync?.onScopeTableChanged() },
@@ -1064,6 +1093,7 @@ class MeshManager(
             presenceKeys = presenceKeyStore,
             onProfileCapabilities = ::onProfileCapabilities,
             reads = readSync,
+            contactRequests = settings.contactRequests,
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -1642,6 +1672,7 @@ class MeshManager(
         logMetricsPeriodically(session)
         fieldLog?.start(session, transportStatuses)
         session.launch { introSync.prime() }
+        watchContactAcceptance(session)
         // Replies held from before quotes were checked, or whose check a crash cut short, are judged against the
         // originals this phone holds (ADR 2026-10.gpa3) — after the own-profile seed, so first contact never waits.
         session.launch {
@@ -2240,8 +2271,113 @@ class MeshManager(
         introSync.want(recipientId)
     }
 
+    /**
+     * The inputs that decide who counts as added here (ADR 2026-11.sc3w): the accepted set, the verified peers and the
+     * block list. [watchContactAcceptance] diffs one against the next.
+     */
+    private data class AcceptanceInputs(
+        val accepted: Set<String>,
+        val verified: Set<String>,
+        val blocked: Set<String>,
+    ) {
+        /** The DM peers the user has added: accepted or verified, never a group, a room or us. */
+        fun added(me: String): Set<String> =
+            (accepted + verified).filterTo(HashSet()) {
+                it != me &&
+                    Conversations.kindFor(it) == ConversationKind.DM
+            }
+    }
+
+    /**
+     * Answers someone the moment the user adds them back, by any path (ADR 2026-11.sc3w): Add on their request,
+     * accepting a message request, importing their link, a commons sighting, verifying them, all of which write the
+     * accepted or verified set. On each change: a request from a newly added or newly blocked sender clears; a newly added
+     * peer is handed to [IntroSync.onAccepted] (the owed init answered, or the held session's answer, or an intro of our
+     * own after a restore — registered only for a standing request), and
+     * the export rule that reads acceptance is told ([RatchetSessions.exportPolicyChanged]); a newly blocked peer's
+     * pending intro is withdrawn. The first snapshot clears the requests an accept or a block made while the mesh was
+     * stopped and answers those senders, and answers any added peer whose session we hold as a responder with nothing
+     * sealed under its root (IntroSync's debts are in memory and did not survive the stop). The first DM we write is
+     * [onAuthoredDm]'s, since the authored set is the database's.
+     */
+    private fun watchContactAcceptance(session: CoroutineScope) {
+        session.launch {
+            var last: AcceptanceInputs? = null
+            combine(
+                settings.acceptedConversations,
+                peers.observeVerifiedNodeIds().map { it.toSet() },
+                settings.blockedNodeIds,
+            ) { accepted, verified, blocked -> AcceptanceInputs(accepted, verified, blocked) }
+                .distinctUntilChanged()
+                .collect { now ->
+                    val before = last
+                    last = now
+                    runRound({ Log.w(TAG, "contact acceptance pass failed: ${it.message}") }) { onAcceptanceMoved(before, now) }
+                }
+        }
+    }
+
+    /** One [watchContactAcceptance] pass, from [before] (null: the first snapshot) to [now]. */
+    private suspend fun onAcceptanceMoved(
+        before: AcceptanceInputs?,
+        now: AcceptanceInputs,
+    ) {
+        val me = identity.nodeId()
+        val requesters =
+            settings.contactRequests.standing
+                .first()
+                .mapTo(HashSet()) { it.nodeId }
+        val added = now.added(me)
+        if (before == null) {
+            val settled = requesters.filterTo(HashSet()) { it in added || it in now.blocked }
+            if (settled.isNotEmpty()) settings.contactRequests.clear(settled)
+            for (peer in settled - now.blocked) {
+                introSync.onAccepted(peer, mayRegister = true)
+                ratchet.exportPolicyChanged(peer)
+            }
+            // An accept made while the mesh was stopped, of someone whose init carried no request (an older build's, a
+            // commons member's): no debt survived the stop, so answer on the session we hold if nothing of ours went out
+            // under its root yet (the crypto review's follow-up).
+            for (peer in added - settled - now.blocked) {
+                val session = ratchet.sessionFor(peer) ?: continue
+                if (!session.weAreInitiator && session.sendChainKey == null) introSync.onAccepted(peer, mayRegister = false)
+            }
+            return
+        }
+        val newlyAdded = added - before.added(me) - now.blocked
+        val newlyBlocked = now.blocked - before.blocked
+        val removed = before.added(me) - added
+        settings.contactRequests.clear(requesters.filterTo(HashSet()) { it in newlyAdded || it in newlyBlocked })
+        for (peer in newlyBlocked) introSync.cancel(peer)
+        for (peer in newlyAdded) {
+            // An intro of our own only for a standing request (a restore holds no session to answer on): with no request
+            // and no session there is no init of theirs to answer, an import or a scan registers its own marked intro, and a
+            // commons sighting accepts thirty members at once, whose urgent intros would evict the user's own adds.
+            introSync.onAccepted(peer, mayRegister = peer in requesters)
+        }
+        for (peer in newlyAdded + removed) ratchet.exportPolicyChanged(peer)
+    }
+
+    /**
+     * The first DM we write to someone adds them (ADR 2026-11.sc3w): the DM itself, sealed on the session, is the answer
+     * their init waited for, so only their request clears and whatever the intro driver still owes them is settled.
+     */
+    private suspend fun onAuthoredDm(recipientId: String) {
+        if (recipientId !in
+            settings.contactRequests.standing
+                .first()
+                .map { it.nodeId }
+        ) {
+            return
+        }
+        settings.contactRequests.clear(listOf(recipientId))
+        introSync.onAccepted(recipientId, mayRegister = true)
+        ratchet.exportPolicyChanged(recipientId)
+    }
+
     override suspend fun importContact(peerId: String) {
-        introSync.want(peerId)
+        // The user added them, by link or by scan (ADR 2026-11.sc3w): every copy of this intro asks to be added back.
+        introSync.want(peerId, IntroPurpose.REQUEST)
         // The radio half of the bootstrap: ask neighbors for the profile (hop-by-hop), so a pair that shares
         // a mesh but never exchanged a profile still gets the prekey without waiting for a re-flood.
         keyExchange.want(peerId)
@@ -2646,7 +2782,10 @@ class MeshManager(
             Log.w(TAG, "no known keys for recipient(s) of chat $id; not flooded yet")
             return true
         }
-        if (recipientId != null && group == null) wantCommonsIntro(recipientId)
+        if (recipientId != null && group == null) {
+            wantCommonsIntro(recipientId)
+            onAuthoredDm(recipientId)
+        }
         // Expose the (ciphertext) attachment hash — and ONLY the hash — in the cleartext frame alongside the
         // sealed content, so a relaying carrier, blind to the encrypted refs, can still custody the blob.
         // The mime stays sealed in MessageContent (ADR 035): custody addresses bytes by hash and never needed
@@ -5061,12 +5200,18 @@ class MeshManager(
             }
         }
         val protectedIds = accepted + verified + authored + protectedGroups
+        // Who stands asking to be added back keeps their peer row (ADR 2026-11.sc3w): the request names them, and Add
+        // seals to the key that row pins. Their messages are a request's like any stranger's.
+        val requesters =
+            settings.contactRequests.standing
+                .first()
+                .mapTo(HashSet()) { it.nodeId }
         // The room sweep's known senders: a DM's conversation id *is* its peer's node id, so the three DM
         // signals double as the set of people the user talks to — the rule [Conversations.isAccepted] applies
         // to a group's senders. Group and room ids in the set never match a sender and are harmless.
         messages.sweepRetention(now, protectedIds, knownSenders = accepted + verified + authored + me)
         // A pin evicted takes its cached proof of key with it (#234), or the cache would serve what the store dropped.
-        keyExchange.forget(peers.sweepCap(protectedIds))
+        keyExchange.forget(peers.sweepCap(protectedIds + requesters))
         // Bytes only an unaccepted request names, no frame carrying them any more: carrier bytes, dropped as such (#282).
         dropRequestOnlyBlobs()
         // A proof of key stored before the profile cap (#234) is still served to every key request; the door would refuse
@@ -6169,8 +6314,13 @@ class MeshManager(
      * the frame. No new wire: every deployed build reads it, and the receiver's ordinary profile-version
      * gate makes a stale or version-0 payload a harmless no-op while the session still forms. Bypasses
      * [sentProfileVersions] on purpose — the driver owns its own floors. False when nothing could be sealed.
+     * An [IntroPurpose.REQUEST] copy carries `contactRequest = true` (ADR 2026-11.sc3w), set before the pad so the
+     * keyed and keyless copies still match in length; an answer or a bootstrap never does.
      */
-    private suspend fun sendIntroTo(peerId: String): Boolean {
+    private suspend fun sendIntroTo(
+        peerId: String,
+        purpose: IntroPurpose,
+    ): Boolean {
         val avatarHash = settings.ownAvatarHash.first()
         val before = profileVersion()
         publishBadgesIfChanged()
@@ -6179,7 +6329,10 @@ class MeshManager(
         // nothing to publish, and so no fan-out: the confirmed sessions would wait for the next heal. Fan it out now, off
         // this call, which may be answering an init inside the inbound pipeline. The chaos sweep's 2026-11-13 find.
         if (audience.version != before) sessionScope?.launch { broadcastSealedProfile() }
-        val payload = currentProfilePayload(audience.version, avatarHash)
+        val payload =
+            currentProfilePayload(audience.version, avatarHash).let { content ->
+                if (purpose == IntroPurpose.REQUEST) content.copy(pr = content.pr?.copy(contactRequest = true)) else content
+            }
         // Marked before the seal: once it may have gone, what the peer holds is no longer what the fan-out's record says,
         // and a fan-out deciding meanwhile must not spare it. Kept even when nothing went (it may have overwritten an
         // earlier intro's mark): the cost is one seal the fan-out need not have made.

@@ -331,6 +331,33 @@ class MessageContentV2Test {
         assertEquals(7L, pr.loraNode)
     }
 
+    /**
+     * The contact-request mark (ADR 2026-11.sc3w) takes profile label 11 as a CBOR `true` and nothing else: a profile
+     * without it (every answer, every fan-out copy) keeps its bytes, a `false` spends none, and an older build reads
+     * the profile and skips the mark.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    @Test
+    fun aContactRequestTakesLabelElevenOnlyAsTrueAndLeavesOtherProfilesUnchanged() {
+        val off = MessageContent(body = "", ctl = MessageContent.CTL_PROFILE, pr = ProfilePayload(name = "A", status = "", version = 5L))
+        val on = off.copy(pr = checkNotNull(off.pr).copy(contactRequest = true))
+        val offBytes = checkNotNull(MessageContentV2.encodeOrNull(off))
+        val onBytes = checkNotNull(MessageContentV2.encodeOrNull(on))
+        // The profile map grows by one entry, `0b f5`; its header byte counts it.
+        assertEquals("label 11 + `f5`", offBytes.size + 2, onBytes.size)
+        assertTrue(hex(onBytes).endsWith("0bf5"))
+        val falseBytes = checkNotNull(MessageContentV2.encodeOrNull(off.copy(pr = checkNotNull(off.pr).copy(contactRequest = false))))
+        assertEquals("false is written as absence", hex(offBytes), hex(falseBytes))
+        assertEquals(true, checkNotNull(roundTrip(on).pr).contactRequest)
+        assertNull(checkNotNull(roundTrip(off).pr).contactRequest)
+        assertEquals(on, roundTrip(on))
+
+        val old = compactCbor.decodeFromByteArray(OlderWire.serializer(), onBytes)
+        assertEquals(MessageContent.CTL_PROFILE, old.ctl)
+        assertEquals("A", checkNotNull(old.pr).name)
+        assertEquals(5L, checkNotNull(old.pr).version)
+    }
+
     /** The two file labels are additive: an image's compact bytes must not move because they exist. */
     @Test
     fun anImageAttachmentCarriesNeitherLabel() {

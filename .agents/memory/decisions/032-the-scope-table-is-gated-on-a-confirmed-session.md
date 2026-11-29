@@ -46,3 +46,10 @@ does **not** answer it: it says the peer's build speaks the plane, not that the 
 root it replaced — both roots while the replaced one drains, the retiring scope carrying the reset. It cannot be
 started by anyone but this phone (it needs a root we held and replaced), so the bound above still holds for every
 session someone else could make us hold.
+
+*Amendment (2026-11-29, ADR 2026-11.sc3w, #290).* "A confirmed session … costs a completed X3DH, which no stranger reaches
+unsolicited" was wrong for the responder: anyone who pinned our profile completes the X3DH by sending us an init, and
+opening it made our responder session confirmed, so a stranger's intro alone bought a DM scope on our side, and our
+sealed-profile fan-out answered it. A responder session we have never sealed on (`!weAreInitiator && sendEpoch == 0`)
+now exports nothing while its peer's DM is not accepted. That closes #290 for intros. Its DM half stays: our sealed ✓✓
+for a stranger's message is a seal on the session, and the session exports from then on.

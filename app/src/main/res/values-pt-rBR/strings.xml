@@ -791,6 +791,10 @@
     <string name="message_requests_block_confirm_body">Você não vai receber mensagens dela, e esta solicitação será removida.</string>
     <string name="message_requests_delete_confirm_title">Excluir solicitação?</string>
     <string name="message_requests_delete_confirm_body">Esta conversa será removida só deste dispositivo.</string>
+    <string name="message_requests_added_you">Adicionou você</string>
+    <string name="message_requests_add">Adicionar</string>
+    <string name="message_requests_add_desc">Adicionar %1$s também</string>
+    <string name="message_requests_dismiss">Dispensar</string>
     <string name="donate_title">Apoie o Knit</string>
     <string name="donate_blurb">O Knit é gratuito, sem anúncios e sem rastreamento, e é mantido por seus apoiadores. Desenvolver o Knit é o trabalho em tempo integral de uma pessoa, e os apoiadores ajudam a pagar as despesas dela e a manter os servidores do Knit funcionando.</string>
     <string name="donate_kofi">Ko-fi</string>
@@ -1107,7 +1111,7 @@
     <string name="add_contact_title">Adicionar contato</string>
     <string name="add_contact_link_title">Adicionar por link</string>
     <string name="add_contact_clip_label">Link de contato do Knit</string>
-    <string name="add_contact_caption">Cole um link de contato que alguém enviou para você, ou abra-o pela mensagem em que ele chegou. Envie o seu também — a conexão só acontece quando os dois tiverem adicionado o link um do outro.</string>
+    <string name="add_contact_caption">Cole um link de contato que alguém enviou para você, ou abra-o pela mensagem em que ele chegou. Quando os celulares de vocês conseguirem se alcançar por Bluetooth ou Wi-Fi, diretamente ou por outros celulares, a pessoa recebe uma solicitação para adicionar você também. Se vocês estiverem longe, envie seu link também.</string>
     <string name="add_contact_input_label">Link de contato</string>
     <string name="add_contact_input_hint">https://getknit.app/c#…</string>
     <string name="add_contact_paste">Colar</string>
@@ -1119,13 +1123,13 @@
     <string name="add_contact_importing">Adicionando…</string>
     <string name="add_contact_already">%1$s já está nos seus contatos. Adicionar de novo só atualiza a conexão.</string>
     <string name="add_contact_blocked">Você bloqueou esta pessoa.</string>
-    <string name="add_contact_relays_off">Os retransmissores pela internet estão desativados, então vocês vão se conectar quando estiverem por perto ou pelo LoRa. Ative os retransmissores em Configurações para se conectar pela internet.</string>
+    <string name="add_contact_relays_off">Os retransmissores pela internet estão desativados, então vocês vão se conectar quando os celulares conseguirem se alcançar por perto. Ative os retransmissores em Configurações para se conectar pela internet também.</string>
     <string name="add_contact_relay_hint">%1$s usa um retransmissor que você não usa. Adicione-o para manter contato pela internet quando nenhum dos dois estiver no alcance do rádio.</string>
     <string name="add_contact_relay_add">Adicionar</string>
     <string name="add_contact_mismatch">A chave deste link não confere com a que você já tem de %1$s. Peça para a pessoa confirmar o número de segurança.</string>
     <string name="add_contact_invalid">Esse não é um link de contato do Knit.</string>
-    <string name="intro_status_awaiting_key">Aguardando contato com %1$s — a conexão acontece quando o celular da pessoa for ouvido por perto, pelo LoRa ou por um retransmissor. Se você adicionou a pessoa por um link, ela também precisa adicionar o seu.</string>
-    <string name="intro_status_waiting">Aguardando o celular de %1$s responder.</string>
+    <string name="intro_status_awaiting_key">Aguardando contato com %1$s. Quando os celulares de vocês conseguirem se alcançar por Bluetooth ou Wi-Fi, diretamente ou por outros celulares, a pessoa vai receber uma solicitação para adicionar você também. Se vocês estiverem longe, envie seu link também.</string>
+    <string name="intro_status_waiting">Aguardando %1$s adicionar você também. Sua solicitação chega quando os celulares de vocês conseguem se alcançar por Bluetooth ou Wi-Fi, diretamente ou por outros celulares. Se vocês estiverem longe, envie seu link também.</string>
     <string name="intro_status_connected">Conectado — vocês podem trocar mensagens por qualquer caminho que tenham em comum.</string>
     <string name="scan_hint">Aponte a câmera para o código da outra pessoa.</string>
     <string name="scan_permission_denied">O Knit precisa de acesso à câmera para escanear o código de um contato. Você pode ativar isso em Configurações.</string>

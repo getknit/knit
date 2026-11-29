@@ -677,9 +677,16 @@ doc). **Don't start a deferred item without explicit direction.**
   scope id in `…debug.SPOOL`, the pair scope gone ≤ 48 h later; then the LoRa variant — everything but the
   48 h expiry is pinned in the lab by `InternetPlaneLabTest.twoCardHoldersMeetAtThePairScopeWithNoRadio`), the
   `getknit.app` assetlinks + `/c` landing page (out of repo — until then Android 12+ opens the https link
-  in the browser; `knit://` and share-to-Knit work regardless). **Deferred, by design:** the **one-sided
-  invite** (a *profile-only* token-derived rendezvous plus a contact-request inbox — needs per-token
-  caps, revoke, expiry, and the "other link holders can see who requested" caveat); a **prekey in the
+  in the browser; `knit://` and share-to-Knit work regardless). **One-sided adds within radio reach SHIPPED
+  2026-11** (ADR 2026-11.sc3w, paired with knit-ios): an add (link or scan) marks its intro
+  `contactRequest`, the other phone answers only once it has added the adder back, and shows "added you" in
+  Message Requests with Add / Block / Dismiss. **Still owed:** a first-contact device trial on two fresh
+  identities (no lab Pixel may be wiped, so it needs a spare or an emulator pair). **Deferred, by design:** the
+  **one-sided invite at a distance** (phase 2: a *profile-only* token-derived rendezvous — needs per-token caps,
+  revoke, expiry, and the "other link holders can see who requested" caveat; the request inbox it needed now
+  exists), an **expiry for a pending intro** the peer never accepts (it holds a slot and, on Android, the pair
+  scope until eight newer adds evict it), and gating the one recovery path that still answers an unaccepted
+  sender (tracked privately); a **prekey in the
   card** gated on `iat < 7 d` (seal at import, reach a LoRa listen-only peer; a stale prekey wedges
   silently at `EPOCH_GONE`); **node-id-only import** over the radios via `KeyExchange.want`; **session
   recovery over the pair scope** for existing contacts (needs a probing strategy — no `unsub` record,

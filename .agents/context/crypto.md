@@ -317,6 +317,14 @@ LoRa plane (2026-09.ggq4).
   `pairwiseRoot` exports leave the facade, under the ratchet mutex, confirmed sessions only — a raw root never does —
   with the one exception below. A root change is an event the scope table derives on; don't fire it on an unchanged
   root.
+- **When touching `IntroSync.mayAnswer` / `onAccepted` / `IntroPurpose` / `answering`, `RatchetSessions.neverSealed` /
+  `exportsQuiet` / `exportPolicyChanged`, or the `contactRequest` mark on `sendIntroTo`:** READ ADR 2026-11.sc3w. An init
+  is answered only when its sender isn't blocked and its DM is accepted, it shares a group we accept, or we have ever
+  sealed to it on the row (never narrow it back to the DM alone: a race loser and a co-member's root-only first contact
+  strand over the relay); the debt is published before the gate is read and
+  every accept path calls `onAccepted`, so a racing open and accept answer exactly once. A responder we never sealed on
+  (`sendEpoch == 0`, never the per-root send chain: a re-root nulls that) exports no scope for an unaccepted peer.
+  Regression: `IntroSyncAnswerGateTest`, `RatchetSessionsExportTest`, `OneSidedAddLabTest`.
 - **When touching `RatchetEngine.SessionState.prevRootOwnInitAt`, `RatchetEngine.reclaim` / `reclaimsPrevRoot`,
   `OpenContext.sealedSinceLostRace`, `RatchetSessions.sealedSinceLostRace`, `OpenDelta.keepRecvTag` / `reclaimed`, the
   `ratchet_sessions.prevRootOwnInitAt` column, any write of `SessionState.prevRoot`, or `MeshMetrics.onRatchetReclaimed`

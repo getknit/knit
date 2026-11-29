@@ -25,6 +25,7 @@ import app.getknit.knit.data.relay.RelayFacts
 import app.getknit.knit.data.relay.RelayPlane
 import app.getknit.knit.data.relay.planeFor
 import app.getknit.knit.data.settings.ChatMutes
+import app.getknit.knit.data.settings.ContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.di.TRANSLATE_WIRED
 import app.getknit.knit.identity.Identity
@@ -203,6 +204,9 @@ class ChatListViewModel(
     // The chats the user muted (ADR 2026-11.sp7k). Nullable and last for the same reason as [commons]; null marks no row
     // muted and offers no Mute.
     private val mutes: ChatMutes? = null,
+    // The standing requests to add someone back, for the requests badge (ADR 2026-11.sc3w). Nullable and last for the
+    // same reason as [commons]; null counts none.
+    contactRequests: ContactRequests? = null,
 ) : ViewModel() {
     private val myNodeId = MutableStateFlow<String?>(null)
 
@@ -230,6 +234,8 @@ class ChatListViewModel(
         val radioReached: Map<String, LoraRadioReached> = emptyMap(),
         /** The live mutes, conversation id → when each ends (ADR 2026-11.sp7k). */
         val mutes: Map<String, Long> = emptyMap(),
+        /** Who stands asking to be added back (ADR 2026-11.sc3w): a request each, folded into their thread's when one exists. */
+        val requesters: Set<String> = emptySet(),
     )
 
     // Neighbor count + radio health + the (already-dismissal-aware) banner + Internet-plane state, folded
@@ -277,20 +283,23 @@ class ChatListViewModel(
     )
 
     // Grouped for the same reason: the joined commons, whether content filtering hides a flagged preview, whether
-    // Translation is on, and the live mutes.
+    // Translation is on, the live mutes, and who stands asking to be added back.
     private val roomsAndFilters =
         combine(
             commons?.observeAll() ?: flowOf(emptyList()),
             settings.contentFilteringEnabled.distinctUntilChanged(),
             translationOn.distinctUntilChanged(),
             mutes?.let { ChatMute.active(it.mutedUntil, System::currentTimeMillis) } ?: flowOf(emptyMap()),
-        ) { rooms, hideFlagged, translated, muted -> RoomsAndFilters(rooms, hideFlagged, translated, muted) }
+            contactRequests?.standing?.map { standing -> standing.mapTo(HashSet()) { it.nodeId } }?.distinctUntilChanged()
+                ?: flowOf(emptySet()),
+        ) { rooms, hideFlagged, translated, muted, requesters -> RoomsAndFilters(rooms, hideFlagged, translated, muted, requesters) }
 
     private data class RoomsAndFilters(
         val rooms: List<CommonsEntity>,
         val hideFlagged: Boolean,
         val translated: Boolean,
         val mutes: Map<String, Long>,
+        val requesters: Set<String>,
     )
 
     // Per-thread summaries for every conversation, blocked senders left out of each (so a blocked peer's
@@ -319,6 +328,7 @@ class ChatListViewModel(
                 showTranslations = filters.translated,
                 radioReached = threads.radioReached,
                 mutes = filters.mutes,
+                requesters = filters.requesters,
             )
         }
 

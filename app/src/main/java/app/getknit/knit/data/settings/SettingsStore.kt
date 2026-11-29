@@ -895,18 +895,27 @@ class SettingsStore(
      * The intro driver's durable state (`IntroSync`): the peers an intro is pending with, and the
      * post-confirmation grace windows as `"<peerId>|<untilMillis>"` entries. Two small sets in the same
      * store as the accepted set — the ADR 028/037 posture for state that is a handful of ids, not rows.
+     * [pendingIntroRequests] is the third (ADR 2026-11.sc3w): the pending peers whose intro was registered because the
+     * user added them (a link imported, a code scanned), bare peer ids, so every copy of it asks to be added back. A
+     * set of its own rather than a mark inside a `pending_intros` entry, which an older build would fail to parse.
      */
     val pendingIntros: Flow<Set<String>> = dataStore.data.map { it[KEY_PENDING_INTROS] ?: emptySet() }
     val introGrace: Flow<Set<String>> = dataStore.data.map { it[KEY_INTRO_GRACE] ?: emptySet() }
+    val pendingIntroRequests: Flow<Set<String>> = dataStore.data.map { it[KEY_PENDING_INTRO_REQUESTS] ?: emptySet() }
 
-    /** Replaces both intro sets in one write, so a driver transition can never leave them disagreeing. */
+    /** Replaces the intro sets in one write, so a driver transition can never leave them disagreeing. */
     suspend fun setIntroState(
         pending: Set<String>,
         grace: Set<String>,
+        requests: Set<String>,
     ) = dataStore.edit {
         it[KEY_PENDING_INTROS] = pending
         it[KEY_INTRO_GRACE] = grace
+        it[KEY_PENDING_INTRO_REQUESTS] = requests
     }
+
+    /** The requests to add someone back that stand here, and the dismissed ones (ADR 2026-11.sc3w). */
+    val contactRequests: ContactRequests by lazy { ContactRequestStore(dataStore) }
 
     suspend fun setContentFilteringEnabled(value: Boolean) = dataStore.edit { it[KEY_CONTENT_FILTERING] = value }
 
@@ -1389,6 +1398,7 @@ class SettingsStore(
         val KEY_PRESENCE_KEY_LAST_GENERATION = longPreferencesKey("presence_key_last_generation")
         val KEY_PENDING_INTROS = stringSetPreferencesKey("pending_intros")
         val KEY_INTRO_GRACE = stringSetPreferencesKey("intro_grace")
+        val KEY_PENDING_INTRO_REQUESTS = stringSetPreferencesKey("pending_intro_requests")
         val KEY_CONTENT_FILTERING = booleanPreferencesKey("content_filtering_enabled")
         val KEY_LINK_PREVIEWS = PresetSetting.LINK_PREVIEWS.key
         val KEY_TYPING_INDICATORS = PresetSetting.TYPING_INDICATORS.key

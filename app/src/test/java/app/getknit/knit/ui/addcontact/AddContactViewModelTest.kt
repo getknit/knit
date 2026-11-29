@@ -149,6 +149,8 @@ class AddContactViewModelTest {
                     match { it.nodeId == peerId && it.pubKey == peerBundle && it.verified && it.updatedAt == 0L },
                 )
             }
+            // A scan adds them as a link does (ADR 2026-11.sc3w): the marked intro asks them to add us back.
+            coVerify(exactly = 1) { importer.registerScanned(peerId) }
         }
 
     @Test
@@ -164,6 +166,7 @@ class AddContactViewModelTest {
             assertEquals(listOf<AddContactEvent>(AddContactEvent.Scanned(VerifyResult.VERIFIED)), events)
             coVerify { peers.setVerified(peerId, true) }
             coVerify(exactly = 0) { peers.upsert(any()) }
+            coVerify(exactly = 1) { importer.registerScanned(peerId) }
         }
 
     @Test
@@ -179,6 +182,7 @@ class AddContactViewModelTest {
             assertEquals(listOf<AddContactEvent>(AddContactEvent.Scanned(VerifyResult.MISMATCH)), events)
             coVerify(exactly = 0) { peers.upsert(any()) }
             coVerify(exactly = 0) { peers.setVerified(any(), any()) }
+            coVerify(exactly = 0) { importer.registerScanned(any()) }
         }
 
     @Test
@@ -193,6 +197,7 @@ class AddContactViewModelTest {
             assertEquals(listOf<AddContactEvent>(AddContactEvent.Scanned(VerifyResult.SELF)), events)
             coVerify(exactly = 0) { peers.upsert(any()) }
             coVerify(exactly = 0) { peers.setVerified(any(), any()) }
+            coVerify(exactly = 0) { importer.registerScanned(any()) }
         }
 
     @Test
@@ -207,6 +212,7 @@ class AddContactViewModelTest {
             assertEquals(listOf<AddContactEvent>(AddContactEvent.Scanned(VerifyResult.INVALID)), events)
             coVerify(exactly = 0) { peers.upsert(any()) }
             coVerify(exactly = 0) { peers.setVerified(any(), any()) }
+            coVerify(exactly = 0) { importer.registerScanned(any()) }
         }
 
     @Test

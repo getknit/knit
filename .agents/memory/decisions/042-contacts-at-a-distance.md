@@ -93,3 +93,22 @@ again. A pair that shares only the Internet re-imports the code then; a pair tha
 ordinary door. Keeping a dormant set would need a new settings key and its backup classification, and Knit for iOS
 has no spool client to lose it to today. Regression:
 `IntroSyncTest`'s three ratchetless cases, `MeshManagerTest.importingAnIPhonesCodeRegistersNoIntro`.
+
+## Amendment 2026-11-29 — one side adds, the other is asked (ADR 2026-11.sc3w)
+
+The one-sided invite is half done: within radio reach, directly or through other phones and custody, an add (a link
+imported or, new, a code scanned) now reaches the other person as a request to add the adder back. Three rules here
+change with it:
+
+- **The answer waits for the user.** `IntroSync` answers an init only once the sender's DM is accepted and the sender
+  isn't blocked. Before, the responder's phone answered by itself, so the adder showed Connected though the other person
+  had done nothing. Every accept path now answers at once.
+- **An intro never rides LoRa.** This ADR said the intro "rides LoRa's DM-form path". It hasn't since ADR 2026-10.x9fa:
+  the signed copy never rides LoRa, and only our own DMs, reactions and ✓✓ are offered there compact
+  (`MeshManager.originateWire`, `offerLoraDirect`), so a `CTL_PROFILE` intro never is. The copy that promised LoRa reach
+  is gone.
+- **The adder can't tell a request that arrived from one that was ignored.** No receipt answers a `CTL_PROFILE`, and the
+  held answer was the only signal. The waiting line says so.
+
+At a distance nothing changes: the other phone subscribes to the pair scope only once it imports the adder's card, so
+the adder is told to send their link too. The token invite stays deferred.

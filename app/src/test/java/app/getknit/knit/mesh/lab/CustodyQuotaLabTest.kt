@@ -207,7 +207,10 @@ class CustodyQuotaLabTest {
             // Every pair's DM session first, while the three are linked: a reader's tick to Carol's post carries the
             // X3DH init, and her answer is a sealed DM custody carries. First met at the meeting instead, the answers
             // are minted after its exchange (#141) and land on each store in its own order, which with the cap
-            // binding decides what each keeps; no window is left to settle that.
+            // binding decides what each keeps; no window is left to settle that. Carol has added both, or she would
+            // hold those answers (ADR 2026-11.sc3w).
+            carol.accept(alice.nodeId)
+            carol.accept(bob.nodeId)
             assertTrue(carol.sendRoom("carol 0"))
             awaitSessionsSettled(alice to carol, bob to carol)
             lab.awaitCustodyParity(alice, bob, carol)

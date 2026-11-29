@@ -131,4 +131,12 @@ class ContactImporter(
         settings.accept(card.nodeId)
         mesh.importContact(card.nodeId)
     }
+
+    /**
+     * A scan pinned or verified [nodeId]'s key (ADR 2026-11.sc3w): register the intro and ask for their key as a link
+     * import does, so the person who showed their code gets a request to add us back instead of scanning ours. Accepts
+     * nothing — `verified` already counts for the Message Requests rule. Only after a `VERIFIED` result: a scan answered
+     * `SELF`, `MISMATCH` or `INVALID` registers nothing.
+     */
+    suspend fun registerScanned(nodeId: String) = mesh.importContact(nodeId)
 }
