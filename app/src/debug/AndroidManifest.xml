@@ -2,15 +2,14 @@
 <!-- Debug-only overlay: registers the DebugBridgeReceiver so an automation agent can drive the app
      over `adb shell am broadcast` (send messages, read state). The manifest merger folds this in for
      debug variants only, so neither the receiver nor this entry ships in a release build. Exported so
-     the `shell` uid (adb) can deliver to it; debug-only, so an exported custom-action receiver is fine.
+     the `shell` uid (adb) can deliver to it, and guarded by DUMP so only the shell can.
 
      usesCleartextTraffic is the bench affordance for the spool (Internet-relay) plane: knit-spool
      terminates no TLS of its own (that is a reverse-proxy job), so a LAN daemon is reachable only over
      plain `ws://`. DEBUG BUILDS ONLY — `staging` inherits `release`, has no source-set overlay here, and
      the dialer itself refuses any non-`wss://` URL unless BuildConfig.DEBUG, so no shipped artifact can
      be pointed at a plaintext relay however its settings are edited. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- The USB control spike (exp/usb-control): knit-cli drives the app over an Android Open Accessory stream.
          Not required, so a device without accessory support still installs the debug build. -->
@@ -43,10 +42,15 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:taskAffinity="" />
+        <!-- DUMP: only a sender holding it is delivered to. The shell uid holds it, so every `adb shell am broadcast`
+             recipe (scripts/bridge.sh, knit-cli, the UiAutomator tests' executeShellCommand) still reaches the
+             bridge, and the app's own sends pass as its own component's. No third-party app can hold it (signature,
+             privileged, development), so another app on a debug phone can no longer drive the bridge or read its
+             replies. -->
         <receiver
             android:name="app.getknit.knit.debug.DebugBridgeReceiver"
             android:exported="true"
-            tools:ignore="ExportedReceiver">
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="app.getknit.knit.debug.SEND" />
                 <action android:name="app.getknit.knit.debug.SENDIMG" />
@@ -110,6 +114,9 @@
                 <action android:name="app.getknit.knit.debug.PURGE" />
                 <action android:name="app.getknit.knit.debug.RESETDB" />
                 <action android:name="app.getknit.knit.debug.USBCTL" />
+                <action android:name="app.getknit.knit.debug.UPDATE" />
+                <action android:name="app.getknit.knit.debug.FIELDLOG" />
+                <action android:name="app.getknit.knit.debug.CONTACT" />
             </intent-filter>
         </receiver>
     </application>

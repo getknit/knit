@@ -88,6 +88,9 @@ done
 | Where is a call's audio going? (experimental) | `CALL` | `call.audio.current` among `available`; `op=audio --es to <kind>` moves it |
 | Did a walkie burst transcribe? (experimental) | `STT` | `stt.state` `ready`, then the burst's `transcript` line `state` + `text` |
 | Is the mesh paused? | `STATE` | `meshPaused` / `meshPausedUntil` |
+| Why is there no update hint? | `UPDATE` on the older phone | `heard[]`: `hint`, then `why` |
+| What did the spool or a link do? | `FIELDLOG --es op tail --es kinds …` | the lines (switch it `on` first) |
+| Is this peer a contact, blocked, a request? | `CONTACT --es peer <id>` | `standing` |
 
 Each row's caveats (the `retiring` and `accounted` spool fields, the TTL edge on `allFingerprint`) are in
 the context doc. Read its bullet before you call a result converged or diverged.
@@ -113,8 +116,11 @@ Extras and reply fields: the action's bullet in `.agents/context/debug-bridge.md
   (direct Internet links with a contact, the a5yj spike), `WEAR` (Settings › Watch and whether the watch status
   server is up), `STT`
   (the walkie transcript's model and lines), `TRANSLATE` (the offline translation spike's models and bench;
-  `-Ptranslate=true` builds only), `USBCTL` (the USB control spike's switch: knit-cli over Android Open Accessory).
-- **Identity, crypto, data:** `INTRO` (contact cards), `RATCHET`, `BACKUP`.
+  `-Ptranslate=true` builds only), `USBCTL` (the USB control spike's switch: knit-cli over Android Open Accessory),
+  `UPDATE` (peer updates: the state, and the chat's Ask, Send, Not now and Install).
+- **Identity, crypto, data:** `INTRO` (contact cards), `CONTACT` (a peer's contact standing; Accept, Decline, Block,
+  Unblock, Remove, Verify), `RATCHET`, `BACKUP`.
+- **Diagnostics:** `FIELDLOG` (the field log's switch, a filtered tail, and an export to pull for `scripts/fieldlog.py`).
 - **Fault injection and trials:** `NANFAIL`, `NANSTORM`, `NANREFUSE`, `NANICM`, `NANDIAL`, `NANINIT`,
   `NANMSG`, `NANDORM` (Wi-Fi Aware dormancy: hold awake, force dormant, the duty interval), `MODEL`. Each has a negative control in its bullet; run it too.
 - **UI-test fixtures:** `FLAGMSG`, `FLAGBLOB` (a flagged verdict on a message's attachment or poster), `MSGNOTIF`, `REQNOTIF`, `REVIEW`.
@@ -126,7 +132,8 @@ Extras and reply fields: the action's bullet in `.agents/context/debug-bridge.md
 
 - `result=0` with no `data=`, and nothing under `KnitBridge` usually means the action isn't in the debug
   manifest's `<intent-filter>`, or is misspelt. It can also mean a non-debug build. Without `-f 0x20` it can
-  be a stopped package.
+  be a stopped package. A sender other than the shell (another app's `sendBroadcast`) is never delivered: the
+  receiver requires `DUMP`.
 - A text cut off at its first space means it went through a raw `adb shell` without the inner quotes.
 - `missing 'path' extra`, or a path the app can't read: scoped storage means the app can't read `/sdcard`
   or `/data/local/tmp`. Copy the file in with

@@ -15,7 +15,9 @@ route extra is gated on `BuildConfig.DEBUG`. `app/build.gradle.kts` is untouched
 ## Headless bridge
 
 `app/src/debug/.../debug/DebugBridgeReceiver.kt` — an exported `BroadcastReceiver` that calls
-`MeshManager` directly and returns JSON. Fire with `am broadcast` (target the package with
+`MeshManager` directly and returns JSON. It requires `android.permission.DUMP` of the sender: the shell uid holds it, so
+`adb shell am broadcast` and a UiAutomator test's `executeShellCommand` reach it, and another app's broadcast is never
+delivered (no reply, no error, nothing under `KnitBridge`). Fire with `am broadcast` (target the package with
 `-p app.getknit.knit`); the reply prints on stdout as `Broadcast completed: … data="{…}"` and is also
 logged one-line under tag `KnitBridge` (`adb logcat -d -s KnitBridge:I`). **A new action must be added in
 *two* places** — the `when` in `DebugBridgeReceiver` *and* the `<intent-filter>` in
@@ -754,6 +756,72 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   `open`, `recording`, `log` (`epoch:seq`), `lastClose`, `pairings` (a count), `pairPending` and, while a host is
   connected, `link` (`sealed`, `unlockedSinceAttach`, `lastSessionEnd`, client, frame, byte and event counts). Logs
   under tag `KnitUsb`.
+- `…debug.UPDATE` — **peer updates** (ADR 2026-11.29m7, `context/direct-transfer.md`; `debug/UpdateBridge.kt`), a build
+  with `BuildConfig.PEER_UPDATE` (every debug build), else `error`. Each op is the call the chat's `PeerUpdateViewModel`
+  makes for that tap, minus the direct-transfer disclosure (as `XFER` skips it; `consented` says where it stands).
+  `--es op state` (the default): `local` (this phone's build: `versionCode`, `versionName`, `size`, `minSdk`, `slim`,
+  `certPin` as 16 hex digits, `canServe`, `canInstall`; null with no readable package), `mayInstall` (Settings' "Install
+  unknown apps"), `freeBytes`, `consented`, `dismissedVersion` (the hint's close), `near` (the short-range neighbours),
+  `heard[]` (every contact's announce still held, `PeerUpdates.heard`: the build, `ageMs`, `near`, `sameSigner`,
+  `worthAsking`, `hint` (whether the chat shows one: `hintFor`, less a version at or below `dismissedVersion`), `why` when
+  it does not — `nothing heard`, `dismissed …`, `not near`, `this build cannot install …`, `another signer`, `not worth
+  asking`, `announce stale` — and the hint's `ask`), `asks` (this phone's,
+  by contact: `waiting`/`answered` with `requestId` and `ageMs`, `failed`, `declined` with `reason` `notNow|busy|gone`,
+  `unanswered`; raw, so a `waiting` past 10 min is one the hint already reads as unanswered), `requests` (contacts' asks
+  waiting for the person here: `requestId`, `versionCode`, `ageMs`), `announcedAgoMs` (when this phone last announced to
+  each contact; one announce a day per contact, 30 s after a link comes up), `staged` (committed transfer ids),
+  `installs` (`UpdateInstaller.states`) and `pending` (the install in flight, `UpdateStaging.readPending`).
+  `--es op ask --es peer <id>` is the hint's Ask: `refused` `noHint` (with the same `why`), `needsGrant` (grant it with
+  `adb shell appops set app.getknit.knit REQUEST_INSTALL_PACKAGES allow`, the reply's `hint`), `noSpace`, else
+  `PeerUpdates.ask`'s outcome (`Sent`/`Already` ok; `NotNearby`, `NotSent` (no confirmed session or link),
+  `NotWorthAsking` refused). `--es op send --es peer <id>` is the newer phone's Send (`claim`, then
+  `TransferManager.offerApp`): the reply's `id` is the transfer, which `XFER` follows on both phones and the asker
+  admits by itself (`TransferAppUpdate.expects`); an offer that cannot start replies its `TransferRefusal` and declines
+  the ask as `busy`, as the band does. `--es op notnow --es peer <id>` is Not now (that contact stays quiet for an hour).
+  `--es op install --es id <transferId>` is a received, staged update's Install and restart: `state` `Installing` (ok),
+  `NeedsGrant`, `Failed` or `Gone`. Android asks for a confirm unless Knit is already the installer of record (API 31+,
+  `USER_ACTION_NOT_REQUIRED`), so from a phone's second peer update on the install can finish with no tap; `pending` and
+  `KnitUpdate`'s session status show which happened.
+  The trial needs two builds with one signer and a higher `versionName` on the newer phone (a trial branch's bump, as
+  the 2026-11-20 trial ran alpha.1 against alpha.2), each a contact of the other on a live short-range link. Oracle: the
+  asker's `heard[].hint` true, then `asks` `waiting` → `answered`, `XFER` on the asker reaching `Done`, `staged` listing
+  the transfer, and after the install the asker's `local.versionCode` moving.
+- `…debug.FIELDLOG` — the **field log** (ADR 2026-10.a239, `docs/FIELD_LOG.md`; `debug/FieldLogBridge.kt`), for the lines
+  only it keeps (the spool's push and pull, `link_try` / `link_end`, a relay's session, a radio's relink). `--es op
+  state` (the default): `enabled` (Diagnostics' switch, off by default), `bytes`, `lines`, `firstAt` / `lastAt` (wall clock),
+  `kinds` (lines per event kind). Every read writes what is queued first, as the minute tick would. `--es op on|off` is
+  the switch (`FieldLog.setEnabled`; **off deletes** the log and its salt, so the pseudonyms change), `flush` writes the
+  queue now, `clear` is Diagnostics' Clear. `--es op tail [--es kinds spool,link_try] [--el since <epoch ms> | --ei
+  minutes N] [--ei last 50]` returns the newest matching lines, oldest first, at most 500 (`matched`, `returned`,
+  `lines[]`), each as the journal holds it: a wall-clock `t` (not the export's rebased one, so it lines up with logcat)
+  and the per-log pseudonyms. It is not the scrubbed export (no node-id guard, no rebased clock) and the reply is
+  mirrored to logcat, so a `tail` in a bug report is not a substitute for `export`. `--es op export` renders the file Diagnostics shares (`FieldLogExport.render`) into the
+  share's own staging folder (`cache/fieldlog/bridge-export.log`, which an off or a Clear deletes with the rest) and
+  replies `events`, `withheld` and the `pull` command (`adb exec-out run-as app.getknit.knit cat
+  cache/fieldlog/bridge-export.log > p7.log`); feed those to `scripts/fieldlog.py summary` or `pair`. Turn it `on` on
+  every phone before the trial starts: nothing is recorded while it is off. Never map a pseudonym back to a node id in a
+  note that leaves the workstation.
+- `…debug.CONTACT` — **who a peer is to this phone**, and the person's own contact actions (ADR 010, ADR 2026-09.adgd,
+  `context/contacts.md`; `debug/ContactBridge.kt`), each the call its screen makes; none sends anything. `--es op state`
+  (the default) with `--es peer <nodeId>` replies `standing`: `known` (a peer row), `name`, `accepted`,
+  `commonsAccept`, `verified`, `authoredDm`, `bindingGroups` (the groups that make them a contact), `blocked`,
+  `tagBlocked` (their device tag is on the tag list), `contact` (`contactStanding`'s `isContact`), `direct` (a direct
+  contact, so in the presence-key audience: `KEYS`), `request` (Message Requests' predicate), `thread` and `removal`
+  (`notOffered`, `removes`, `groupsOnly`: what the profile's Remove would do); with `--es conv <g-…>` a group's `exists`,
+  `left`, `accepted`, `request`, `thread`; with neither, the lists `accepted`, `blocked`, `verified`, `direct`,
+  `requests` and the counts `commonsAccepts`, `blockedTags` (never a tag). The ops, each replying the standing read after
+  it: `accept --es peer|conv <id>` (Message Requests' Accept, also the profile's Message tap); `decline --es peer|conv
+  <id>` (Message Requests' Delete: the DM thread or the group row, and the draft; `refused` on a conversation that is
+  not a request); `block` / `unblock --es peer <id>` (the profile's, the device tag with it; a block also unpins their
+  messages); `remove --es peer <id>` (`ContactRemover.remove`; `refused` `notOffered` or `groupsOnly` where the profile
+  offers no Remove or only explains it); `verify` / `unverify --es peer <id>` (the profile's mark, on a peer this phone
+  holds a row for). Ids are read as the app reads them (`Conversations.kindFor`), so a fixture's short id
+  (`REQNOTIF`'s `strngr01`) works; a room, our own id, or a peer op on a group id is an `error`, and a write naming a
+  person this phone holds no row, thread or block for (a group with no row or thread) is `refused` `unknown peer` (`unknown
+  group`). Oracles: after a `block` or a
+  `remove`, `KEYS`' own (the remover's `own[]` current generation moves, and the removed phone's `held[]` never gains
+  it); after a `remove`, `standing.contact` and `thread` false while `RATCHET`'s session and `STORE`'s custody are
+  unchanged; after an `accept`, `standing.request` false and the id gone from the lists' `requests`.
 - `…debug.NANFAIL` / `…debug.NANSTORM` — reproduce **getknit/Knit#9** (ADR 052 + 055) on hardware that does
   not have the bug. `NANFAIL --ei count N` arms N Wi-Fi Aware attaches to take their failure path without
   reaching `mgr.attach` (0 disarms) — the stand-in for a vendor HAL with no STA+NAN interface combination.

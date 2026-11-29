@@ -183,6 +183,15 @@ class PeerUpdates(
     /** This phone's asks, keyed by contact. */
     val asks: StateFlow<Map<String, AskState>> = _asks.asStateFlow()
 
+    /**
+     * What each contact announced, with this phone's clock when it arrived, unfiltered: the debug bridge's `UPDATE` reads
+     * it to say why a hint does or does not show. Nothing in the app decides on it; [hintFor] is the rule.
+     */
+    fun heard(): Map<String, Pair<AppBuild, Long>> = heardBuilds.value.mapValues { (_, h) -> h.build to h.at }
+
+    /** When this phone last announced to each contact, on its own clock: the bridge's read of the newer phone's half. */
+    fun announced(): Map<String, Long> = synchronized(lock) { HashMap(announcedAt) }
+
     private var watching: Job? = null
 
     /** Starts announcing to contacts as they stay on a link. Idempotent. */

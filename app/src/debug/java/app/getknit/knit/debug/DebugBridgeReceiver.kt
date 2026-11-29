@@ -464,6 +464,11 @@ import java.util.Locale
  *   avatar's blob put back) and the settings; refused unless paused, and the process dies after the reply.
  * - [ACTION_USBCTL] — the USB control spike's switch (`usbcontrol/UsbControlBridge`): `--es op
  *   enable|disable|open|close|state`; the reply's `usb` is the accessory server's state.
+ * - [ACTION_UPDATE] — peer updates (ADR 2026-11.29m7, [UpdateBridge]): the state, and the chat's Ask, Send, Not now and
+ *   Install by `--es op`.
+ * - [ACTION_FIELDLOG] — the field log (ADR 2026-10.a239, [FieldLogBridge]): its switch, a filtered tail, an export to pull.
+ * - [ACTION_CONTACT] — a peer's contact standing, and Accept, Decline, Block, Unblock, Remove and Verify by `--es op`
+ *   ([ContactBridge]).
  *
  * Each action replies as a one-line JSON object: it is returned via the ordered-broadcast result
  * (`am broadcast` prints `Broadcast completed: result=0, data="…"`) and also logged under the [TAG] tag
@@ -515,7 +520,8 @@ class DebugBridgeReceiver :
     private val scope: CoroutineScope by inject()
 
     // The `LORA` / `LORAPROV` / `LORATX` actions read the Meshtastic plane instance only (ADR 2026-11.gsqu, Stage 2). This
-    // receiver is exported with no permission on a debug build, and MESHCORE_PLANE is debug-only (precedent: #23), so what
+    // receiver mirrors every reply to logcat (it was also open to any app until it took DUMP), and MESHCORE_PLANE is
+    // debug-only (precedent: #23), so what
     // Stage 5 adds here for MeshCore is counts and the own board's state only: no contact key or name, no contact
     // snapshot, no board key.
     private val lora: app.getknit.knit.mesh.lora.LoraMeshTransport by inject(loraPlane(BoardKind.MESHTASTIC))
@@ -604,6 +610,18 @@ class DebugBridgeReceiver :
 
                         ACTION_USBCTL -> {
                             UsbControlBridge.handle(context, intent)
+                        }
+
+                        ACTION_UPDATE -> {
+                            UpdateBridge.handle(intent)
+                        }
+
+                        ACTION_FIELDLOG -> {
+                            FieldLogBridge.handle(context, intent)
+                        }
+
+                        ACTION_CONTACT -> {
+                            ContactBridge.handle(intent)
                         }
 
                         ACTION_DEMOCALL -> {
@@ -5492,6 +5510,9 @@ class DebugBridgeReceiver :
         const val ACTION_PURGE = "app.getknit.knit.debug.PURGE"
         const val ACTION_RESETDB = "app.getknit.knit.debug.RESETDB"
         const val ACTION_USBCTL = "app.getknit.knit.debug.USBCTL"
+        const val ACTION_UPDATE = "app.getknit.knit.debug.UPDATE"
+        const val ACTION_FIELDLOG = "app.getknit.knit.debug.FIELDLOG"
+        const val ACTION_CONTACT = "app.getknit.knit.debug.CONTACT"
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_MINUTES = "minutes"
