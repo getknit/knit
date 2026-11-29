@@ -166,31 +166,40 @@ object PhoneStatusReader {
             (listOfNotNull(remembered?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }) + bonded)
                 .distinctBy { it.address }
         for (device in candidates) {
-            val routes = ReadRoutes.plan(leOnly = device.type == BluetoothDevice.DEVICE_TYPE_LE, le = BuildConfig.LE_FALLBACK)
-            for ((attempt, via) in routes.withIndex()) {
-                if (attempt > 0) delay(RETRY_MS)
-                val started = System.currentTimeMillis()
-                val bytes =
-                    when (via) {
-                        Via.Classic -> RfcommRead(device).run()
-                        Via.Le -> OneShotRead(context, device, BluetoothDevice.TRANSPORT_LE).run()
-                    }
-                val took = System.currentTimeMillis() - started
-                Log.d(TAG, "read ${device.address} over ${via.label}: ${bytes?.size ?: "nothing"} in $took ms")
-                if (bytes != null) {
-                    // Info, not debug: which transport a watch's bond carries is what the field data is for.
-                    Log.i(TAG, "phone answered over ${via.label} (attempt ${attempt + 1} of ${routes.size})")
-                    return Fetched(device.address, via, bytes)
-                }
-                if (via == Via.Classic && !ReadRoutes.afterClassicMiss(took)) {
-                    // A release watch plans no LE legs (`BuildConfig.LE_FALLBACK`), so it has none to skip.
-                    val skipped = if (attempt < routes.lastIndex) "; LE skipped" else ""
-                    Log.i(TAG, "no status record on ${device.address} (Classic miss in $took ms)$skipped")
-                    break
-                }
-            }
+            fetchFrom(context, device)?.let { return it }
         }
         Log.i(TAG, "no bonded device answered (${candidates.size} tried)")
+        return null
+    }
+
+    /** Walks [device]'s [ReadRoutes] in order; the first answer wins, and a quick Classic miss ends the walk. */
+    private suspend fun fetchFrom(
+        context: Context,
+        device: BluetoothDevice,
+    ): Fetched? {
+        val routes = ReadRoutes.plan(leOnly = device.type == BluetoothDevice.DEVICE_TYPE_LE, le = BuildConfig.LE_FALLBACK)
+        for ((attempt, via) in routes.withIndex()) {
+            if (attempt > 0) delay(RETRY_MS)
+            val started = System.currentTimeMillis()
+            val bytes =
+                when (via) {
+                    Via.Classic -> RfcommRead(device).run()
+                    Via.Le -> OneShotRead(context, device, BluetoothDevice.TRANSPORT_LE).run()
+                }
+            val took = System.currentTimeMillis() - started
+            Log.d(TAG, "read ${device.address} over ${via.label}: ${bytes?.size ?: "nothing"} in $took ms")
+            if (bytes != null) {
+                // Info, not debug: which transport a watch's bond carries is what the field data is for.
+                Log.i(TAG, "phone answered over ${via.label} (attempt ${attempt + 1} of ${routes.size})")
+                return Fetched(device.address, via, bytes)
+            }
+            if (via == Via.Classic && !ReadRoutes.afterClassicMiss(took)) {
+                // A release watch plans no LE legs (`BuildConfig.LE_FALLBACK`), so it has none to skip.
+                val skipped = if (attempt < routes.lastIndex) "; LE skipped" else ""
+                Log.i(TAG, "no status record on ${device.address} (Classic miss in $took ms)$skipped")
+                return null
+            }
+        }
         return null
     }
 
