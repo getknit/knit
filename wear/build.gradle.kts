@@ -32,6 +32,11 @@ fun releaseSigningCred(
 // Deriving it from the phone's keeps one counter (gradle.properties) and keeps both rising together.
 val wearVersionCodeBase = 1_000_000_000
 
+// Whether a read tries the phone's LE GATT fallback after RFCOMM (ADR 2026-09.wetm's eighth amendment): ON in debug, OFF
+// in a release, since a shipped phone build serves RFCOMM alone and each LE leg would only connect to it, take one of
+// its LE slots and find no service. The same `-PwearStatusLe=true|false` :app reads, so one value builds both ends alike.
+val wearStatusLe = (project.findProperty("wearStatusLe") as? String)?.toBoolean()
+
 // The Wear OS watch app for the mesh-status prototype: complications, a tile and a status screen, fed by one
 // read of the phone's `WearStatusServer` (RFCOMM first, the GATT characteristic as the fallback). In the build
 // only under `-Pknit.wear=true` (settings.gradle.kts), so nothing here ever reaches :app's graph or a shipped
@@ -75,8 +80,10 @@ android {
     buildTypes {
         getByName("release") {
             signingConfig = signingConfigs.findByName("release")
+            buildConfigField("boolean", "LE_FALLBACK", (wearStatusLe ?: false).toString())
         }
         getByName("debug") {
+            buildConfigField("boolean", "LE_FALLBACK", (wearStatusLe ?: true).toString())
             // A debuggable APK runs Compose (and the tile's ProtoLayout) without ART's JIT/AOT optimisations,
             // which on a watch's small cores is visibly laggy. Still the debug variant — debug key, the debug-only
             // DemoReceiver — just not debuggable, so no run-as and no debugger attach.
@@ -86,6 +93,8 @@ android {
 
     buildFeatures {
         compose = true
+        // For `LE_FALLBACK` alone (see `wearStatusLe` above).
+        buildConfig = true
     }
 
     androidResources {

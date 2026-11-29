@@ -731,8 +731,9 @@ fun SettingsScreenPreview() =
             battery = BackgroundBattery.Optimized,
             onBack = {},
             onOpenRelays = {},
-            // The screen a shipped build shows: it has no calls (`CALL_SETTINGS_WIRED` off), and so no Calls row, and
-            // serves no watch (`WEAR_STATUS` off), and so no Watch row.
+            // The screen a shipped build shows: it has no calls (`CALL_SETTINGS_WIRED` off), and so no Calls row. A
+            // shipped build has shown the Watch row under This phone since `WEAR_STATUS` went on in release; it is left
+            // out here so the golden keeps its frame.
             showCalls = false,
             showWatch = false,
         )

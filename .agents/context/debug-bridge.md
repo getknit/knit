@@ -393,7 +393,8 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     launch, on demand — the way to prove a leftover is gone without waiting out a restart.
 - `…debug.WEAR` — the **watch status service** (ADR 2026-09.wetm; any debug build). `--es op on|off` flips Settings ›
   Watch (`SettingsStore.wearStatusEnabled`, off by default); every call answers `enabled`, `built`
-  (`BuildConfig.WEAR_STATUS`) and `serving` (`WearStatusServer` holds its RFCOMM socket or GATT service now). The reads
+  (`BuildConfig.WEAR_STATUS`), `le` (`BuildConfig.WEAR_STATUS_LE`: the GATT fallback is built, debug only) and `serving`
+  (`WearStatusServer` holds its RFCOMM socket or GATT service now). The reads
   themselves are in `logcat -s KnitWear` (`RFCOMM read served`) and, on the watch, `phone answered over Classic|LE`.
 - `…debug.LINK` — drives **direct Internet links** (ADR 2026-10.a5yj; a debug build with
   `DIRECT_LINKS`). `--es op on|off` flips this phone's switch (`SettingsStore.directLinksEnabled`, off by default);

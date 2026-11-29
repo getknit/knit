@@ -199,12 +199,23 @@ val bleLinkBoost = (project.findProperty("bleLinkBoost") as? String)?.toBoolean(
 // source so F-Droid's -P-free rebuild stays identical.
 val bleFeedWindow = (project.findProperty("bleFeedWindow") as? String)?.toBoolean()
 
-// The Wear OS status service (a read-only GATT characteristic a bonded watch reads the mesh state from; the
-// watch app is the opt-in `:wear` module) — a prototype: ON in debug, OFF in a shipped artifact, overridable
-// with `-PwearStatus=true|false`. It gates the one seam, the `WearStatusServer` definition in the DI graph
-// (absent while dark, so `MeshService` opens no GATT server). Not a code strip (R8 prunes the
-// `if (WEAR_STATUS)` branch), and the defaults live in source so F-Droid's -P-free rebuild stays identical.
+// The Wear OS status service (ADR 2026-09.wetm: an RFCOMM socket, and a read-only GATT characteristic behind it, that a
+// bonded watch reads the mesh state from; the watch app is the opt-in `:wear` module) — ON in debug and in a shipped
+// artifact since the ADR's eighth amendment, overridable with `-PwearStatus=true|false`. It gates the one seam, the
+// `WearStatusServer` definition in the DI graph (absent while dark, so `MeshService` opens no server); the store's fold
+// and the Settings row read the flag too and only follow it (dark, the switch reads off and the row is hidden). Lit, the
+// server still opens nothing until the person turns Settings › Watch on. Not a code strip (R8
+// prunes the `if (WEAR_STATUS)` branch), and the defaults live in source so F-Droid's -P-free rebuild stays identical.
 val wearStatus = (project.findProperty("wearStatus") as? String)?.toBoolean()
+
+// The Wear OS status service's LE fallback (ADR 2026-09.wetm's eighth amendment): the GATT characteristic behind the
+// RFCOMM socket, and the connectable advert it raises while the mesh is paused. ON in debug, so the lab can learn which
+// transport other watches' bonds carry; OFF in a shipped artifact, which serves RFCOMM alone: a connectable advert lets
+// anyone in range connect, list the GATT table and see a Knit phone with Watch on, during the pause a person asked to be
+// quiet. Overridable with `-PwearStatusLe=true|false`, which `:wear` reads too, so a watch and a phone built with one
+// value agree on the routes. Its one seam is the `leFallback` argument the DI hands `WearStatusServer`. The defaults
+// live in source so F-Droid's -P-free rebuild stays identical.
+val wearStatusLe = (project.findProperty("wearStatusLe") as? String)?.toBoolean()
 
 // Peer updates (ADR 2026-11.29m7): an older Knit asks a nearby contact for the newer one, which crosses over a direct
 // transfer and installs over this one. ON in debug, OFF in a shipped artifact until its device trial passes, overridable
@@ -454,6 +465,8 @@ android {
         buildConfigField("boolean", "BLE_FEED_WINDOW", (bleFeedWindow ?: true).toString())
         // The Wear OS status service is ON in debug so a lab phone serves a paired watch; see `wearStatus` above.
         buildConfigField("boolean", "WEAR_STATUS", (wearStatus ?: true).toString())
+        // Its LE fallback is ON in debug so a lab phone serves a watch whose bond carries only LE; see `wearStatusLe`.
+        buildConfigField("boolean", "WEAR_STATUS_LE", (wearStatusLe ?: true).toString())
         // Peer updates are ON in debug so a lab pair can trade a build; see `peerUpdate` above.
         buildConfigField("boolean", "PEER_UPDATE", peerUpdateInDebug.toString())
         // Direct links are ON in debug so the unit suite, the lab and a lab phone run them; see `directLinks` above.
@@ -581,8 +594,10 @@ android {
             buildConfigField("boolean", "BLE_LINK_BOOST", (bleLinkBoost ?: true).toString())
             // The Bluetooth feed window is introduced: a shipped artifact feeds by its receiver's reports.
             buildConfigField("boolean", "BLE_FEED_WINDOW", (bleFeedWindow ?: true).toString())
-            // The Wear OS status service is a prototype: dark in a shipped artifact.
-            buildConfigField("boolean", "WEAR_STATUS", (wearStatus ?: false).toString())
+            // The Wear OS status service is introduced: on in a shipped artifact, serving while Settings › Watch is on.
+            buildConfigField("boolean", "WEAR_STATUS", (wearStatus ?: true).toString())
+            // Its LE fallback and pause advert are not shipped: a shipped artifact serves RFCOMM alone.
+            buildConfigField("boolean", "WEAR_STATUS_LE", (wearStatusLe ?: false).toString())
             // Peer updates wait for their device trial: dark in a shipped artifact, and never in a bundle.
             buildConfigField("boolean", "PEER_UPDATE", peerUpdateInRelease.toString())
             // Direct links are introduced at 2.11.0: on in a shipped artifact, off in the slim APK.

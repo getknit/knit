@@ -162,7 +162,9 @@ Then two checks that are not shapes:
   golden vectors, `KnitChannel`'s PSK) changing at all is a finding unless the change is a paired change
   (`.agents/rules/paired-change.md`).
 - **Build flags.** `BLE_SIDE_PLANE`, `BLE_GATT_PEERS`, `BLE_CODED_PHY`, `BLE_LINK_BOOST`, `BLE_FEED_WINDOW` are on in
-  release since 2026-10-08 (`-P<flag>=false` still builds them dark); `WEAR_STATUS` is off in release. Each has
+  release since 2026-10-08 (`-P<flag>=false` still builds them dark); `WEAR_STATUS` since 2026-11-29 (ADR
+  2026-09.wetm's eighth amendment), its server still closed until Settings › Watch is on; `WEAR_STATUS_LE` (its GATT
+  fallback and pause advert) is off in release. Each has
   one seam. A second gate downstream, a code path that runs with the flag off, or a flags-byte bit set while its
   behaviour is not live, is a finding.
 

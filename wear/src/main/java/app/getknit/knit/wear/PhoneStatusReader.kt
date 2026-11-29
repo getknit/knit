@@ -41,8 +41,8 @@ data class Snapshot(
 )
 
 /**
- * Reads the phone's status once: RFCOMM over the Classic link the watch already holds, else the GATT
- * characteristic over LE, in [ReadRoutes]' order. One read at a time ([lock]), and a good read is cached for
+ * Reads the phone's status once: RFCOMM over the Classic link the watch already holds, else (in a debug build) the
+ * GATT characteristic over LE, in [ReadRoutes]' order. One read at a time ([lock]), and a good read is cached for
  * [FRESH_MS] so four complications refreshing together cost one connection. The cache is persisted, so a
  * complication asked after the process died still has the last copy to show (aged by [fetchedAtMs]).
  *
@@ -166,7 +166,7 @@ object PhoneStatusReader {
             (listOfNotNull(remembered?.let { runCatching { adapter.getRemoteDevice(it) }.getOrNull() }) + bonded)
                 .distinctBy { it.address }
         for (device in candidates) {
-            val routes = ReadRoutes.plan(leOnly = device.type == BluetoothDevice.DEVICE_TYPE_LE)
+            val routes = ReadRoutes.plan(leOnly = device.type == BluetoothDevice.DEVICE_TYPE_LE, le = BuildConfig.LE_FALLBACK)
             for ((attempt, via) in routes.withIndex()) {
                 if (attempt > 0) delay(RETRY_MS)
                 val started = System.currentTimeMillis()
@@ -183,7 +183,9 @@ object PhoneStatusReader {
                     return Fetched(device.address, via, bytes)
                 }
                 if (via == Via.Classic && !ReadRoutes.afterClassicMiss(took)) {
-                    Log.i(TAG, "no status record on ${device.address} (Classic miss in $took ms); LE skipped")
+                    // A release watch plans no LE legs (`BuildConfig.LE_FALLBACK`), so it has none to skip.
+                    val skipped = if (attempt < routes.lastIndex) "; LE skipped" else ""
+                    Log.i(TAG, "no status record on ${device.address} (Classic miss in $took ms)$skipped")
                     break
                 }
             }

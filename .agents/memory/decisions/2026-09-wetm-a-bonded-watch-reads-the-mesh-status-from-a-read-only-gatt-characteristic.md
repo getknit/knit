@@ -10,7 +10,9 @@ topics: [wear, ble, privacy]
 
 Status: Accepted as a **prototype** (2026-09-26; `wearstatus/`, `mesh/wear/WearStatusSource`,
 `mesh/bluetooth/wear/WearStatusServer`, the opt-in `:wear` module). Dark in release behind
-`BuildConfig.WEAR_STATUS`; amends 2026-09.2v2t's "stays on the phone" for a bonded watch only, and only while lit.
+`BuildConfig.WEAR_STATUS` until the eighth amendment lit it over RFCOMM alone (2026-11-29), serving only while
+Settings › Watch is on;
+amends 2026-09.2v2t's "stays on the phone" for a bonded watch only, and only while lit.
 
 **What was asked.** A Wear OS watch face showing the mesh at a glance: short-range peers nearby, one word for
 its health, which planes are up (BLE, Wi-Fi Aware, LoRa, the spool) and — for fun — the Your mesh screen's
@@ -307,3 +309,56 @@ stands, at about 1.5 times the slowest miss measured.
 
 Release still builds `WEAR_STATUS` off; turning it on is the next step toward the Play release, with the rest of
 what amendment 5 lists as owed.
+
+## Amendment 2026-11-29 (8) — lit in release
+
+`BuildConfig.WEAR_STATUS` now defaults on in a shipped artifact (`app/build.gradle.kts`'s release block; a
+`-PwearStatus=false` build is still dark). The first section kept it dark "until this ADR is revisited with a device
+trial and a user-facing switch", and amendment 7 recorded both. The watch app is not standalone (WO-P5): with no phone
+build serving it there is nothing to read, so the phone side ships first or with it, and Play lists the watch app
+against the phone app it reads.
+
+Nothing changes for a person who leaves Settings › Watch off, its default. The server then holds no RFCOMM socket, no
+SDP record, no GATT service and no advert, and collects nothing. What turning it on costs is what the first section and
+amendment 7 set out, now in a shipped build: counts, the mesh state and per-peer radio planes, never an id or a name,
+to any device bonded to the phone, over an authenticated, encrypted RFCOMM link.
+
+- **One phone build for both stores.** The default lives in source, so F-Droid's `-P`-free rebuild still matches the
+  release. F-Droid ships no watch app, but its phone build serves the Play watch app all the same: the watch finds the
+  phone through the bond and an SDP record, never through the Data Layer, so neither end checks the other's signing
+  key. The Watch row therefore shows in F-Droid's build too, off, with a subtitle that says what it is for.
+- **The LE fallback stays out of a shipped build.** A new flag, `BuildConfig.WEAR_STATUS_LE` (`-PwearStatusLe`, on in
+  debug, off in a shipped artifact), decides whether `WearStatusServer` opens its GATT service, and with it the pause
+  advert, which needs the service. A shipped phone serves RFCOMM alone. `:wear` reads the same property as
+  `BuildConfig.LE_FALLBACK`, so a release watch never tries LE: each leg would only connect to the phone, take one of
+  its LE slots and find no service.
+- **Why not ship LE too.** The security review of this amendment found two costs that fall on a shipped build alone.
+  The pause advert is connectable, so while the mesh is paused anyone in range can connect, list the GATT table
+  without pairing and find the watch service, whose UUID is public: a Knit phone with Watch on, during the pause its
+  owner asked to be quiet. And the GATT read's bond check is by address, while the lab watch's LE reads ran a fresh
+  pairing with no prompt on every read (amendment 3), so a central that copies a bonded device's address might read
+  the snapshot unasked; that was never tested. Leaving LE out removes both. The RFCOMM socket is the secure kind, which
+  needs the bond's Classic link key.
+- **What it costs.** A watch whose bond carries only LE cannot read a shipped phone. The lab watch's bond is Classic,
+  and debug builds keep LE so a trial with another watch can still find out which transport its bond carries, the
+  question amendment 3 kept LE for. The watch still reads during a pause: the server stays up through one, and RFCOMM
+  rides the Classic link, which needs no advert.
+- **What a pause still shows.** With Watch on, the RFCOMM socket's SDP record is up whenever the mesh runs, a pause
+  included (amendment 3's "while the mesh runs" includes one). It answers an SDP browse with its service UUID, public
+  in the source, and the name "Knit mesh status", to anyone who knows the phone's Classic address. That address is
+  fixed: every Classic device the phone has connected to knows it, a car or a headset among them, and it can be
+  recovered from the air. Outside a pause the mesh's own advert already says the phone runs Knit, so only a pause adds
+  anything. The record says that Watch is on and nothing about the mesh; the snapshot itself needs the bond's link key.
+  Nothing is advertised over LE for the watch. Whether Android copies the record's UUID into the Classic inquiry
+  response, which anyone scanning would see next to that fixed address while the phone is discoverable (Bluetooth
+  settings open, or pairing), is unverified; an inquiry capture with Watch on and off settles it.
+- **What keeps it true.** `WEAR_STATUS`'s seam is still the `WearStatusServer` definition in `di/`;
+  `SettingsStore.wearStatusEnabled`'s fold and the Settings row's default read the flag too, and only follow it (with
+  it off there is no server, the switch reads off and the row is hidden). `WEAR_STATUS_LE`'s seam is the `leFallback`
+  argument the same definition passes. The bluetooth-reviewer's build-flags check holds a gate of its own, or a path
+  that runs with a flag off, to be a finding. `AboutBuildInfoTest` fails on a flag missing from About's list,
+  `ReadRoutesTest` pins RFCOMM alone without LE, `SettingsStoreTest` that the switch defaults off, and
+  `WearStatusPolicyTest` that a stopped or paused mesh reports no radio.
+
+The Play side is done by hand, outside this repository: the Wear OS form-factor opt-in, the watch bundle on its Wear OS
+track, the listing's watch section and the 1:1 watch screenshots.

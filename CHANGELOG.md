@@ -54,6 +54,9 @@ document:
 - Mesh calls now have a Hands-free switch. While it is on, your phone sends whenever you speak, without holding
   the talk button. It starts off in every call, and Settings › Calls › Hands-free sensitivity sets how quiet a
   voice can be and still send.
+- A Wear OS watch paired with your phone can now show the mesh: how many people are nearby, over which radios,
+  and how many messages your phone relays for others. Turn it on in Settings › Watch; the Knit watch app is
+  coming to Google Play.
 
 ### Changed
 

@@ -50,8 +50,10 @@ import java.io.IOException
  * L2CAP links included) was full on a busy mesh phone and every LE connect from the watch was dropped "out of
  * resources" — needs no advert, and is encrypted by the existing bond instead of a fresh LE pairing per read.
  *
- * **LE GATT is the fallback**, kept until other watches show which transport their bond carries: one
- * read-only characteristic. Its reachability is borrowed from the mesh, except during a pause. A Pixel Watch 3
+ * **LE GATT is the fallback**, in a debug build only ([leFallback], `BuildConfig.WEAR_STATUS_LE`), kept there until
+ * other watches show which transport their bond carries: one read-only characteristic. A shipped build serves RFCOMM
+ * alone (ADR 2026-09.wetm's eighth amendment), since the fallback's pause advert lets anyone in range connect and
+ * find a Knit phone with Watch on. Its reachability is borrowed from the mesh, except during a pause. A Pixel Watch 3
  * bonded to its phone over BR/EDR reaches it over LE only while the phone is LE-connectable, which the mesh's
  * presence advert makes it; GATT over the BR/EDR link fails (133). A pause takes that advert down, so for
  * exactly the length of a pause this server raises its own set — legacy, connectable, empty, one-second
@@ -59,7 +61,7 @@ import java.io.IOException
  * controller slot (they are down then).
  *
  * Only a bonded device is answered: the RFCOMM socket is the authenticated, encrypted kind (a stranger's
- * connect would raise a pairing prompt), the characteristic demands an encrypted link
+ * connect would raise a pairing prompt), the characteristic, where built, demands an encrypted link
  * (`PERMISSION_READ_ENCRYPTED`, so the stack refuses an unencrypted read before we see it), and both handlers
  * re-check the bond, so a stranger that pairs through a prompt still gets nothing unless the user accepted it.
  *
@@ -69,10 +71,11 @@ import java.io.IOException
  * The radio permission is the onboarding's (`ui/Permissions.kt`), hence the class-level suppression.
  *
  * Served only while the user's Settings › Watch switch is on ([enabled], `SettingsStore.wearStatusEnabled`, off by
- * default; ADR 2026-09.wetm's seventh amendment): off, the RFCOMM socket, its SDP record, the GATT service and the
- * pause advert are all closed, so a watch's read fails as it does with the phone out of range.
+ * default; ADR 2026-09.wetm's seventh amendment): off, the RFCOMM socket, its SDP record and, where built, the GATT
+ * service and the pause advert are all closed, so a watch's read fails as it does with the phone out of range.
  *
- * Prototype, dark in release behind `BuildConfig.WEAR_STATUS` (the DI hands `MeshService` null then).
+ * Built into release since the ADR's eighth amendment; only a `-PwearStatus=false` build leaves it out of the graph
+ * (`BuildConfig.WEAR_STATUS`), and the DI hands `MeshService` null then.
  * Device-verified only: there is no host GATT stack; the snapshot logic is [WearStatusPolicy], which is tested.
  */
 @SuppressLint("MissingPermission")
@@ -82,6 +85,9 @@ internal class WearStatusServer(
     private val scope: CoroutineScope,
     // Settings › Watch. Every open is gated on its last value ([allowed]); its changes open and close the server.
     private val enabled: Flow<Boolean>,
+    // `BuildConfig.WEAR_STATUS_LE`. Off, the GATT service is never opened, and so neither is the pause advert, which
+    // needs it ([startAdvert]).
+    private val leFallback: Boolean,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val appContext = context.applicationContext
@@ -223,7 +229,7 @@ internal class WearStatusServer(
     private fun open() {
         if (!started || !allowed || adapter?.isEnabled != true) return
         openRfcomm()
-        openGatt()
+        if (leFallback) openGatt()
     }
 
     /** Holds the monitor. */

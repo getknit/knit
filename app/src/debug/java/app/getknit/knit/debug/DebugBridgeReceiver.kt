@@ -399,8 +399,9 @@ import java.util.Locale
  *   `hunted` (the peers lost at range it is hunting).
  * - [ACTION_WEAR] — the **watch status service** (ADR 2026-09.wetm; a debug build serves it). `--es op on|off` flips
  *   Settings › Watch (`SettingsStore.wearStatusEnabled`, off by default); every call answers `enabled` (the switch),
- *   `built` (`BuildConfig.WEAR_STATUS`) and `serving` (whether `WearStatusServer` holds its RFCOMM socket or GATT
- *   service right now; false with the mesh stopped).
+ *   `built` (`BuildConfig.WEAR_STATUS`), `le` (`BuildConfig.WEAR_STATUS_LE`, whether the GATT fallback is built) and
+ *   `serving` (whether `WearStatusServer` holds its RFCOMM socket or GATT service right now; false with the mesh
+ *   stopped).
  * - [ACTION_LINKTUNE] — the **Bluetooth drain trial's lever** (#120; any debug build, no Coded flag needed). `--es node
  *   <id prefix>|all` names the links; `--es phy 1m|2m|1m2m`, `--es priority high|balanced|low` and `--ei mtu N` (23..517)
  *   are asked of each, in that order, through a GATT client on the link's own ACL made on first use, then `--ez read
@@ -2201,6 +2202,7 @@ class DebugBridgeReceiver :
         return reply
             .put("enabled", settings.wearStatusEnabled.first())
             .put("built", BuildConfig.WEAR_STATUS)
+            .put("le", BuildConfig.WEAR_STATUS_LE)
             .put("serving", getKoin().getOrNull<WearStatusServer>()?.serving ?: false)
     }
 

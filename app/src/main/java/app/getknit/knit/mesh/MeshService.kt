@@ -157,9 +157,10 @@ class MeshService : LifecycleService() {
     private val resumeWindowListener = AlarmManager.OnAlarmListener { onResumeAlarm() }
 
     /**
-     * The Wear OS status server — a prototype, defined in the graph only while `BuildConfig.WEAR_STATUS` is on,
-     * so null in a shipped build. Resolved by [resolveGraph] on the worker with the rest, started by [startMesh]
-     * and kept up through a pause (a paused mesh is still a status worth reading), stopped in [onDestroy].
+     * The Wear OS status server, defined in the graph only while `BuildConfig.WEAR_STATUS` is on (every build but a
+     * `-PwearStatus=false` one), so null otherwise. Resolved by [resolveGraph] on the worker with the rest, started
+     * by [startMesh] and kept up through a pause (a paused mesh is still a status worth reading), stopped in
+     * [onDestroy].
      */
     private var wearStatus: WearStatusServer? = null
 

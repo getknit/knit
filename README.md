@@ -296,8 +296,8 @@ neither end needs Google Play services. The phone answers only a device it's pai
 connection, and what it sends names nobody: counts, the mesh state, and which radios reach each person, with
 no ids, names, or keys. The watch keeps the history of your day to itself.
 
-The watch app is a preview for now. Release builds of the phone app don't serve it yet, and it's headed
-for Google Play once they do. To try it from source, see [Build](#-build).
+The watch app is a preview for now, headed for Google Play. The phone app serves it from the release after
+2.13.0, once you turn on Settings › Watch. To try it from source, see [Build](#-build).
 
 ## 📋 Requirements
 

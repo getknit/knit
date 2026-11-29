@@ -11,13 +11,17 @@ lines.
 ## Entries
 
 - **When touching `wearstatus/`, `mesh/wear/`, `mesh/bluetooth/wear/WearStatusServer`, the `:wear` or `:watchface`
-  module, or `BuildConfig.WEAR_STATUS`:** READ ADR 2026-09.wetm. A bonded Wear OS watch reads the mesh status the phone serves
+  module, `BuildConfig.WEAR_STATUS` or `WEAR_STATUS_LE`:** READ ADR 2026-09.wetm. A bonded Wear OS watch reads the mesh status the phone serves
   while `MeshService` runs — no Data Layer (GMS), never on the mesh wire — over a secure RFCOMM socket on the Classic
   link first (one `WearStatusFrame`; its third amendment: the phone's eight GATT slots fill with mesh links, so an LE
   read can be refused outright), then one read-only encrypted GATT characteristic over LE as the fallback, reachable
-  through the mesh's own advert and, only while paused, the server's own. Keep both until other watches report. The server
+  through the mesh's own advert and, only while paused, the server's own. Keep both until other watches report, LE in a
+  debug build only: `BuildConfig.WEAR_STATUS_LE` (the eighth amendment, `-PwearStatusLe`, `:wear`'s `LE_FALLBACK`) keeps the
+  GATT service, its pause advert and the watch's LE legs out of a shipped build, which serves RFCOMM alone. The server
   serves only while Settings › Watch is on (`SettingsStore.wearStatusEnabled`, off by default, the ADR's seventh
-  amendment): off, it holds no socket, service or advert. A prototype: dark in release, `:wear` only under `-Pknit.wear=true`. The watch surfaces (complications in every suited type with a staleness timeline, a
+  amendment): off, it holds no socket, service or advert. Lit in release since the ADR's eighth amendment (the switch
+  still defaults off); `:wear` only under `-Pknit.wear=true`, and it goes to Play alone (F-Droid builds no watch app,
+  though its phone build serves Play's). The watch surfaces (complications in every suited type with a staleness timeline, a
   Material3 tile that never blocks on Bluetooth, the M3 Expressive app) are the ADR's 2026-09-27 amendment; Wear Widgets wait for a stable release.
   The second amendment extends the snapshot to exactly 20 bytes (carrying, far peers, 4-bit per-peer plane masks — no ids; `GOLDEN_EXTENDED`
   in both modules) for the peer map, and adds the watch-only day history (`StatusHistory`/`DayStats`). `wearstatus/` is

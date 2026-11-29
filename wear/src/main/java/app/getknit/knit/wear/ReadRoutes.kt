@@ -17,8 +17,9 @@ enum class Via(
  * RFCOMM first: it rides the Classic link the watch keeps to its phone, so it needs no LE connection on a
  * phone whose GATT table the mesh may have filled, no advert, and no LE pairing. LE twice after it — the lab
  * pair's first LE connect failed with a fast 133 one read in six, and a second 750 ms later cleared it — kept
- * until other watches show which transport their bond carries. A device the stack knows only over LE has no
- * Classic link to ride.
+ * until other watches show which transport their bond carries, in a debug build only: a shipped phone serves
+ * RFCOMM alone (the eighth amendment), so a release watch ([le] false, `BuildConfig.LE_FALLBACK`) never tries LE.
+ * A device the stack knows only over LE has no Classic link to ride, and so no route at all without LE.
  *
  * RFCOMM leads on every read, whichever route answered last. It once followed the last answer, so one Classic miss
  * (the phone app restarting during a read) left the lab watch on LE for good: an LE connection, a GATT slot on the
@@ -28,9 +29,12 @@ enum class Via(
  * discovery: [afterClassicMiss] skips them when the Classic attempt failed fast.
  */
 object ReadRoutes {
-    fun plan(leOnly: Boolean): List<Via> {
-        val le = listOf(Via.Le, Via.Le)
-        return if (leOnly) le else listOf(Via.Classic) + le
+    fun plan(
+        leOnly: Boolean,
+        le: Boolean,
+    ): List<Via> {
+        val legs = if (le) listOf(Via.Le, Via.Le) else emptyList()
+        return if (leOnly) legs else listOf(Via.Classic) + legs
     }
 
     /**

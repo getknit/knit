@@ -842,12 +842,21 @@ val meshModule =
         // notice and the composer hint.
         // The aggregate every screen reads, over each built kind's face: the bound kind's facts, and each kind's apart.
         single { LoraStatusRepository(get(), BUILT_BOARD_KINDS.associateWith { board -> get<LoraPlaneStatus>(loraPlane(board)) }) }
-        // The Wear OS status service (prototype, `BuildConfig.WEAR_STATUS`): defined only while lit, so a dark
+        // The Wear OS status service (ADR 2026-09.wetm, `BuildConfig.WEAR_STATUS`): defined only while lit, so a dark
         // build has nothing for `MeshService` to resolve — its `getOrNull` is the one seam. It reads the same
         // repositories the header does, and nothing it serves is framed onto the mesh. It serves only while the
         // user's Settings › Watch switch is on.
         if (BuildConfig.WEAR_STATUS) {
             single { WearStatusSource(get(), get(), get(), get(), get(), get<ForwardRepository>(), get()) }
-            single { WearStatusServer(androidContext(), get(), get<CoroutineScope>(), get<SettingsStore>().wearStatusEnabled) }
+            single {
+                WearStatusServer(
+                    androidContext(),
+                    get(),
+                    get<CoroutineScope>(),
+                    get<SettingsStore>().wearStatusEnabled,
+                    // `BuildConfig.WEAR_STATUS_LE`'s one seam: off (a shipped build), no GATT service and no pause advert.
+                    leFallback = BuildConfig.WEAR_STATUS_LE,
+                )
+            }
         }
     }
