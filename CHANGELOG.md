@@ -9,7 +9,7 @@ product:
   platforms: [android]
   category: Communication
 document:
-  updated: 2026-11-21T23:44:00Z
+  updated: 2026-11-28T01:27:39Z
   coverage: partial
   canonical: https://whatsnew.fyi/product/knit
   locale: en
@@ -19,6 +19,31 @@ document:
 # Knit changelog
 
 ## Unreleased
+
+### Added
+
+- A Wear OS watch paired with your phone can now show the mesh: how many people are nearby, over which radios,
+  and how many messages your phone relays for others. Turn it on in Settings › Watch; the Knit watch app is
+  coming to Google Play.
+
+### Changed
+
+- Deleting a chat from the chat list now shows which one goes: the row stays highlighted while its menu is
+  open, and the confirmation names the chat.
+
+### Fixed
+
+- With a LoRa radio, a private message could sit unsent for up to 15 minutes after Knit restarted, held for a
+  relay the contact had never used. It now goes over LoRa, and that contact no longer shows as reachable
+  through your relay.
+- Each time Knit restarted, it downloaded up to two days of messages it already had from your relays again and
+  passed them on to nearby phones. It now remembers what it already took, which saves data and battery.
+- Once a message in a chat was a day old, Knit could ask your relay for that chat's whole message list every
+  minute until the connection dropped. It now stops asking once it has everything, which saves data (#366).
+
+## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
+
+> See who read your message, mute a chat, and reach further with a MeshCore radio
 
 ### Added
 
@@ -54,9 +79,6 @@ document:
 - Mesh calls now have a Hands-free switch. While it is on, your phone sends whenever you speak, without holding
   the talk button. It starts off in every call, and Settings › Calls › Hands-free sensitivity sets how quiet a
   voice can be and still send.
-- A Wear OS watch paired with your phone can now show the mesh: how many people are nearby, over which radios,
-  and how many messages your phone relays for others. Turn it on in Settings › Watch; the Knit watch app is
-  coming to Google Play.
 
 ### Changed
 
@@ -68,18 +90,9 @@ document:
 - When two phones are near each other only briefly, each now sends first the messages meant for the other,
   so a passing meeting delivers them instead of mail carried for other people. A phone whose storage is full
   also stops resending what the other just turned down.
-- Deleting a chat from the chat list now shows which one goes: the row stays highlighted while its menu is
-  open, and the confirmation names the chat.
 
 ### Fixed
 
-- With a LoRa radio, a private message could sit unsent for up to 15 minutes after Knit restarted, held for a
-  relay the contact had never used. It now goes over LoRa, and that contact no longer shows as reachable
-  through your relay.
-- Each time Knit restarted, it downloaded up to two days of messages it already had from your relays again and
-  passed them on to nearby phones. It now remembers what it already took, which saves data and battery.
-- Once a message in a chat was a day old, Knit could ask your relay for that chat's whole message list every
-  minute until the connection dropped. It now stops asking once it has everything, which saves data (#366).
 - At a busy gathering, a message waiting for other phones to carry it could be lost before it arrived, when
   repeated copies of profiles nobody had changed filled their storage. Knit now sends a new copy of your
   profile only after you edit it (#335).
@@ -93,6 +106,10 @@ document:
   (#292).
 - Knit closed when you tapped Restart mesh in Diagnostics while a direct Internet link to a contact was
   open. Restart mesh now works with a link open.
+- Calls and direct transfers over Wi-Fi Direct could fail to connect when one phone's Wi-Fi network was on a
+  5 GHz channel the other phone can't use. The two phones now pick a channel both can use.
+- When messages came in over Bluetooth faster than Knit could take them in, some were dropped and not sent
+  again for up to ten minutes. Knit now holds them until it has room (#331).
 
 ## [2.12.1](https://github.com/getknit/knit/releases/tag/v2.12.1) — 2026-11-21T23:44:00Z
 
