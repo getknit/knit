@@ -1,6 +1,31 @@
 {
   "about" : "Frames the iOS port emits: Carol's identity from fixed keys, her signed profile and room post, a v1 DM she seals to Bob from keyed-v1.json, their safety number, and a group she makes with Alice and Bob: a v1 group message, her rename and her leave. With the ratchet (A10): her ratchet profile, and what her mesh engine sends Bob and Alice with the ratchet on: a v3 DM that opens a session, inline acks, a sealed receipt, profile, reaction and retraction, seeds for a group of the three, a group-form message and a group-form reaction, and her presence keys in a ctl 11 padded to 128 bytes (ADR 2026-11.prsp); ratchet says how to open them. Carol's link proofs as dialer and responder, under link, with every HELLO at caps 40009 (link-hello-proof), and her sealed links as dialer and responder, under link.seal, with every HELLO at caps 140009 (link-seal). Written by knit-ios with KNIT_WRITE_VECTORS=1; IosEmittedVectorTest checks it. See vectors/README.md.",
   "frames" : {
+    "carolContactRequestToBob" : {
+      "recipient" : "bob",
+      "sealed" : {
+        "content" : {
+          "body" : "",
+          "ctl" : 8,
+          "pr" : {
+            "contactRequest" : true,
+            "name" : "Carol",
+            "status" : "hi",
+            "version" : 1756200030000
+          }
+        },
+        "form" : "dm",
+        "initPrekey" : "bobSpk1",
+        "n" : 0,
+        "pe" : 0,
+        "plaintext" : "a207080ba401654361726f6c02626869041b00000198e5adcf300bf5",
+        "plaintextSchema" : "MessageContentV2",
+        "se" : 1,
+        "v" : 3
+      },
+      "sender" : "carol",
+      "wire" : "a26373696758405835425a7b953bb05f1fdebe5eb3e2b7d25c629e43aa97fe396c79c008d804c240ed4481198832cf2d303db30d27132fb4728f5db6e0b29de126bb628f9ae60c667369676e6564590144a6647479706564636861746269647631754d69355f445a4f79594b587343395153736f52416873656e6465724964781a37766f33706e6c6b63666265337168617736376671626f7933346673656e7441741b00000198e5add3186b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f616458b8a163656e63a5617603656e6f6e636540626374582c022ec4ee18b38cc1b6616c2242edf0748da0ee3f131aef5b4b466f0df9ae325d6ba68299c3a4f3c5c380a295646b657973806172a56273650162656b5820e2e34f9dcf9924c5bbadc1636933e6558fc3e18f83b934b7170e300fd9d7aa5a62706500616e0064696e6974a36365706858208c05878e6d5d5d7ca252c7f3a228ce9c4d9bb2589cfbb5e91d6789ae8d24d57064706b6964016261741b00000198e5add318"
+    },
     "carolDmToBob" : {
       "body" : "Hi Bob, from Swift",
       "recipient" : "bob",

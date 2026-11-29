@@ -1,8 +1,10 @@
 package app.getknit.knit.mesh.protocol
 
 import app.getknit.knit.data.message.Conversations
+import app.getknit.knit.data.settings.ContactRequestBook
 import app.getknit.knit.identity.DeviceTag
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.IntroSync
 import app.getknit.knit.mesh.crypto.AesGcm
 import app.getknit.knit.mesh.crypto.LinkProof
 import app.getknit.knit.mesh.crypto.MessageContent
@@ -14,6 +16,7 @@ import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
+import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.sealBytes
 import app.getknit.knit.mesh.link.LinkFraming
 import kotlinx.coroutines.runBlocking
@@ -30,6 +33,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -221,7 +225,7 @@ class IosEmittedVectorTest {
 
     @Test
     fun `carol's ratchet frames verify, re-encode and carry the headers they state`() {
-        assertEquals(11, sealedFrames.size)
+        assertEquals(12, sealedFrames.size)
         for (name in sealedFrames) {
             val entry = frame(name)
             val sealed = entry.getValue("sealed").jsonObject
@@ -277,11 +281,63 @@ class IosEmittedVectorTest {
                 .map { it.jsonObject }
                 .filter { field(it, "op") != "seal" }
                 .map { field(it, "frame") }
-        assertEquals("every ratchet frame is opened by some reader", sealedFrames.toSet(), replayed.toSet())
+        // Carol's contact request is opened by its own reader, a Bob who holds no contact for her (ADR 2026-11.sc3w).
+        assertEquals("every ratchet frame is opened by some reader", sealedFrames.toSet() - CONTACT_REQUEST, replayed.toSet())
     }
 
     @Test
     fun `bob's replay opens what carol sent him and seals his reply as listed`() = replay("bob", expectAdoptions = 1)
+
+    /**
+     * Carol's first-contact intro to Bob, marked as a request to add her back (ADR 2026-11.sc3w, the paired change's iOS
+     * export). Opened as a Bob who holds bobSpk1 and no contact for her, the way `InboundPipeline` opens a ctl DM: the field
+     * reads true; the frame opens under the active root and carries its init, so Bob records a request (`noteContactRequest`'s
+     * rule over [ContactRequestBook]); and the answer gate holds his answer, for a responder he never sealed on, her DM not
+     * accepted and no group shared. Nothing is sealed back: the reader draws nothing.
+     */
+    @Test
+    fun `bob opens carol's contact request, records it and holds his answer`() =
+        runBlocking {
+            val name = CONTACT_REQUEST
+            val me = TranscriptParty("bob", bob, listOf(prekeys.getValue("bobSpk1")), emptyList())
+            val relay = relayOf(name)
+            val sealed = frame(name).getValue("sealed").jsonObject
+            assertEquals("addressed to bob", me.nodeId, relay.recipientId)
+            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(relay.payload)?.enc)
+            assertEquals("the compact layout", EncEnvelope.VERSION_DM_V3, enc.v)
+            val header = checkNotNull(enc.r)
+            val init = checkNotNull(header.init) { "a first-contact intro carries the X3DH init" }
+            val aad = MessageCrypto.header(relay.id, relay.senderId, relay.sentAt, me.nodeId)
+            val ik = carol.bundle.dhPublicKey()
+            val peek = me.sessions.peekOpen(me.nodeId, carol.nodeId, ik, header, null, enc.ct, aad, relay.sentAt)
+            check(peek is RatchetEngine.OpenOutcome.Opened) { "the peek gave ${Transcript.outcomeName(peek)}" }
+            assertEquals("the plaintext", field(sealed, "plaintext"), peek.plaintext.toHex())
+            val content = checkNotNull(MessageContentV2.decode(peek.plaintext))
+            assertEquals("the content", sealed.getValue("content").jsonObject, contentJson(content, name))
+            assertEquals(MessageContent.CTL_PROFILE, content.ctl)
+            assertEquals("the mark reads true", true, content.pr?.contactRequest)
+
+            var under: RatchetSessions.OpenedUnder? = null
+            assertTrue(
+                "commits what it peeked",
+                me.sessions.commitOpen(me.nodeId, carol.nodeId, ik, header, null, enc.ct, aad, relay.sentAt) { under = it },
+            )
+            assertTrue("it opens under the active root: the live era's init", checkNotNull(under).active)
+            val (_, recorded) = ContactRequestBook().record(carol.nodeId, init.eph, relay.sentAt)
+            assertEquals("bob records a request to add carol back", ContactRequestBook.Recorded.RAISED, recorded)
+
+            val session = checkNotNull(me.sessions.sessionFor(carol.nodeId))
+            assertTrue("a responder bob never sealed on", RatchetSessions.neverSealed(session))
+            val answers =
+                IntroSync.answerGate(
+                    blocked = false,
+                    sealedBefore = { !RatchetSessions.neverSealed(session) },
+                    dmAccepted = { false },
+                    acceptedGroupMember = { false },
+                )
+            assertFalse("bob holds his answer until he adds carol", answers)
+            me.draws.assertSpent()
+        }
 
     @Test
     fun `alice's replay adopts carol's seed and opens the group form`() = replay("alice", expectAdoptions = 1)
@@ -514,6 +570,7 @@ class IosEmittedVectorTest {
             if (pr.openToChat) put("openToChat", true)
             pr.loraNode?.let { put("loraNode", it) }
             pr.loraKey?.let { put("loraKey", it) }
+            if (pr.contactRequest == true) put("contactRequest", true)
         }
 
     private fun groupKeyJson(gk: GroupKeyPayload): JsonObject =
@@ -644,4 +701,9 @@ class IosEmittedVectorTest {
     private fun JsonObject.long(key: String): Long = getValue(key).jsonPrimitive.long
 
     private fun JsonObject.hex(key: String): ByteArray = getValue(key).jsonPrimitive.content.fromHex()
+
+    private companion object {
+        /** Carol's first-contact intro to Bob, marked as a request to add her back (ADR 2026-11.sc3w). */
+        const val CONTACT_REQUEST = "carolContactRequestToBob"
+    }
 }
