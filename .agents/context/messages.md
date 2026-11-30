@@ -115,8 +115,10 @@ lines.
   original by the composer's own `quoteSnippet`, and stores the verdict, judged on whichever of the two lands second,
   through a once-only conditional update — never a whole-row upsert. A reply quoting words flagged on this phone is
   hidden like a flagged body (`hiddenByFilter`, non-transitive). The author is always the reader's own label for the
-  id, never `ReplyRef.author`; our own replies are never rewritten. Regression: `QuoteCheckTest`, `QuoteVerifierTest`,
-  `mesh/lab/QuoteLabTest`.
+  id, never `ReplyRef.author`; our own replies are never rewritten. `quoteViewFor` names each `geo:` token in a quote
+  by `GeoUri.describe` and never prints it, as every other line that names a message does (#373). Regression:
+  `QuoteCheckTest`, `QuoteVerifierTest`, `mesh/lab/QuoteLabTest`,
+  `ChatViewModelTest.aReceivedQuoteNamesAPositionAndShowsNoneOfItsQuery`.
 - **When touching `data/draft/`, what the composer keeps between visits, or the chat list's `Draft: …`
   preview:** READ ADR 2026-09.qtg9. An unsent draft is a row in the encrypted DB (never the DataStore —
   it is message text), written debounced on the *application* scope, and handed to the composer exactly

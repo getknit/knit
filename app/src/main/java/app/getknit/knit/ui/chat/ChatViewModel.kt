@@ -207,7 +207,8 @@ enum class QuoteState {
 /**
  * A quote as the bubble draws it. [author] is the reader's own label for the quoted author's id — "You", a
  * contact's name, an alias — never the name the sender wrote, and blank when [state] is [QuoteState.Unavailable],
- * which shows nothing of the claim.
+ * which shows nothing of the claim. [snippet] names every position by its label and never prints one (see
+ * [quoteViewFor]).
  */
 data class QuoteView(
     val messageId: String,
@@ -245,12 +246,17 @@ internal fun senderName(
  * ([MessageEntity.replyCheck]); a quote of one of **our** messages that was never matched is
  * [QuoteState.Unavailable] rather than unverified, because this phone holds everything it sent, so an absent
  * original was deleted, swept or never ours. [labelOf] names a node id the way the thread names its senders.
+ *
+ * The snippet names each `geo:` token by [locationLabel] through [GeoUri.describe], as every other line that names a
+ * message does (#373). A verified or own snippet was built by `quoteSnippet`, which already did, so this leaves it as
+ * it is.
  */
 internal fun quoteViewFor(
     m: MessageEntity,
     mine: Boolean,
     me: String?,
     selfLabel: String,
+    locationLabel: String,
     labelOf: (String) -> String,
 ): QuoteView? {
     val id = m.replyToId ?: return null
@@ -267,7 +273,7 @@ internal fun quoteViewFor(
     return QuoteView(
         messageId = id,
         author = if (authorId == me) selfLabel else labelOf(authorId),
-        snippet = m.replyToSnippet.orEmpty(),
+        snippet = GeoUri.describe(m.replyToSnippet.orEmpty(), locationLabel),
         hasAttachment = m.replyToHasAttachment,
         state = state,
     )
@@ -1855,6 +1861,7 @@ class ChatViewModel(
             // `@everyone` is drawn only against a group's own roster, never a commons' seen members.
             val roster = if (isGroup) members else null
             val selfLabel = context.getString(R.string.chat_self_name)
+            val locationLabel = context.getString(R.string.chat_list_preview_location)
             // The names a MeshCore room post's claimed name gets the bubble's clash line for (security N2): "You", ours, our own
             // board's live name and its `Knit xxxx` default (ADR 2026-11.f4d3), and every person's name as stored and as the
             // screens render it. Empty elsewhere.
@@ -2009,7 +2016,8 @@ class ChatViewModel(
                             ),
                         styles = StyleStore.decode(m.styles),
                         reactions = tallies,
-                        quote = quoteViewFor(m, mine, me, selfLabel) { label(it).text },
+                        quote =
+                            quoteViewFor(m, mine, me, selfLabel = selfLabel, locationLabel = locationLabel) { label(it).text },
                         origin = origin,
                         transfer =
                             if (m.kind ==

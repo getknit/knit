@@ -64,6 +64,7 @@ import app.getknit.knit.legal.repoFile
 import app.getknit.knit.linkpreview.LinkPreviewService
 import app.getknit.knit.location.FakeLocationSource
 import app.getknit.knit.location.GeoPoint
+import app.getknit.knit.location.GeoUri
 import app.getknit.knit.location.LocationFix
 import app.getknit.knit.location.LocationFixPolicy
 import app.getknit.knit.location.LocationPrecision
@@ -3317,26 +3318,66 @@ class ChatViewModelTest {
             .withReply(ReplyRef("o1", authorId, "Forged", "words"))
             .copy(replyCheck = check)
 
-        val verified = quoteViewFor(reply(MessageEntity.REPLY_VERIFIED), mine = false, me = "me", selfLabel = "You", labelOf = label)!!
+        fun quote(
+            m: MessageEntity,
+            mine: Boolean = false,
+        ) = quoteViewFor(m, mine, me = "me", selfLabel = "You", locationLabel = GeoUri.LABEL, labelOf = label)
+
+        val verified = quote(reply(MessageEntity.REPLY_VERIFIED))!!
         assertEquals(QuoteView("o1", "label:ada", "words", hasAttachment = false, state = QuoteState.Verified), verified)
 
-        val unverified = quoteViewFor(reply(MessageEntity.REPLY_UNCHECKED), mine = false, me = "me", selfLabel = "You", labelOf = label)!!
+        val unverified = quote(reply(MessageEntity.REPLY_UNCHECKED))!!
         assertEquals(QuoteState.Unverified, unverified.state)
 
-        val mismatch = quoteViewFor(reply(MessageEntity.REPLY_MISMATCH), mine = false, me = "me", selfLabel = "You", labelOf = label)!!
+        val mismatch = quote(reply(MessageEntity.REPLY_MISMATCH))!!
         assertEquals(QuoteView("o1", "", "", hasAttachment = false, state = QuoteState.Unavailable), mismatch)
 
         // We hold everything we sent, so an unmatched quote of ours was deleted, swept or forged.
-        val selfQuote = quoteViewFor(reply(MessageEntity.REPLY_UNCHECKED, authorId = "me"), false, "me", "You", label)!!
+        val selfQuote = quote(reply(MessageEntity.REPLY_UNCHECKED, authorId = "me"))!!
         assertEquals(QuoteState.Unavailable, selfQuote.state)
-        val selfVerified = quoteViewFor(reply(MessageEntity.REPLY_VERIFIED, authorId = "me"), false, "me", "You", label)!!
+        val selfVerified = quote(reply(MessageEntity.REPLY_VERIFIED, authorId = "me"))!!
         assertEquals("You", selfVerified.author)
 
         // Our own replies are trusted: we quoted a row we held.
-        val mine = quoteViewFor(reply(MessageEntity.REPLY_UNCHECKED, from = "me"), true, "me", "You", label)!!
+        val mine = quote(reply(MessageEntity.REPLY_UNCHECKED, from = "me"), mine = true)!!
         assertEquals(QuoteState.Verified, mine.state)
 
-        assertNull(quoteViewFor(msg(senderId = "bob", id = "plain"), mine = false, me = "me", selfLabel = "You", labelOf = label))
+        assertNull(quote(msg(senderId = "bob", id = "plain")))
+    }
+
+    @Test
+    fun aReceivedQuoteNamesAPositionAndShowsNoneOfItsQuery() {
+        // #373: a received quote names a geo: token, query and all, in the reader's own label instead of printing it,
+        // as every other line that names a message does.
+        val forged = "look geo:1,2?q=query_words here"
+
+        fun shown(
+            snippet: String,
+            check: Int,
+        ) = quoteViewFor(
+            msg(senderId = "bob", id = "r", conversationId = Conversations.NEARBY)
+                .withReply(ReplyRef("o1", "ada", "Ada", snippet))
+                .copy(replyCheck = check),
+            mine = false,
+            me = "me",
+            selfLabel = "You",
+            locationLabel = "📍 Lugar",
+            labelOf = { it },
+        )!!
+
+        val unverified = shown(forged, MessageEntity.REPLY_UNCHECKED)
+        assertEquals(QuoteState.Unverified, unverified.state)
+        assertEquals("look 📍 Lugar here", unverified.snippet)
+        assertFalse(unverified.snippet.contains("query_words"))
+        // Outside the token, the words are the ones GeoUri.strip keeps; the label takes the token's place.
+        assertEquals(GeoUri.strip(forged), unverified.snippet.replace(" 📍 Lugar", ""))
+        assertEquals("📍 Lugar", shown("geo:1,2?q=query_words", MessageEntity.REPLY_UNCHECKED).snippet)
+
+        // Not a position (latitude out of range): strip keeps it whole, so it shows whole.
+        assertEquals("geo:91,2?q=read", shown("geo:91,2?q=read", MessageEntity.REPLY_UNCHECKED).snippet)
+
+        // Every state names a position, a verified one included.
+        assertEquals("📍 Lugar", shown("geo:1,2;u=5", MessageEntity.REPLY_VERIFIED).snippet)
     }
 
     @Test
