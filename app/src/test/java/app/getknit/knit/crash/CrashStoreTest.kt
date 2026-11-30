@@ -192,6 +192,21 @@ class CrashStoreTest {
     }
 
     @Test
+    fun `a slim build names the mapping asset its release publishes`() {
+        val store = store()
+        clock = 1_700_000_000_000L
+        store.record(testEnvironment(versionName = "2.14.0+slim", obfuscated = true), "main", throwableWith("boom"))
+        val text = requireNotNull(store.latest()).file.readText()
+        assertTrue(text.contains("app: 2.14.0+slim (13) debug"))
+        assertTrue(text.contains("deobfuscate with mapping-2.14.0-slim.txt.gz from the matching GitHub release"))
+        // The full build beside it keeps its plain asset name.
+        clock = 1_700_000_001_000L
+        store.record(testEnvironment(obfuscated = true), "main", throwableWith("boom"))
+        val full = requireNotNull(store.latest()).file.readText()
+        assertTrue(full.contains("deobfuscate with mapping-2.3.0.txt.gz from the matching GitHub release"))
+    }
+
+    @Test
     fun `an ANR from before this install names no version`() {
         val store = store()
         store.importAnrs(testEnvironment(obfuscated = true), listOf(anr(1_699_000_000_000L, predatesInstall = true)))

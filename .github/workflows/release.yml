@@ -299,8 +299,8 @@ jobs:
           # ~63 MB raw and highly compressible, so ship it gzipped rather than doubling the release size.
           gzip -9 -c app/build/outputs/mapping/release/mapping.txt > "out/mapping-$VERSION.txt.gz"
 
-      # The slim APK, stable tags only. Its versionName carries `-slim`, so a crash report from it names
-      # mapping-<version>-slim.txt.gz (crash/CrashStore.kt builds the name from the versionName).
+      # The slim APK, stable tags only. Its versionName carries the build metadata `+slim`, so a crash report from it
+      # names mapping-<version>-slim.txt.gz (crash/CrashStore.kt builds the name from the versionName, `+` as `-`).
       - name: assembleRelease (slim)
         if: needs.preflight.outputs.prerelease != 'true'
         env:

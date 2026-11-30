@@ -21,7 +21,13 @@ class UpdateEligibilityTest {
         // The weights of app/build.gradle.kts (ADR 2026-11.7t9z): stable sorts above its own pre-releases.
         assertEquals(21_400_900L, VersionNames.codeOf("2.14.0"))
         assertEquals(21_400_103L, VersionNames.codeOf("2.14.0-beta.3"))
-        assertEquals(21_400_900L, VersionNames.codeOf("2.14.0-slim"))
+        assertEquals(21_400_900L, VersionNames.codeOf("2.14.0+slim"))
+        assertEquals(21_400_103L, VersionNames.codeOf("2.14.0-beta.3+slim"))
+        assertTrue(VersionNames.isSlim("2.14.0-beta.3+slim"))
+        assertFalse(VersionNames.isSlim("2.14.0-beta.3"))
+        // The hyphen is SemVer's pre-release mark: the 2.13.x slim spelling derives nothing and is not the slim track.
+        assertNull(VersionNames.codeOf("2.14.0-slim"))
+        assertFalse(VersionNames.isSlim("2.14.0-slim"))
         assertNull(VersionNames.codeOf("2.14"))
         assertNull(VersionNames.codeOf("2.14.0-dev"))
         assertNull(VersionNames.codeOf("2.14.0 "))
@@ -51,7 +57,7 @@ class UpdateEligibilityTest {
         assertFalse("the same version", UpdateEligibility.worthAsking(mine, build("2.13.0"), 34))
         assertFalse("older", UpdateEligibility.worthAsking(build("2.14.0"), build("2.13.0"), 34))
         assertFalse("another signer", UpdateEligibility.worthAsking(mine, build("2.14.0", pin = 8L), 34))
-        assertFalse("the slim track", UpdateEligibility.worthAsking(mine, build("2.14.0-slim"), 34))
+        assertFalse("the slim track", UpdateEligibility.worthAsking(mine, build("2.14.0+slim"), 34))
         assertFalse("a pre-release for a stable phone", UpdateEligibility.worthAsking(mine, build("2.14.0-alpha.2"), 34))
         assertFalse("a newer minSdk", UpdateEligibility.worthAsking(mine, build("2.14.0", minSdk = 35), 34))
         assertFalse("no size", UpdateEligibility.worthAsking(mine, build("2.14.0", size = 0L), 34))
@@ -72,7 +78,7 @@ class UpdateEligibilityTest {
         assertEquals("not the version asked for", why(good.copy(versionCode = 21_500_900L, versionName = "2.15.0")))
         assertEquals("another signer", why(good.copy(signers = setOf("bb"))))
         assertEquals("a version name that does not derive its code", why(good.copy(versionName = "9.9.9")))
-        assertEquals("the other track", why(good.copy(versionName = "2.14.0-slim")))
+        assertEquals("the other track", why(good.copy(versionName = "2.14.0+slim")))
         assertEquals(
             "a pre-release",
             UpdateEligibility.archiveRefusal(

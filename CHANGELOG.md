@@ -76,6 +76,8 @@ document:
   now scroll.
 - Another app could crash Knit by sharing to it, or opening it, with data Knit couldn't read. Knit now ignores
   that data and opens as usual (#379).
+- The slim APK's version now ends in +slim instead of -slim. Obtainium and other update checkers read the old
+  ending as a different version from the release, so they could stop noticing slim updates.
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 

@@ -184,7 +184,8 @@ class CrashStore(
                     if (kind == Kind.EARLIER_ANR) {
                         "the mapping of the release installed at the time"
                     } else {
-                        "mapping-${environment.versionName}.txt.gz from the matching GitHub release"
+                        // Release assets spell the slim build's `+slim` with a hyphen: mapping-2.14.0-slim.txt.gz.
+                        "mapping-${environment.versionName.replace('+', '-')}.txt.gz from the matching GitHub release"
                     }
                 appendLine("obfuscated: yes - frames are R8-mangled; deobfuscate with $mapping")
             }

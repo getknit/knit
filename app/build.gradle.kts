@@ -73,7 +73,7 @@ val nativeSymbols = (project.findProperty("knit.nativeSymbols") as? String)?.toB
 // The slim APK: `-Pslim=true` is a preset for the core radio messenger, which every stable GitHub Release ships beside
 // the full APK (`knit-X.Y.Z-slim.apk`, .github/workflows/release.yml). It defaults the Internet plane (relays, link
 // previews), the commons, direct links, both call kinds, speech, Knit Anywhere, translation and face redaction to OFF, and tags the
-// versionName `-slim` so About, crash reports and a shared APK name it. Each feature's own flag still wins, so a flag
+// versionName with SemVer build metadata, `+slim` (`-slim` through 2.13.x), so About, crash reports and a shared APK name it. Each feature's own flag still wins, so a flag
 // left in gradle.properties beats the preset: the shipped defaults live here, never there. Same applicationId and key as the full build, so the
 // two install over each other and keep the user's data. Absent, it changes nothing: F-Droid's -P-free rebuild stays
 // identical. See .agents/context/distribution.md.
@@ -420,7 +420,7 @@ android {
         // knitVersionCode above, ADR 2026-11.7t9z).
         versionCode = knitVersionCode
         versionName = knitVersionName
-        if (slim) versionNameSuffix = "-slim"
+        if (slim) versionNameSuffix = "+slim"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Android Test Orchestrator isolation: wipe app data (identity keystore + SQLCipher DB + DataStore)

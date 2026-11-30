@@ -27,11 +27,12 @@ data class ArchiveFacts(
 
 /**
  * The version-name grammar `app/build.gradle.kts` derives versionCode from (ADR 2026-11.7t9z): `X.Y.Z`, optionally
- * `-(alpha|beta|rc).N`, then `-slim` for the slim track. Pure, so a contact's announced name is checked against the
- * code it claims rather than shown as sent.
+ * `-(alpha|beta|rc).N`, then the SemVer build metadata `+slim` for the slim track. A hyphen is SemVer's pre-release
+ * mark, so the `-slim` that 2.13.x slim builds carried derives no code here. Pure, so a contact's announced name is
+ * checked against the code it claims rather than shown as sent.
  */
 object VersionNames {
-    const val SLIM_SUFFIX = "-slim"
+    const val SLIM_SUFFIX = "+slim"
 
     /** The stage digit of a stable build; alpha 0, beta 1, rc 2. */
     const val STABLE_STAGE = 9L
