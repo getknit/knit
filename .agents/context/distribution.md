@@ -349,8 +349,12 @@ Dropping calls drops WebRTC, which is most of the difference: 124.1 MB full agai
 
 - **Same applicationId, same key, same versionCode.** The two swap in place either way and keep the user's data,
   because every flag it turns off is a visibility switch over data that stays in the database. The versionName gets
-  a `-slim` suffix, so About, crash reports, a mesh-shared APK's file name and the mapping file
-  (`mapping-X.Y.Z-slim.txt.gz`) all say which build it is.
+  SemVer build metadata, `+slim`, so About, crash reports, a mesh-shared APK's file name and the mapping file
+  (`mapping-X.Y.Z-slim.txt.gz`) all say which build it is. Never a hyphen: that is SemVer's pre-release mark, and
+  2.13.x's `-slim` made Obtainium read the slim install as another version than its `vX.Y.Z` tag and turn off its
+  update detection; build metadata is what it ignores. Release asset names keep the hyphen (`knit-X.Y.Z-slim.apk`),
+  so `crash/CrashStore.kt` and `crash-report.yml` spell the map's name with one. Peer updates read the track from the
+  suffix (`VersionNames.SLIM_SUFFIX`).
 - **F-Droid never sees it.** `Binaries:` names the full APK. The cost: an F-Droid client on a slim phone offers the
   full build at the next version, so the Release notes tell slim users to update from GitHub.
 - **Same gates as the full APK.** `build-signed` builds it second (with the keystore still present), verifies key,

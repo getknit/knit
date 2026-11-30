@@ -280,6 +280,10 @@ jobs:
             let behind = null;
             let mapping = null;
             if (app) {
+              // The slim APK's versionName carries `+slim` (SemVer build metadata; 2.13.x wrote `-slim`). It ships on
+              // the plain version's Release, with its map under a hyphen: mapping-<version>-slim.txt.gz.
+              const slim = /[+-]slim$/.test(app.version);
+              const released = app.version.replace(/[+-]slim$/, '');
               const releases = await github.paginate(github.rest.repos.listReleases, { ...context.repo, per_page: 100 })
                 .catch((e) => { core.info(`could not list releases: ${e.message}`); return []; });
               const published = releases.filter((r) => !r.draft);
@@ -287,13 +291,13 @@ jobs:
               const latest = stable[0] || published[0];
               if (latest) {
                 const latestVersion = String(latest.tag_name).replace(/^v/, '');
-                if (compareVersions(app.version, latestVersion) < 0) {
+                if (compareVersions(released, latestVersion) < 0) {
                   behind = { reported: app.version, latest: latestVersion, url: latest.html_url };
                 }
               }
               if (String(report.header.get('obfuscated') || '').startsWith('yes')) {
-                const own = published.find((r) => String(r.tag_name).replace(/^v/, '') === app.version);
-                const asset = `mapping-${app.version}.txt.gz`;
+                const own = published.find((r) => String(r.tag_name).replace(/^v/, '') === released);
+                const asset = `mapping-${released}${slim ? '-slim' : ''}.txt.gz`;
                 mapping = {
                   asset,
                   url: own ? own.html_url : null,
