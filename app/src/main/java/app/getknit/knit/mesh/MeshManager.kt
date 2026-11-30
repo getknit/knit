@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh
 
 import android.util.Log
+import androidx.annotation.WorkerThread
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.BadgeIssuer
@@ -554,7 +555,9 @@ class MeshManager(
     TurnSource,
     MeshPostSink {
     // Per-session scope for the collectors + metrics loop + router; cancelled in stop() so they don't
-    // accumulate across start/stop cycles (e.g. a Diagnostics-triggered restart()).
+    // accumulate across start/stop cycles (e.g. a Diagnostics-triggered restart()). Volatile: written on the lifecycle
+    // worker ([OffMainMeshController]), read by sends and heals on the main thread and the app scope.
+    @Volatile
     private var sessionScope: CoroutineScope? = null
 
     /**
@@ -1098,7 +1101,8 @@ class MeshManager(
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
     // cancelled by stop() (rather than leaking on the never-cancelled app scope). Declared after `pipeline`
-    // so onDeliver targets it.
+    // so onDeliver targets it. Volatile, as [sessionScope] is: [start] replaces it on the lifecycle worker.
+    @Volatile
     private var router = newRouter(scope)
 
     // The block list as [hearsTagNext] reads it (node ids and tag-blocked ids), null until this session read it.
@@ -1617,6 +1621,8 @@ class MeshManager(
         senderId: String,
     ) = typingTracker.onMessageFrom(conversationId, senderId)
 
+    // Off the main thread, like [stop] and [restart]: the app reaches all three through [OffMainMeshController]'s worker.
+    @WorkerThread
     override fun start() {
         if (started) return
         started = true
@@ -2145,6 +2151,7 @@ class MeshManager(
         }
     }
 
+    @WorkerThread
     override fun stop() {
         if (!started) return
         started = false
@@ -2575,6 +2582,7 @@ class MeshManager(
         }
 
     /** Tears down and re-establishes the transport (e.g. after Bluetooth toggles back on). */
+    @WorkerThread
     override fun restart() {
         if (!started) return
         transport.stop()

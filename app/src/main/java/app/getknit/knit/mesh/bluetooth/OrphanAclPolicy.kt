@@ -60,7 +60,7 @@ package app.getknit.knit.mesh.bluetooth
  * - An attached row goes with the ACL's disconnect edge, and with a connect edge more than [EDGE_TRAIL_MS] after its
  *   attach (a connect edge is a new ACL; one that close may only trail the attach it raced). A pending or failed row
  *   survives a disconnect edge: its registration may still exist. [clear] and [stop] forget everything, and an arm's end
- *   reported after them is ignored.
+ *   reported after them is ignored. An edge after [stop] is dropped until the next [start], which forgets everything too.
  * - A HELLO-less channel's watch ([onLinkEnded] with `named = false`) never replaces a named entry, at most
  *   [MAX_UNNAMED] of them are watched, and the trim takes them first, so a flood of them cannot push a peer's orphan out.
  *
@@ -188,6 +188,10 @@ internal class OrphanAclPolicy<D>(
     private var nextToken = 0L
     private val entries = LinkedHashMap<String, Entry<D>>()
 
+    // False from [stop] until the next [start]: an edge then is dropped. Starts true, so a policy no session has started
+    // (a test's) hears every edge.
+    private var hearing = true
+
     /** Releases asked since the transport was made. */
     @Volatile
     var released = 0
@@ -217,6 +221,7 @@ internal class OrphanAclPolicy<D>(
         up: Boolean,
         now: Long,
     ) {
+        if (!hearing) return
         aclUp.remove(address)
         val row = arms[address]
         if (up) {
@@ -432,7 +437,21 @@ internal class OrphanAclPolicy<D>(
                 .map { (address, e) -> Unarmed(address, e.nodeId, e.device, e.linked, now - e.endedAt) }
         reported += out.size
         clear()
+        hearing = false
         return out
+    }
+
+    /**
+     * A session starts: it begins with no edges, as an adapter cycle's [clear] does, and hears them again. An edge that
+     * ran after [stop] (the receiver's `onReceive` already on the main thread while the stop unregistered it: since ADR
+     * 2026-11.tmkt the stop runs off that thread) was dropped there; one older than the stop went with it. Neither may
+     * leave an `aclUp` the next session's arms and releases would attach to, a dial if the ACL is gone (ADR 2026-10.b8yf).
+     * A stop's own arms carry no token, so nothing here touches them.
+     */
+    @Synchronized
+    fun start() {
+        clear()
+        hearing = true
     }
 
     /** Forgets every edge, every arm and every watched address: the adapter went off or on, or the transport stopped. */

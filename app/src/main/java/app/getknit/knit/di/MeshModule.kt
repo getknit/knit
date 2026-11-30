@@ -56,6 +56,7 @@ import app.getknit.knit.mesh.MeshPostSink
 import app.getknit.knit.mesh.MeshStartGate
 import app.getknit.knit.mesh.MeshTransport
 import app.getknit.knit.mesh.NOT_CONTENDED
+import app.getknit.knit.mesh.OffMainMeshController
 import app.getknit.knit.mesh.PartialBlobs
 import app.getknit.knit.mesh.PublicChannelSink
 import app.getknit.knit.mesh.StoreDigest
@@ -749,8 +750,9 @@ val meshModule =
             }
         }
         // UI ViewModels, MeshService, and the notification/debug entry points bind this narrow facade (not
-        // the concrete orchestrator) so they can be tested against a fake; the same singleton backs both keys.
-        single<MeshController> { get<MeshManager>() }
+        // the concrete orchestrator) so they can be tested against a fake. It wraps the MeshManager single: its
+        // start, stop and restart run on one worker thread, never the main thread their callers are on (ADR 2026-11.tmkt).
+        single<MeshController> { OffMainMeshController(get<MeshManager>(), OffMainMeshController.newWorker()) }
         // Direct Wi-Fi file transfer (transfer/): the radio and storage seams, the sealed-DM signaling seam
         // (MeshManager) and the one state machine. Its inbound half reaches it through MeshManager's
         // onTransferSignal hook above, resolved late so neither singleton constructs the other. The radio is

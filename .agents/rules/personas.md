@@ -23,7 +23,9 @@ reviewer is never the agent that wrote the change.
 ## Reviewers: who must look before a change is done
 
 Each reviewer hunts one class of defect from a catalogue of the ones this repo already shipped and fixed, and never
-edits. The security reviewer also works from a threat model, for the attack classes no audit has covered yet.
+edits. The security reviewer also works from a threat model, for the attack classes no audit has covered yet. Every
+stage-1 reviewer also walks `.agents/rules/shared-shapes.md`, the shapes that bit code outside the plane that first
+logged them.
 
 - **When creating or modifying anything under `app/src/test/java/app/getknit/knit/mesh/lab/`:** keep
   `scripts/lab-lint.py` clean (a `PostToolUse` hook runs it on every scenario edit, `lab-chaos.sh` before every sweep,
@@ -94,7 +96,10 @@ edits. The security reviewer also works from a threat model, for the attack clas
 
 - A new reviewer is a persona, its symlink in `.claude/agents/`, a line in `.claude/hooks/review-gate.conf` (its stage
   and the paths its Stop hook gate watches) and an entry in this file. A reviewer whose checks step changes needs its
-  line in `scripts/review-checks.sh` too.
+  line in `scripts/review-checks.sh` too. A stage-1 reviewer's walk opens with the pointer to
+  `.agents/rules/shared-shapes.md` that the others carry.
+- A shape that bit code outside the plane that logged it moves into `.agents/rules/shared-shapes.md`, and the plane's
+  catalogue keeps a pointer to it.
 - A new owner is a persona and its reviewer, their symlinks in `.claude/agents/`, a `.agents/context/<subsystem>.md`
   both read (the subsystem's symbol → ADR routing), a review-gate line, an entry here and one routing line in
   `AGENTS.md`.

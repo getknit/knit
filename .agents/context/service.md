@@ -64,6 +64,15 @@ lines.
   it). The manifest's `FOREGROUND_SERVICE_LOCATION` lint is suppressed on purpose (Play's declaration form). A
   location refusal off screen is held as `ForegroundOnly` and retried on `heal()`, never torn down through
   `onSessionDead`.
+- **When touching `mesh/OffMainMeshController`, the `MeshController` binding in `di/MeshModule.kt`,
+  `MeshManager.start` / `stop` / `restart`, `MeshTransport.start` / `stop`, or a caller of them (`MeshService.applyPause`
+  / `onDestroy`, `DiagnosticsViewModel.restartMesh`):** READ ADR 2026-11.tmkt. The app's `MeshController` hands
+  start, stop and restart to one `knit-mesh-lifecycle` thread, in the order asked, and returns at once. A stop does
+  blocking and network I/O, and a direct link's BYE sent on the main thread was a crash on 2.11.0 to 2.13.0-alpha.1.
+  One thread keeps a pause's stop, a resume's start and a restart from interleaving (#292). `MeshManager` stays
+  synchronous for the lab. The lifecycle is `@WorkerThread` and its callers `@MainThread`; a new caller on the main
+  thread goes through the `MeshController`, never `MeshManager` or a transport directly. Regression:
+  `OffMainMeshControllerTest`. The shape: `.agents/rules/shared-shapes.md`.
 - **When touching `MeshManager.heal` (the basket, `healBasket`, `HealFloors`, `sweepKeyRetention`,
   `replayUndeliveredGroupCustody`), `MeshService.onSignificantMotion` / `MOTION_HEAL_FLOOR_MS`, or
   `ForwardStore.liveGroupChatFrames`:** READ ADR 2026-09.6st4. The radio poke (`transport.heal()`) runs on every call —

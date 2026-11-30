@@ -1,5 +1,6 @@
 package app.getknit.knit.ui.diagnostics
 
+import androidx.annotation.MainThread
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.getknit.knit.BuildConfig
@@ -404,9 +405,13 @@ class DiagnosticsViewModel(
     private val _events = MutableSharedFlow<Int>(extraBufferCapacity = 1)
     val events = _events.asSharedFlow()
 
-    /** Bounces the mesh transports (re-advertise, reconnect, clear stale peers); keeps the service. */
+    /**
+     * Bounces the mesh transports (re-advertise, reconnect, clear stale peers); keeps the service. Called straight from
+     * the main thread, so lint checks it: the restart returns at once and runs on the mesh's lifecycle worker.
+     */
+    @MainThread
     fun restartMesh() {
-        viewModelScope.launch { meshManager.restart() }
+        meshManager.restart()
         _events.tryEmit(R.string.diagnostics_mesh_restarted)
     }
 

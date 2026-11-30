@@ -70,6 +70,9 @@ incident that shaped it (`BleAdvertiser`, `BleScanner`, `BluetoothMeshTransport.
 
 ## Step 2: walk the change against the platform
 
+Walk the shared shapes in `.agents/rules/shared-shapes.md` as well as this plane's own below. They are the ones
+that bit code outside the plane that first logged them (main-thread I/O: d2d51d75c).
+
 For every changed call into `android.bluetooth.*`, every timer, every receiver, every threshold and every pairwise
 rule, write down (for yourself) **what the code assumes → what the stack actually does**, and check the second
 against the shapes below, the platform facts and the ADRs — never from memory of how Bluetooth "should" work. A
@@ -94,7 +97,7 @@ explicitly; the incidents are the evidence that each one bit this codebase:
    a server socket, a PSM, a GATT client: null while off, stale after on. Re-fetch on every start; a `STATE_ON`
    handler must tear down before it brings up (a fast bounce skips `STATE_OFF`). Evidence: 557d2d86 (after an
    overnight stack restart two phones never discovered each other again), 2ec2eb5b (socket I/O on the main thread
-   in the receiver).
+   in the receiver, now shared shape 1 in `.agents/rules/shared-shapes.md`).
 4. **Advertising-set lifecycle.** `stopAdvertising` is async: stop→start with one callback races
    `ALREADY_STARTED` and strands the old payload (and an old PSM) on air — change data in place
    (`setAdvertisingData`), move an interval in place (`setInterval`: disable → params → enable on the same set).

@@ -87,6 +87,9 @@ bullet names is not exempt — read its KDoc, which in this plane often carries 
 
 ## Step 2: walk the change across the mesh
 
+Walk the shared shapes in `.agents/rules/shared-shapes.md` as well as this plane's own below. They are the ones
+that bit code outside the plane that first logged them (main-thread I/O: d2d51d75c).
+
 For every changed ask, serve, park, memo, custody write, eviction and fold, write down (for yourself) **who acts and
 how many copies each link carries**, for the author, a recipient, a group member, a carrier, a node that saw the
 frame only over LoRa or a spool, and a holder without `CAP_BLOB_HAVE` (an iPhone, an older build). A finding is a

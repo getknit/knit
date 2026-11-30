@@ -27,17 +27,35 @@ internal class StartFence {
     private var live = false
     private var session = 0L
 
+    @Volatile private var admitting = false
+
     /** A new session starts: the plane is live, and every older token is spent. */
     fun open(): Long =
         synchronized(monitor) {
             live = true
+            admitting = true
             ++session
         }
 
-    /** The plane stopped: no token raises anything until the next [open]. Waits for a raise in progress to finish. */
+    /**
+     * The plane stopped: no token raises anything until the next [open]. Waits for a raise in progress to finish;
+     * [admits] reads false before that wait, so a callback landing during it is already turned away.
+     */
     fun close() {
-        synchronized(monitor) { live = false }
+        admitting = false
+        synchronized(monitor) {
+            live = false
+            admitting = false // again under the monitor: an [open] that raced the write above ends on the close
+        }
     }
+
+    /**
+     * Whether a platform callback may act on the plane (a scan result, a GATT read's end), read without the monitor.
+     * The callbacks run on the main thread, and [isLive] would block it for the length of a raise in progress. Since
+     * the mesh's start and stop left the main thread (ADR 2026-11.tmkt), a scan result can land while stop() runs: true
+     * from [open], false from the first instruction of [close].
+     */
+    val admits: Boolean get() = admitting
 
     /** Whether the plane is live on any session. */
     val isLive: Boolean get() = synchronized(monitor) { live }

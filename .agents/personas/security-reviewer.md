@@ -146,6 +146,10 @@ store, send, fetch, show or lose something they would not with only honest peers
 someone it was not meant for. Check every group. The evidence shows where a shape already bit this codebase; an open
 issue is cited by number only, so read it for the mechanism.
 
+Then walk the shared shapes in `.agents/rules/shared-shapes.md`. They are not an adversary's, but they bite code in
+your gate that no other reviewer reads: `mesh/inet/` and `net/` sent a direct link's BYE on the main thread
+(d2d51d75c).
+
 ### A. Hostile input over the wire
 
 The malicious-fork audit's class, and the densest evidence.

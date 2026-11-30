@@ -176,6 +176,33 @@ class OrphanAclPolicyTest {
         assertFalse(policy.aclUp(addr))
     }
 
+    /**
+     * Since the stop left the main thread (ADR 2026-11.tmkt), an `ACTION_ACL_CONNECTED` already in `onReceive` can run
+     * after `stop()`'s unregister and its `orphans.stop()`. That edge must not reach the next session: an `aclUp` there
+     * lets an unlinked arm or a release attach, a dial if the ACL has gone since (ADR 2026-10.b8yf).
+     */
+    @Test
+    fun anEdgeAfterStopNeverReachesTheNextSession() {
+        policy.stop(1_000)
+        policy.onAcl(addr, up = true, now = 1_010) // on main, after the stop's unregister
+
+        assertFalse("an edge after stop is dropped", policy.aclUp(addr))
+        policy.start()
+        assertFalse("the next session starts with no edges", policy.aclUp(addr))
+        policy.onAcl(addr, up = true, now = 2_000)
+        assertTrue("a session hears its own edges", policy.aclUp(addr))
+    }
+
+    @Test
+    fun aStartForgetsEdgesLikeAnAdapterCycle() {
+        policy.onAcl(addr, up = true, now = 0)
+        policy.start()
+
+        assertFalse(policy.aclUp(addr))
+        policy.onLinkEnded(addr, node, "device", 1_000) // its connect edge is no longer known: nothing to watch
+        assertEquals(0, policy.watching)
+    }
+
     @Test
     fun aDoorbellAttachMarksTheLinkArmed() {
         linkEnded(endedAt = 1_000, armed = null)

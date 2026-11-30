@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh
 
+import androidx.annotation.WorkerThread
 import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.WireEnvelope
@@ -503,8 +504,20 @@ interface MeshTransport {
      */
     val outboundDrained: Flow<String> get() = emptyFlow()
 
+    /**
+     * Brings the plane up. Never on the main thread: a start registers receivers and opens server sockets, and the mesh
+     * runs it on its lifecycle worker ([OffMainMeshController]).
+     */
+    @WorkerThread
     fun start()
 
+    /**
+     * Takes the plane down. Never on the main thread: a stop can block and touch the network (Bluetooth waits out a
+     * bring-up in flight and closes its sockets, a direct link's close sends its BYE, which Android answers on the main
+     * thread with `NetworkOnMainThreadException`, d2d51d75c). The mesh runs it on its lifecycle worker
+     * ([OffMainMeshController]).
+     */
+    @WorkerThread
     fun stop()
 
     /** Hints the transport to rescan / reconnect now (e.g. after device motion or a heartbeat). */

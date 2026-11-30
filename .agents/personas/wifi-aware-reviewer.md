@@ -75,6 +75,9 @@ that shaped it.
 
 ## Step 2: walk the change against the platform
 
+Walk the shared shapes in `.agents/rules/shared-shapes.md` as well as this plane's own below. They are the ones
+that bit code outside the plane that first logged them (main-thread I/O: d2d51d75c).
+
 For every changed call into `android.net.wifi.aware.*` or `ConnectivityManager`, every callback, every timer, every
 budget and every predicate, write down (for yourself) **what the code assumes → what the framework actually does**,
 and check the second against the shapes below, the platform facts and the ADRs — never from memory of how Wi-Fi

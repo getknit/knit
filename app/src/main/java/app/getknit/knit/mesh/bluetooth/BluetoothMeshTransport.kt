@@ -279,7 +279,7 @@ class BluetoothMeshTransport internal constructor(
 
     @Volatile private var hunting = false
 
-    private var huntWhy = ""
+    @Volatile private var huntWhy = ""
 
     @Volatile private var paceJob: Job? = null
 
@@ -292,9 +292,11 @@ class BluetoothMeshTransport internal constructor(
     @Volatile private var codedStartRetries = 0
 
     // Whether the last presence window was Coded-only ([CodedPhyPolicy.scanPhys] alternates), and whether Coded-only
-    // windows are running at all, for the one log line per edge. Touched by [scanLoop] alone.
-    private var lastScanCoded = false
-    private var codedWindows = false
+    // windows are running at all, for the one log line per edge. Written by [scanLoop], and reset by stop() and again by
+    // raise() before it launches the next loop: a cancelled loop can still write once after the stop's reset.
+    @Volatile private var lastScanCoded = false
+
+    @Volatile private var codedWindows = false
 
     // When the last presence window's full length would have ended. A dial ends a hunting window early, and the next
     // one still waits for this: windows then start at least a window apart, as they always did, which keeps the app
@@ -313,6 +315,9 @@ class BluetoothMeshTransport internal constructor(
     private val gattPayloads = GattPayloads(jitterSeed = SecureRandom().nextLong())
     private val gattReader = BleGattPayloadReader(appContext, arbiter, elapsedWait)
     private val gattReads = AtomicInteger()
+
+    // Whether this stop's `bt scan result dropped (stopped)` line is written ([droppedAfterStop]); each raise re-arms it.
+    private val scanDropLogged = AtomicBoolean(false)
 
     @Volatile private var gattJob: Job? = null
 
@@ -868,6 +873,15 @@ class BluetoothMeshTransport internal constructor(
     ) {
         mine.set(AdvertOrder.Mine.clear(localNodeId))
         noLinkSince = elapsed()
+        scanDropLogged.set(false)
+        // The scan loop's edge memory starts clean here, not only at stop(): an old loop still unwinding its cancel can
+        // write it after the stop's reset, and the next session would then miss its first `bt scan coded windows` line.
+        huntWhy = ""
+        codedWindows = false
+        lastScanCoded = false
+        // Before the edge receiver: no edge from an earlier session (one that ran on main as the last stop unregistered,
+        // #142's stale `aclUp`) arms or releases an ACL in this one, as STATE_ON's clear already did for an adapter cycle.
+        orphans.start()
         registerAvailability()
         registerAclEdges()
         registerTimeChanges()
@@ -980,6 +994,10 @@ class BluetoothMeshTransport internal constructor(
 
     override fun stop() {
         closeFence() // first (#292)
+        // Next, before anything below: a scan result landing during the rest of the stop could start a GATT read, a dial,
+        // after cancelGattRead (ADR 2026-11.tmkt moved the stop off the main thread its callbacks run on).
+        // tearDownRadio's own stop is then a no-op.
+        scanner.stop()
         newcomersOff("stop") // at once: a stopped plane watches for nobody, and a window ending late cannot undo it
         claimsHook?.close()
         claimsHook = null
@@ -3323,6 +3341,11 @@ class BluetoothMeshTransport internal constructor(
      * [sight] is what counts as a boost trigger (companion change A3).
      */
     private fun onScanResult(result: ScanResult) {
+        if (fence.admits) onAdmittedScanResult(result) else droppedAfterStop()
+    }
+
+    /** [onScanResult] on a live plane. */
+    private fun onAdmittedScanResult(result: ScanResult) {
         val record = result.scanRecord ?: return
         val data = record.getServiceData(BleConstants.SERVICE_UUID)
         if (data != null) {
@@ -3366,6 +3389,15 @@ class BluetoothMeshTransport internal constructor(
                 sight(read, result.device, result.rssi, viaGatt = true)
             }
         }
+    }
+
+    /**
+     * A scan result that landed once stop() had begun (ADR 2026-11.tmkt: the stop runs off the main thread the scan
+     * callback runs on, and the stack can deliver results already queued): dropped, so it neither sights nor starts a
+     * GATT read. Logged once per stop, for the Pause trial.
+     */
+    private fun droppedAfterStop() {
+        if (scanDropLogged.compareAndSet(false, true)) Log.d(TAG, "bt scan result dropped (stopped)")
     }
 
     /**
@@ -3677,6 +3709,8 @@ class BluetoothMeshTransport internal constructor(
                         BleGattPayloadReader.Result(GattPayloads.Outcome.Failed, "error: ${it.message}")
                     }
                 gattPayloads.finish(address, result.outcome, elapsed())
+                // A read that ended after stop() began sights nothing: presence was cleared, and the next session starts empty.
+                if (!fence.admits) return@launch
                 when (val outcome = result.outcome) {
                     is GattPayloads.Outcome.Read -> {
                         val payload = outcome.payload
@@ -3704,6 +3738,9 @@ class BluetoothMeshTransport internal constructor(
                 wake() // the arbiter is free again, and a dial held back for the read may go
                 advertEdge() // the read's connection has closed (#112: it opened at a 15 ms interval)
             }
+        // Read again after the job is published: a stop that began since the check in onScanResult either sees this job
+        // in its cancelGattRead, or closed the fence first and is seen here (both sides are volatile).
+        if (!fence.admits) cancelGattRead()
     }
 
     /**

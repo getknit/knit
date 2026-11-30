@@ -108,6 +108,49 @@ class StartFenceTest {
         assertFalse(fence.isCurrent(token))
     }
 
+    /**
+     * Since the stop left the main thread (ADR 2026-11.tmkt), a scan result can land while `stop()` runs. The
+     * transport drops it on [StartFence.admits], which must read false from the start of [StartFence.close], before a
+     * GATT read could start, and never take the monitor a raise holds (that would stall the main thread).
+     */
+    @Test
+    fun admitsFollowsOpenAndClose() {
+        val fence = StartFence()
+        assertFalse("nothing is admitted before a start", fence.admits)
+        fence.open()
+        assertTrue(fence.admits)
+        fence.close()
+        assertFalse("a scan result after the stop is dropped", fence.admits)
+        fence.open()
+        assertTrue("the next session admits again", fence.admits)
+    }
+
+    @Test
+    fun admitsReadsFalseWhileACloseWaitsForARaiseWithoutTakingTheMonitor() {
+        val fence = StartFence()
+        val token = fence.open()
+        val raiseEntered = CountDownLatch(1)
+        val releaseRaise = CountDownLatch(1)
+        val raiser =
+            thread(name = "start-body") {
+                fence.ifLive(token) {
+                    raiseEntered.countDown()
+                    releaseRaise.await(AWAIT_MS, MILLISECONDS)
+                }
+            }
+        assertTrue("the raise never began", raiseEntered.await(AWAIT_MS, MILLISECONDS))
+        val closer = thread(name = "stop") { fence.close() }
+        assertTrue("close() did not wait for the raise in progress (state ${closer.state})", awaitBlocked(closer))
+        // This thread is the scan callback's main thread: the read returns at once, while the raise holds the monitor.
+        assertFalse("a scan result during the stop's wait must be dropped", fence.admits)
+        assertTrue("the raise was still holding the monitor", raiser.isAlive)
+        releaseRaise.countDown()
+        closer.join(AWAIT_MS)
+        raiser.join(AWAIT_MS)
+        assertFalse("the closer hung", closer.isAlive)
+        assertFalse(fence.admits)
+    }
+
     private fun awaitBlocked(t: Thread): Boolean {
         val until = System.nanoTime() + MILLISECONDS.toNanos(AWAIT_MS)
         while (System.nanoTime() < until) {

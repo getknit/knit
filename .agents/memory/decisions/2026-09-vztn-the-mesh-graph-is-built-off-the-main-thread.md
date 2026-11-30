@@ -85,3 +85,9 @@ the identity, and nothing was wiped — makes the service post an alert, drop th
 heartbeat and stop; and the UI opens storage off the main thread through `ui/StorageGate`, before `KnitApp`
 composes, with a Try again screen for the same failure. Every other build failure is still the crash this ADR
 describes.*
+
+*Amended by ADR 2026-11.tmkt (2026-11-30): `startMesh` still runs on the main thread, but the mesh's start, stop and
+restart no longer do. The app's `MeshController` is `OffMainMeshController`, which hands each one to the
+`knit-mesh-lifecycle` thread in the order asked. A stop on the main thread sent a direct link's BYE there and crashed
+(`NetworkOnMainThreadException`). `MeshServiceGraphOffMainTest`'s "the start lands on the main looper" still holds
+for its fake controller: it pins where `startMesh` runs, not where the mesh's start runs.*

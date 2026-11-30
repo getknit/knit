@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -296,6 +297,7 @@ class MeshService : LifecycleService() {
      * [pausedSeed] is the store's pause deadline as read on the worker: a live one brings the service up
      * paused — radios down, resume alarms armed — instead of raising the links a pause exists to keep down.
      */
+    @MainThread
     private fun startMesh(pausedSeed: Long?) {
         StorageAlert.cancel(this) // a start after a Keystore refusal takes its notice back
         observeStatus()
@@ -321,8 +323,10 @@ class MeshService : LifecycleService() {
      * Idempotent on [pausedUntil] and [meshRunning] rather than edge-triggered, so every caller — the seed,
      * the store collector, a notification tap — can apply what it knows without caring who applied it first.
      * Returns whether anything changed; posting the notification is the caller's, since [onStartCommand]
-     * re-claims at its tail anyway. Never runs after [destroyed]: a stopped service starts nothing.
+     * re-claims at its tail anyway. Never runs after [destroyed]: a stopped service starts nothing. The mesh's start and
+     * stop return at once and run, in this order, on its lifecycle worker ([OffMainMeshController]).
      */
+    @MainThread
     private fun applyPause(until: Long?): Boolean {
         if (destroyed) return false
         val changed = until != pausedUntil
@@ -497,6 +501,8 @@ class MeshService : LifecycleService() {
         return START_STICKY
     }
 
+    // Lint does not take a Service's callbacks for the main thread; the annotation lets it check what this one calls.
+    @MainThread
     override fun onDestroy() {
         destroyed = true
         // Nothing was ever started (see [onCreate]); touching the injected fields here would build the very

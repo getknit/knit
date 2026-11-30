@@ -86,7 +86,11 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   `stop()`. `start()` opens a session token synchronously; its body does every suspending read first, then runs
   everything that registers, raises or launches inside one `fence.ifLive(token)` with no suspension in it. `stop()` closes
   the fence as its first statement, so a raise in progress finishes before the teardown reads its job handles (`bt stop
-  waited <ms>ms for bring-up` past 1 s) and a later one never runs (`bt start fenced session=<n>`). `STATE_ON` raises
+  waited <ms>ms for bring-up` past 1 s) and a later one never runs (`bt start fenced session=<n>`). Since the stop runs off
+  the main thread (ADR 2026-11.tmkt), a main-thread callback can land during it: `stop()` stops the scanner right after
+  the fence, `onScanResult` drops a result while `StartFence.admits` (a volatile read, false from the first instruction of
+  `close()`, never the monitor) says stopped (`bt scan result dropped (stopped)`, once per stop, debug), and a GATT read
+  re-reads it after its job is published and before it sights. `STATE_ON` raises
   under the token live when the broadcast is handled (`bt adapter on ignored (stopped)`). A dial takes the token before
   `beginConnect` (none: no dial) and an accept when `accept()` returns. `registerLink` does its `links.put` (with the GATT
   confirm and the link stamp) inside `fence.ifLive(session)`, so a stale link never displaces one the live session holds,
@@ -239,7 +243,9 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   are waited out on the elapsed clock (`msUntilOpen`, twice at most), and a HELLO-less channel still refused is watched
   (never over a named entry, at most `MAX_UNNAMED`). A link-up arm is never refused. The address's arm row outlives a
   channel's end, a superseded arm's failure never downgrades it, and an attached row goes with the disconnect edge, a
-  connect edge past `EDGE_TRAIL_MS`, `clear()` and `stop()`; `skipped=` on `bt state` counts gate refusals (retries
+  connect edge past `EDGE_TRAIL_MS`, `clear()` and `stop()`; an edge after `stop()` is dropped until `start()`, which
+  `raise()` calls before registering the edge receiver and which forgets everything as `clear()` does (a stop's own arm
+  holds no token, so it is untouched); `skipped=` on `bt state` counts gate refusals (retries
   included), not channels. Tests:
   `OrphanAclPolicyTest`; `BleLinkTunerEndTest` for the tuner's end (one hook, `onNeverRegistered` when no client
   registered, a late registration let go, the second close on the elapsed clock).

@@ -79,6 +79,9 @@ that shaped it (`RatchetEngine`'s class invariants, `SessionTransactor`, `Pendin
 
 ## Step 2: walk the change across the pair
 
+Walk the shared shapes in `.agents/rules/shared-shapes.md` as well as this plane's own below. They are the ones
+that bit code outside the plane that first logged them (main-thread I/O: d2d51d75c).
+
 For every changed seal, open, adopt, purge, floor, counter and park, write down (for yourself) **what this side
 assumes about the other → what the other side actually holds**, in each state: initiator and responder, race
 winner and loser (the smaller node id wins), confirmed and unconfirmed, before and after a reset, a restore and a

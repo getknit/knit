@@ -65,6 +65,16 @@ Invariants for all Kotlin/Compose/data code. (Mesh-specific invariants are in `r
   fails as unreadable: `decodeOrientedBounded` answers null, `AttachmentStore`'s reads use `runCatching`. One
   uncaught on `viewModelScope` takes the app and the mesh service down with it (#268).
 
+## Threads
+
+- **Nothing on the main thread blocks or touches the network.** A socket call there throws
+  `NetworkOnMainThreadException` in every build, and the JVM tests never see it (d2d51d75c: a direct link's BYE sent
+  through Restart mesh). Follow a new `close()` or `stop()` back to every main-thread caller. The mesh's start, stop
+  and restart run on `OffMainMeshController`'s worker (ADR 2026-11.tmkt). Mark a function that blocks `@WorkerThread`
+  and a main-thread entry point `@MainThread`, so lint's `ThreadConstraint` can check the direct calls between them;
+  it follows neither a coroutine lambda nor an unannotated hop. The full shape is shared shape 1 in
+  `rules/shared-shapes.md`.
+
 ## Coroutines
 
 - **A launched periodic loop runs its rounds through `everyRound` (`mesh/MeshCoroutines.kt`).** On a

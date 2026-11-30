@@ -74,6 +74,9 @@ it.
 
 ## Step 2: walk the change against the air
 
+Walk the shared shapes in `.agents/rules/shared-shapes.md` as well as this plane's own below. They are the ones
+that bit code outside the plane that first logged them (main-thread I/O: d2d51d75c).
+
 For every changed path a frame takes, every budget, every gate, every timer and every write to the board, write down
 (for yourself) **what the code assumes → what the air, the firmware or the field actually does**, and check the second
 against the shapes below, the board facts and the ADRs — never from memory of how LoRa or Meshtastic "should" work. A
