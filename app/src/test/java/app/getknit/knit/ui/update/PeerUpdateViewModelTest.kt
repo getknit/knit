@@ -2,6 +2,7 @@
 
 package app.getknit.knit.ui.update
 
+import androidx.lifecycle.viewModelScope
 import app.getknit.knit.R
 import app.getknit.knit.data.message.AppUpdateRecord
 import app.getknit.knit.data.settings.SettingsStore
@@ -26,10 +27,13 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -37,6 +41,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -102,13 +107,30 @@ class PeerUpdateViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
     }
 
+    /** Every view model a test made, so [tearDown] can end its scope before Main goes away. */
+    private val made = mutableListOf<PeerUpdateViewModel>()
+
+    /**
+     * Each view model's scope is cancelled and joined while Main is still the test's. `staged` collects on
+     * Dispatchers.IO, outside virtual time: left running, its producer ends on an IO thread after [resetMain] and resumes
+     * the view model's Main coroutines with no Main to dispatch to, an exception the next `runTest` class in the JVM
+     * reports as `UncaughtExceptionsBeforeTest` (CI job 15256).
+     */
     @After
     fun tearDown() {
+        runBlocking {
+            withTimeout(AWAIT_MS) {
+                made.forEach {
+                    it.viewModelScope.coroutineContext.job
+                        .cancelAndJoin()
+                }
+            }
+        }
         Dispatchers.resetMain()
         root.deleteRecursively()
     }
 
-    private fun viewModel() = PeerUpdateViewModel(PEER, updates, installer, build = null, staging, transfers, settings)
+    private fun viewModel() = PeerUpdateViewModel(PEER, updates, installer, build = null, staging, transfers, settings).also { made += it }
 
     /** The view model with the hint collected (it is read as the chat screen reads it) and every event recorded. */
     private fun TestScope.shown(): Pair<PeerUpdateViewModel, List<UpdateEvent>> {
