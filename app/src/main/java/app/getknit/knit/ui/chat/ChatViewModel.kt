@@ -155,6 +155,7 @@ import app.getknit.knit.ui.share.OwnFile
 import app.getknit.knit.ui.translate.LanguageNames
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.ui.voice.VoiceRecorder
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -866,6 +867,9 @@ class ChatViewModel(
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
+    // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s
+    // initializer alone; a test hands in its own, since the real one opens the microphone.
+    newRecorder: (CoroutineScope) -> VoiceRecorder = { scope -> VoiceRecorder(context, scope) },
 ) : ViewModel() {
     // Null by a constant in a build without translation (TRANSLATE_WIRED), so R8 drops every path that reads it.
     private val translation: ChatTranslation? = if (TRANSLATE_WIRED) translation else null
@@ -1218,7 +1222,7 @@ class ChatViewModel(
 
     // Built lazily so a chat that never records never opens a recorder, and torn down in onCleared: the
     // microphone is exclusive, and leaking it would block every other app until this process died.
-    private val recorder by lazy { VoiceRecorder(context, viewModelScope) }
+    private val recorder by lazy { newRecorder(viewModelScope) }
 
     // Ticks the recording UI. Cancelled by every path that ends a recording.
     private var recordingTicker: Job? = null

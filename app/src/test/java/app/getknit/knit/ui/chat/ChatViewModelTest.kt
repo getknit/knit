@@ -10,6 +10,9 @@ import android.database.MatrixCursor
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.R
@@ -32,6 +35,7 @@ import app.getknit.knit.data.ReactionRepository
 import app.getknit.knit.data.StickerRepository
 import app.getknit.knit.data.StickerSaveOutcome
 import app.getknit.knit.data.VoiceAudio
+import app.getknit.knit.data.adts
 import app.getknit.knit.data.draft.Draft
 import app.getknit.knit.data.draft.DraftRepository
 import app.getknit.knit.data.emoji.RecentReactions
@@ -86,6 +90,7 @@ import app.getknit.knit.mesh.lora.LoraPlane
 import app.getknit.knit.mesh.lora.PublicPostPolicy
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
 import app.getknit.knit.mesh.protocol.BodyStyle
+import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.Mention
@@ -111,6 +116,8 @@ import app.getknit.knit.transfer.OfferOutcome
 import app.getknit.knit.transfer.TransferManager
 import app.getknit.knit.transfer.TransferRefusal
 import app.getknit.knit.transfer.TransferState
+import app.getknit.knit.translate.ChatTranslation
+import app.getknit.knit.translate.TranslateLang
 import app.getknit.knit.ui.directoryOf
 import app.getknit.knit.ui.msg
 import app.getknit.knit.ui.peer
@@ -120,6 +127,7 @@ import app.getknit.knit.ui.redact.PhotoReview
 import app.getknit.knit.ui.share.OutsideUris
 import app.getknit.knit.ui.share.OwnFile
 import app.getknit.knit.ui.voice.VoicePlayer
+import app.getknit.knit.ui.voice.VoiceRecorder
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifyOrder
@@ -137,6 +145,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -368,6 +377,8 @@ class ChatViewModelTest {
         faces: FaceDetector? = null,
         mutes: ChatMutes? = null,
         stickers: StickerRepository? = null,
+        recorder: VoiceRecorder? = null,
+        translation: ChatTranslation? = null,
     ) = ChatViewModel(
         conversationId,
         messages,
@@ -409,6 +420,8 @@ class ChatViewModelTest {
         faces = faces,
         mutes = mutes,
         stickers = stickers,
+        newRecorder = { scope -> recorder ?: VoiceRecorder(context, scope) },
+        translation = translation,
     )
 
     // --- Per-chat mute (ADR 2026-11.sp7k) --------------------------------------------------------------------------------
@@ -443,6 +456,274 @@ class ChatViewModelTest {
             assertFalse(vm.canMute)
             vm.mute(MuteFor.ALWAYS)
             assertNull(vm.mutedUntil.value)
+        }
+
+    // --- Recording a voice note ---------------------------------------------------------------------------------------
+
+    /** A recorder that opens, reporting [elapsedMs] and stopping with [bytes]; the real one would open the microphone. */
+    private fun recorder(
+        elapsedMs: Long = 0L,
+        bytes: ByteArray? = null,
+        opens: Boolean = true,
+    ): VoiceRecorder =
+        mockk<VoiceRecorder>(relaxed = true).also { r ->
+            every { r.start() } returns opens
+            every { r.elapsedMs() } returns elapsedMs
+            coEvery { r.stop() } returns bytes
+        }
+
+    /**
+     * The view model for [recorder] with its events recorded into [events], subscribed before anything is done. It is
+     * held by a store cleared as the test body ends (when `runTest` cancels its `backgroundScope`): a recording ticker
+     * that never stopped, as a regression would leave it, then ends with the test instead of spinning `runTest`'s last
+     * drain of virtual time forever.
+     */
+    private fun TestScope.recordingVm(
+        recorder: VoiceRecorder,
+        events: MutableList<Int>,
+    ): ChatViewModel {
+        val store = ViewModelStore()
+        val vm = held(store, vm(recorder = recorder))
+        backgroundScope.coroutineContext.job.invokeOnCompletion { store.clear() }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+        return vm
+    }
+
+    /** [vm] as a [ViewModelStore] holds it, so clearing the store runs its `onCleared` as leaving the screen does. */
+    private fun held(
+        store: ViewModelStore,
+        vm: ChatViewModel,
+    ): ChatViewModel =
+        ViewModelProvider.create(
+            store,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = vm as T
+            },
+        )[ChatViewModel::class.java]
+
+    @Test
+    fun aMicrophoneHeldElsewhereSaysSoAndShowsNoRecorder() =
+        runTest {
+            val events = mutableListOf<Int>()
+            val vm = recordingVm(recorder(opens = false), events)
+
+            assertFalse(vm.startVoiceRecording())
+
+            assertNull("no recorder is drawn over silence", vm.voiceRecording.value)
+            assertEquals(listOf(R.string.chat_voice_record_failed), events)
+        }
+
+    /**
+     * A press too short to have said anything is cancelled, never stopped: `MediaRecorder.stop()` throws on an encoder
+     * that produced nothing, which read as a broken microphone. It says "hold the button" and stages nothing.
+     */
+    @Test
+    fun aPressTooShortToSayAnythingIsCancelledNotStoppedAndStagesNothing() =
+        runTest {
+            val events = mutableListOf<Int>()
+            val recorder = recorder(elapsedMs = MIN_VOICE_MS - 1)
+            val vm = recordingVm(recorder, events)
+
+            assertTrue(vm.startVoiceRecording())
+            vm.stopVoiceRecordingAndStage()
+            advanceUntilIdle()
+
+            verify(exactly = 1) { recorder.cancel() }
+            coVerify(exactly = 0) { recorder.stop() }
+            assertEquals(listOf(R.string.chat_voice_too_short), events)
+            assertNull(vm.pendingAttachment.value)
+            assertNull(vm.voiceRecording.value)
+        }
+
+    /**
+     * The second gate, on the audio rather than the clock: the encoder can lag the button, so a press held just past the
+     * threshold may still have produced too little to send. Its neighbour, audio just past the threshold, is staged.
+     */
+    @Test
+    fun aNoteWhoseAudioIsTooShortIsNotStagedButOneJustLongEnoughIs() =
+        runTest {
+            // 22.05 kHz ADTS frames of 1024 samples, ~46 ms each: 14 frames are under 700 ms, 16 are over it.
+            val short = adts(frames = 14)
+            val enough = adts(frames = 16)
+            check((VoiceAudio.durationMs(short) ?: 0) < MIN_VOICE_MS && (VoiceAudio.durationMs(enough) ?: 0) >= MIN_VOICE_MS)
+            val staged = AttachmentStore.Ingested(hash = "voice", mime = VoiceAudio.MIME)
+            coEvery { attachments.ingestVoice(enough) } returns AttachmentStore.IngestResult.Success(staged, flagged = false)
+
+            val events = mutableListOf<Int>()
+            val vm = recordingVm(recorder(elapsedMs = MIN_VOICE_MS + 100, bytes = short), events)
+            vm.startVoiceRecording()
+            vm.stopVoiceRecordingAndStage()
+            advanceUntilIdle()
+
+            assertEquals(listOf(R.string.chat_voice_too_short), events)
+            coVerify(exactly = 0) { attachments.ingestVoice(any()) }
+            assertNull(vm.pendingAttachment.value)
+
+            val longer = recordingVm(recorder(elapsedMs = MIN_VOICE_MS + 100, bytes = enough), events)
+            longer.startVoiceRecording()
+            longer.stopVoiceRecordingAndStage()
+            advanceUntilIdle()
+
+            assertEquals(staged, longer.pendingAttachment.value)
+            assertEquals("nothing more was said", listOf(R.string.chat_voice_too_short), events)
+        }
+
+    /** At the five-minute cap the recording stops by itself and is staged: a long talker keeps what they said. */
+    @Test
+    fun aRecordingThatReachesTheCapStopsAndIsStaged() =
+        runTest {
+            val bytes = adts(frames = 32)
+            val staged = AttachmentStore.Ingested(hash = "long", mime = VoiceAudio.MIME)
+            coEvery { attachments.ingestVoice(bytes) } returns AttachmentStore.IngestResult.Success(staged, flagged = false)
+            val recorder = recorder(elapsedMs = VoiceRecorder.MAX_DURATION_MS, bytes = bytes)
+            val vm = recordingVm(recorder, mutableListOf())
+
+            vm.startVoiceRecording()
+            advanceTimeBy(ONE_SECOND)
+            runCurrent()
+
+            assertNull("the recorder is gone once the cap stops it", vm.voiceRecording.value)
+            coVerify(exactly = 1) { recorder.stop() }
+            assertEquals(staged, vm.pendingAttachment.value)
+        }
+
+    /** The cap's neighbour: just under five minutes, the recording runs on and the tick shows how long it is. */
+    @Test
+    fun aRecordingUnderTheCapRunsOn() =
+        runTest {
+            val recorder = recorder(elapsedMs = VoiceRecorder.MAX_DURATION_MS - 1)
+            val vm = recordingVm(recorder, mutableListOf())
+
+            vm.startVoiceRecording()
+            advanceTimeBy(ONE_SECOND)
+            runCurrent()
+
+            assertEquals(VoiceRecorder.MAX_DURATION_MS - 1, vm.voiceRecording.value?.elapsedMs)
+            coVerify(exactly = 0) { recorder.stop() }
+            // Ends the ticker here, so the green run does not lean on runTest cancelling its backgroundScope (and so
+            // [recordingVm]'s store) before its last drain of virtual time: that hook is only for a regression.
+            vm.cancelVoiceRecording()
+        }
+
+    /** The microphone is an exclusive system resource: leaving the chat mid-recording releases it. */
+    @Test
+    fun leavingTheChatMidRecordingReleasesTheMicrophone() =
+        runTest {
+            val recorder = recorder(elapsedMs = 1_000L)
+            val store = ViewModelStore()
+            val vm = held(store, vm(recorder = recorder))
+            assertTrue(vm.startVoiceRecording())
+            verify(exactly = 0) { recorder.cancel() }
+
+            store.clear()
+
+            verify(exactly = 1) { recorder.cancel() }
+        }
+
+    // --- What a send carries ---------------------------------------------------------------------------------------------
+
+    /** A DM thread with Bob, its state collected, as the chat screen collects it. */
+    private fun TestScope.dmWithBob(translation: ChatTranslation? = null): ChatViewModel {
+        stubDm(BOB)
+        val vm = vm(conversationId = BOB, translation = translation)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+        return vm
+    }
+
+    /**
+     * A reply quoting our own message goes out under our display name: "You" is this phone's label for itself, and a
+     * peer reading it would show the quote as their own. A reply to anyone else goes out as quoted.
+     */
+    @Test
+    fun aReplyToOurOwnMessageCarriesOurNameNeverYou() =
+        runTest {
+            val vm = dmWithBob()
+            advanceUntilIdle()
+
+            vm.send("agreed", replyTo = ReplyRef(messageId = "m1", authorId = "me", author = "You", snippet = "lunch?"))
+            advanceUntilIdle()
+            vm.onInputCleared()
+            val toBob = ReplyRef(messageId = "m2", authorId = BOB, author = "Bob", snippet = "at noon")
+            vm.send("see you", replyTo = toBob)
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf(ReplyRef(messageId = "m1", authorId = "me", author = nameFlow.value, snippet = "lunch?"), toBob),
+                mesh.sentChats.map { it.replyTo },
+            )
+        }
+
+    /** A translation seam whose reader says they read [reads]; nothing else of it is used by a send. */
+    private fun translation(reads: String?): ChatTranslation =
+        mockk<ChatTranslation>(relaxed = true).also { t ->
+            every { t.translations } returns MutableStateFlow(emptyMap())
+            every { t.models } returns MutableStateFlow(emptyMap())
+            every { t.reader } returns flowOf(null)
+            coEvery { t.declaredReads() } returns reads
+        }
+
+    /**
+     * With translation on, a message declares the language the composer translated it into and the one its author reads
+     * (ADR 2026-10.t2h6's 2026-10-29 amendment), and our own row keeps the language the draft was in (its 2026-11-02
+     * amendment): what lets the receiver translate from the right language and back into the author's.
+     */
+    @Test
+    fun aTranslatedSendDeclaresItsLanguageAndTheAuthorsAndKeepsTheDraftsOwn() =
+        runTest {
+            every { settings.translationEnabled } returns flowOf(true)
+            val vm = dmWithBob(translation(reads = "de"))
+            advanceUntilIdle()
+
+            vm.send("¿nos vemos a las doce?", translatedInto = TranslateLang("es"), translatedFrom = TranslateLang("de"))
+            advanceUntilIdle()
+
+            val sent = mesh.sentChats.single()
+            assertEquals(DeclaredLangs(lang = "es", reads = "de"), sent.declared)
+            assertEquals("de", sent.draftTranslatedFrom)
+        }
+
+    /** Its neighbour: translation switched off in Settings declares nothing, read at the send, though the seam is wired. */
+    @Test
+    fun aSendWithTranslationSwitchedOffDeclaresNothing() =
+        runTest {
+            every { settings.translationEnabled } returns flowOf(false)
+            val vm = dmWithBob(translation(reads = "de"))
+            advanceUntilIdle()
+
+            vm.send("¿nos vemos a las doce?", translatedInto = TranslateLang("es"), translatedFrom = TranslateLang("de"))
+            advanceUntilIdle()
+
+            val sent = mesh.sentChats.single()
+            assertEquals(DeclaredLangs.NONE, sent.declared)
+            assertNull(sent.draftTranslatedFrom)
+        }
+
+    /**
+     * A bridged post the moderator blocks is said to be blocked, and the words stay in the composer for their author to
+     * change: no clear, no draft dropped, and the send guard let go so the next try is taken.
+     */
+    @Test
+    fun aBridgedPostTheModeratorBlocksSaysSoAndKeepsTheDraft() =
+        runTest {
+            publicConsentFlow.value = true
+            val vm = vm(Conversations.MESHTASTIC)
+            val events = mutableListOf<Int>()
+            val cleared = mutableListOf<Unit>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.clearInput.collect { cleared += it } }
+            loraFactsFlow.value = LoraFacts(plane = LoraPlane.Live, canPost = true)
+            advanceUntilIdle()
+            mesh.publicPostOutcome = PublicPostOutcome.Blocked
+
+            vm.send("something vile")
+            advanceUntilIdle()
+
+            assertEquals(listOf(R.string.moderation_text_blocked), events)
+            assertTrue("the words stay for their author to change", cleared.isEmpty())
+            coVerify(exactly = 0) { drafts.clear(any()) }
+            assertFalse("the send guard is let go", vm.isSending.value)
         }
 
     // --- Pinned messages (#42, ADR 2026-10.2r7e) ---------------------------------------------------------------------
@@ -4986,6 +5267,10 @@ class ChatViewModelTest {
 
     private companion object {
         const val GROUP = "g-trailhead"
+
+        // The shortest note worth staging, `ChatViewModel.MIN_VOICE_MS`: a contract of the composer, written here as such.
+        const val MIN_VOICE_MS = 700L
+        const val ONE_SECOND = 1_000L
         val MUTE_8H = TimeUnit.HOURS.toMillis(8)
 
         /** A bound for work on real threads, sized for the one-vCPU runner (testing.md, flake shape 7). */

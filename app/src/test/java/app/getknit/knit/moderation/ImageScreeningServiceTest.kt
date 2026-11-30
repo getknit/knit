@@ -94,6 +94,24 @@ class ImageScreeningServiceTest : RoomDbTest() {
             assertEquals(0.8f, cached?.score)
         }
 
+    /**
+     * A video's MIME is the sender's claim: bytes labelled `video/mp4` with no frame to read are screened as the picture
+     * they may be, so a mislabel can pick a screen but never skip one. Robolectric's retriever reads no frames from
+     * anything, which is the case here; a real clip's frames are `VideoScreeningInstrumentedTest`'s.
+     */
+    @Test
+    fun `a picture labelled a video with no frames to read meets the image screen`() =
+        runTest {
+            val moderator = FakeImageModerator(ImageVerdict(allowed = false, score = 0.8f))
+
+            service(moderator).screenAttachment("h", png, "video/mp4", isRoom = false)
+
+            assertEquals("screened as the picture it is", 1, moderator.calls)
+            val cached = db.blobVerdictDao().find("h")
+            assertEquals(true, cached?.flagged)
+            assertEquals(0.8f, cached?.score)
+        }
+
     @Test
     fun `screenImage is idempotent per hash and never re-classifies a cached blob`() =
         runTest {
