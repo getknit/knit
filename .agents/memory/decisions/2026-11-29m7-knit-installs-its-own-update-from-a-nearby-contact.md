@@ -8,9 +8,10 @@ topics: [transfer, release, wire, security, privacy]
 
 # ADR 2026-11.29m7 — Knit installs its own update from a nearby contact
 
-Status: Proposed (2026-11-20). Narrows ADR 2026-09.qq2r point 1 ("Knit never grants an install intent") for one
-package, its own. Built behind `BuildConfig.PEER_UPDATE` (on in debug, off in a shipped artifact) and JVM- and
-lab-tested; the security design pass ran on this record; the device trial (below) is owed before a release turns it on.
+Status: Accepted (2026-11-30, the maintainer's call: on in every shipped APK, the slim one included; the amendment at
+the end). Proposed 2026-11-20. Narrows ADR 2026-09.qq2r point 1 ("Knit never grants an install intent") for one
+package, its own. Built behind `BuildConfig.PEER_UPDATE` and JVM- and lab-tested; the security design pass ran on this
+record, and the 2026-11-20 device trial shaped the two points marked as amended after it.
 
 **What was asked.** Two people in radio range, one running an older Knit, should be able to bring the older phone up
 to date without an Internet route. The older phone shows a hint ("Alex has Knit 2.14.0. Ask for it?") in that
@@ -199,3 +200,15 @@ notification shows. Negative cases: a release-key build beside a debug-key build
 pre-release shows none, Not now reads on the asker's hint and keeps that contact quiet, and
 `adb shell am broadcast -n app.getknit.knit/<status receiver>` with a forged `STATUS_PENDING_USER_ACTION` fails because
 the receiver is not exported.
+
+## Amendment 2026-11-30 — on in every shipped APK, the slim one included
+
+The maintainer asked for peer updates on in release builds by default, the slim APK included from the first stable tag
+that ships one. `peerUpdate` now defaults to true in every build type in `app/build.gradle.kts`, where F-Droid's
+`-P`-free rebuild reads it, so the F-Droid build declares `REQUEST_INSTALL_PACKAGES` (the open risk above: the
+maintainer's call). The slim preset leaves it alone: a slim phone serves and takes updates from slim contacts only,
+since `UpdateEligibility` already matches the track. Nothing else moves: an App Bundle still carries neither the flag
+nor the manifest, `-PpeerUpdate=false` still builds it out, and the person still taps Ask, Send and Install.
+Because the manifest is the feature's one visible trace in an APK, `release.yml`'s APK check refuses a full or slim
+APK without `REQUEST_INSTALL_PACKAGES`: a `-PpeerUpdate=false` left in `gradle.properties`, or a release APK built in
+the same Gradle invocation as a `bundle*` task, would otherwise ship it dark with nothing to show it.

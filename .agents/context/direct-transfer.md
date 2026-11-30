@@ -50,8 +50,8 @@ reasoning.
   (`OfferReading.read`).
 - **`onSignal` refuses an id that is not a canonical `FrameId`, in every phase** (ADR 2026-11.ejn8). The id keys the
   row and, before that check, nothing validated it.
-- **Knit's own update rides it too** (ADR 2026-11.29m7, `BuildConfig.PEER_UPDATE`: on in debug, off in a shipped
-  artifact, never in a bundle). The older phone asks over a link-local sealed `MessageContent.CTL_APP_UPDATE` (`au`,
+- **Knit's own update rides it too** (ADR 2026-11.29m7, `BuildConfig.PEER_UPDATE`: on in every APK, debug, shipped and
+  slim, since its 2026-11-30 amendment, never in a bundle). The older phone asks over a link-local sealed `MessageContent.CTL_APP_UPDATE` (`au`,
   `AppUpdatePayload`: ANNOUNCE, REQUEST, DECLINE), sent like a presence key (`MeshManager.sendAppUpdate`, never
   custodied) and acted on only from its sender's own link (`InboundPipeline.onAppUpdateSignal`,
   `DropReason.APP_UPDATE_NOT_FROM_LINK`). `update/PeerUpdates` holds the announces, asks and requests in memory

@@ -28,11 +28,12 @@ trade a newer build over Direct transfer and Knit installs it over itself (`upda
 carry the same certificate; a debug build trades only with builds from the same machine's debug key, and a Play
 install never takes part. The feature's manifest (`app/src/peerUpdate/AndroidManifest.xml`:
 `REQUEST_INSTALL_PACKAGES`, `UPDATE_PACKAGES_WITHOUT_USER_ACTION`, the install-status receiver) is added only where
-`BuildConfig.PEER_UPDATE` is on: debug by default, a shipped artifact only with `-PpeerUpdate=true`, and **never a
-bundle** (`bundleRequested`), since Play forbids an app updating itself outside Play. Before a release turns it on:
-the F-Droid build would then declare `REQUEST_INSTALL_PACKAGES`, which its reviewers may question, and the release APK
-must be built in an invocation of its own, never beside a `bundle*` task. After a peer update the installer of record
-is Knit itself, which `legal/InstallSource` reads as `PEER`.
+`BuildConfig.PEER_UPDATE` is on: every APK by default, debug, shipped and slim (the ADR's 2026-11-30 amendment), off
+under `-PpeerUpdate=false`, and **never a bundle** (`bundleRequested`), since Play forbids an app updating itself
+outside Play. So the F-Droid build declares `REQUEST_INSTALL_PACKAGES`, which its reviewers may question, and a release
+APK must be built in a Gradle invocation of its own, never beside a `bundle*` task, or it ships dark: `release.yml`'s
+APK check refuses a full or slim APK without that permission. After a peer update the installer of record is Knit
+itself, which `legal/InstallSource` reads as `PEER`.
 
 ## The reproducibility contract
 
@@ -332,7 +333,8 @@ while it is cheap to fix rather than at the next stable tag.
 
 A stable tag ships a second APK beside the full one: `knit-X.Y.Z-slim.apk`, built with `-Pslim=true`, for people who
 want the radio messenger and nothing else. The preset (`app/build.gradle.kts`) defaults the Internet plane (relays,
-link previews), the commons, direct links, both call kinds, speech, Knit Anywhere and translation to OFF; LoRa stays.
+link previews), the commons, direct links, both call kinds, speech, Knit Anywhere and translation to OFF; LoRa and peer
+updates stay (a slim phone updates from a slim contact only).
 Each feature's own `-P` flag still wins, and so does one left in `gradle.properties`: a release tag must carry none of
 these keys there, or the slim APK ships the feature (the shipped defaults live in `app/build.gradle.kts`).
 Dropping calls drops WebRTC, which is most of the difference: 124.1 MB full against 74.8 MB slim, measured on

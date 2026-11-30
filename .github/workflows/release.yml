@@ -333,6 +333,8 @@ jobs:
           apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           [ -x "$apksigner" ] \
             || { echo "::error::no apksigner under $ANDROID_HOME/build-tools"; exit 1; }
+          aapt2=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          [ -x "$aapt2" ] || { echo "::error::no aapt2 under $ANDROID_HOME/build-tools"; exit 1; }
           expected=$(sed -n 's/^AllowedAPKSigningKeys:[[:space:]]*//p' .fdroid.yml)
 
           apks=("out/$APK")
@@ -346,6 +348,8 @@ jobs:
             entries=$(unzip -Z1 "$apk")
             certs=$("$apksigner" verify --print-certs "$apk") \
               || { echo "::error::apksigner could not verify $apk"; exit 1; }
+            perms=$("$aapt2" dump permissions "$apk") \
+              || { echo "::error::aapt2 could not read the manifest of $apk"; exit 1; }
 
             # 1. Signed with the key fdroiddata pins. AllowedAPKSigningKeys is a permanent public commitment;
             #    an APK signed with anything else (say the Play upload key) cannot be distributed or update
@@ -373,10 +377,20 @@ jobs:
                 *) echo "::error::no lib/$abi/ in $apk — is this still a universal build?"; exit 1 ;;
               esac
             done
-            echo "$apk: signed with AllowedAPKSigningKeys ($actual), universal, no VCS stamp: OK"
+
+            # 4. Peer updates built in (ADR 2026-11.29m7), the slim APK included: the install permission comes from
+            #    src/peerUpdate/AndroidManifest.xml only where BuildConfig.PEER_UPDATE is on. A -PpeerUpdate=false left
+            #    in gradle.properties, or an assemble run beside a bundle* task, would ship an APK that can neither
+            #    serve nor take an update from a contact, with nothing else to show it.
+            case $perms in
+              *android.permission.REQUEST_INSTALL_PACKAGES*) ;;
+              *) echo "::error::$apk lacks REQUEST_INSTALL_PACKAGES — did peer updates stop reaching the release?"
+                 exit 1 ;;
+            esac
+            echo "$apk: signed with AllowedAPKSigningKeys ($actual), universal, no VCS stamp, peer updates: OK"
           done
 
-          # 4. The slim APK really is slim: no WebRTC, Moonshine or translate-native, the libraries only calls, speech
+          # 5. The slim APK really is slim: no WebRTC, Moonshine or translate-native, the libraries only calls, speech
           #    and translation package. A flag that stopped reaching the release build, or one left in gradle.properties
           #    (it beats the preset), would otherwise ship a full APK under the slim name.
           if [ "$PRERELEASE" != true ]; then

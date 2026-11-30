@@ -28,6 +28,9 @@ document:
 - A Wear OS watch paired with your phone can now show the mesh: how many people are nearby, over which radios,
   and how many messages your phone relays for others. Turn it on in Settings › Watch; the Knit watch app is
   coming to Google Play.
+- Knit can now update itself from a nearby contact, without the Internet. When a contact in range has a newer
+  version, your chat with them offers to ask for it, and once they send it, it installs with one tap. Installs
+  from Google Play can't take part.
 
 ### Changed
 

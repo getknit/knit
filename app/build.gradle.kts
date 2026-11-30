@@ -218,13 +218,14 @@ val wearStatus = (project.findProperty("wearStatus") as? String)?.toBoolean()
 val wearStatusLe = (project.findProperty("wearStatusLe") as? String)?.toBoolean()
 
 // Peer updates (ADR 2026-11.29m7): an older Knit asks a nearby contact for the newer one, which crosses over a direct
-// transfer and installs over this one. ON in debug, OFF in a shipped artifact until its device trial passes, overridable
-// with `-PpeerUpdate=true|false`, and never in an App Bundle: Play forbids an app updating itself outside Play, so a
-// bundle build carries neither the flag nor the install permission (`src/peerUpdate/AndroidManifest.xml`). The defaults
-// live in source so F-Droid's -P-free rebuild stays identical.
+// transfer and installs over this one. ON in debug and in a shipped APK, the slim one included (the slim preset leaves
+// it alone: a slim phone updates from a slim contact, `UpdateEligibility`'s track), overridable with
+// `-PpeerUpdate=true|false`, and never in an App Bundle: Play forbids an app updating itself outside Play, so a bundle
+// build carries neither the flag nor the install permission (`src/peerUpdate/AndroidManifest.xml`), and a release APK
+// built in the same invocation as a `bundle*` task would lose it too (release.yml refuses one without the permission).
+// The defaults live in source so F-Droid's -P-free rebuild stays identical.
 val peerUpdate = (project.findProperty("peerUpdate") as? String)?.toBoolean()
-val peerUpdateInDebug = !bundleRequested && (peerUpdate ?: true)
-val peerUpdateInRelease = !bundleRequested && (peerUpdate ?: false)
+val peerUpdateBuilt = !bundleRequested && (peerUpdate ?: true)
 
 // Direct Internet links between contacts (ADR 2026-10.a5yj): an on-demand UDP link to one contact, the rendezvous cast
 // through a spool. Introduced at 2.11.0: ON in every build (the ADR's 2026-11-08 amendment) and OFF in the slim APK,
@@ -467,8 +468,8 @@ android {
         buildConfigField("boolean", "WEAR_STATUS", (wearStatus ?: true).toString())
         // Its LE fallback is ON in debug so a lab phone serves a watch whose bond carries only LE; see `wearStatusLe`.
         buildConfigField("boolean", "WEAR_STATUS_LE", (wearStatusLe ?: true).toString())
-        // Peer updates are ON in debug so a lab pair can trade a build; see `peerUpdate` above.
-        buildConfigField("boolean", "PEER_UPDATE", peerUpdateInDebug.toString())
+        // Peer updates are ON in every APK, debug and shipped, and never in a bundle; see `peerUpdate` above.
+        buildConfigField("boolean", "PEER_UPDATE", peerUpdateBuilt.toString())
         // Direct links are ON in debug so the unit suite, the lab and a lab phone run them; see `directLinks` above.
         buildConfigField("boolean", "DIRECT_LINKS", (directLinks ?: true).toString())
         // Presence keys and writing tags are ON in every build; see `blindAdvert` above.
@@ -598,8 +599,8 @@ android {
             buildConfigField("boolean", "WEAR_STATUS", (wearStatus ?: true).toString())
             // Its LE fallback and pause advert are not shipped: a shipped artifact serves RFCOMM alone.
             buildConfigField("boolean", "WEAR_STATUS_LE", (wearStatusLe ?: false).toString())
-            // Peer updates wait for their device trial: dark in a shipped artifact, and never in a bundle.
-            buildConfigField("boolean", "PEER_UPDATE", peerUpdateInRelease.toString())
+            // Peer updates are ON in a shipped APK, the slim one included; see `peerUpdate` above.
+            buildConfigField("boolean", "PEER_UPDATE", peerUpdateBuilt.toString())
             // Direct links are introduced at 2.11.0: on in a shipped artifact, off in the slim APK.
             buildConfigField("boolean", "DIRECT_LINKS", (directLinks ?: true).toString())
             // Presence keys shipped ahead of the writer in 2.12.0 (release N); writing tags is release N+1: both on in a
@@ -1058,7 +1059,7 @@ androidComponents {
         if (if (debug) faceRedactionInDebug else faceRedactionInRelease) {
             variant.sources.assets?.addStaticSourceDirectory("src/faceRedaction/assets")
         }
-        if (if (debug) peerUpdateInDebug else peerUpdateInRelease) {
+        if (peerUpdateBuilt) {
             variant.sources.manifests.addStaticManifestFile("src/peerUpdate/AndroidManifest.xml")
         }
     }
