@@ -229,7 +229,9 @@ import java.util.Locale
  * - [ACTION_SEND] — `--es text <body>` plus a target: `--es conv <conversationId>` (the `nearby` room, a
  *   peer node id for a DM, or a `g-…` group id) or `--es to <peerNodeId>` (a DM shorthand). No target ⇒
  *   the broadcast room. Add `--es replyTo <messageId>` to quote a message already in that thread (the
- *   ReplyRef is built exactly as the UI does; [ACTION_STATE] echoes the stored `replyTo*` fields back).
+ *   ReplyRef is built exactly as the UI does; [ACTION_STATE] echoes the stored `replyTo*` fields back), or
+ *   `--es forgeReplyId <id> [--es forgeReplyAuthor <nodeId>] --es forgeReplySnippet <text>` to send a quote as a
+ *   modified client would: any id, any author, the snippet verbatim.
  * - [ACTION_SENDIMG] — sends a real **image attachment** with no UI (a locked device can't drive the photo
  *   picker): `--es path <file the app can read — e.g. run-as-copied into its filesDir>` plus the same
  *   target extras as [ACTION_SEND] (`conv`/`to`, default the broadcast room) and optional `--es text`.
@@ -860,10 +862,22 @@ class DebugBridgeReceiver :
         if (text.isBlank()) return reply("error", "missing 'text' extra")
         // A DM shorthand (`to`) or an explicit conversation id (`conv`); default to the broadcast room.
         val conv = intent.getStringExtra(EXTRA_CONV) ?: intent.getStringExtra(EXTRA_TO) ?: Conversations.NEARBY
+        // A forged quote, standing in for a modified client (#373's trial): `--es forgeReplyId <id>` names an original
+        // the receiver need not hold, `--es forgeReplyAuthor <nodeId>` its author (default this phone), and
+        // `--es forgeReplySnippet <text>` goes on the wire as given, with no quoteSnippet pass. Wins over `replyTo`.
+        val forged =
+            intent.getStringExtra(EXTRA_FORGE_REPLY_ID)?.let { id ->
+                ReplyRef(
+                    messageId = id,
+                    authorId = intent.getStringExtra(EXTRA_FORGE_REPLY_AUTHOR) ?: identity.nodeId(),
+                    author = "Forged",
+                    snippet = intent.getStringExtra(EXTRA_FORGE_REPLY_SNIPPET).orEmpty(),
+                )
+            }
         // Optional quoted reply: --es replyTo <messageId> of a message already in this thread. Build the
         // ReplyRef exactly as ChatViewModel does (self-author resolved to our real name, snippet capped).
         val replyTo =
-            intent.getStringExtra(EXTRA_REPLY_TO)?.let { replyId ->
+            forged ?: intent.getStringExtra(EXTRA_REPLY_TO)?.let { replyId ->
                 val row =
                     messages.observeMessage(replyId).first()?.takeIf { it.conversationId == conv }
                         ?: return reply("error", "reply target not in $conv: $replyId")
@@ -5523,6 +5537,9 @@ class DebugBridgeReceiver :
         const val EXTRA_RECEIPTS = "receipts"
         const val EXTRA_IDS = "ids"
         const val EXTRA_REPLY_TO = "replyTo"
+        const val EXTRA_FORGE_REPLY_ID = "forgeReplyId"
+        const val EXTRA_FORGE_REPLY_AUTHOR = "forgeReplyAuthor"
+        const val EXTRA_FORGE_REPLY_SNIPPET = "forgeReplySnippet"
         const val EXTRA_STYLES = "styles"
         const val EXTRA_DECLARE = "declare"
         const val EXTRA_INTO = "into"

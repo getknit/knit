@@ -40,6 +40,10 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   `--es styles <start,length,code,…>` formats it (ADR 2026-10.p95v): triples over the text as sent, codes 0 bold,
   1 italic, 2 strikethrough, 3 monospace, normalised by `sendChat` as the composer's are. A malformed list is an
   `error`, and the Meshtastic room ignores it.
+  `--es replyTo <id>` quotes a message held in that thread, built as the composer builds it. `--es forgeReplyId <id>
+  [--es forgeReplyAuthor <nodeId>] --es forgeReplySnippet <text>` sends a quote the way a modified client would: any
+  id, the author defaulting to this phone, and the snippet verbatim with no `quoteSnippet` pass (#373's trial). The
+  receiver's `STATE` `replyCheck` / `replyToFlagged` and the drawn quote are the oracle; it wins over `replyTo`.
 - `…debug.SENDIMG` — sends a real **image attachment** with no UI (a locked device can't drive the photo
   picker): `--es path <file the app can read>` plus the same `conv`/`to` targeting as SEND and optional
   `--es text`. `--ez fit true` fits a photo to the relays' ticket `am` as the composer does (ADR 2026-10.s3ep); the
