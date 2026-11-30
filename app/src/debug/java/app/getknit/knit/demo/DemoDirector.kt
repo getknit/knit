@@ -28,9 +28,9 @@ import org.koin.core.Koin
 /**
  * Debug-only trailer director (`-PdemoDirector=true`). Plays a scripted, animated [DemoScene] so a screen recording
  * becomes a promo film. The **Nearby** scene is the trailer proper: the local user types + sends a message, peers
- * reply, more nodes join (the "connected to N" header climbs), and the room fills with photos, an animated GIF, a voice
- * note, a link-preview card, reactions, quoted replies, @-mentions, "typing…" cues, and a line that arrives over a LoRa
- * board rather than the radios.
+ * reply, more nodes join (the "connected to N" header climbs), and the room fills with photos, an animated GIF, a short
+ * video, a voice note, a link-preview card, reactions, quoted replies, @-mentions, "typing…" cues, and a line that arrives
+ * over a LoRa board rather than the radios.
  *
  * The four **call** scenes are one phone each of a two-phone call film (`.private/scripts/build-call-promo.sh`): a live
  * call with the verified contact (`call-out`, this phone dials; `call-in`, this phone is the one dialled) and a mesh
@@ -301,7 +301,7 @@ class DemoDirector(
                 DemoMsg("dir-amb-2", Slot.SAM, "Dusty Rhino's parked at center camp for now 🚐", minsAgo = 3),
             )
 
-        // The festival trailer script (~42 s of motion). Beats apply after their `delayMs`; the pacing is
+        // The festival trailer script (~45 s of motion). Beats apply after their `delayMs`; the pacing is
         // deliberately unhurried — a quiet beat after the opening send, then typing cues that LINGER ~2 s
         // before each reply, and a read-pause before reactions — so it feels like a real conversation
         // building. Peer messages use minsAgo = 0 → sentAt = now, so they animate in live. The roster opens
@@ -366,6 +366,12 @@ class DemoDirector(
                             ),
                     ),
                     delayMs = 2_100,
+                ),
+                // A short video, as any chat takes one now, the room included: the bubble is its poster and its length.
+                Beat.Typing(Slot.DANI, delayMs = 1_100),
+                Beat.PeerMessage(
+                    DemoMsg("dir-6v", Slot.DANI, "burn barrel's lit back at camp 🔥", 0, video = "barrel"),
+                    delayMs = 2_000,
                 ),
                 // A voice note lands and holds its own beat — the bubble is wide and the waveform reads at
                 // a glance, so it does not need the dwell a photo does.

@@ -69,6 +69,10 @@ data class DemoMsg(
     // "Message info". Seeded rather than implied by `received`, because a partial delivery (some members
     // in, one still waiting) is exactly the state worth auditing and no aggregate flag can express it.
     val deliveredTo: List<Slot> = emptyList(),
+    // Members whose read has come back as well (ADR 2026-11.z6jw), for one of OUR messages: a read implies the delivery,
+    // so a slot here needs no line in [deliveredTo]. It is what fills a DM bubble's tick into the read circle and puts a
+    // "Read by" section on "Message info".
+    val readBy: List<Slot> = emptyList(),
     val replyTo: String? = null,
     val image: String? = null,
     // MIME of [image]: "image/jpeg" for the bundled scene photos, "image/webp" for the animated GIF beat
@@ -788,7 +792,13 @@ private val FESTIVAL_SCENARIO =
                     messages =
                         listOf(
                             DemoMsg("fest-dm-dani-1", Slot.DANI, "Did you find camp okay last night?", 180),
-                            DemoMsg("fest-dm-dani-2", Slot.ME, "Eventually 😅 the playa swallowed me for an hour", 178),
+                            DemoMsg(
+                                "fest-dm-dani-2",
+                                Slot.ME,
+                                "Eventually 😅 the playa swallowed me for an hour",
+                                178,
+                                readBy = listOf(Slot.DANI),
+                            ),
                             DemoMsg(
                                 "fest-dm-dani-3",
                                 Slot.DANI,
@@ -801,11 +811,20 @@ private val FESTIVAL_SCENARIO =
                                 Slot.ME,
                                 "Lesson learned. Sunrise set tomorrow?",
                                 150,
+                                readBy = listOf(Slot.DANI),
                                 styles = listOf(DemoStyle("Sunrise set tomorrow?", BodyStyle.BOLD)),
                             ),
                             DemoMsg("fest-dm-dani-5", Slot.DANI, "Always. I'll bring the good chai ☕", 148),
-                            // Luna's phone acked from town, over an Internet relay — the globe on the ✓✓.
-                            DemoMsg("fest-dm-dani-6", Slot.ME, "Deal.", 120, via = DeliveryPlane.Internet),
+                            // Luna's phone acked from town, over an Internet relay — the globe on the tick — and she read
+                            // all three of ours, so each tick is the filled read circle.
+                            DemoMsg(
+                                "fest-dm-dani-6",
+                                Slot.ME,
+                                "Deal.",
+                                120,
+                                via = DeliveryPlane.Internet,
+                                readBy = listOf(Slot.DANI),
+                            ),
                         ),
                 ),
                 DemoThread(
@@ -851,8 +870,10 @@ private val FESTIVAL_SCENARIO =
                             "Works for me. I'll bring the LED totem 🔆",
                             290,
                             // Mirrors demo-group-4: the partial delivery + several reactors that make
-                            // "Message info" worth capturing (and worth auditing) in either theme.
-                            deliveredTo = listOf(Slot.SAM, Slot.PRIYA),
+                            // "Message info" worth capturing (and worth auditing) in either theme. Festival goes one
+                            // further for the trailer: Kai has read it, Sage only has it, Echo is still waiting.
+                            deliveredTo = listOf(Slot.PRIYA),
+                            readBy = listOf(Slot.SAM),
                             reactions =
                                 listOf(
                                     DemoReaction(Slot.SAM, "👍", 289),

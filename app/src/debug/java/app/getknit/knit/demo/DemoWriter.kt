@@ -386,6 +386,11 @@ class DemoWriter(
         m.deliveredTo.forEach { slot ->
             receipts.record(m.id, nodeId(slot), m.via, now - (m.minsAgo - 1) * 60_000L)
         }
+        // A read rides a receipt of its own, as the reader's phone sends it: a minute after the delivery's, and never
+        // later than now.
+        m.readBy.forEach { slot ->
+            receipts.record(m.id, nodeId(slot), m.via, now - (m.minsAgo - 2).coerceAtLeast(0) * 60_000L, read = true)
+        }
     }
 
     // A message's DemoStyles as UTF-16 ranges over its body: each run where its words first appear, none where they don't.
