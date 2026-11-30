@@ -241,7 +241,8 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   channel's end, a superseded arm's failure never downgrades it, and an attached row goes with the disconnect edge, a
   connect edge past `EDGE_TRAIL_MS`, `clear()` and `stop()`; `skipped=` on `bt state` counts gate refusals (retries
   included), not channels. Tests:
-  `OrphanAclPolicyTest`.
+  `OrphanAclPolicyTest`; `BleLinkTunerEndTest` for the tuner's end (one hook, `onNeverRegistered` when no client
+  registered, a late registration let go, the second close on the elapsed clock).
 - **When touching `LinkSilence`, `SocketStamps`, `BluetoothSocketLink`'s streams, `BluetoothMeshTransport.silenceLoop` /
   `closeSilent` / `closeOffThread` / `onLinkEdge` / `suspectStack`, `BlePhyControl.lostAt` / `onLost`,
   `FramedLink.sendKeepalive` / `onKeepalive`, or what a `LinkFraming.Type.KEEPALIVE` does:** READ ADR 2026-10.697m
@@ -466,7 +467,9 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   first (`BoardGatt.hold` / `Hold.release`: no wait on the user pauses the mesh scan), reads a bond refused there as
   terminal (`NusDialResult.BondRefused`), judges a close under an unbonded op on the settled bond (`BondSettle`), and bounds its unlimited notify channel at 1,024 frames or 256 KiB held, past
   which it ends the connection under `NusInbox.STATUS_OVERFLOW` (counted, `MeshcoreGatt.inboxOverflows`), never dropping a
-  frame. Tests: `BleConnectArbiterTest`, `NusInboxTest`, `NusLinkPolicyTest`, `BondSettleTest`; the Android halves are device-verified only.
+  frame. Tests: `BleConnectArbiterTest`, `NusInboxTest`, `NusLinkPolicyTest`, `BondSettleTest`, and `BoardGattConnectTest` for
+  `BoardGatt.connect`'s close discipline (closed on every exit but the one a kind keeps, `Link.close` unregistering
+  when the disconnect throws, `Hold.release` once); the GATT behaviour itself is device-verified.
 
 ## Adding an entry
 

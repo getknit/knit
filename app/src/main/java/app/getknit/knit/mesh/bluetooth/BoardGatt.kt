@@ -57,8 +57,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * dedicated thread means the six-argument overload and re-timing [Spec.settleMs], which was measured against this
  * delivery: a bench job, not a compile.
  *
- * Device-verified only: there is no host GATT stack, so the Android half has no unit test; its decisions sit in the
- * pure session and codecs above it, and in the pure helpers beside each kind.
+ * The GATT behaviour is device-verified (there is no host GATT stack); its decisions sit in the pure session and codecs
+ * above it, and in the pure helpers beside each kind. The close discipline — [connect] closing the channel on every
+ * exit but the one a kind keeps, [Link.close] unregistering even when the disconnect throws, [Hold.release] ending its
+ * hold once — is pinned by `BoardGattConnectTest`.
  */
 @SuppressLint("MissingPermission")
 internal class BoardGatt(

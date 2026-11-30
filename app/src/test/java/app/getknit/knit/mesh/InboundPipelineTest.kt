@@ -12930,9 +12930,13 @@ class InboundPipelineTest {
             styles: List<StyleSpan> = emptyList(),
             lang: Int? = null,
             reads: Int? = null,
+            /** Seals these bytes in place of the content's: a hostile or newer member's plaintext. */
+            plaintextOverride: ByteArray? = null,
         ): RelayEnvelope {
             val aad = MessageCrypto.header(id, party.nodeId, sentAt, groupId)
-            val plain = MessageContent(body = body, ctl = ctl, rp = rp, sc = sc, styles = styles, lang = lang, reads = reads).encode()
+            val plain =
+                plaintextOverride
+                    ?: MessageContent(body = body, ctl = ctl, rp = rp, sc = sc, styles = styles, lang = lang, reads = reads).encode()
             val sealed = checkNotNull(engine.seal(chain, plain, aad))
             chain = sealed.chain
             return RelayEnvelope(
@@ -16363,10 +16367,14 @@ class InboundPipelineTest {
 
             rig.deliver(alice, rig.rosterSeed(author, other, "seed-mismatch"))
 
+            // Parked first (the positive effect of this very seed), then nothing else: no row under either id, no
+            // adoption, no first-sight replay. The refusal counter separates this guard from vetRoster's, which counts.
+            assertEquals(1L, rig.metrics.groups().groupSeedsHeld)
             assertNull(rig.groupMap[ours.id])
             assertNull(rig.groupMap[other.id])
+            assertEquals(0L, rig.metrics.groups().groupSeedsAdopted)
+            assertTrue(rig.seedCustodyReplays.isEmpty())
             assertEquals(0L, rig.drops(DropReason.GROUP_ROSTER_REFUSED))
-            assertEquals(1L, rig.metrics.groups().groupSeedsHeld)
         }
 
     @Test
@@ -16642,6 +16650,350 @@ class InboundPipelineTest {
             assertNull(rig.receiptMap[a to alice.nodeId]?.readAt)
             assertNotNull(rig.receiptMap[b to alice.nodeId]?.readAt)
             assertEquals(DeliveryPlane.LoRa.code, rig.receiptMap[b to alice.nodeId]?.via)
+        }
+
+    // --- hostile input on the decrypt, seed and roster paths: refused, never committed, never evidence ---
+
+    /** A content schema this build does not read: what a member on a newer build seals, opened by this one. */
+    private fun futureContent(): ByteArray = MessageContent(body = "from a newer build", v = MessageContent.MAX_SUPPORTED + 1).encode()
+
+    /**
+     * A v2 DM whose plaintext is a newer content schema opens and is refused before the commit, so its chain key stays
+     * where it was (mjaj: the ratchet consumes a key only on commit). It has no row and no ack, so custody re-serves it
+     * for 24 h, and a build updated meanwhile must still be able to open it: every copy here is the same refusal, never
+     * a DUPLICATE, never a reset, and the sender's next DM opens over it.
+     */
+    @Test
+    fun aDmOfAFutureContentVersionIsRefusedUncommittedAndStillOpensOnEveryCopy() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm("dm-now", "hello"))
+            assertEquals("hello", rig.msgMap["dm-now"]?.body)
+
+            val future = author.dm("dm-future", "", plaintextOverride = futureContent())
+            rig.deliver(alice, future)
+            rig.deliver(alice, future)
+            rig.deliver(alice, author.dm("dm-next", "still here"))
+            assertEquals("the next index opens over the refused one", "still here", rig.msgMap["dm-next"]?.body)
+            // Past the next index the refused one is a skipped key, not a consumed one: a third copy still opens.
+            rig.deliver(alice, future)
+
+            assertEquals(3L, rig.drops(DropReason.UNKNOWN_CONTENT_VERSION))
+            assertEquals("a refused copy consumed its key", 0L, rig.drops(DropReason.RATCHET_DUPLICATE))
+            assertNull(rig.msgMap["dm-future"])
+            assertEquals(0, rig.resetsSent())
+        }
+
+    /** [aDmOfAFutureContentVersionIsRefusedUncommittedAndStillOpensOnEveryCopy] on the group form: the chain step stays too. */
+    @Test
+    fun aGroupFrameOfAFutureContentVersionIsRefusedUncommittedAndStillOpensOnEveryCopy() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+            rig.deliver(alice, author.groupFrame(group, id = "g-now", body = "hello"))
+            assertEquals("hello", rig.msgMap["g-now"]?.body)
+
+            val future = author.groupFrame(group, id = "g-future", body = "", plaintextOverride = futureContent())
+            rig.deliver(alice, future)
+            rig.deliver(alice, future)
+            rig.deliver(alice, author.groupFrame(group, id = "g-next", body = "still here"))
+            assertEquals("the next index opens over the refused one", "still here", rig.msgMap["g-next"]?.body)
+            rig.deliver(alice, future)
+
+            assertEquals(3L, rig.drops(DropReason.UNKNOWN_CONTENT_VERSION))
+            assertEquals("a refused copy consumed its chain step", 0L, rig.drops(DropReason.GROUP_RATCHET_DUPLICATE))
+            assertNull(rig.msgMap["g-future"])
+            assertEquals(0, rig.resetsSent())
+        }
+
+    /** The legacy v1 seal's own content-version gate: a newer schema is dropped as such, and the next v1 DM delivers. */
+    @Test
+    fun aV1DmOfAFutureContentVersionIsDroppedAndTheNextOneDelivers() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val header = MessageCrypto.header("v1-future", alice.nodeId, 5L, rig.self.nodeId)
+            val enc = checkNotNull(alice.crypto.seal(futureContent(), header, mapOf(rig.self.nodeId to rig.self.bundle)))
+            val future =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "v1-future",
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    recipientId = rig.self.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                )
+
+            rig.deliver(alice, future)
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-next", body = "still here"))
+
+            assertEquals("still here", rig.msgMap["v1-next"]?.body)
+            assertEquals(1L, rig.drops(DropReason.UNKNOWN_CONTENT_VERSION))
+            assertNull(rig.msgMap["v1-future"])
+        }
+
+    /**
+     * A v1 DM sealed under another frame's header (the AAD binds the id), then signed: verify passes, the open fails, and
+     * the frame drops `DECRYPT_FAILED` with nothing delivered. Authored wrong rather than flipped after signing, which
+     * would die at verify (ADR 005) and never reach the open.
+     */
+    @Test
+    fun aSignedV1DmThatFailsToOpenIsDecryptFailedAndDeliversNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val wrongHeader = MessageCrypto.header("some-other-id", alice.nodeId, 5L, rig.self.nodeId)
+            val enc =
+                checkNotNull(
+                    alice.crypto.seal(
+                        MessageContent(body = "unreadable").encode(),
+                        wrongHeader,
+                        mapOf(rig.self.nodeId to rig.self.bundle),
+                    ),
+                )
+            val bad =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "v1-bad",
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    recipientId = rig.self.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                )
+
+            rig.deliver(alice, bad)
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-next", body = "still here"))
+
+            assertEquals("still here", rig.msgMap["v1-next"]?.body)
+            assertEquals(0L, rig.drops(DropReason.SIG_INVALID))
+            assertEquals(1L, rig.drops(DropReason.DECRYPT_FAILED))
+            assertNull(rig.msgMap["v1-bad"])
+        }
+
+    /**
+     * An unsigned v3 tick whose compact plaintext is a newer schema. The compact decoder gates its own version (label 0)
+     * and answers null, so this is `DECRYPT_FAILED`, never `UNKNOWN_CONTENT_VERSION` (a v3 frame cannot reach that
+     * counter: the domain content it decodes to is always this build's version). Either way it is refused before
+     * [unsignedButNotATick] and before the commit: no UNSIGNED_REFUSED, no consumed key, no reset, and the real tick at
+     * the next index still applies.
+     */
+    @Test
+    fun anUnsignedTickOfAFutureCompactSchemaIsDecryptFailedAndConsumesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            val hello = FrameId.new()
+            rig.deliver(alice, author.dm(hello, "hello", v3 = true))
+            assertEquals("hello", rig.msgMap[hello]?.body)
+            val dmOut = FrameId.new()
+            rig.ownDmTo(alice, dmOut)
+
+            // {0: 2}: the compact layout's version label, one past what this build reads.
+            val future =
+                author.dm(
+                    "u-future",
+                    "",
+                    ctl = MessageContent.CTL_RECEIPT,
+                    ack = dmOut,
+                    v3 = true,
+                    plaintextOverride = byteArrayOf(0xa1.toByte(), 0x00, 0x02),
+                )
+            rig.pipeline.onDeliver(unsigned(future), future, alice.nodeId)
+            rig.pipeline.onDeliver(unsigned(future), future, alice.nodeId)
+            val tick = author.dm("u-tick", "", ctl = MessageContent.CTL_RECEIPT, ack = dmOut, v3 = true)
+            rig.pipeline.onDeliver(unsigned(tick), tick, alice.nodeId, TransportKind.Bluetooth)
+            coVerify(exactly = 1) { rig.messages.markReceived(dmOut, DeliveryPlane.Bluetooth) }
+            // Past the next index, a third copy still opens (its key is a skipped one, never consumed) and is refused again.
+            rig.pipeline.onDeliver(unsigned(future), future, alice.nodeId)
+
+            assertEquals(3L, rig.drops(DropReason.DECRYPT_FAILED))
+            assertEquals(0L, rig.drops(DropReason.UNKNOWN_CONTENT_VERSION))
+            assertEquals(0L, rig.drops(DropReason.UNSIGNED_REFUSED))
+            assertEquals(0L, rig.drops(DropReason.RATCHET_DUPLICATE))
+            assertEquals(0, rig.resetsSent())
+        }
+
+    /** A group frame whose AEAD opens to bytes that are no content at all: `DECRYPT_FAILED`, uncommitted, the next one opens. */
+    @Test
+    fun aGroupFrameThatOpensToNoContentIsDecryptFailedAndConsumesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+
+            val junk = author.groupFrame(group, id = "g-junk", body = "", plaintextOverride = UNDECODABLE)
+            rig.deliver(alice, junk)
+            rig.deliver(alice, author.groupFrame(group, id = "g-next", body = "still here"))
+            assertEquals("still here", rig.msgMap["g-next"]?.body)
+            rig.deliver(alice, junk)
+
+            assertEquals(2L, rig.drops(DropReason.DECRYPT_FAILED))
+            for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_RATCHET_") }) {
+                assertEquals("$reason", 0L, rig.drops(reason))
+            }
+            assertNull(rig.msgMap["g-junk"])
+            assertEquals(0, rig.resetsSent())
+        }
+
+    /**
+     * Group frames sealed under a seed we never adopted (the same member and epoch, another mint) and then signed: verify
+     * passes and the AEAD refuses. That is the group plane's "the seed this frame needs is not here" (a sender who
+     * re-minted after a wipe), so three distinct ids send one key request, and never a session reset: the group path
+     * recovers by asking for the seed, not by re-rooting the pairwise session.
+     */
+    @Test
+    fun groupFramesThatFailTheirAeadRequestTheKeyOnceAndNeverAReset() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+            assertEquals(1L, rig.metrics.groups().groupSeedsAdopted)
+            val reMinted = GroupRatchetAuthor(alice, group.id)
+            val fresh = System.currentTimeMillis() // the pipeline age-gates on the real clock
+
+            rig.deliver(alice, reMinted.groupFrame(group, id = "wa-0", body = "x", sentAt = fresh))
+            rig.deliver(alice, reMinted.groupFrame(group, id = "wa-1", body = "x", sentAt = fresh))
+            assertEquals("two distinct ids are below the heuristic", 0L, rig.metrics.groups().groupKeyRequestsSent)
+            rig.deliver(alice, reMinted.groupFrame(group, id = "wa-2", body = "x", sentAt = fresh))
+            // The chain we hold is unharmed: the adopted seed's own frame still opens.
+            rig.deliver(alice, author.groupFrame(group, id = "g-ok", body = "still here", sentAt = fresh))
+            assertEquals("still here", rig.msgMap["g-ok"]?.body)
+
+            assertEquals(3L, rig.drops(DropReason.GROUP_RATCHET_AEAD_FAIL))
+            assertEquals(0L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
+            assertEquals(1L, rig.metrics.groups().groupKeyRequestsSent)
+            (0..2).forEach { assertNull("wa-$it", rig.msgMap["wa-$it"]) }
+            assertEquals(0, rig.resetsSent())
+        }
+
+    /**
+     * [ancientUndecryptableFramesNeverBurnTheKeyRequestBudget] for the AEAD_FAIL arm: frames past the age window take no
+     * slot in the distinct-id count, so after four of them two fresh ones still sit below the threshold, and the third
+     * fresh one (the control) fires the request.
+     */
+    @Test
+    fun ancientGroupFramesThatFailTheirAeadNeverBurnTheKeyRequestBudget() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.deliver(
+                alice,
+                V2Author(
+                    alice,
+                    rig,
+                ).dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(author.seed()))),
+            )
+            val reMinted = GroupRatchetAuthor(alice, group.id)
+
+            // sentAt = 1L: far past REQUEST_MAX_FRAME_AGE_MS against the pipeline's wall clock.
+            repeat(4) { i -> rig.deliver(alice, reMinted.groupFrame(group, id = "old-$i", body = "x", sentAt = 1L)) }
+            assertEquals(4L, rig.drops(DropReason.GROUP_RATCHET_AEAD_FAIL))
+            val fresh = System.currentTimeMillis()
+            rig.deliver(alice, reMinted.groupFrame(group, id = "new-0", body = "x", sentAt = fresh))
+            rig.deliver(alice, reMinted.groupFrame(group, id = "new-1", body = "x", sentAt = fresh))
+            assertEquals("ancient frames took a slot in the distinct-id count", 0L, rig.metrics.groups().groupKeyRequestsSent)
+
+            rig.deliver(alice, reMinted.groupFrame(group, id = "new-2", body = "x", sentAt = fresh))
+            assertEquals(7L, rig.drops(DropReason.GROUP_RATCHET_AEAD_FAIL))
+            assertEquals("the third fresh one is the control: the heuristic was reachable", 1L, rig.metrics.groups().groupKeyRequestsSent)
+        }
+
+    /**
+     * A seed whose roster is over [GroupInfo.MAX_MEMBERS] (its id derives from its members, so only the cap is wrong) is
+     * parked by [pinRosterFromSeed]'s own guard before it reaches [reconcileGroup]. vetRoster would refuse it too, so the
+     * outcome alone cannot tell the two apart: the refusal counter is the only discriminant — 0 here, 1 if the guard
+     * were removed and vetRoster did the refusing.
+     */
+    @Test
+    fun aSeedWhoseRosterIsOverTheMemberCapIsParkedWithoutReachingTheRosterVet() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val others = (1 until GroupInfo.MAX_MEMBERS).map { party() }
+            val roster = rig.unknownRatchetGroup(alice, *others.toTypedArray())
+            assertEquals(GroupInfo.MAX_MEMBERS + 1, roster.members.size)
+            val author = GroupRatchetAuthor(alice, roster.id)
+
+            rig.deliver(alice, rig.rosterSeed(author, roster, "seed-over-cap"))
+
+            assertEquals("the seed parked", 1L, rig.metrics.groups().groupSeedsHeld)
+            assertNull(rig.groupMap[roster.id])
+            assertEquals(0L, rig.metrics.groups().groupSeedsAdopted)
+            assertTrue(rig.seedCustodyReplays.isEmpty())
+            assertEquals("refused by the seed's own guard, not by vetRoster", 0L, rig.drops(DropReason.GROUP_ROSTER_REFUSED))
+        }
+
+    /**
+     * Shape 4, the era a frame comes from: Alice reset our session, so the root of her first contact drains as `prevRoot`.
+     * Three distinct signed frames she sealed in that drained era, re-served now and failing their AEAD, are ciphertext
+     * that was doomed before it arrived and must not count toward a reset. What refuses them is the responder's
+     * `sentAt < establishedAt` check in `isLiveEvidence` (ADR 024/026): no gate reads which root a frame was tried
+     * under. This adds a real `prevRoot` drain to `framesSealedBeforeTheCurrentEraAreNotEvidenceThatItIsBroken`, which
+     * pins the same check. The control is the same failure, three ids, from the live era: it does fire, so the setup
+     * could have shown a reset.
+     */
+    @Test
+    fun aDrainedEraFailingItsAeadIsNoResetEvidenceWhileTheLiveEraIs() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val drained = V2Author(alice, rig)
+            rig.deliver(alice, drained.dm("first-contact", "hello"))
+            val live = V2Author(alice, rig, at = 1_000L)
+            rig.deliver(alice, live.dm("reset-1", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 1_000L, mutateHeader = ::flagged))
+            val session = checkNotNull(rig.ratchetStore.session(alice.nodeId))
+            assertEquals("the reset is adopted", 1_000L, session.establishedAt)
+            assertNotNull("the first era drains", session.prevRoot)
+            val before = rig.resetsSent()
+
+            fun skipped(h: RatchetHeader) = RatchetHeader(se = h.se, ek = h.ek, pe = h.pe, n = h.n + 5, init = h.init, flags = h.flags)
+            (1..3).forEach { rig.deliver(alice, drained.dm("drain-$it", "unreadable", sentAt = 500L, mutateHeader = ::skipped)) }
+            assertEquals(3L, rig.drops(DropReason.RATCHET_AEAD_FAIL))
+            assertEquals("a drained era's ciphertext is not evidence against the live one", before, rig.resetsSent())
+
+            (1..3).forEach { rig.deliver(alice, live.dm("live-$it", "unreadable", sentAt = 1_000L, mutateHeader = ::skipped)) }
+            assertEquals(6L, rig.drops(DropReason.RATCHET_AEAD_FAIL))
+            assertEquals("the live era's failure is the control", before + 1, rig.resetsSent())
         }
 
     private companion object {

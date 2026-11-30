@@ -28,7 +28,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  * so a release queued at the screen-off edge goes out at once instead of behind a wait the CPU's sleep would stretch.
  * A request the controller leaves unanswered (a priority the link already has reports nothing) is not an error; the
  * status says what was heard. Every parameter update the link reports reaches [onParams], whichever side
- * asked for it: that is how the boost learns the interval. Device-verified only — there is no host GATT stack.
+ * asked for it: that is how the boost learns the interval. The GATT behaviour is device-verified (there is no host GATT
+ * stack); the loop-end discipline — the client let go apart and closed again, a late registration let go, one end hook,
+ * no queued ask left waiting — is pinned by `BleLinkTunerEndTest`.
  */
 @SuppressLint("MissingPermission")
 internal class BleLinkTuner(
