@@ -3798,6 +3798,69 @@ class InboundPipelineTest {
             assertTrue(rig.pipeline.canCarry(alice.sign(env), env))
         }
 
+    /**
+     * Custody is a promise to re-serve a frame to every peer for days, so the carry gate holds a pinned sender's frame
+     * to the sender's own signature: a modified client cannot get its words custodied in alice's name by signing them
+     * itself. The same frame under alice's signature is the control: it is carried, and counts nothing.
+     */
+    @Test
+    fun canCarryRefusesAPinnedSendersFrameUnderAnotherKeysSignature() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val mallory = party()
+            rig.pin(alice)
+            val env = rig.broadcastChat(alice, id = "c5", body = "words alice never wrote")
+
+            assertFalse(rig.pipeline.canCarry(mallory.sign(env), env))
+            assertEquals(1L, rig.drops(DropReason.CARRY_REFUSED))
+
+            assertTrue("the same frame under alice's own signature is carried", rig.pipeline.canCarry(alice.sign(env), env))
+            assertEquals(1L, rig.drops(DropReason.CARRY_REFUSED))
+        }
+
+    /**
+     * A pin is believed only for the nodeId its key derives to (a nodeId IS the hash of the bundle): a row that pins
+     * someone else's key under alice's id, stale or forged, never lets that key's frames be custodied as alice's, though
+     * they verify under the pinned key.
+     */
+    @Test
+    fun canCarryRefusesAFrameWhosePinnedKeyDoesNotDeriveItsSender() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val mallory = party()
+            rig.peerMap[alice.nodeId] = PeerEntity(nodeId = alice.nodeId, pubKey = mallory.bundle.encoded, updatedAt = 1L)
+            val env = rig.broadcastChat(alice, id = "c6", body = "hi")
+
+            assertFalse(rig.pipeline.canCarry(mallory.sign(env), env))
+            assertEquals(1L, rig.drops(DropReason.CARRY_REFUSED))
+        }
+
+    /**
+     * A verification that throws (here the peer store, failing under it) drops that frame and counts it; it never
+     * escapes into the router, which would lose every frame behind it. The next frame, once the store answers again,
+     * lands: the barrier that shows the first was refused, not merely not yet looked at.
+     */
+    @Test
+    fun aVerificationThatThrowsDropsThatFrameAndTheNextOneStillLands() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            coEvery { rig.peers.find(alice.nodeId) } throws IllegalStateException("peer store closed")
+
+            rig.deliver(alice, rig.broadcastChat(alice, id = "v1", body = "first"))
+
+            assertEquals(1L, rig.drops(DropReason.VERIFY_ERROR))
+            assertNull(rig.msgMap["v1"])
+
+            coEvery { rig.peers.find(any()) } answers { rig.peerMap[firstArg()] }
+            rig.deliver(alice, rig.broadcastChat(alice, id = "v2", body = "second"))
+            assertEquals("second", rig.msgMap["v2"]?.body)
+            assertNull("the dropped frame is not delivered late", rig.msgMap["v1"])
+        }
+
     @Test
     fun onCarriedFrameWantsAnAbsentAttachmentBlob() =
         runTest {
@@ -9535,6 +9598,51 @@ class InboundPipelineTest {
             assertTrue("no ✓✓ to a blocked sender", rig.dmAcks.pending(alice.nodeId).isEmpty())
         }
 
+    /**
+     * Crypto 3, the payload half: the compact layout can carry a profile (`pr`), so a message, a receipt or a reaction
+     * that brings one along is refused whole at the compact door, profile and all, as a profile ctl is. A sealed profile
+     * reaching us off the board would be a rename nobody's radio link vouched for. The same message without the profile
+     * is the control: it lands.
+     */
+    @Test
+    fun aProfileRidingAMessageReceiptOrReactionIsRefusedAtTheCompactDoor() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinLoraPeer(alice)
+            val nameBefore = rig.peerMap.getValue(alice.nodeId).name
+            val forged = ProfilePayload(name = "Mallory", status = "", version = 9L)
+            val mine = FrameId.new()
+            rig.msgMap[mine] =
+                MessageEntity(
+                    id = mine,
+                    senderId = rig.self.nodeId,
+                    recipientId = alice.nodeId,
+                    conversationId = alice.nodeId,
+                    body = "x",
+                    sentAt = 1L,
+                    received = false,
+                )
+            val smuggled =
+                listOf(
+                    MessageContent(body = "hello", pr = forged),
+                    MessageContent(body = "", ctl = MessageContent.CTL_RECEIPT, acks = listOf(mine), pr = forged),
+                    MessageContent(body = "", ctl = MessageContent.CTL_REACTION, rp = ReactionPayload(mine, "👍"), pr = forged),
+                )
+            val ids = smuggled.map { content -> FrameId.new().also { rig.pipeline.deliverLoraDirect(openedFrom(alice, it, content)) } }
+
+            assertEquals(3L, rig.drops(DropReason.LORA_DIRECT_REFUSED))
+            ids.forEach { assertNull("nothing a smuggling frame carried is saved", rig.msgMap[it]) }
+            assertTrue("the receipt ticked nothing", rig.receiptMap.isEmpty())
+            coVerify(exactly = 0) { rig.reactions.apply(any()) }
+            assertEquals("the profile was not applied", nameBefore, rig.peerMap.getValue(alice.nodeId).name)
+
+            val plain = FrameId.new()
+            rig.pipeline.deliverLoraDirect(openedFrom(alice, plain, MessageContent(body = "hello")))
+            assertEquals("hello", rig.msgMap[plain]?.body)
+            assertEquals(3L, rig.drops(DropReason.LORA_DIRECT_REFUSED))
+        }
+
     // --- a frame id another sender holds (the receive gates ask which sender holds the id) ---
 
     /** A message row [sender] holds under [id], addressed to us, as its own delivery would have written it. */
@@ -11014,6 +11122,45 @@ class InboundPipelineTest {
                 rig.talkHops,
             )
         }
+
+    /**
+     * A walkie chunk reaches the call layer only from an accepted contact who is not blocked (docs/VOICE_CALLS.md §3.11):
+     * one of the two shapes the unsigned door admits, so the refusal ladder in handleTalk is all that stands between a
+     * stranger, or someone blocked, and this phone's speaker. Alice's chunk after her unblock is the barrier: it reaches
+     * the call, so the two before it were refused rather than not yet handled.
+     */
+    @Test
+    fun aTalkChunkFromABlockedOrUnacceptedSenderNeverReachesTheCall() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val stranger = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.peerMap[alice.nodeId] = rig.peerMap.getValue(alice.nodeId).copy(verified = true)
+            rig.pinRatchetCapable(stranger, RatchetCrypto.generateKeyPair().pub) // pinned, never accepted
+            val fromAlice = V2Author(alice, rig)
+            val fromStranger = V2Author(stranger, rig)
+
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, talkOf(fromAlice.dm("t-blocked", "chunk")), kind = TransportKind.Bluetooth)
+            rig.deliver(stranger, talkOf(fromStranger.dm("t-stranger", "chunk")), kind = TransportKind.Bluetooth)
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, talkOf(fromAlice.dm("t-ok", "chunk")), kind = TransportKind.Bluetooth)
+
+            assertEquals(listOf(Triple(alice.nodeId, alice.nodeId, TransportKind.Bluetooth)), rig.talkHops)
+        }
+
+    /** [chat]'s sealed DM as a walkie chunk: the same seal under `FrameType.TALK`, as `MeshManager.sendCallTalk` writes it. */
+    private fun talkOf(chat: RelayEnvelope): RelayEnvelope =
+        RelayEnvelope(
+            type = FrameType.TALK,
+            id = chat.id,
+            senderId = chat.senderId,
+            sentAt = chat.sentAt,
+            recipientId = chat.recipientId,
+            payload = chat.payload,
+        )
 
     // --- direct-link signals (ADR 2026-10.a5yj): cast-only, signed, sealed on a confirmed session ---
 

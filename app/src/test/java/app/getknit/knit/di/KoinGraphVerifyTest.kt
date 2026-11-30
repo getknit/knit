@@ -19,6 +19,8 @@ import app.getknit.knit.fieldlog.FieldTap
 import app.getknit.knit.identity.IdentitySource
 import app.getknit.knit.mesh.RadioSupport
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
+import app.getknit.knit.mesh.inet.LinkPeers
+import app.getknit.knit.mesh.inet.LinkScope
 import app.getknit.knit.mesh.lora.BoardPlane
 import app.getknit.knit.mesh.lora.LoraAuthorCheck
 import app.getknit.knit.mesh.spool.FreeKeyJournal
@@ -26,6 +28,7 @@ import app.getknit.knit.mesh.spool.SpoolTicketJournal
 import app.getknit.knit.mesh.spool.TicketKeyJournal
 import app.getknit.knit.moderation.NameScreen
 import app.getknit.knit.moderation.TextModerator
+import app.getknit.knit.translate.TranslateEngine
 import app.getknit.knit.ui.call.stt.SttModelFiles
 import com.google.crypto.tink.KeysetHandle
 import kotlinx.coroutines.CoroutineDispatcher
@@ -38,7 +41,7 @@ import org.koin.test.verify.verify
 import java.io.File
 
 /**
- * The whole production graph — the four modules `KnitApplication` starts — checked without building it:
+ * The whole production graph — every module `KnitApplication` starts in this variant — checked without building it:
  * every constructor parameter of every definition must resolve to another definition. A type a module never
  * provides is a crash at first use on the phone (or, in a test, an exception that surfaces as the *next*
  * class's failure, `testing.md`'s `UncaughtExceptionsBeforeTest`), so it fails here instead, named.
@@ -57,8 +60,12 @@ class KoinGraphVerifyTest {
         val devView = listOfNotNull(devViewModule()).toTypedArray()
         // And the face detector's (di/FaceRedactionWiring, ADR 2026-10.whkk) where this variant wires it.
         val faceRedaction = listOfNotNull(faceRedactionModule()).toTypedArray()
+        // And the offline translation's (di/TranslateWiring, ADR 2026-10.t2h6) and the direct links' (di/DirectLinkWiring,
+        // ADR 2026-10.a5yj) where this variant wires them: both on in debug, so a definition either lacks crashes there.
+        val translate = listOfNotNull(translateModule()).toTypedArray()
+        val directLinks = listOfNotNull(directLinkModule()).toTypedArray()
         module {
-            includes(appModule, meshModule, moderationModule, uiModule, *calls, *devView, *faceRedaction)
+            includes(appModule, meshModule, moderationModule, uiModule, *calls, *devView, *faceRedaction, *translate, *directLinks)
         }.verify(extraTypes = extraTypes + noLiveCalls)
     }
 
@@ -138,6 +145,12 @@ class KoinGraphVerifyTest {
                 // inline by `loraPlaneOf` over each kind's qualified link.
                 BoardPlane::class,
                 LoraAuthorCheck::class,
+                // The translator's engine: `get<SlimtEngine>()` handed over as the seam it implements (di/TranslateWiring).
+                TranslateEngine::class,
+                // The direct links' seams over the mesh, built inline so neither graph needs the other first
+                // (di/DirectLinkWiring): the transport's MeshLinkScope and the links' MeshLinkPeers.
+                LinkScope::class,
+                LinkPeers::class,
             )
     }
 }
