@@ -46,16 +46,17 @@ class BleEndOfWindowTest {
     @Test
     fun seesNewcomersFallsAtOnceOnTheOffEdges() {
         val stop = body("override fun stop()")
-        // Only the start fence's close comes before it (#292), which waits at most for a start body's raise in progress.
-        val afterFence =
+        // Only the start fence's close (#292), which waits at most for a start body's raise in progress, and the scanner's
+        // stop (ADR 2026-11.tmkt: no scan result lands during the rest of the stop), neither of which suspends, come first.
+        val statements =
             stop
                 .trimStart('{')
-                .trim()
-                .removePrefix("closeFence()")
-                .substringAfter('\n')
-                .trim()
-        assertTrue("stop() closes the start fence first", stop.trimStart('{').trim().startsWith("closeFence()"))
-        assertTrue("stop() takes the off edge first after the fence", afterFence.startsWith("newcomersOff("))
+                .lines()
+                .map { it.substringBefore("//").trim() }
+                .filter(String::isNotEmpty)
+        assertTrue("stop() closes the start fence first", statements[0] == "closeFence()")
+        assertTrue("stop() stops the scanner right after the fence", statements[1] == "scanner.stop()")
+        assertTrue("stop() takes the off edge next", statements[2].startsWith("newcomersOff("))
         val off = source.substringAfter("BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF ->")
         val inline = off.substringBefore("scope.launch")
         assertTrue("the off edge clears it inline, before the teardown launches", "newcomersOff(" in inline)

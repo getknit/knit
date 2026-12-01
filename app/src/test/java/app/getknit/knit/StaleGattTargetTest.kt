@@ -250,7 +250,7 @@ class StaleGattTargetTest {
         // The read slot's path from the payload to the dial target: each hop defaults to null, which withholds nothing.
         assertTrue("gattReadSlot=readSlot" in inside("offerGattBlind"))
         assertTrue("gattReadSlot=item.gattReadSlot" in inside("readBlind"))
-        assertTrue("readEnd=false,heard.readSlot)" in inside("onScanResult"))
+        assertTrue("readEnd=false,heard.readSlot)" in inside("onAdmittedScanResult"))
         assertTrue("readEnd=true,gattPayloads.readSlot(address))" in inside("maybeReadGatt"))
     }
 }
