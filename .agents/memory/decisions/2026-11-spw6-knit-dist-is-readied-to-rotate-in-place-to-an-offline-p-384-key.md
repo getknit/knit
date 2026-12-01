@@ -8,7 +8,7 @@ topics: [release, fdroid, security, signing, transfer]
 
 # ADR 2026-11.spw6 — knit-dist is readied to rotate in place to an offline P-384 key
 
-Status: Proposed (2026-11-30). A recommendation for the maintainer to accept, amend or reject. It records research
+Status: Proposed (2026-11-30). Discussion: getknit/knit#67. A recommendation for the maintainer to accept, amend or reject. It records research
 and a plan only: no key, signing config, workflow or fdroiddata file changed with it. It would supersede
 `context/distribution.md`'s "treat it as permanent". ADR 014's one-way door is a different claim: it concerns moving
 to F-Droid's own key, and it still holds, since no lineage runs from `knit-dist` to F-Droid's key.
