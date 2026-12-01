@@ -1128,9 +1128,9 @@ servers a call would use, and never the username or password of an own server.
 ### 3.15 A group mesh call: the walkie on a group
 
 Members of a group in range of each other can share one walkie channel: each burst a member speaks plays on every
-member's phone that joined. Starting a call notifies the members in range and never rings. It is experimental, debug
-builds only (`di/CallWiring.GROUP_WALKIE_WIRED`), until a field trial and #355's packet sizes clear it. ADR 2026-11.ry36
-records why. A call is a session whose id its starter mints (`call/GroupWalkie.kt`, `GroupCallManager`). Two frame
+member's phone that joined. Starting a call notifies the members in range and never rings. It ships in every build since
+2.14.0-alpha.0 (`BuildConfig.GROUP_MESH_CALLS`, `-PgroupMeshCalls=`), off with mesh calls; a field trial, a clock-skew
+trial and #355's packet sizes are still owed before a stable release. ADR 2026-11.ry36 records why. A call is a session whose id its starter mints (`call/GroupWalkie.kt`, `GroupCallManager`). Two frame
 types carry it, both signed, relayed one hop and never custodied: the `gcall` beacon, sealed on the group's sender-key
 ratchet, and the `gtalk` chunk, sealed under the speaker's talk key (`mesh/crypto/GroupTalkSeal`). `.agents/context/
 crypto.md`'s group walkie entry has the seal rules.

@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.security.SecureRandom
 
 /**
- * The group walkie session this phone is in (experimental, the group mesh call, ADR 2026-11.ry36: debug builds only):
+ * The group walkie session this phone is in (the group mesh call, ADR 2026-11.ry36):
  * session [id] on group [groupId], heard by the group's other [members] — its roster less departed, blocked and
  * unaccepted members, as `GroupWalkieEntry` hands them. Each of their chunks is tagged [tag] like a 1:1 session's
  * ([TalkWire.tagOf]), and [heard] is when each member's last chunk came, on this phone's clock, to within

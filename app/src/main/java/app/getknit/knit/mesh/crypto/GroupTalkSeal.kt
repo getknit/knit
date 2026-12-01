@@ -5,8 +5,8 @@ import com.google.crypto.tink.subtle.Hkdf
 import java.io.ByteArrayOutputStream
 
 /**
- * The payload of a [app.getknit.knit.mesh.protocol.FrameType.GROUP_TALK] frame (experimental, the group mesh call's
- * Phase 1, debug builds only): one walkie chunk sealed under its speaker's talk key, which the speaker's `gcall` beacon
+ * The payload of a [app.getknit.knit.mesh.protocol.FrameType.GROUP_TALK] frame (the group mesh call,
+ * ADR 2026-11.ry36): one walkie chunk sealed under its speaker's talk key, which the speaker's `gcall` beacon
  * handed every member on the group's sender-key ratchet. One frame per chunk for the whole group, so the seal is a
  * symmetric one under a key all members hold, not a ratchet step per member:
  *

@@ -460,7 +460,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     lines; credentials are never logged). Each `webrtc: route <local>/<remote> (<libwebrtc's reason>)` is followed by
     `webrtc: pairs …`: every answered candidate pair, fastest first, with its round trip and the selected one starred —
     what a switch to a relay pair was chosen on.
-  - **The group walkie** (group mesh calls, ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15, debug builds only,
+  - **The group walkie** (group mesh calls, ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15,
     `GROUP_WALKIE_WIRED`): `--es op groupstart --es group <groupId|name>` joins the call of a group this phone is in
     (named by its id, or by its shared name when that names one group) as its chat's Mesh call button does: the session
     the group's beacons offer, or a new one. It replies its `session` id, `groupId` and the `members` it sends to.

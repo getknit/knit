@@ -147,7 +147,8 @@ lines.
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
   button and band (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCallOffer`, `GroupCallNotice`),
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-14). Debug builds only. A call is a session
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-14). `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
+  (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and
   each chunk is one signed `gtalk` frame per link, one relay hop, never custodied; an overhear on a link leaves its sender out
   of a relay of either type and never cancels it (`MeshRouter.countOverheard`, `firstHeard`; off a link a hop is a

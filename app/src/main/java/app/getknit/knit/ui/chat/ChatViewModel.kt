@@ -891,7 +891,7 @@ class ChatViewModel(
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
-    // A group's Mesh call button and band (ADR 2026-11.ry36, debug builds only, `GROUP_WALKIE_WIRED`): it joins the
+    // A group's Mesh call button and band (ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`): it joins the
     // group's call. Null everywhere else, which offers a group no call.
     private val groupWalkie: GroupWalkieEntry? = null,
     // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s

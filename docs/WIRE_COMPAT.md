@@ -42,7 +42,7 @@ Each evolves independently; bump the right one:
   `blobprog` (a file receiver's progress report to its sender: unsigned, point-to-point, ADR 2026-10.nsr7),
   `blobcancel` (an asker withdraws its ask: unsigned, point-to-point, ADR 2026-10.nsr7),
   `gcall` and `gtalk` (the group walkie's key beacon and chunk: signed, non-custodial, relayed one hop by type and only
-  once verified; debug builds only, ADR 2026-11.ry36; `.agents/context/crypto.md`). The beacon's sealed `gt` payload
+  once verified; in every build since 2.14.0-alpha.0, ADR 2026-11.ry36; `.agents/context/crypto.md`). The beacon's sealed `gt` payload
   gained `p` additively: absent on a here, so a here is Phase 1's bytes, and 1 on a leave, whose `k` is empty and never
   padded (a decoder without `p` must not read a key out of a leave). It gained `g` additively too (ADR 2026-11.ry36's
   amendment of 2026-11-27): absent on every group-sealed beacon, which keeps its bytes, and the group's id on the

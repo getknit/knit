@@ -104,7 +104,7 @@ object FrameType {
     const val LINK = "link"
 
     /**
-     * A group walkie speaker's key beacon (experimental, the group mesh call's Phase 1, debug builds only): a
+     * A group walkie speaker's key beacon (the group mesh call, ADR 2026-11.ry36): a
      * [ChatContent] sealed once per join on the group's sender-key ratchet, whose `MessageContent` is a
      * `CTL_GROUP_TALK_KEY` carrying the speaker's per-join talk key ([GroupTalkKeyPayload]). Signed, flooded one relay
      * hop at most (`MeshRouter.scheduleRelay` caps its ttl at 1, whatever the wire says) and re-sent verbatim every
@@ -116,7 +116,7 @@ object FrameType {
     const val GROUP_CALL = "gcall"
 
     /**
-     * One chunk of a group walkie burst (experimental, the group mesh call's Phase 1, debug builds only): a walkie
+     * One chunk of a group walkie burst (the group mesh call, ADR 2026-11.ry36): a walkie
      * chunk sealed under its speaker's talk key (`mesh/crypto/GroupTalkSeal`), named in clear by the key's id. Signed,
      * addressed to nobody and flooded one relay hop at most, like [GROUP_CALL]: one frame per chunk for the whole
      * group instead of a pairwise [TALK] per member. Never in the unsigned door (`isTalkShape` stays `talk` alone).

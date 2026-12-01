@@ -273,8 +273,8 @@ data class MessageContent(
         const val CTL_APP_UPDATE = 12
 
         /**
-         * [ctl]: [gt] is a group walkie speaker's talk key (experimental, the group mesh call's Phase 1, debug builds
-         * only): sealed once per join on the group's sender-key ratchet and re-sent verbatim in a signed, non-custodial
+         * [ctl]: [gt] is a group walkie speaker's talk key (the group mesh call, ADR
+         * 2026-11.ry36): sealed once per join on the group's sender-key ratchet and re-sent verbatim in a signed, non-custodial
          * `gcall` beacon (`MeshManager.sendGroupTalkKey`), or, to one member who came back past the call's rekey budget,
          * sealed fresh on the pair's DM ratchet in a `gcall` addressed to them, naming its group in [gt]'s `g`
          * (`MeshManager.sendGroupTalkKeyTo`, ADR 2026-11.ry36's amendment). Acted on only in those beacons

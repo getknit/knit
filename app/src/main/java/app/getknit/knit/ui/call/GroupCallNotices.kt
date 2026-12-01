@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
  * The group mesh call's heads-up (ADR 2026-11.ry36, docs/VOICE_CALLS.md C-3.15-8): follows [calls]' offers, the session
  * this phone is in and the per-chat mutes, and posts what [GroupCallAlerts] decides through [notifier]. The title is
  * the group's as the call screen names it ([groupCallTitle]), the speaker the chat's label for the member, and the face
- * the group's stored photo, never anything a beacon carried. Debug builds only, where the group walkie is wired.
+ * the group's stored photo, never anything a beacon carried. Only where the group walkie is wired (`GROUP_WALKIE_WIRED`).
  */
 class GroupCallNotices(
     private val context: Context,

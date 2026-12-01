@@ -495,7 +495,7 @@ LoRa plane (2026-09.ggq4).
   `MeshRouter.ONE_HOP_TYPES` / `verifyOneHop`, `GroupCallManager.FRESH_MS`, or the `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
   `GROUP_CALL_MALFORMED` / `GROUP_TALK_UNOPENED` / `GROUP_WALKIE_STALE` / `ONE_HOP_UNVERIFIED` drops:** READ ADR 2026-11.ry36,
   `.agents/memory/roadmap.md`'s "Group mesh calls" entry and `GroupTalkSeal`'s KDoc (`docs/VOICE_CALLS.md` §3.15).
-  Debug builds only (`GROUP_WALKIE_WIRED`). A beacon is a `CTL_GROUP_TALK_KEY` sealed **once per (group, sid, kid, phase)** on
+  Wired where `GROUP_WALKIE_WIRED` is (`BuildConfig.GROUP_MESH_CALLS`, every build since 2.14.0-alpha.0). A beacon is a `CTL_GROUP_TALK_KEY` sealed **once per (group, sid, kid, phase)** on
   the group sender-key ratchet under `GroupTalkSeal.beaconAad` (no frame id, no `sentAt`) and re-sent verbatim in fresh
   signed envelopes at ttl 1; a seal per beacon would mint an epoch every ~67 minutes and run receivers into
   `MAX_ADOPTIONS_PER_DAY`. The seals sit in a three-slot access-ordered cache (the live here, its leave, the next key's

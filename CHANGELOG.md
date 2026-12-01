@@ -22,6 +22,9 @@ document:
 
 ### Added
 
+- A group can now hold a mesh call. Tap Mesh call in a group chat, and members in range of you, or one phone
+  away, hear each other's push-to-talk messages without the Internet. Other members get a notification instead
+  of a ring; anyone on an older version of Knit won't hear the call.
 - Adding someone from their contact link or code now sends them a request to add you back. It shows in their
   Message requests once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other
   phones, and they tap Add instead of scanning your code.

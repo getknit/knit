@@ -8,7 +8,8 @@ topics: [calls, wire, crypto, groups]
 
 # ADR 2026-11.ry36 — A group mesh call is an open walkie channel on its group
 
-Status: Accepted (2026-11-26), debug builds only (`di/CallWiring.GROUP_WALKIE_WIRED`) until the field trial and #355
+Status: Accepted (2026-11-26); in every build since 2.14.0-alpha.0 (`BuildConfig.GROUP_MESH_CALLS`, the amendment of
+2026-12-01), with the field trial, a clock-skew trial and #355 still owed before a stable release
 
 **What was observed.** The walkie (ADR 2026-10.79yb, `docs/VOICE_CALLS.md` §3.11) is 1:1 at every layer. Members of a
 group in range of each other could not all hear one another's bursts. The Phase 1 spike (2026-11-25, branch
@@ -284,3 +285,23 @@ beacons before.
   heard and a session of her own, merged by glare; (n) no key minted while she was out; (o) two sessions offered
   pairwise, the hostile one refused; (j) the flipper's pairwise sends bounded; (p) a member who entered before one
   member's pairwise HERE landed is still handed it.
+
+## Amendment 2026-12-01 — an alpha ships it
+
+**What was decided.** The maintainer turned group mesh calls on in release builds for 2.14.0-alpha.0, ahead of the
+gates this record set for them (a field trial with a member reached only through a relay, a clock-skew trial, #355's
+packet sizes), on a three-phone trial of the 2026-11-27 fixes before the tag. An alpha reaches testers who chose it, and
+the trials it skips stay owed before a stable release.
+
+**What changed.**
+
+- `BuildConfig.GROUP_MESH_CALLS` (`-PgroupMeshCalls=true|false`) is the one switch: on in every build, and never without
+  mesh calls, so the slim APK leaves it out with them. `di/CallWiring.GROUP_WALKIE_WIRED` is `WALKIE_WIRED &&
+  GROUP_MESH_CALLS`, where it was `BuildConfig.DEBUG`.
+- A release build therefore advertises `CAP_GROUP_WALKIE`, offers a group thread's Mesh call (C-3.15-2), takes `gcall`
+  and `gtalk`, and relays them one hop. About › Build info lists the flag.
+
+**Still owed before a stable release.** The field trial (a member reached only through a relay, Coded PHY at range,
+loss, delay and battery), the clock-skew trial, #355, and the follow-ups the reviews of 2026-12-01 left: the member a
+pairwise HERE is addressed to relays it on, and a heal now runs its window's full ten minutes (about 30 pairwise HEREs
+per member per joined phone), where a proof that the member holds our key would let it stop sooner.

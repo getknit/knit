@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
- * What the group walkie does on the app scope (ADR 2026-11.ry36, debug builds only), beside the call surfaces:
+ * What the group walkie does on the app scope (ADR 2026-11.ry36), beside the call surfaces:
  * - each session this phone leaves gets its LEAVE beacon ([sendLeave]), unless the leaver sent it itself before leaving
  *   the group ([GroupCallLeft.sendLeave]), and, where the call ended here, its line in the group's thread ([saveRecord],
  *   docs/VOICE_CALLS.md C-3.15-10);

@@ -179,12 +179,13 @@ val WALKIE_OWN_LINES: Boolean = STT_WIRED && BuildConfig.DEBUG
 val OWN_ICE_WIRED: Boolean = LIVE_CALLS_WIRED && BuildConfig.DEBUG
 
 /**
- * The group walkie (the group mesh call's Phase 1 spike): a walkie session every member of a group who joins hears, each
- * burst going to every member as an ordinary pairwise `talk` frame, so nothing about it is on the wire. Debug builds only,
- * with the walkie: a session is joined through the debug bridge (`…debug.CALL --es op groupjoin`). Off, no
- * [GroupCallManager] is built and [CallManager] and [WalkieTalk] serve 1:1 calls alone. Not `const`, as [OWN_ICE_WIRED].
+ * The group walkie, a "Mesh call" in a group thread (docs/VOICE_CALLS.md §3.15, ADR 2026-11.ry36): a group's open walkie
+ * channel, announced by signed `gcall` beacons and carried in signed one-hop `gtalk` chunks. The one read of
+ * `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 (`-PgroupMeshCalls=` overrides), and never
+ * without the walkie. Off, no [GroupCallManager] is built, [CallManager] and [WalkieTalk] serve 1:1 calls alone, the
+ * profile carries no `CAP_GROUP_WALKIE`, and the pipeline drops both frame types unread.
  */
-val GROUP_WALKIE_WIRED: Boolean = WALKIE_WIRED && BuildConfig.DEBUG
+const val GROUP_WALKIE_WIRED: Boolean = WALKIE_WIRED && BuildConfig.GROUP_MESH_CALLS
 
 /** The Calls screen's route and Settings row: which incoming calls it takes, then its live rows and speech section. */
 const val CALL_SETTINGS_WIRED: Boolean = CALLS_WIRED

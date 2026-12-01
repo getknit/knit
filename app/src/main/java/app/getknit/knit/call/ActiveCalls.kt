@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.stateIn
 
 /**
  * The call the surfaces draw (the system's call, the call service, the call bar, the call screen and its notification's
- * actions), where this build runs the group walkie (the group mesh call's Phase 1, debug builds only): [calls]' 1:1 call,
+ * actions), where this build runs the group walkie (`GROUP_WALKIE_WIRED`): [calls]' 1:1 call,
  * or [groups]' session drawn as a connected walkie call on its group ([CallState.group], [asCallState]) — whichever
  * began last, since the phone holds one at a time. A session left is drawn ended until the next call begins, as a
  * call's end is.

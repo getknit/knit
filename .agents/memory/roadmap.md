@@ -256,13 +256,14 @@ doc). **Don't start a deferred item without explicit direction.**
     bytes/s, battery) whose numbers set Phase 2's beacon period and link holds. The first lab trial (2026-11-25) found a
     phone whose call audio is on a Bluetooth headset (SCO) stalls its Bluetooth links for seconds, a pre-existing walkie
     issue filed as #362.
-  - **Phase 2, the wire** (ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15; still debug-only, the maintainer keeping
-    `GROUP_WALKIE_WIRED` for now): built 2026-11-26. A session id per call; HERE and LEAVE beacons; offers from the
+  - **Phase 2, the wire** (ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15): built 2026-11-26; the 2026-11-27 trial's two
+    bugs fixed 2026-12-01 (the pairwise HERE, a relay an overhear never cancels); on in release builds from
+    2.14.0-alpha.0 (`BuildConfig.GROUP_MESH_CALLS`). A session id per call; HERE and LEAVE beacons; offers from the
     beacons of a session not joined; the heads-up on the Groups channel and the thread's band (notify, never ring);
     bounded glare; a rekey on each roster change; `CAP_GROUP_WALKIE`; per-link metering and verify-before-relay of both
-    types; a record line; transcripts naming their speaker. Still owed before a release build: the field trial (a member
+    types; a record line; transcripts naming their speaker. Still owed before a stable release: the field trial (a member
     reached only through a relay, Coded PHY at range, loss and delay against the Phase 1 targets, battery), a clock-skew
-    trial, #355's packet sizes and a `BuildConfig` flag.
+    trial and #355's packet sizes.
   - **Phase 3:** group casts through a spool (C-7.7-13 forbids them now), more than one hop, aggregated loss reports,
     and a full-duplex live conference on a Wi-Fi Direct group among neighbours.
 

@@ -201,7 +201,7 @@ internal data class TalkSession(
  * Each burst each way, and each session's totals as it ends, go into the field log ([field], ADR 2026-10.a239's
  * amendment): counts, times and the way to the peer, never a sound.
  *
- * **A group walkie session** ([groups], ADR 2026-11.ry36, debug builds only) is served the same way: each chunk is one
+ * **A group walkie session** ([groups], ADR 2026-11.ry36) is served the same way: each chunk is one
  * group frame every member in range opens ([groupSend]), this phone's talk key is beaconed while it is joined
  * ([beacon]), and the members' bursts play one after another in the order each began to arrive ([SpeakerBursts]);
  * [speaking] names whose plays. It takes no reports, and its transcript names each line's speaker.

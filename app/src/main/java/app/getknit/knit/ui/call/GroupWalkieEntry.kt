@@ -32,7 +32,7 @@ class GroupWalkieJoined(
 }
 
 /**
- * How a phone joins its group's mesh call (ADR 2026-11.ry36, debug builds only): the group chat's Mesh call button, its
+ * How a phone joins its group's mesh call (ADR 2026-11.ry36): the group chat's Mesh call button, its
  * band's Join and the debug bridge all come here. A group has one call: joining takes the session its members' beacons
  * offer ([GroupCallManager.offers]), or starts one, whose HERE beacons then offer it to the rest.
  *

@@ -328,7 +328,7 @@ class InboundPipeline(
         kind: TransportKind,
     ) -> Unit =
         { _, _, _, _, _, _ -> },
-    // Whether this build runs the group walkie (`GROUP_WALKIE_WIRED`, debug builds only): without it a `gcall` or `gtalk`
+    // Whether this build runs the group walkie (`GROUP_WALKIE_WIRED`): without it a `gcall` or `gtalk`
     // is dropped before anything reads it, so a release build never peeks a beacon. False by default, so every rig chooses.
     private val groupWalkieWired: Boolean = false,
     // A group walkie beacon, opened from its `gcall` frame ([handleGroupCall]) once every gate passed and its shape held,

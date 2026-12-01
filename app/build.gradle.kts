@@ -276,6 +276,14 @@ val meshCallsInDebug = meshCalls ?: true
 val meshCallsInRelease = meshCalls ?: true
 val callsInDebug = liveCallsInDebug || meshCallsInDebug
 val callsInRelease = liveCallsInRelease || meshCallsInRelease
+// Group mesh calls (ADR 2026-11.ry36, docs/VOICE_CALLS.md §3.15): the group walkie, a group's walkie channel on the
+// walkie's own wiring. ON in every build since 2.14.0-alpha.0 (the ADR's 2026-12-01 amendment; debug-only before),
+// overridable with `-PgroupMeshCalls=true|false`, and never on without mesh calls, so the slim APK leaves it out with
+// them. No library of its own, so it decides only what is wired; the defaults live in source so F-Droid's -P-free
+// rebuild stays identical.
+val groupMeshCalls = (project.findProperty("groupMeshCalls") as? String)?.toBoolean()
+val groupMeshCallsInDebug = (groupMeshCalls ?: true) && meshCallsInDebug
+val groupMeshCallsInRelease = (groupMeshCalls ?: true) && meshCallsInRelease
 val sttInDebug = (stt ?: true) && callsInDebug
 val sttInRelease = (stt ?: true) && callsInRelease
 // Offline message translation (ADR 2026-10.t2h6): introduced at 2.11.0, so ON in every build type (the ADR's 2026-11-08
@@ -478,6 +486,7 @@ android {
         // Live calls, mesh calls, speech and Knit Anywhere are ON in debug so a lab build runs them; see `calls` above.
         buildConfigField("boolean", "LIVE_CALLS", liveCallsInDebug.toString())
         buildConfigField("boolean", "MESH_CALLS", meshCallsInDebug.toString())
+        buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInDebug.toString())
         buildConfigField("boolean", "STT", sttInDebug.toString())
         // Translation is ON unless `-Ptranslate=false` or the slim preset; see `translate` above.
         buildConfigField("boolean", "TRANSLATE", translate.toString())
@@ -611,6 +620,9 @@ android {
             // WebRTC, core-telecom and Moonshine (see `calls` above).
             buildConfigField("boolean", "LIVE_CALLS", liveCallsInRelease.toString())
             buildConfigField("boolean", "MESH_CALLS", meshCallsInRelease.toString())
+            // Group mesh calls are introduced at 2.14.0-alpha.0: on in a shipped artifact, off with mesh calls (the slim
+            // APK); see `groupMeshCalls` above.
+            buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())
             // Translation is introduced at 2.11.0: on in a shipped artifact, off in the slim APK; see `translate` above.
             buildConfigField("boolean", "TRANSLATE", translate.toString())
