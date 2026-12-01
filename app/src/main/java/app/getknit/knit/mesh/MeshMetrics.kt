@@ -314,7 +314,8 @@ enum class DropReason {
      * A group walkie key beacon (`gcall`, the group mesh call's Phase 1) for a group this phone holds whose sender is not
      * one of its current members, is departed, blocked or not accepted (`InboundPipeline.handleGroupCall`). A beacon for
      * a group this phone does not hold is carrier traffic and is not counted. Never reset-triggering: the beacon has its
-     * own path and touches no ratchet before the gate.
+     * own path and touches no ratchet before the gate. A pairwise HERE (`InboundPipeline.handlePairwiseBeacon`, ADR
+     * 2026-11.ry36's amendment) is refused by the same gate once it opened, for the group its seal names.
      */
     GROUP_CALL_REFUSED,
 
@@ -322,7 +323,10 @@ enum class DropReason {
      * A group walkie key beacon for a group this phone holds, from a member it accepts, that did not open: not the group
      * form, a group seal that failed (no seed yet, a duplicate, a bad header, an AEAD failure) or content this build
      * cannot read. Never reset-triggering and never a key request (#218): the beacon is re-sent verbatim every 20 s, and
-     * the group's own frames, not this one, carry the evidence the seed path reads.
+     * the group's own frames, not this one, carry the evidence the seed path reads. Also a pairwise HERE addressed to us
+     * that is not the named v2 DM form with a plain header, or whose DM seal failed to open (a duplicate included). Never
+     * reset-triggering either, though the frame is signed: it is live or lost, sealed fresh every 20 s, and a reset bought
+     * by three of them would cost the pair its session for a call's key.
      */
     GROUP_CALL_UNOPENED,
 
@@ -347,16 +351,19 @@ enum class DropReason {
      * beacon's shape (ADR 2026-11.ry36): a session id `FrameId.new` never mints, a here whose key is not 32 bytes, a
      * leave that carries a key, or a phase this build does not know. Dropped on the peek, never committed, and never
      * handed to the call layer. Never reset-triggering and never a key request: the seal opened, so the ratchet is fine,
-     * and only the sender's own build is wrong.
+     * and only the sender's own build is wrong. A group-sealed beacon whose payload names a group (`g`, the pairwise
+     * form's alone) is malformed too, and so is a pairwise one that is not a here.
      */
     GROUP_CALL_MALFORMED,
 
     /**
      * A one-hop frame (`MeshRouter.ONE_HOP_TYPES`: a group walkie beacon or chunk) this phone would have relayed, refused
      * the relay because it is not signed by its sender under a key this phone has pinned (`InboundPipeline.verifiesOneHop`,
-     * the security design pass of 2026-11-26). Counted per refused relay, not per drop: the pipeline still judges the copy
-     * for delivery. What keeps a stranger minting ids or signatures from spending an honest relay's walkie budget at every
-     * phone downstream of it. Never reset-triggering: nothing was opened.
+     * the security design pass of 2026-11-26), or because its signed `sentAt` is more than `GroupCallManager.FRESH_MS` from
+     * this phone's clock (the design pass of 2026-11-27: a recording re-aired later). Counted per refused relay, not per
+     * drop: the pipeline still judges the copy for delivery. What keeps a stranger minting ids or signatures, or a replayer,
+     * from spending an honest relay's walkie budget at every phone downstream of it. Never reset-triggering: nothing was
+     * opened.
      */
     ONE_HOP_UNVERIFIED,
 }
@@ -735,6 +742,7 @@ class MeshMetrics {
     private val groupSeedsHeld = AtomicLong()
     private val groupSeedsReplayed = AtomicLong()
     private val groupKeyRequestsSent = AtomicLong()
+    private val groupTalkKeysPairwise = AtomicLong()
     private val groupRootsMinted = AtomicLong()
     private val groupRootsAdopted = AtomicLong()
     private val groupCustodyRefused = AtomicLong()
@@ -1424,6 +1432,15 @@ class MeshMetrics {
     /** A ratchet-eligible group message that fell back to the v1 per-member wrap (seal returned null). */
     fun onGroupSealedV1Fallback() {
         groupSealedV1Fallback.incrementAndGet()
+    }
+
+    /**
+     * One group walkie HERE sealed to a single member on the DM ratchet and sent (`MeshManager.sendGroupTalkKeyTo`, ADR
+     * 2026-11.ry36's amendment): the heal for a member who rejoined past the call's rekey budget. Bounded per member by
+     * `PairwiseWindows`, so a climb past that bound is a bug.
+     */
+    fun onGroupTalkKeyPairwise() {
+        groupTalkKeysPairwise.incrementAndGet()
     }
 
     /** One epoch-seed ctl DM originated toward a member (distributions + re-sends). */
@@ -2434,6 +2451,7 @@ class MeshMetrics {
             groupRootsMinted = groupRootsMinted.get(),
             groupRootsAdopted = groupRootsAdopted.get(),
             groupCustodyRefused = groupCustodyRefused.get(),
+            groupTalkKeysPairwise = groupTalkKeysPairwise.get(),
         )
 
     /** The [Snapshot.Files] counters alone, read now. */
@@ -2798,6 +2816,8 @@ class MeshMetrics {
             val groupRootsAdopted: Long = 0,
             // ADR 2026-10.7mqm: a group frame custody would not carry (a roster that does not derive, a non-member).
             val groupCustodyRefused: Long = 0,
+            // ADR 2026-11.ry36's amendment: a group walkie HERE sealed to one member on the DM ratchet.
+            val groupTalkKeysPairwise: Long = 0,
         )
 
         /** Blobs over the radio links: files sent on each plane, blob asks handled, and cut transfers resumed (#116). */

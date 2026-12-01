@@ -84,8 +84,10 @@ The maintainer decided on 2026-11-25:
     flip, and past four a day its receivers' adoption budget (`MAX_ADOPTIONS_PER_DAY`) darkens that phone's group
     traffic for a day.
   - Past the budget the key stays until the budget returns. A member who left meanwhile can still open the call's
-    beacons. One who came back hears only if it is back within a minute of the last HERE it heard, whose key its own
-    phone kept as an offer; later than that it hears no one whose budget is spent until it returns.
+    beacons. One who came back is handed each member's HERE pairwise (the amendment of 2026-11-27, below) when that
+    member's key was minted while it was in the roster, or its rejoin was inside the rejoin-rekey floor; otherwise it
+    hears only if it is back within a minute of the last HERE it heard, whose key its own phone kept as an offer, and
+    later than that it hears no one whose budget is spent until it returns.
   - A leave and a rejoin can settle into one roster, so the rekey also follows the group's roster clock, the sum of the
     members' leave and rejoin clocks (`GroupRepository.observeRosterClock`). The leave retired the chains under the old
     HERE, so the rejoiner opens only a new one. A departure forces the group's sender-key rekey in its own
@@ -149,7 +151,8 @@ Rejected:
   since a Phase 1 decoder would read zeros as a key. It reads no session id and no talk key.
 - **What stays open.** The 60 s freshness window still bounds a replay to a phone that holds no floor for a key, now
   inside one session only. A pinned Sybil near a relay can spend that relay's walkie bucket downstream, until the bucket
-  is split per sender and keyed on the proven link (#283). A member flipping leave and rejoin still forces an epoch at
+  is split per sender and keyed on the proven link (#283). A recording re-aired past that minute no longer can: a relay
+  hands on no copy stamped more than `FRESH_MS` from its own clock (the amendment of 2026-11-27). A member flipping leave and rejoin still forces an epoch at
   each honest phone's next chat send, since a departure's rekey has no floor (docs/GROUP_FORWARD_SECRECY.md §6.1 floors
   only the rejoin's); the call no longer adds to it past its budget. #355's packet sizes, a field trial with a member reached only through a relay, and a
   clock-skew trial gate release builds and `BuildConfig.GROUP_MESH_CALLS`.
@@ -164,3 +167,120 @@ Rejected:
     - a departed member opening nothing after the rekey;
     - glare converging;
     - no custody rows.
+
+## Amendment 2026-11-27 — a member who came back is handed the HERE pairwise
+
+**What was observed.** The three-phone trial of 2026-11-27 (P7, P8, P9 in one call). P8 left the group and came back,
+which spent the call's two rekeys of the day; it left again, and the others minted no key. It came back about 90 s later,
+inside the rejoin-rekey floor (ADR 2026-09.v6fu) and past `OFFER_MS` after the last HERE it heard. The others logged
+"sending our current seed", but the departure had retired their send chains and nothing had minted since, so there was
+no seed. Their HERE, one cached group seal keyed (group, sid, kid, phase), stayed under the retired epoch, which P8's own
+leave had purged. P8 opened none, was offered nothing, and its Mesh call button started a second session that glare
+never merged. `GroupTalkLabTest`'s scenario (l) reproduces it ("never offered the call: 24 beacons unopened"). A
+rekeyed rejoin past the budget strands the same way.
+
+**Rejected: re-sealing the HERE on the group ratchet.** Each re-seal after a departure mints an epoch at every honest
+sender, out of the four a day each receiver adopts from it (`MAX_ADOPTIONS_PER_DAY`), a budget the chat shares. A
+call-only group already spends base + two rekeys; the heal would take the fourth, and the next departure would darken
+that sender's group chat for the day. A bounded "re-mint once a day" variant broke
+`aMemberFlippingLeaveAndRejoinMintsNoMoreThanTheRekeyBudgetAndStrandsNoChat` either way. The maintainer chose the
+pairwise HERE.
+
+**What changed.**
+
+- **The carrier is an addressed `gcall`.** `MeshManager.sendGroupTalkKeyTo` seals the joined member's current HERE on
+  the pair's DM ratchet: a signed `gcall` at ttl 1, `recipientId` the member, **no group in the envelope**, its payload a
+  `ChatContent` around a v2 DM envelope in the named form. `GroupTalkKeyPayload` gains `g`, the group's id, inside the
+  seal (additive: absent on every group-sealed beacon, `vectors/` `messageContentGroupTalkKeyPairwise`). It is relayed
+  one hop by type and only once verified, as the group HERE is, so it reaches the member as `gtalk` does. It is never
+  custodied, cast, fanned out, sent over a direct link or over LoRa: it goes out on the phone radios alone, to the member
+  when a radio links it, else to every radio neighbour.
+  - Not a DM `chat`, which the security design pass asked for: a chat is custodial (a day, the per-sender quota, and ADR
+    016's permanent holes when it evicts real chat), and one that fails to open feeds the reset heuristic. The crypto
+    design pass ruled for the `gcall`; security-reviewer confirms or disputes it in the code pass.
+  - What the clear says: "M handed R a call frame". A group beacon already carries its group and its sender in the
+    clear, and R beacons as soon as it joins, so this adds little.
+- **Sealed only under a confirmed session** (`confirmedOnly`, judged under the seal's lock): never an X3DH init, never
+  on our own unanswered reset (#290), and with no such session nothing goes in any form, no cleartext and no v1. The next
+  round tries again. `RatchetSessions.sealDm`'s `guard` re-reads, inside the same `locked()` block, that this phone holds
+  the group and is in it, that R is a current member, not departed, and that the call layer still owes R this kid.
+- **Who and when: a window, not one send** (`call/GroupPairwise.kt`, `PairwiseWindows`, under `GroupCallManager`'s lock).
+  - It opens toward R on R's own committed rejoin (`InboundPipeline.onGroupRejoin`, from `reconcileGroup`, rekeyed or
+    floored; never a third party's roster, which re-adds nobody), or on a fresh HERE of R's, R current in this phone's
+    roster, naming another session of the group while this phone is in one: R never heard our session's key, or never
+    heard R's own leave reach us. The roster clock moves only on a member's own signed leave or rejoin, and the rejoin
+    clock only in the commit that cues the window, so the cue is per member and never folded by a settle.
+  - While open, each beacon round (`beaconRound`, the walkie's 20 s loop) seals R one afresh: a ttl-1 frame lost in the
+    air is never re-served, an offer lives a minute, and glare needs a session beaconed twice, so repeated pairwise HEREs
+    raise the member's count and a second session R already minted merges by ordinary glare.
+  - It closes on R leaving the session's members, on our kid changing (a rekey, a glare move), on our leaving the
+    session, after 10 minutes, or when R's budget is spent. Never on R's HERE for our session: that says R is in it, not
+    that R holds our key, since R may have entered from an offer our HERE had not reached (glare counts the HEREs R
+    opened). Closing there stranded R for the rest of the call, our HERE sealed on a chain R dropped; the lab sweep of
+    2026-12-01 found it (`GroupTalkLabTest` (p)), and the maintainer chose to let the window run its course.
+  - A window toward a member starts at most once a minute and sends at most 30 an hour per (group, member), keyed by the
+    member alone so fresh session ids cannot flush the books. Sends are counted (`groupTalkKeysPairwise`).
+- **Never a key minted for a roster without R.** The call layer records, per own key, the members of the roster it was
+  minted for, less every one who left the roster since. A key goes pairwise only to one of them, or to R when R's rejoin
+  was inside the rejoin-rekey floor, which already sends R that epoch's seed (v6fu's accepted cost). Whether the floor
+  held is the rejoin's to say, never a HERE's: a window a HERE of R's opens later (a call R started on coming back)
+  keeps what R's latest rejoin said, and R's next rejoin says it again. Otherwise nothing
+  goes, and the accepted cost above stands: a member whose departure spent a rekey and who came back past the floor hears
+  only once the budget returns.
+- **The receiver** (`InboundPipeline.handlePairwiseBeacon`) takes one as `handleTalk` takes a chunk. Before any open:
+  addressed to us by someone else, signed, no group in the envelope, off a phone radio, within `FRESH_MS` of our clock,
+  from a sender this phone has accepted and not blocked (`GROUP_CALL_REFUSED`, as `handleTalk` refuses a chunk, so
+  nobody the user blocked moves its ratchet; the crypto review of 2026-12-01), the named v2 DM form with a plain header.
+  Then the peek, and the commit in its own write transaction (transaction
+  outer, ratchet mutex inner). A failed open is a bare drop (`GROUP_CALL_UNOPENED`): never `onRatchetFailure`, so never
+  reset evidence, a held reset or a key request (#218), and nothing is written. After the commit: `g` must be a canonical
+  group id (`Conversations.isGroupId`) of a group this phone holds and has not left (nothing is created from it, #281);
+  the beacon a HERE of the beacon's shape (`GROUP_CALL_MALFORMED`); the sender admitted by the group beacon's own gate by
+  this phone's roster (`beaconSenderAdmitted`, never `vetRoster`'s founding rule, #364; `GROUP_CALL_REFUSED`). Then
+  `onGroupBeacon`, under the frame's signed sender and `sentAt`, exactly as a group HERE; the key is zeroed after. No
+  row, no custody, no ack; a copy re-aired is a consumed index.
+- **One meaning per form.** A group-sealed beacon whose `gt` names a group is `GROUP_CALL_MALFORMED`; a pairwise one
+  without `g` is dropped.
+- **A stale copy is never relayed.** `InboundPipeline.verifiesOneHop` also refuses a `gcall` or `gtalk` stamped more than
+  `FRESH_MS` from the relay's clock, either way (`ONE_HOP_UNVERIFIED`): no member takes it, and before, a recording
+  re-aired later spent the relay's walkie bucket on every one of its links (security, the design pass of 2026-11-27).
+- **An overhear never cancels a call frame's relay.** The trial's second bug: the router cancelled a pending relay once
+  two distinct neighbours had sent the frame (`MeshRouter.DEFAULT_SUPPRESS_THRESHOLD`), so when the speaker's other
+  neighbour relayed first (Dae, an older build, did), the one relay that reached a member past this phone was cancelled,
+  and P7 heard 5 and 10 of P9's 13 chunks through P8. A `gcall` or `gtalk` relay is now only narrowed: each neighbour heard
+  sending the frame is left out when it fires (`MeshRouter.countOverheard`), and one whose every neighbour was heard
+  sends nothing. A copy's own hop counts only when it came on a link, where the sender is the link's peer: off a link (the
+  side channel, a hop-less fast frame, LoRa) the hop is a claim (#283), so a forged copy naming a member never keeps it
+  out of the relay, on an overhear or on the first copy (`firstHeard`), and the set holds `ONE_HOP_SPENT_HEARD_MAX` at
+  most. A copy that already spent its hop arms the late relay of the speaker's own copy only when it came on a link
+  (`noteSpentOneHop`), so fresh ids claimed off a link cannot flush that memo (#280); the security review of 2026-12-01.
+  A frame costs at most one send per link each way, since a copy relayed here goes no further.
+
+**What it costs.** One DM chain step per pairwise HERE, at most 30 an hour per member per joined phone, and no group
+epoch. A member flipping leave and rejoin draws at most that, whatever the number of flips. Airtime: one extra ttl-1
+frame per beacon round per member owed one.
+
+**What stays open.** A relay that is a member and holds a direct link to R can still hand a pairwise HERE on over that
+link (`LinkPairFilter.coMemberAddressed` admits a frame addressed between co-members, by address, not type); R drops it
+unread, since it takes one off a phone radio alone, so it costs that link one frame and the relay one seal of nobody's.
+Keeping one-hop types off direct links by type is the direct-links plane's. The member a pairwise HERE is addressed to
+still relays it one hop, since the router knows no node id of its own: one extra frame per link of R's per pairwise
+HERE, at most 30 an hour per pair, and a listener a hop further out sees the clear sender and recipient (a follow-up). A lone member in a session of its own can
+still be taken by a lone hostile member's session on glare's tie rule (equal size, the smaller id), as with group
+beacons before.
+
+**What keeps it true.**
+
+- `GroupCallPairwiseTest`: the windows, the roster rule, the bounds.
+- `MeshRouterTest.anOverheardGroupWalkieFrameIsRelayedToTheNeighboursNotYetHeardAndNeverSuppressed` (with the off-link
+  claims), `aGroupWalkieFrameWhoseRelayedCopyCameFirstIsRelayedOnTheSpeakersOwn`,
+  `spentGroupWalkieCopiesClaimedOffALinkNeverFlushTheLateRelayMemo`.
+- `InboundPipelineTest.aPairwiseHere*`, `aGroupSealedBeaconNamingAGroupInsideItsSealIsMalformed`,
+  `aStaleWalkieFrameIsNeverVerifiedForRelay`, `aMembersOwnRejoinCuesTheWalkieAndAThirdPartysRosterNever`.
+- `MeshManagerTest.aPairwiseHereIsSealedOnlyUnderAConfirmedSessionToACurrentMemberAndNamesNoGroupInTheClear`,
+  `aPairwiseHereIsNeverSealedUnderOurOwnUnansweredInit`; `RatchetSessionsSealTest.aGuardThatSaysNoSealsNothingAndMovesNoChain`.
+- `GroupTalkLabTest`: (l) the trial, healed with no epoch spent and no reset; Join minutes later; a call of her own
+  started on coming back, merged by glare; (m) a leave nobody
+  heard and a session of her own, merged by glare; (n) no key minted while she was out; (o) two sessions offered
+  pairwise, the hostile one refused; (j) the flipper's pairwise sends bounded; (p) a member who entered before one
+  member's pairwise HERE landed is still handed it.

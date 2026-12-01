@@ -26,7 +26,9 @@ import kotlin.random.Random
  * during that window, the same frame is overheard from enough neighbors ([suppressThreshold]) — i.e.
  * a neighbor already relayed it — the pending relay is cancelled. This counter-based suppression cuts
  * redundant traffic in dense meshes while still relaying reliably in sparse ones (where no duplicate
- * is overheard). Locally-originated frames bypass this and send immediately.
+ * is overheard). Locally-originated frames bypass this and send immediately. A group walkie frame ([ONE_HOP_TYPES])
+ * is never suppressed, only narrowed to the neighbours not yet heard sending it (see [countOverheard]), and is still
+ * relayed when a neighbour's relay of it reaches us before the originator's own copy (see [relayLateOneHop]).
  *
  * A point-to-point frame (`relay = false`) is never flooded, but it is not necessarily finished either: if it
  * is addressed to a peer this node holds a live link to, [handOn] takes it that one hop.
@@ -92,6 +94,20 @@ class MeshRouter(
     // cancel stay race-free under the multi-threaded production dispatcher.
     private val pending = mutableMapOf<String, PendingRelay>()
     private val pendingLock = Mutex()
+
+    // [ONE_HOP_TYPES] ids whose first copy here had spent its hop, so no relay was scheduled, with every neighbour heard
+    // sending one since: the originator's own copy, if it comes after, is relayed then ([relayLateOneHop]). The newest
+    // [ONE_HOP_SPENT_MAX], in arrival order. Guarded by [pendingLock].
+    private val spentOneHop =
+        object : LinkedHashMap<String, SpentOneHop>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SpentOneHop>?): Boolean = size > ONE_HOP_SPENT_MAX
+        }
+
+    // One [spentOneHop] entry: the link peers heard sending the frame, and how many copies with a hop left failed to verify.
+    private class SpentOneHop(
+        val heard: MutableSet<String>,
+        var failedVerifies: Int = 0,
+    )
 
     /**
      * Test seam: told of each transport frame once [handleInbound] has returned for it. `mesh/lab` counts a frame handled
@@ -162,7 +178,9 @@ class MeshRouter(
             // cancelled the one radio hop a carrier behind us depended on. The same holds when the spool's
             // copy came first — see scheduleRelay's seed.
             metrics.onDeduped()
-            if (!ScopeSync.isSpoolSource(fromNodeId)) countOverheard(envelope.id, fromNodeId)
+            if (!ScopeSync.isSpoolSource(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, onLink)) {
+                countOverheard(envelope.id, fromNodeId, onLink)
+            }
             return false
         }
         metrics.onDelivered()
@@ -176,7 +194,7 @@ class MeshRouter(
         // (`FramedLink.send`) or a launch. Process death is outside this (#56).
         withContext(NonCancellable) {
             onDeliver(wire, envelope, fromNodeId, kind, onLink, proven)
-            scheduleRelay(wire, envelope, fromNodeId)
+            scheduleRelay(wire, envelope, fromNodeId, onLink = onLink)
         }
         return true
     }
@@ -296,6 +314,7 @@ class MeshRouter(
             pendingLock.withLock {
                 val snapshot = pending.values.mapNotNull { it.job }
                 pending.clear()
+                spentOneHop.clear()
                 snapshot
             }
         jobs.forEach { it.cancel() }
@@ -310,6 +329,8 @@ class MeshRouter(
         wire: WireEnvelope,
         envelope: RelayEnvelope,
         fromNodeId: String,
+        alsoHeard: Set<String> = emptySet(),
+        onLink: Boolean = false,
     ) {
         val id = envelope.id
         // The blob traffic is point-to-point by type, whatever its wrapper says: no build marks one for relay, and a
@@ -329,7 +350,7 @@ class MeshRouter(
         // unsigned, so a relay that rewrote it to 8 would otherwise carry live audio across the whole mesh.
         val oneHop = envelope.type in ONE_HOP_TYPES
         val effectiveTtl = minOf(wire.ttl, if (oneHop) ONE_HOP_TTL else DEFAULT_TTL)
-        if (wire.hops >= effectiveTtl) return
+        if (wire.hops >= effectiveTtl) return noteSpentOneHop(oneHop, wire, id, fromNodeId, onLink)
         // The router relays before the pipeline verifies anything else (#280), and these types are metered per link
         // downstream (`walkieBudget`), so an unverified copy handed on spends the walkie tokens of every phone past us: a
         // one-hop frame is relayed only once its signature has verified under its sender's pinned key.
@@ -341,8 +362,7 @@ class MeshRouter(
             PendingRelay(
                 relayed = wire.relayed(), // only ttl/hops mutate; signed + sig pass through verbatim
                 envelope = envelope,
-                // A spool source seeds nothing: the radio copy that follows it is the first overhear, not the second.
-                heardFrom = mutableSetOf<String>().apply { if (!ScopeSync.isSpoolSource(fromNodeId)) add(fromNodeId) },
+                heardFrom = firstHeard(fromNodeId, alsoHeard, oneHop, onLink),
             )
         pendingLock.withLock { pending[id] = entry }
         entry.job =
@@ -357,6 +377,20 @@ class MeshRouter(
                 if (targets.isNotEmpty()) onRelayed(live.envelope, targets.mapTo(HashSet()) { it.nodeId })
             }
     }
+
+    // Who a new relay leaves out from the start: [alsoHeard], and the copy's sender. A spool source seeds nothing: the radio
+    // copy that follows it is the first overhear, not the second. A one-hop frame leaves out only a sender that came on a
+    // link: off one, [fromNodeId] is a claim (#283), and a claim must not keep a member out of the call's one relay.
+    private fun firstHeard(
+        fromNodeId: String,
+        alsoHeard: Set<String>,
+        oneHop: Boolean,
+        onLink: Boolean,
+    ): MutableSet<String> =
+        mutableSetOf<String>().apply {
+            addAll(alsoHeard)
+            if (!ScopeSync.isSpoolSource(fromNodeId) && (onLink || !oneHop)) add(fromNodeId)
+        }
 
     /**
      * Hands a **point-to-point** frame (`relay = false`) the last hop: if it is addressed to a peer we hold a
@@ -404,6 +438,65 @@ class MeshRouter(
         onRelayed(envelope, setOf(to))
     }
 
+    // A one-hop copy that took its hop already, here first: a neighbour's relay beat the originator's own copy to us.
+    // Remembered in [spentOneHop], so that copy is still relayed when it comes. Its sender is left out of that relay only
+    // when it came [onLink], where [fromNodeId] is the link's own peer: off a link (the side channel, a hop-less fast
+    // frame, LoRa) it is whatever the copy claims (#283), and a claim must not keep a member out.
+    private suspend fun noteSpentOneHop(
+        oneHop: Boolean,
+        wire: WireEnvelope,
+        id: String,
+        fromNodeId: String,
+        onLink: Boolean,
+    ) {
+        // Only from a link: an entry written off one, under a claimed sender the walkie meter cannot hold to a rate, could
+        // flush an honest entry out of the FIFO (#280).
+        if (!oneHop || wire.hops < ONE_HOP_TTL || !onLink) return
+        pendingLock.withLock { spentOneHop[id] = SpentOneHop(mutableSetOf(fromNodeId)) }
+    }
+
+    /**
+     * A duplicate of a [ONE_HOP_TYPES] frame whose first copy here had already spent its hop ([spentOneHop]): this copy is
+     * recorded against it, and when it has a hop left (the originator's own, come after a neighbour's relay of it) it is
+     * scheduled for relay now, every neighbour heard sending it left out. True when the copy was taken here, so it is not
+     * also counted as an overhear. Without it, a neighbour faster than the originator's own link (or an echoer, on purpose)
+     * stopped this phone relaying the frame at all, and a member only this phone reaches never had it.
+     *
+     * Duplicates are never metered, so what one adds is bounded here: only a copy that came [onLink] adds its sender (a
+     * claimed sender off a link could otherwise flood the set, or name a member to keep it out of the relay), and a set
+     * holds [ONE_HOP_SPENT_HEARD_MAX] at most. The entry is spent only once a copy with a hop left has verified, so a
+     * forged one cannot use up the late relay ahead of the originator's; and after [ONE_HOP_SPENT_FAILS_MAX] failed
+     * verifies it verifies no more, since a duplicate is never metered and each verify is a signature check nobody pays
+     * for. An honest originator sends one such copy per id.
+     */
+    private suspend fun relayLateOneHop(
+        wire: WireEnvelope,
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+        onLink: Boolean,
+    ): Boolean {
+        if (envelope.type !in ONE_HOP_TYPES) return false
+        val id = envelope.id
+        if (wire.hops >= ONE_HOP_TTL) {
+            pendingLock.withLock {
+                val spent = spentOneHop[id]?.heard ?: return false
+                if (onLink && spent.size < ONE_HOP_SPENT_HEARD_MAX) spent += fromNodeId
+            }
+            return true
+        }
+        val fails = pendingLock.withLock { spentOneHop[id]?.failedVerifies } ?: return false
+        if (fails >= ONE_HOP_SPENT_FAILS_MAX) return true
+        if (!verifyOneHop(wire, envelope)) {
+            metrics.onDropped(DropReason.ONE_HOP_UNVERIFIED)
+            pendingLock.withLock { spentOneHop[id]?.let { it.failedVerifies++ } }
+            return true
+        }
+        // Another verified copy may have taken the entry meanwhile: that one relays.
+        val heard = pendingLock.withLock { spentOneHop.remove(id)?.heard?.toSet() } ?: return true
+        scheduleRelay(wire, envelope, fromNodeId, alsoHeard = heard, onLink = onLink)
+        return true
+    }
+
     /**
      * A duplicate of [frameId] arrived from [fromNodeId]. Record the source (so we never relay back to
      * it) and, once the frame has been heard from [suppressThreshold] **distinct** neighbors, cancel the
@@ -412,14 +505,30 @@ class MeshRouter(
      * custody digest exchange that follows re-serves the very same frame from the same peer moments later.
      * Counting that copy cancelled the relay of a newcomer's profile past the first hop, so a node two hops
      * away learned of it only on the 60 s custody re-offer (found by the `mesh/lab` line-topology case).
+     *
+     * A [ONE_HOP_TYPES] frame (a group walkie beacon or chunk) is never cancelled, only narrowed: its overhearer joins
+     * [PendingRelay.heardFrom] and is left out when the relay fires, and a relay left with no neighbour sends nothing. An
+     * overhear says the overhearer's neighbours have the frame, not ours, and a call frame has no second chance: it is
+     * never custodied, and its ttl ends at this hop. On three phones of 2026-11-27, a speaker's second neighbour relaying
+     * first cancelled the one relay that reached a member past this phone, and that member lost 3 to 8 of a burst's 13
+     * chunks. The cost stays bounded: a copy relayed here goes no further, so a frame costs at most one send per link in
+     * each direction.
      */
     private suspend fun countOverheard(
         frameId: String,
         fromNodeId: String,
+        onLink: Boolean,
     ) {
         val jobToCancel =
             pendingLock.withLock {
                 val entry = pending[frameId] ?: return // already fired, or never relayable
+                // A one-hop frame's relay is never cancelled, only narrowed: the overhearer is left out of it, when it came
+                // on a link and the set has room, as in [relayLateOneHop]. Off a link [fromNodeId] is a claim (#283): an
+                // unmetered forged copy would otherwise name a member and keep it out of the relay.
+                if (entry.envelope.type in ONE_HOP_TYPES) {
+                    if (onLink && entry.heardFrom.size < ONE_HOP_SPENT_HEARD_MAX) entry.heardFrom += fromNodeId
+                    return
+                }
                 entry.heardFrom += fromNodeId
                 if (entry.heardFrom.size >= suppressThreshold) {
                     pending.remove(frameId)
@@ -450,6 +559,15 @@ class MeshRouter(
 
         /** The ttl [ONE_HOP_TYPES] are capped to: the originator's neighbours relay once, their neighbours never. */
         const val ONE_HOP_TTL = 1
+
+        /** How many one-hop ids first met spent [spentOneHop] remembers: a burst's chunks and beacons, many times over. */
+        const val ONE_HOP_SPENT_MAX = 256
+
+        /** How many link peers one [spentOneHop] entry leaves out of its late relay: more neighbours than a phone links. */
+        const val ONE_HOP_SPENT_HEARD_MAX = 8
+
+        /** How many copies with a hop left one [spentOneHop] entry verifies and refuses before it stops verifying. */
+        const val ONE_HOP_SPENT_FAILS_MAX = 3
 
         /** Max jitter before a first-seen relayable frame is forwarded. */
         const val DEFAULT_JITTER_WINDOW_MS = 150L

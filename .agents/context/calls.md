@@ -147,10 +147,11 @@ lines.
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
   button and band (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCallOffer`, `GroupCallNotice`),
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-13). Debug builds only. A call is a session
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-14). Debug builds only. A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and
-  each chunk is one signed `gtalk` frame per link, one relay hop, never custodied. Every phone holding the group reads
-  the beacons, joined or not: each member is in one session of a group at a time, the one its newest-stamped beacon
+  each chunk is one signed `gtalk` frame per link, one relay hop, never custodied; an overhear on a link leaves its sender out
+  of a relay of either type and never cancels it (`MeshRouter.countOverheard`, `firstHeard`; off a link a hop is a
+  claim, #283). Every phone holding the group reads the beacons, joined or not: each member is in one session of a group at a time, the one its newest-stamped beacon
   names, so a recording or a LEAVE re-aired never moves anyone (C-3.15-5); a session this phone is not in is an
   `offers` row, which the heads-up (`GroupCallAlerts`: one per group, never for a session joined or left, sound at most
   once in 10 minutes) and the thread's band offer. Glare moves a joined phone to a session more members are in (ties to
@@ -160,7 +161,9 @@ lines.
   of the roster (`setMembers`) mints a new own key, at most one a minute and two a day per group (`REKEY_FLOOR_MS`,
   `REKEYS_PER_DAY`, held back to the next tick past them; a glare move while one is due spends it): each mints an
   epoch, and the security review of 2026-11-26 found a member flipping leave and rejoin could otherwise run every
-  joined phone past its receivers' daily adoption budget. A block only filters what plays. Leaving emits `GroupCallLeft`:
+  joined phone past its receivers' daily adoption budget. Past that budget a member who came back is handed each joined
+  member's HERE pairwise on their DM ratchet (`GroupCallManager.onRejoin` / `pairwiseDue`, `PairwiseWindows`, `beaconRound`,
+  `MeshManager.sendGroupTalkKeyTo`; C-3.15-14, the crypto rules in `crypto.md`'s group walkie entry). A block only filters what plays. Leaving emits `GroupCallLeft`:
   `GroupCallUpkeep` sends the LEAVE and writes the record under the join's own `callId`, never a peer-chosen id;
   `GroupWalkieEntry.leaveGroup` sends the LEAVE itself before a local group leave. No intent, route extra or
   notification action joins a call: the thread's button alone. One call at a time across the two managers; the

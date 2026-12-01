@@ -383,7 +383,15 @@ class RatchetSessions(
      * it into an initiation. For a frame that must never open a session or ride one the peer may not hold yet (a scope
      * config, docs/SPOOL_PROTOCOL.md §5): an unflagged copy of a reset's init meets the peer's hour-long incidental
      * floor (#90, ADR 2026-10.j67x).
+     *
+     * [guard] runs first inside the same critical section (transaction outer, mutex inner), and false seals nothing and
+     * persists nothing: for a seal whose right to go out rests on state another writer can change between the caller's
+     * check and the lock — the group walkie's pairwise here, which re-reads the member's standing in the group and this
+     * phone's current talk key there (ADR 2026-11.ry36's amendment of 2026-11-27), as `GroupRatchetSessions.sealGroup`'s
+     * roster read does for the group seal. It may read the store's database, which joins the transaction, and must not
+     * take the mutex or seal.
      */
+    @Suppress("LongParameterList") // the seal's inputs, its scheme, and the two refusals judged under its lock
     suspend fun sealDm(
         peerId: String,
         peerIkPub: ByteArray,
@@ -393,7 +401,8 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         confirmedOnly: Boolean = false,
-    ): EncEnvelope? = sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, confirmedOnly)?.envelope
+        guard: (suspend () -> Boolean)? = null,
+    ): EncEnvelope? = sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, confirmedOnly, guard)?.envelope
 
     /**
      * A sealed DM and the [RatchetCrypto.rootTag] of the session root it was sealed under — the root of the session
@@ -413,6 +422,7 @@ class RatchetSessions(
     )
 
     /** [sealDm], returning the root tag of the session the seal committed alongside the envelope ([TaggedSeal]). */
+    @Suppress("LongParameterList") // as [sealDm]
     suspend fun sealDmTagged(
         peerId: String,
         peerIkPub: ByteArray,
@@ -422,11 +432,13 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         confirmedOnly: Boolean = false,
+        guard: (suspend () -> Boolean)? = null,
     ): TaggedSeal? {
         var before: ScopeView? = null
         var after: ScopeView? = null
         val sealed =
             locked {
+                if (guard != null && !guard()) return@locked null
                 val existing = store.session(peerId)
                 if (confirmedOnly && existing?.confirmed != true) return@locked null
                 sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.also {

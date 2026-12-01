@@ -43,6 +43,7 @@ import app.getknit.knit.call.VoiceNoteTranscriber
 import app.getknit.knit.call.VoxSensitivity
 import app.getknit.knit.call.WalkieRoute
 import app.getknit.knit.call.WalkieTranscriber
+import app.getknit.knit.call.beaconRound
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.VoiceAudio
@@ -299,9 +300,19 @@ private fun Scope.groupLeave(): suspend (String, String, Int) -> Boolean =
         { _, _, _ -> false }
     }
 
+// One round of a session's beacon loop (`beaconRound`): the group HERE, then the pairwise HEREs the call layer owes
+// members who came back past its rekey budget (ADR 2026-11.ry36's amendment of 2026-11-27).
 private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
     if (GROUP_WALKIE_WIRED) {
-        { groupId, sid -> get<GroupCallManager>().ownKey()?.let { get<MeshManager>().sendGroupTalkKey(groupId, sid, it) } == true }
+        { groupId, sid ->
+            val mesh = get<MeshManager>()
+            get<GroupCallManager>().beaconRound(
+                groupId,
+                sid,
+                sendHere = { key -> mesh.sendGroupTalkKey(groupId, sid, key) },
+                sendPairwise = { member, key, owed -> mesh.sendGroupTalkKeyTo(groupId, sid, member, key, owed) },
+            )
+        }
     } else {
         { _, _ -> false }
     }

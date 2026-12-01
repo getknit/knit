@@ -206,6 +206,16 @@ object Conversations {
         return GROUP_ID_PREFIX + hex
     }
 
+    /**
+     * Whether [id] has the exact shape [groupIdFor] mints: [GROUP_ID_PREFIX] and its lowercase hex digest. For an id a
+     * peer names inside a seal (the group walkie's pairwise beacon, ADR 2026-11.ry36), which must name a held group by its
+     * one canonical spelling.
+     */
+    fun isGroupId(id: String): Boolean =
+        id.length == GROUP_ID_PREFIX.length + 2 * GROUP_ID_BYTES &&
+            id.startsWith(GROUP_ID_PREFIX) &&
+            id.substring(GROUP_ID_PREFIX.length).all { it in HEX }
+
     /** Prefix marking a derived group id; the hyphen guarantees it can't equal a node id. */
     const val GROUP_ID_PREFIX: String = "g-"
 

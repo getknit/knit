@@ -714,6 +714,14 @@ val meshModule =
                             .onFailure { Log.w("KnitCall", "group call beacon dropped: ${it.javaClass.simpleName}") }
                             .getOrDefault(false)
                 },
+                // A member's own committed rejoin of a group, the same late-bound, never-throwing way: the call layer
+                // hands them its HERE pairwise while it is in a session there (ADR 2026-11.ry36's amendment).
+                onGroupRejoin = { groupId, member, floored ->
+                    if (GROUP_WALKIE_WIRED) {
+                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onRejoin(groupId, member, floored) }
+                            .onFailure { Log.w("KnitCall", "group call rejoin dropped: ${it.javaClass.simpleName}") }
+                    }
+                },
                 groupTalkKey = { sender, kid ->
                     if (GROUP_WALKIE_WIRED) {
                         runCatching {

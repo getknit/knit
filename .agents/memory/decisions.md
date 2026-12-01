@@ -339,8 +339,8 @@ carries; never renumber an old one.
 | [2026-11.qu98](decisions/2026-11-qu98-a-message-request-s-attachments-wait-for-acceptance.md) | a message request's attachments wait for acceptance | blobs, messages, security |
 | [2026-11.rd8y](decisions/2026-11-rd8y-a-walkie-call-can-send-hands-free-on-the-voice.md) | A walkie call can send hands-free on the voice | calls, voice |
 | [2026-11.rk6d](decisions/2026-11-rk6d-a-sticker-is-read-off-its-bytes-and-kept-on-the-phone.md) | A sticker is read off its bytes and kept on the phone | attachments, ui, data |
-| [2026-11.sc3w](decisions/2026-11-sc3w-adding-someone-sends-them-a-request-to-add-you-back.md) | Adding someone sends them a request to add you back | contacts, crypto |
 | [2026-11.ry36](decisions/2026-11-ry36-a-group-mesh-call-is-an-open-walkie-channel-on-its-group.md) | A group mesh call is an open walkie channel on its group | calls, wire, crypto, groups |
+| [2026-11.sc3w](decisions/2026-11-sc3w-adding-someone-sends-them-a-request-to-add-you-back.md) | Adding someone sends them a request to add you back | contacts, crypto |
 | [2026-11.sfms](decisions/2026-11-sfms-a-reset-the-replacement-floor-refuses-is-re-opened-when-the-floor-ends.md) | A reset the replacement floor refuses is re-opened when the floor ends | crypto, pfs, recovery |
 | [2026-11.sp7k](decisions/2026-11-sp7k-per-chat-mute-is-a-local-notification-gate.md) | Per-chat mute is a local notification gate | notifications, messages |
 | [2026-11.spw6](decisions/2026-11-spw6-knit-dist-is-readied-to-rotate-in-place-to-an-offline-p-384-key.md) | knit-dist is readied to rotate in place to an offline P-384 key | release, fdroid, security, signing, transfer |

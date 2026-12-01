@@ -704,6 +704,24 @@ class MessageContentTest {
     }
 
     @Test
+    fun thePairwiseTalkKeyNamesItsGroupInsideTheSealAndAGroupSealedOneIsUnchanged() {
+        // ADR 2026-11.ry36's amendment: `g` is absent on every group-sealed beacon, so those keep their bytes.
+        val key = GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(GroupTalkKeyPayload.KEY_BYTES) { 9 })
+        val pairwise =
+            GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(GroupTalkKeyPayload.KEY_BYTES) { 9 }, g = "g-0123")
+
+        fun bytes(gt: GroupTalkKeyPayload) = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt).encode()
+        val decoded = MessageContent.decode(bytes(pairwise))!!.gt
+        assertEquals(pairwise, decoded)
+        assertEquals("g-0123", decoded?.g)
+        assertNull(MessageContent.decode(bytes(key))!!.gt?.g)
+        assertFalse(key == pairwise)
+        // 9 bytes: the "g" key (2) and a 6-char string (1 + 6); nothing at all when absent.
+        assertEquals(9, bytes(pairwise).size - bytes(key).size)
+        assertFalse(pairwise.toString().contains("[9") || pairwise.toString().contains("0909"))
+    }
+
+    @Test
     fun aJoinersChannelsCostAtMostTwelveBytesAndNothingWhenUnsaid() {
         // ADR 2026-11.8zm5: one packed uint beside the ACCEPT's or the RINGING's other fields.
         val every = DirectChannels.mask((2412..2472 step 5).toSet() + (5180..5320 step 20) + (5500..5720 step 20) + (5745..5885 step 20))

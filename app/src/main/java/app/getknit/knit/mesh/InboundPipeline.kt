@@ -339,6 +339,10 @@ class InboundPipeline(
     // at once, like the hooks above. The default takes nothing: every rig, and every build without the walkie.
     private val onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
         { _, _, _, _ -> false },
+    // A member's own signed rejoin of a group committed ([reconcileGroup]), with whether it was inside the rejoin-rekey
+    // floor: the group walkie's cue to hand them its HERE pairwise (`GroupCallManager.onRejoin`, ADR 2026-11.ry36's
+    // amendment of 2026-11-27). Post-commit, and never for a third party's roster, which re-adds nobody. Returns at once.
+    private val onGroupRejoin: (groupId: String, memberId: String, floored: Boolean) -> Unit = { _, _, _ -> },
     // The talk key [senderId]'s `gtalk` chunks under `kid` open with and the joined session it is for ([handleGroupTalk]):
     // a copy, which the pipeline zeroes once used, or null when the call layer holds none (`GroupCallManager.talkKey`).
     private val groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
@@ -617,10 +621,26 @@ class InboundPipeline(
     ) {
         val hop = fromNodeId.takeIf { plane.shortRange }
         when (env.type) {
-            FrameType.LINK -> handleLink(env, fromNodeId)
-            FrameType.GROUP_CALL -> if (groupWalkieWired) handleGroupCall(env, wire)
-            FrameType.GROUP_TALK -> if (groupWalkieWired) handleGroupTalk(env, wire, hop, kind)
-            else -> handleTalk(env, frameBytes = wire.signed.size, hop = hop, kind = kind)
+            FrameType.LINK -> {
+                handleLink(env, fromNodeId)
+            }
+
+            // A beacon addressed to one member is the pairwise form; one addressed to nobody, the group's.
+            FrameType.GROUP_CALL -> {
+                when {
+                    !groupWalkieWired -> Unit
+                    env.recipientId != null -> handlePairwiseBeacon(env, wire, plane)
+                    else -> handleGroupCall(env, wire)
+                }
+            }
+
+            FrameType.GROUP_TALK -> {
+                if (groupWalkieWired) handleGroupTalk(env, wire, hop, kind)
+            }
+
+            else -> {
+                handleTalk(env, frameBytes = wire.signed.size, hop = hop, kind = kind)
+            }
         }
     }
 
@@ -733,12 +753,97 @@ class InboundPipeline(
             return
         }
         try {
-            val beacon = beaconOf(key)
+            // One meaning per form: a group-sealed beacon names its group in the envelope, never inside the seal.
+            val beacon = beaconOf(key).takeIf { key.g == null }
             if (beacon == null) {
                 metrics.onDropped(DropReason.GROUP_CALL_MALFORMED)
                 Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: malformed beacon (phase ${key.ph}, ${key.k.size} key bytes)")
                 return
             }
+            onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
+        } finally {
+            key.k.fill(0)
+        }
+    }
+
+    /**
+     * A group walkie HERE sealed to this phone alone (ADR 2026-11.ry36's amendment of 2026-11-27): a signed `gcall`
+     * addressed to us with no group, its payload a v2 DM envelope on the pair's ratchet whose `CTL_GROUP_TALK_KEY` names
+     * the group inside the seal ([GroupTalkKeyPayload.g]). A member sends one to a member who came back past the call's
+     * rekey budget, who opens none of its group-sealed HEREs (`MeshManager.sendGroupTalkKeyTo`). Taken as [handleTalk]
+     * takes a chunk, in this order:
+     *  - **Before any open:** addressed to us by someone else, signed (the unsigned door never admits this type), off a
+     *    phone radio (a sender sends one on its radios alone, so a direct link's or a spool's copy is a stray), within
+     *    [GroupCallManager.FRESH_MS] of our clock ([groupWalkieFresh]), the named v2 DM form, and a plain header — no init,
+     *    no reset flag — since a sender seals one only under its confirmed session.
+     *  - **The open:** the lock-free peek, then the commit (transaction outer, ratchet mutex inner). A failed open is a bare
+     *    drop counted [DropReason.GROUP_CALL_UNOPENED]: never [onRatchetFailure], so never reset evidence, a held reset or
+     *    a key request (#218), and nothing is written. A re-aired copy reads as a consumed index and drops the same way.
+     *  - **After the commit:** a talk key naming a group, in canonical form, that this phone holds and has not left (else
+     *    dropped uncounted: no group of ours, and nothing is ever created from it, #281); the beacon's shape, a HERE alone
+     *    ([DropReason.GROUP_CALL_MALFORMED]); and the group beacon's own gate, by this phone's roster — the sender a current,
+     *    accepted, unblocked member, the thread accepted ([DropReason.GROUP_CALL_REFUSED]). Never `vetRoster`'s founding
+     *    rule: nothing here is a roster (#364).
+     *
+     * Then [onGroupBeacon], attributed to the frame's signed sender alone and stamped with its signed `sentAt`, exactly as
+     * a group HERE: an offer, or the sender's key for the joined session. The key is zeroed once it returns. No message row,
+     * no custody, no ack.
+     */
+    @Suppress("ReturnCount", "CyclomaticComplexMethod") // a ladder of refusals ahead of the one hand-off
+    private suspend fun handlePairwiseBeacon(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+        plane: DeliveryPlane,
+    ) {
+        val me = identity.nodeId()
+        if (!pairwiseBeaconForUs(env, wire, plane, me)) return
+        val now = clock()
+        if (!groupWalkieFresh(env, now)) return
+        // Blocked or not accepted: refused before the open, as a DM chunk is (handleTalk), so nobody the user blocked moves
+        // this phone's ratchet with it. The group's own gate ([beaconSenderAdmitted]) needs `g`, so it follows the commit.
+        if (env.senderId in settings.blockedNodeIds.first() || !isAccepted(env.senderId, me)) {
+            metrics.onDropped(DropReason.GROUP_CALL_REFUSED)
+            return
+        }
+        val enc = pairwiseSealOf(env.payload)
+        val header = enc?.r
+        if (enc == null || header == null) {
+            metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
+            return
+        }
+        val peerIkPub = pinnedDhKey(env.senderId) ?: return
+        val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, me)
+        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, header, enc.nonce, enc.ct, aad, now)
+        if (peek !is RatchetEngine.OpenOutcome.Opened) {
+            metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
+            Log.w(TAG, "drop pairwise group call ${env.id.take(ID_CHARS)}: $peek")
+            return
+        }
+        val committed = db.withWriteTransaction { ratchet.commitOpen(me, env.senderId, peerIkPub, header, enc.nonce, enc.ct, aad, now) {} }
+        if (!committed) {
+            peek.plaintext.fill(0)
+            return
+        }
+        onPeerFrameOpened(env.senderId, null, false)
+        val key =
+            MessageContent
+                .decode(peek.plaintext)
+                .also { peek.plaintext.fill(0) }
+                ?.takeIf {
+                    it.ctl ==
+                        MessageContent.CTL_GROUP_TALK_KEY
+                }?.gt
+        if (key == null) return
+        try {
+            val groupId = key.g?.takeIf { Conversations.isGroupId(it) } ?: return
+            if (groups.find(groupId)?.takeIf { !it.left } == null) return
+            val beacon = beaconOf(key)?.takeIf { it.phase == GroupBeacon.HERE }
+            if (beacon == null) {
+                metrics.onDropped(DropReason.GROUP_CALL_MALFORMED)
+                Log.w(TAG, "drop pairwise group call ${env.id.take(ID_CHARS)}: malformed (phase ${key.ph}, ${key.k.size} key bytes)")
+                return
+            }
+            if (!beaconSenderAdmitted(env.senderId, groupId, me)) return
             onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
         } finally {
             key.k.fill(0)
@@ -787,16 +892,51 @@ class InboundPipeline(
         val me = identity.nodeId()
         val groupId = env.group?.id ?: return null
         if (env.senderId == me || env.recipientId != null || wire.sig.isEmpty()) return null
-        val group = groups.find(groupId)?.takeIf { !it.left } ?: return null
-        val current = env.senderId in GroupMembersStore.decode(group.members) && env.senderId !in GroupMembersStore.decode(group.departed)
+        if (groups.find(groupId)?.takeIf { !it.left } == null) return null
+        return groupId.takeIf { beaconSenderAdmitted(env.senderId, groupId, me) }
+    }
+
+    // [handlePairwiseBeacon]'s first gate: addressed to us by someone else, signed, no group in the clear, off a phone radio.
+    private fun pairwiseBeaconForUs(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+        plane: DeliveryPlane,
+        me: String,
+    ): Boolean {
+        val addressed = env.recipientId == me && env.senderId != me && env.group == null
+        return addressed && wire.sig.isNotEmpty() && plane.shortRange
+    }
+
+    // The pairwise beacon's seal: the named v2 DM form with a plain header (no init, no reset flag), or null.
+    private fun pairwiseSealOf(payload: ByteArray): EncEnvelope? {
+        val enc = WireCodec.decodeChecked<ChatContent>(payload)?.enc ?: return null
+        val header = enc.r ?: return null
+        val form = enc.v == EncEnvelope.VERSION_RATCHET && enc.g == null && nonceShapeValid(enc)
+        return enc.takeIf { form && header.init == null && header.flags and RatchetHeader.FLAG_RESET == 0 }
+    }
+
+    /**
+     * The beacon's gate for [senderId] on [groupId], a group this phone holds and has not left, by its own roster: a
+     * current member (never a departed one), not blocked, accepted, in a thread that is accepted too. Counted
+     * [DropReason.GROUP_CALL_REFUSED] when it fails. One gate for the group form ([beaconGroupOf]) and the pairwise one
+     * ([handlePairwiseBeacon]), so a beacon is taken from the same members whichever ratchet sealed it.
+     */
+    private suspend fun beaconSenderAdmitted(
+        senderId: String,
+        groupId: String,
+        me: String,
+    ): Boolean {
+        val group = groups.find(groupId)?.takeIf { !it.left }
+        val current =
+            group != null &&
+                senderId in GroupMembersStore.decode(group.members) &&
+                senderId !in GroupMembersStore.decode(group.departed)
         // The group thread itself must be accepted too, not only the sender's DM (the security design pass of 2026-11-26): a
         // beacon makes an offer, and a group still in message requests is not one the user agreed to be called in.
-        val accepted = isAccepted(env.senderId, me) && isAccepted(groupId, me)
-        if (!current || env.senderId in settings.blockedNodeIds.first() || !accepted) {
-            metrics.onDropped(DropReason.GROUP_CALL_REFUSED)
-            return null
-        }
-        return groupId
+        val accepted = isAccepted(senderId, me) && isAccepted(groupId, me)
+        val admitted = current && senderId !in settings.blockedNodeIds.first() && accepted
+        if (!admitted) metrics.onDropped(DropReason.GROUP_CALL_REFUSED)
+        return admitted
     }
 
     /**
@@ -1364,7 +1504,10 @@ class InboundPipeline(
      * for relay (`MeshRouter.verifyOneHop`, the security design pass of 2026-11-26). [signedBySender]'s check, for these
      * types: it counts no metric, asks for no key and parks nothing, so a copy it refuses costs one verify and nothing
      * else, and the copy is still judged for delivery by [onDeliver]. A sender with no pinned key fails it: a relay hands
-     * on only what it can authenticate. Never throws; only the caller's cancellation is rethrown.
+     * on only what it can authenticate. So does a copy whose signed `sentAt` is more than [GroupCallManager.FRESH_MS] from
+     * our clock, either way, checked first: no member takes it ([groupWalkieFresh]), so a recording re-aired later must not
+     * spend this relay's walkie bucket on every one of its links (the security design pass of 2026-11-27). Never throws;
+     * only the caller's cancellation is rethrown.
      */
     internal suspend fun verifiesOneHop(
         wire: WireEnvelope,
@@ -1372,6 +1515,10 @@ class InboundPipeline(
     ): Boolean =
         runCatchingUnlessCancelled {
             if ((env.type != FrameType.GROUP_CALL && env.type != FrameType.GROUP_TALK) || wire.sig.isEmpty()) return false
+            // A copy stamped more than the walkie's freshness minute from our clock is one no member takes: relayed, a
+            // recording re-aired later would still spend this relay's walkie bucket on every one of its links.
+            val now = clock()
+            if (env.sentAt !in now - GroupCallManager.FRESH_MS..now + GroupCallManager.FRESH_MS) return false
             val bundle = verifierBundle(env, countDecode = false) ?: return false
             NodeId.fromPublicKeyBundle(bundle.encoded) == env.senderId && MessageCrypto.verify(bundle, wire.sig, wire.signed)
         }.getOrDefault(false)
@@ -4286,7 +4433,7 @@ class InboundPipeline(
                 )
                 groupNotices(group, senderId, me, sentAt, existing, incomingName, keepName, takeIncoming, decision, createdAt)
                 val seedRejoiner = rejoining && recordRejoinFloored(group.id, senderId, sentAt)
-                Reconciled(decision, departed.toSet(), firstSight = existing == null, seedRejoiner = seedRejoiner)
+                Reconciled(decision, departed.toSet(), firstSight = existing == null, seedRejoiner = seedRejoiner, rejoined = rejoining)
             } ?: return false
         val (photo, departed, firstSight) = reconciled
         // A decided photo whose bytes we don't hold yet: pull it hop-by-hop (after the upsert stored it, so
@@ -4305,6 +4452,7 @@ class InboundPipeline(
         // whose own roster this sight came from (pinRosterFromSeed): custodied already, still mid-flight.
         if (firstSight) replaySeedCustody(group.id, replayExcept)
         seedRejoiner(group.id, senderId, owed = reconciled.seedRejoiner)
+        if (reconciled.rejoined) onGroupRejoin(group.id, senderId, reconciled.seedRejoiner)
         return true
     }
 
@@ -4329,7 +4477,9 @@ class InboundPipeline(
      * cannot open asks for no key, and our outbox row for it went with its departure). The flush re-sends our current
      * seed, unforced and bounded by the root-keyed seed floor (the crypto review of 2026-11-26). With our chain retired by
      * the departure and nothing minted since there is no seed to send: the next seal mints, and that seed goes to the
-     * roster this rejoin restored.
+     * roster this rejoin restored, if one comes. In a group walkie call past its rekey budget none does (the call's HERE is
+     * one cached seal, under the epoch the departure retired), so the call hands the rejoiner its HERE pairwise instead
+     * ([onGroupRejoin], ADR 2026-11.ry36's amendment of 2026-11-27).
      */
     private suspend fun seedRejoiner(
         groupId: String,
@@ -4351,6 +4501,8 @@ class InboundPipeline(
         val firstSight: Boolean,
         // The sender rejoined inside the rejoin-rekey floor: our current seed goes to them once this commits.
         val seedRejoiner: Boolean = false,
+        // The sender rejoined by this frame, rekeyed or floored: the group walkie's pairwise cue ([onGroupRejoin]).
+        val rejoined: Boolean = false,
     )
 
     /**

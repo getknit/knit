@@ -84,6 +84,7 @@ import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
 import app.getknit.knit.mesh.protocol.GroupSeed
+import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.LinkCand
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
@@ -4534,6 +4535,125 @@ class MeshManagerTest {
             assertTrue("bob opens it: $read", read is RatchetEngine.OpenOutcome.Opened)
             val signal = checkNotNull(LinkSignals.decode((read as RatchetEngine.OpenOutcome.Opened).plaintext))
             assertArrayEquals(ByteArray(LinkSignal.KEY_BYTES) { 5 }, signal.k)
+            pair.close()
+        }
+
+    /**
+     * The group walkie's pairwise HERE (ADR 2026-11.ry36's amendment of 2026-11-27): sealed on the DM ratchet only under a
+     * session this phone holds confirmed, never opening one and never in any other form; only while the call layer still
+     * owes it and the member is current in the group, both read under the seal's lock, so a refusal moves no chain; and
+     * only with a radio link. What goes is a signed `gcall` at ttl 1 for the member alone, naming no group in the clear,
+     * whose v2 seal opens at the member to the talk key and the group's id.
+     */
+    @Test
+    fun aPairwiseHereIsSealedOnlyUnderAConfirmedSessionToACurrentMemberAndNamesNoGroupInTheClear() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val (me, bob) = pair.me to pair.bob
+            pair.pinBob()
+            val row =
+                GroupEntity(groupId = "g-1", name = "", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = me, createdAt = 1L)
+            coEvery { pair.rig.groups.find("g-1") } returns row
+            pair.rig.transport.nearby.value = setOf(Peer(bob))
+            val key = GroupCallManager.freshKey()
+            val sid = FrameId.new()
+
+            // No session: nothing sealed, none opened.
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            assertNull(pair.ratchet.sessionFor(bob))
+            assertTrue(pair.rig.sentFrames().isEmpty())
+            pair.confirm()
+            val steps = pair.sendCount()
+
+            // The call layer no longer owes it, the member departed, the group left, or no radio link: nothing moves.
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { false })
+            coEvery { pair.rig.groups.find("g-1") } returns
+                row.copy(members = GroupMembersStore.encode(listOf(me)), departed = GroupMembersStore.encode(listOf(bob)))
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            coEvery { pair.rig.groups.find("g-1") } returns row.copy(left = true)
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            coEvery { pair.rig.groups.find("g-1") } returns row
+            pair.rig.transport.nearby.value = emptySet()
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            assertEquals("a refused pairwise here spent a chain step", steps, pair.sendCount())
+            assertTrue(pair.rig.sentFrames().isEmpty())
+            assertEquals(
+                0L,
+                pair.rig.metrics
+                    .groups()
+                    .groupTalkKeysPairwise,
+            )
+
+            pair.rig.transport.nearby.value = setOf(Peer(bob), Peer("someone-else"))
+            assertTrue(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            val (wire, to) =
+                pair.rig.transport.sent
+                    .single()
+            assertEquals("a linked member is sent it alone", bob, to?.nodeId)
+            val gt = openedAtBob(pair, wire)
+            assertEquals("g-1", gt.g)
+            assertEquals(sid, gt.sid)
+            assertEquals(key.kid, gt.kid)
+            assertArrayEquals(key.k, gt.k)
+            assertEquals(GroupTalkKeyPayload.PHASE_HERE, gt.ph)
+            assertEquals(
+                1L,
+                pair.rig.metrics
+                    .groups()
+                    .groupTalkKeysPairwise,
+            )
+            pair.close()
+        }
+
+    // [wire], a pairwise HERE: a signed one-hop `gcall` for Bob alone, no group in the clear, a v2 seal with no init that
+    // Bob's side opens to its talk key.
+    private suspend fun openedAtBob(
+        pair: LinkPair,
+        wire: WireEnvelope,
+    ): GroupTalkKeyPayload {
+        val (me, bob) = pair.me to pair.bob
+        val env = checkNotNull(WireCodec.decodeEnvelope(wire.signed))
+        assertEquals(FrameType.GROUP_CALL, env.type)
+        assertEquals(bob, env.recipientId)
+        assertNull(env.group)
+        assertEquals(1, wire.ttl)
+        assertTrue(MessageCrypto.verify(pair.rig.me.bundle, wire.sig, wire.signed))
+        val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(env.payload)?.enc)
+        assertEquals(EncEnvelope.VERSION_RATCHET, enc.v)
+        val header = checkNotNull(enc.r)
+        assertNull(header.init)
+        val aad = MessageCrypto.header(env.id, me, env.sentAt, bob)
+        val read = pair.bobSide.peekOpen(bob, me, pair.myIk.pub, header, enc.nonce, enc.ct, aad, pair.rig.now)
+        return checkNotNull(MessageContent.decode((read as RatchetEngine.OpenOutcome.Opened).plaintext)?.gt)
+    }
+
+    /** Under our own first contact, still unanswered, a pairwise HERE is never sealed: it would carry the init (#290). */
+    @Test
+    fun aPairwiseHereIsNeverSealedUnderOurOwnUnansweredInit() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val (me, bob) = pair.me to pair.bob
+            pair.pinBob()
+            coEvery { pair.rig.groups.find("g-1") } returns
+                GroupEntity(groupId = "g-1", name = "", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = me, createdAt = 1L)
+            pair.rig.transport.nearby.value = setOf(Peer(bob))
+            val aad = MessageCrypto.header("first", me, pair.rig.now, bob)
+            checkNotNull(
+                pair.ratchet.sealDm(
+                    bob,
+                    RatchetCrypto.generateKeyPair().pub,
+                    RatchetEngine.PeerPrekey(1, RatchetCrypto.generateKeyPair().pub),
+                    "hi".toByteArray(),
+                    aad,
+                    pair.rig.now,
+                ),
+            )
+            assertFalse(checkNotNull(pair.ratchet.sessionFor(bob)).confirmed)
+            val steps = pair.sendCount()
+
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", FrameId.new(), bob, GroupCallManager.freshKey()) { true })
+            assertEquals(steps, pair.sendCount())
+            assertTrue(pair.rig.sentFrames().isEmpty())
             pair.close()
         }
 

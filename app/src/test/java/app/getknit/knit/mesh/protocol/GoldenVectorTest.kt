@@ -945,6 +945,20 @@ class GoldenVectorTest {
                             ph = GroupTalkKeyPayload.PHASE_LEAVE,
                         ),
                 ).encode(),
+            // The pairwise here (ADR 2026-11.ry36's amendment of 2026-11-27): sealed on the DM ratchet to one member in a
+            // `gcall` that names no group, so `g` names it inside the seal, a canonical group id. Named form only.
+            "messageContentGroupTalkKeyPairwise" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_GROUP_TALK_KEY,
+                    gt =
+                        GroupTalkKeyPayload(
+                            sid = frameId(22),
+                            kid = GROUP_TALK_KID,
+                            k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21),
+                            g = "g-" + hex(bytes(12, 26)),
+                        ),
+                ).encode(),
             // One `gtalk` chunk's payload (`GroupTalkSeal`): the here's talk key, its session and kid, frame id 23's nonce,
             // sender 24, a TalkWire chunk numbered b 3, q 7. AES-GCM under a fixed key and nonce is deterministic.
             "groupTalkChunk" to

@@ -478,6 +478,10 @@ class MeshManager(
     groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
     onGroupCallTalk: suspend (senderId: String, kid: Int, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
         { _, _, _, _, _, _ -> },
+    // A member's own signed rejoin of a group committed, [floored] when inside the rejoin-rekey floor (ADR 2026-09.v6fu):
+    // the group walkie's cue to hand them its HERE pairwise (`GroupCallManager.onRejoin`, ADR 2026-11.ry36's amendment of
+    // 2026-11-27). Late-bound and bound to return at once like the seams above; the default takes nothing.
+    onGroupRejoin: (groupId: String, memberId: String, floored: Boolean) -> Unit = { _, _, _ -> },
     // A direct link's OFFER or ANSWER from an accepted contact over a confirmed session (a `link` frame cast through a
     // spool, ADR 2026-10.a5yj), late-bound and bound to return at once the same way. Taken only where
     // [extraCapabilities] carries [Protocol.CAP_INET_LINK]; the default drops it.
@@ -1110,6 +1114,7 @@ class MeshManager(
             },
             groupWalkieWired = groupWalkieWired,
             onGroupBeacon = onGroupBeacon,
+            onGroupRejoin = onGroupRejoin,
             groupTalkKey = groupTalkKey,
             // A group chunk names no hop off the phone radios, as a `talk` does; it is never cast and never crosses a
             // direct link (LinkPairFilter admits nothing addressed to nobody), so the radios are its only way here.
@@ -6891,6 +6896,103 @@ class MeshManager(
         if (radioLinks().isEmpty()) return false
         sendBeacon(groupId, payload)
         return true
+    }
+
+    /**
+     * Sends member [peerId] this phone's group walkie HERE for session [sid] of group [groupId], sealed to them alone (ADR
+     * 2026-11.ry36's amendment of 2026-11-27): the heal for a member whose own leave dropped every group chain under which
+     * our one group-sealed HERE could open, and which the call's rekey budget no longer re-mints. The call layer decides who
+     * is owed one and when (`GroupCallManager.pairwiseDue`, the beacon round); this seals and sends it.
+     *
+     * The frame is a signed [FrameType.GROUP_CALL] at ttl [GROUP_CALL_TTL] addressed to [peerId] with **no group**: its
+     * payload is a [ChatContent] around a v2 DM envelope on the pair's ratchet (the named form, which alone carries `gt`),
+     * whose `CTL_GROUP_TALK_KEY` names the group inside the seal ([GroupTalkKeyPayload.g]). Not a DM `chat`: a chat is
+     * custodial (a day, the per-sender quota, holes when it evicts real chat, ADR 016) and one that fails to open is reset
+     * evidence; a `gcall` is neither, and is relayed one hop by type, as the group HERE reaches the member.
+     *
+     * - **Only under a confirmed session** (`confirmedOnly`, judged under the seal's lock): never an X3DH init, never on
+     *   our own unanswered reset (#290), and with none nothing is sent in any form — no cleartext, no v1. The next round
+     *   tries again.
+     * - **Re-read under that lock** ([owed], and the group's row in the same transaction): this phone still holds the group
+     *   and is in it, [peerId] is a current member, not departed, and the call layer still owes them this key. A rekey, a
+     *   departure or a leave between the round and the seal seals nothing.
+     * - **Sealed fresh each time**, under a new id and stamp: each copy is one DM chain step, and the call layer bounds
+     *   how many (`PairwiseWindows`).
+     * - **Radio links only**: to [peerId] alone when a phone radio links it, else to every phone radio neighbour, one of
+     *   which relays it. Never custodied (not a custodial type), cast, fanned out, sent over a direct link or LoRa.
+     *
+     * False when nothing went: no radio link, no pinned key, a blocked member, no confirmed session or the rule moved.
+     */
+    suspend fun sendGroupTalkKeyTo(
+        groupId: String,
+        sid: String,
+        peerId: String,
+        key: TalkKey,
+        owed: () -> Boolean,
+    ): Boolean {
+        val me = identity.nodeId()
+        val links = radioLinks()
+        if (peerId == me || links.isEmpty()) return false
+        // Hoisted ahead of the seal's transaction: a DataStore read cannot enroll in it.
+        if (peerId in settings.blockedNodeIds.first()) return false
+        val peer = peers.find(peerId)
+        val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
+        val id = FrameId.new()
+        val now = clock()
+        val aad = MessageCrypto.header(id, me, now, peerId)
+        val gt = GroupTalkKeyPayload(sid = sid, kid = key.kid, k = key.k.copyOf(), g = groupId)
+        val plain =
+            try {
+                MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt).encode()
+            } finally {
+                gt.k.fill(0)
+            }
+        val sealed =
+            try {
+                ratchet.sealDm(
+                    peerId,
+                    bundle.dhPublicKey(),
+                    ratchetPrekeyOf(peer),
+                    plain,
+                    aad,
+                    now,
+                    EncEnvelope.VERSION_RATCHET,
+                    confirmedOnly = true,
+                    guard = { owed() && memberOf(groupId, peerId, me) },
+                )
+            } finally {
+                plain.fill(0)
+            }
+        if (sealed == null) {
+            Log.i(TAG, "group talk key for ${groupId.take(GROUP_LOG_CHARS)} not sealed to ${peerId.take(GROUP_LOG_CHARS)}: sending nothing")
+            return false
+        }
+        val env =
+            RelayEnvelope(
+                type = FrameType.GROUP_CALL,
+                id = id,
+                senderId = me,
+                sentAt = now,
+                recipientId = peerId,
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+            )
+        val wire = signedOneHop(env)
+        val direct = links.firstOrNull { it.nodeId == peerId }
+        for (link in if (direct != null) listOf(direct) else links) router.sendOwn(wire, id, link)
+        metrics.onGroupTalkKeyPairwise()
+        Log.i(TAG, "group talk key for ${groupId.take(GROUP_LOG_CHARS)} sent to ${peerId.take(GROUP_LOG_CHARS)} pairwise")
+        return true
+    }
+
+    // Read inside the pairwise seal's transaction: this phone holds [groupId] and is in it, and [peerId] is a current member.
+    private suspend fun memberOf(
+        groupId: String,
+        peerId: String,
+        me: String,
+    ): Boolean {
+        val group = groups.find(groupId)?.takeIf { !it.left } ?: return false
+        val members = GroupMembersStore.decode(group.members)
+        return me in members && peerId in members && peerId !in GroupMembersStore.decode(group.departed)
     }
 
     /**

@@ -411,6 +411,9 @@ class InboundPipelineTest {
         val talkKeyStamps = mutableListOf<Long>()
         val groupChunks = mutableListOf<Pair<String, ByteArray>>()
 
+        // Each committed rejoin the walkie was told of ([InboundPipeline]'s onGroupRejoin): (group, member, floored).
+        val groupRejoins = mutableListOf<Triple<String, String, Boolean>>()
+
         // What the direct-link hook saw (handleLink): each signal's author, the signal and its stamp.
         val linkSignals = mutableListOf<Triple<String, LinkSignal, Long>>()
 
@@ -749,6 +752,7 @@ class InboundPipelineTest {
                             false
                         }
                     },
+                    onGroupRejoin = { groupId, member, floored -> groupRejoins += Triple(groupId, member, floored) },
                     groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
                     onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
                     linksWired = linksWired,
@@ -11672,6 +11676,264 @@ class InboundPipelineTest {
             for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
         }
 
+    // --- the group walkie's pairwise HERE (ADR 2026-11.ry36's amendment of 2026-11-27) ---
+
+    /** A ratchet group with [alice], an accepted contact with whom both ends hold a confirmed session; its thread accepted. */
+    private suspend fun Rig.pairwiseGroup(alice: Party): Pair<GroupInfo, LinkAuthor> {
+        val author = confirmedContact(alice)
+        val group = seedRatchetGroup(alice)
+        settings.accepted.value += group.id
+        return group to author
+    }
+
+    private fun pairwiseHere(
+        g: String?,
+        sid: String = SESSION,
+        k: ByteArray = TALK_KEY,
+        ph: Int = GroupTalkKeyPayload.PHASE_HERE,
+    ) = MessageContent(
+        body = "",
+        ctl = MessageContent.CTL_GROUP_TALK_KEY,
+        gt = GroupTalkKeyPayload(sid = sid, kid = KID, k = k.copyOf(), ph = ph, g = g),
+    )
+
+    private fun Rig.ratchetDrops(): Long = DropReason.entries.filter { it.name.startsWith("RATCHET_") }.sumOf { drops(it) }
+
+    /**
+     * A HERE sealed to this phone alone on the DM ratchet, naming a group it holds inside the seal, reaches the call layer
+     * exactly as a group HERE does, stamped with the frame's signed `sentAt` and attributed to its signed sender. It writes
+     * no row, is never acked, and a copy of it again is a consumed index: a bare drop, counted as an unopened beacon and
+     * never as a DM-ratchet failure, so no reset is asked for.
+     */
+    @Test
+    fun aPairwiseHereNamingAHeldGroupReachesTheCallLayerAsAGroupHereDoes() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+            val frame = author.pairwiseBeacon(pairwiseHere(group.id), sentAt = LINK_NOW - 5_000L)
+            val originated = rig.originated.size
+
+            rig.deliver(alice, frame)
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, GroupBeacon.HERE, KID)), rig.groupBeacons)
+            assertEquals(listOf(LINK_NOW - 5_000L), rig.talkKeyStamps)
+            assertArrayEquals(TALK_KEY, rig.heldTalkKeys.getValue(alice.nodeId to KID).k)
+            for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
+
+            rig.deliver(alice, frame)
+            assertEquals("a copy again reaches nothing", 1, rig.groupBeacons.size)
+            assertEquals(1L, rig.drops(DropReason.GROUP_CALL_UNOPENED))
+            assertEquals(0L, rig.ratchetDrops())
+            assertTrue(rig.msgMap.values.none { it.conversationId == group.id || it.id == frame.id })
+            assertEquals("nothing was sent: no ack, no reset", originated, rig.originated.size)
+        }
+
+    /**
+     * A pairwise HERE that fails to open — three of them, under three ids, the reset heuristic's count — is a bare drop
+     * every time: counted as an unopened beacon, never as a DM-ratchet failure, never a reset or a key request. One with an
+     * init or the reset flag in its header is refused before the open: a sender seals one only under a confirmed session.
+     */
+    @Test
+    fun aPairwiseHereThatFailsToOpenIsABareDropAndNeverResetEvidence() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+            val originated = rig.originated.size
+            repeat(3) {
+                val tampered =
+                    author.pairwiseBeacon(pairwiseHere(group.id)) { enc ->
+                        EncEnvelope(enc.v, enc.nonce, enc.ct.copyOf().also { it[0] = (it[0] + 1).toByte() }, enc.keys, enc.r)
+                    }
+                rig.deliver(alice, tampered)
+            }
+            val flagged =
+                author.pairwiseBeacon(pairwiseHere(group.id)) { enc ->
+                    val r = checkNotNull(enc.r)
+                    EncEnvelope(enc.v, enc.nonce, enc.ct, enc.keys, RatchetHeader(r.se, r.ek, r.pe, r.n, r.init, RatchetHeader.FLAG_RESET))
+                }
+            rig.deliver(alice, flagged)
+
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(4L, rig.drops(DropReason.GROUP_CALL_UNOPENED))
+            assertEquals(0L, rig.ratchetDrops())
+            assertEquals("no reset, no key request", originated, rig.originated.size)
+            // The session stands: the next one opens.
+            rig.deliver(alice, author.pairwiseBeacon(pairwiseHere(group.id)))
+            assertEquals(1, rig.groupBeacons.size)
+        }
+
+    /**
+     * A pairwise HERE from a sender this phone blocked, or one it never accepted, is refused before it opens, as a DM
+     * walkie chunk is (the crypto review of 2026-12-01): counted [DropReason.GROUP_CALL_REFUSED] and never committed, so the
+     * very same frame still opens once the sender is accepted and unblocked. Nobody the user blocked moves its ratchet.
+     */
+    @Test
+    fun aPairwiseHereFromABlockedOrUnacceptedSenderIsRefusedBeforeItOpens() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+            val frame = author.pairwiseBeacon(pairwiseHere(group.id))
+
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, frame)
+            rig.settings.blocked.value = emptySet()
+            rig.peerMap[alice.nodeId] = rig.peerMap.getValue(alice.nodeId).copy(verified = false)
+            rig.deliver(alice, frame)
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(2L, rig.drops(DropReason.GROUP_CALL_REFUSED))
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_UNOPENED))
+
+            rig.peerMap[alice.nodeId] = rig.peerMap.getValue(alice.nodeId).copy(verified = true)
+            rig.deliver(alice, frame)
+            assertEquals("its index was never consumed", 1, rig.groupBeacons.size)
+        }
+
+    /**
+     * Refused before any open, uncounted unless it claims a minute this phone can check: one addressed to another, one
+     * that came over a direct link or a spool (a sender sends one on its radios alone), one with a group in its envelope,
+     * and one stamped past the freshness minute ([DropReason.GROUP_WALKIE_STALE]).
+     */
+    @Test
+    fun aPairwiseHereIsRefusedBeforeItOpensOffTheRadiosOrPastTheMinute() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+            val content = pairwiseHere(group.id)
+
+            rig.deliver(alice, author.pairwiseBeacon(content, recipientId = party().nodeId))
+            rig.deliver(alice, author.pairwiseBeacon(content), kind = TransportKind.DirectLink)
+            rig.deliver(alice, author.pairwiseBeacon(content), from = linkSpool)
+            rig.deliver(
+                alice,
+                author.pairwiseBeacon(content, group = GroupInfo(id = group.id, members = emptyList(), createdBy = alice.nodeId)),
+            )
+            rig.deliver(alice, author.pairwiseBeacon(content, sentAt = LINK_NOW - GroupCallManager.FRESH_MS - 1))
+
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(1L, rig.drops(DropReason.GROUP_WALKIE_STALE))
+            for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_CALL_") }) assertEquals("$reason", 0L, rig.drops(reason))
+            assertEquals(0L, rig.ratchetDrops())
+        }
+
+    /**
+     * After the open, the beacon's own rules: a talk key naming no group, a group id in another spelling, a group this
+     * phone does not hold (never created from it) or has left are dropped uncounted; a leave or a short key is malformed;
+     * a departed, blocked or unaccepted sender, or a thread still in requests, is refused by this phone's own roster. Each
+     * spent its chain step, and the well-shaped one after them opens.
+     */
+    @Test
+    fun aPairwiseHereIsHeldToTheGroupBeaconsShapeAndGate() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+
+            suspend fun send(content: MessageContent) = rig.deliver(alice, author.pairwiseBeacon(content))
+
+            send(pairwiseHere(null))
+            send(pairwiseHere(group.id.uppercase()))
+            val unknown = Conversations.groupIdFor(listOf(rig.self.nodeId, alice.nodeId, party().nodeId))
+            send(pairwiseHere(unknown))
+            assertNull("a pairwise here made a group", rig.groupMap[unknown])
+            rig.groupMap[group.id] = rig.groupMap.getValue(group.id).copy(left = true)
+            send(pairwiseHere(group.id))
+            rig.groupMap[group.id] = rig.groupMap.getValue(group.id).copy(left = false)
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_REFUSED) + rig.drops(DropReason.GROUP_CALL_MALFORMED))
+
+            send(pairwiseHere(group.id, k = ByteArray(0), ph = GroupTalkKeyPayload.PHASE_LEAVE))
+            send(pairwiseHere(group.id, k = ByteArray(31)))
+            send(pairwiseHere(group.id, sid = "gw-${group.id.take(4)}"))
+            assertEquals(3L, rig.drops(DropReason.GROUP_CALL_MALFORMED))
+
+            val held = rig.groupMap.getValue(group.id)
+            rig.groupMap[group.id] =
+                held.copy(
+                    members = GroupMembersStore.encode(listOf(rig.self.nodeId)),
+                    departed = GroupMembersStore.encode(listOf(alice.nodeId)),
+                )
+            send(pairwiseHere(group.id))
+            rig.groupMap[group.id] = held
+            rig.settings.block(alice.nodeId, null)
+            send(pairwiseHere(group.id))
+            rig.settings.blocked.value = emptySet()
+            rig.settings.accepted.value -= group.id
+            send(pairwiseHere(group.id))
+            rig.settings.accepted.value += group.id
+            assertEquals(3L, rig.drops(DropReason.GROUP_CALL_REFUSED))
+
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_UNOPENED) + rig.ratchetDrops())
+            send(pairwiseHere(group.id))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, GroupBeacon.HERE, KID)), rig.groupBeacons)
+        }
+
+    /** One meaning per form: a group-sealed beacon that names a group inside its seal is malformed and goes nowhere. */
+    @Test
+    fun aGroupSealedBeaconNamingAGroupInsideItsSealIsMalformed() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(pairwiseHere(group.id))))
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertEquals(1L, rig.drops(DropReason.GROUP_CALL_MALFORMED))
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertEquals(1, rig.groupBeacons.size)
+        }
+
+    /** A relay hands on no walkie frame stamped past the freshness minute, either way, however well it is signed. */
+    @Test
+    fun aStaleWalkieFrameIsNeverVerifiedForRelay() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            val now = rig.nowMs
+            for (sentAt in listOf(now - GroupCallManager.FRESH_MS, now + GroupCallManager.FRESH_MS)) {
+                val here = beacon(alice, group.id, author.sealBeacon(talkKeyContent()), sentAt = sentAt)
+                assertTrue(rig.pipeline.verifiesOneHop(alice.sign(here), here))
+            }
+            for (sentAt in listOf(
+                now - GroupCallManager.FRESH_MS - 1,
+                now + GroupCallManager.FRESH_MS + 1,
+                Long.MIN_VALUE,
+                Long.MAX_VALUE,
+            )) {
+                val here = beacon(alice, group.id, author.sealBeacon(talkKeyContent()), sentAt = sentAt)
+                assertFalse("stamped $sentAt", rig.pipeline.verifiesOneHop(alice.sign(here), here))
+                val chunk = chunkFrame(alice, sentAt = sentAt)
+                assertFalse("stamped $sentAt", rig.pipeline.verifiesOneHop(alice.sign(chunk), chunk))
+            }
+        }
+
+    /**
+     * A member's own signed rejoin cues the walkie once it commits, saying whether it was inside the rejoin-rekey floor; a
+     * third party's roster that still lists a departed member re-adds nobody and cues nothing.
+     */
+    @Test
+    fun aMembersOwnRejoinCuesTheWalkieAndAThirdPartysRosterNever() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val group = rig.seedRatchetGroup(alice, bob)
+            rig.depart(group, alice, leftAt = 10L)
+
+            rig.deliver(bob, rig.groupUpdate(bob, group, sentAt = 20L))
+            assertEquals(setOf(alice.nodeId), rig.departed(group.id))
+            assertTrue(rig.groupRejoins.isEmpty())
+
+            rig.deliver(alice, rig.groupUpdate(alice, group, sentAt = 30L))
+            rig.depart(group, alice, leftAt = 40L)
+            rig.deliver(alice, rig.groupUpdate(alice, group, sentAt = 50L))
+            assertEquals(listOf(Triple(group.id, alice.nodeId, false), Triple(group.id, alice.nodeId, true)), rig.groupRejoins)
+        }
+
     // --- direct-link signals (ADR 2026-10.a5yj): cast-only, signed, sealed on a confirmed session ---
 
     private val linkSpool = ScopeSync.SPOOL_SOURCE_PREFIX + "wss://spool.test/spool/v1"
@@ -11748,6 +12010,37 @@ class InboundPipelineTest {
                 sentAt = sentAt,
                 recipientId = to,
                 payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+            )
+        }
+
+        /**
+         * A `gcall` sealed to the rig alone under the confirmed session, its payload [content] in the named form: what
+         * `MeshManager.sendGroupTalkKeyTo` sends. [mutate] tampers with the envelope after the seal.
+         */
+        suspend fun pairwiseBeacon(
+            content: MessageContent,
+            id: String = FrameId.new(),
+            sentAt: Long = LINK_NOW,
+            recipientId: String = rig.self.nodeId,
+            group: GroupInfo? = null,
+            mutate: (EncEnvelope) -> EncEnvelope = { it },
+        ): RelayEnvelope {
+            val to = rig.self.nodeId
+            val aad = MessageCrypto.header(id, party.nodeId, sentAt, to)
+            val prekey = RatchetEngine.PeerPrekey(id = SPK_ID, pub = rig.selfSpk.pub)
+            val sealed =
+                checkNotNull(
+                    sessions.sealDm(to, rig.self.bundle.dhPublicKey(), prekey, content.encode(), aad, sentAt, confirmedOnly = true),
+                )
+            check(sealed.v == EncEnvelope.VERSION_RATCHET && checkNotNull(sealed.r).init == null)
+            return RelayEnvelope(
+                type = FrameType.GROUP_CALL,
+                id = id,
+                senderId = party.nodeId,
+                sentAt = sentAt,
+                recipientId = recipientId,
+                group = group,
+                payload = WireCodec.encodePayload(ChatContent(enc = mutate(sealed))),
             )
         }
 

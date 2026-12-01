@@ -22,6 +22,7 @@ import app.getknit.knit.call.GroupCallLeft
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.TurnSource
+import app.getknit.knit.call.beaconRound
 import app.getknit.knit.clampToUtf16
 import app.getknit.knit.contacts.ContactCards
 import app.getknit.knit.contacts.ContactImporter
@@ -2458,6 +2459,8 @@ class LabNode internal constructor(
                     groupBeaconsHeard += HeardBeacon(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
                     took
                 },
+                // A member's own committed rejoin, as di/MeshModule hands it: the call layer opens its pairwise window.
+                onGroupRejoin = { groupId, member, floored -> groupCalls.onRejoin(groupId, member, floored) },
                 groupTalkKey = { sender, kid -> groupCalls.talkKey(sender, kid) },
                 onGroupCallTalk = { sender, kid, chunk, sentAt, frameBytes, viaRelay ->
                     groupTalksOpened += sender to chunk
@@ -3347,13 +3350,19 @@ class LabNode internal constructor(
     ): Boolean = spaced { manager.sendCallTalk(to.nodeId, chunk, castToo = castToo) != null }
 
     /**
-     * Sends this node's talk key for the group walkie session it joined ([groupCalls]) as a `gcall` beacon on [groupId],
-     * as the walkie does on join and every 20 s; false when nothing went (no session, no seal, no link).
+     * One round of this node's beacon loop for the group walkie session it joined ([groupCalls]) on [groupId], as
+     * `di/CallWiring` runs it on join and every 20 s (`beaconRound`): its `gcall` here beacon, then a pairwise here to
+     * each member the call layer owes one (ADR 2026-11.ry36's amendment). Whether the group beacon went (no session, no
+     * seal, no link: false).
      */
     suspend fun sendGroupTalkKey(groupId: String): Boolean {
         val session = groupCalls.state.value ?: return false
-        val key = groupCalls.ownKey() ?: return false
-        return manager.sendGroupTalkKey(groupId, session.id, key)
+        return groupCalls.beaconRound(
+            groupId,
+            session.id,
+            sendHere = { key -> manager.sendGroupTalkKey(groupId, session.id, key) },
+            sendPairwise = { member, key, owed -> manager.sendGroupTalkKeyTo(groupId, session.id, member, key, owed) },
+        )
     }
 
     /**

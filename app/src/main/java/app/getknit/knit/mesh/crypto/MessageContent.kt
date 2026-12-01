@@ -275,9 +275,11 @@ data class MessageContent(
         /**
          * [ctl]: [gt] is a group walkie speaker's talk key (experimental, the group mesh call's Phase 1, debug builds
          * only): sealed once per join on the group's sender-key ratchet and re-sent verbatim in a signed, non-custodial
-         * `gcall` beacon (`MeshManager.sendGroupTalkKey`). Acted on only in that beacon (`GroupCallInbound`); inside a
-         * `chat` it is the usual chain-advancing silent no-op (`InboundPipeline.commitGroupCtl`), as it is on a build
-         * without the feature.
+         * `gcall` beacon (`MeshManager.sendGroupTalkKey`), or, to one member who came back past the call's rekey budget,
+         * sealed fresh on the pair's DM ratchet in a `gcall` addressed to them, naming its group in [gt]'s `g`
+         * (`MeshManager.sendGroupTalkKeyTo`, ADR 2026-11.ry36's amendment). Acted on only in those beacons
+         * (`InboundPipeline.handleGroupCall`); inside a `chat` it is the usual chain-advancing silent no-op
+         * (`InboundPipeline.commitGroupCtl`), as it is on a build without the feature.
          */
         const val CTL_GROUP_TALK_KEY = 13
 

@@ -44,7 +44,10 @@ Each evolves independently; bump the right one:
   `gcall` and `gtalk` (the group walkie's key beacon and chunk: signed, non-custodial, relayed one hop by type and only
   once verified; debug builds only, ADR 2026-11.ry36; `.agents/context/crypto.md`). The beacon's sealed `gt` payload
   gained `p` additively: absent on a here, so a here is Phase 1's bytes, and 1 on a leave, whose `k` is empty and never
-  padded (a decoder without `p` must not read a key out of a leave).
+  padded (a decoder without `p` must not read a key out of a leave). It gained `g` additively too (ADR 2026-11.ry36's
+  amendment of 2026-11-27): absent on every group-sealed beacon, which keeps its bytes, and the group's id on the
+  pairwise here, a `gcall` addressed to one member with no group in its envelope and a v2 DM seal. A build that predates
+  it drops an addressed `gcall` unread (its beacon gate wants a group and no recipient).
   (`meshpost` is **burned**: minted on an unpushed branch in September 2026 and withdrawn before it
   shipped — never reuse the string, since a lab build may still hold a frame of it.)
 - **`EncEnvelope.v`**: the E2E crypto scheme — `1` = static keys (AES-GCM + per-recipient HPKE wrap),

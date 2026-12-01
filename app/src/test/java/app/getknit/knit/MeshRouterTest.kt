@@ -103,6 +103,15 @@ class MeshRouterTest {
         return wire to env
     }
 
+    /** The neighbours [transport] sent the frame under [label]'s id to, in send order. */
+    private fun sentTo(
+        transport: RecordingTransport,
+        label: String,
+    ): List<String> =
+        transport.sent
+            .filter { (wire, _) -> checkNotNull(WireCodec.decodeEnvelope(wire.signed)).id == frameIdOf(label) }
+            .map { (_, to) -> checkNotNull(to).nodeId }
+
     @Test
     fun startForwardsTheFrameKindToOnDeliver() =
         runTest(UnconfinedTestDispatcher()) {
@@ -291,7 +300,7 @@ class MeshRouterTest {
                 val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
 
                 val (fresh, freshEnv) = frame("$type-fresh", ttl = 8, hops = 0, type = type)
-                router.handleInbound(fresh, freshEnv, fromNodeId = "b")
+                router.handleInbound(fresh, freshEnv, fromNodeId = "b", onLink = true)
                 advanceUntilIdle()
                 val (relayed, _) = transport.sent.single()
                 assertEquals(type, 1, relayed.hops)
@@ -308,6 +317,198 @@ class MeshRouterTest {
             router.handleInbound(chat, chatEnv, fromNodeId = "b")
             advanceUntilIdle()
             assertEquals(1, transport.sent.size)
+        }
+
+    /**
+     * A group walkie frame's relay is never cancelled by an overhear, only narrowed to the neighbours not yet heard
+     * sending it: the speaker `a`'s second neighbour `x` relaying first says nothing about `f`, a member past us that only
+     * we reach. The three-phone trial of 2026-11-27 lost 3 to 8 of a burst's 13 chunks to that cancel. A neighbour set
+     * that has all been heard sending it gets nothing. A chat frame in the same spot is still suppressed.
+     */
+    @Test
+    fun anOverheardGroupWalkieFrameIsRelayedToTheNeighboursNotYetHeardAndNeverSuppressed() =
+        runTest {
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val metrics = MeshMetrics()
+                val transport = RecordingTransport(setOf("a", "x", "f"))
+                val router =
+                    MeshRouter(
+                        transport,
+                        this,
+                        metrics = metrics,
+                        jitter = { 100L },
+                        verifyOneHop = { _, _ -> true },
+                    ) { _, _, _, _, _, _ -> }
+
+                val (wire, env) = frame("$type-overheard", ttl = 1, type = type)
+                router.handleInbound(wire, env, fromNodeId = "a", onLink = true)
+                advanceTimeBy(40) // inside the jitter: x relayed it first
+                router.handleInbound(wire.relayed(), env, fromNodeId = "x", onLink = true)
+                advanceUntilIdle()
+                assertEquals(type, listOf("f"), transport.sent.map { (_, to) -> to?.nodeId })
+                assertEquals(type, 0, metrics.frames().framesSuppressed)
+
+                val (everywhere, everywhereEnv) = frame("$type-everywhere", ttl = 1, type = type)
+                router.handleInbound(everywhere, everywhereEnv, fromNodeId = "a", onLink = true)
+                router.handleInbound(everywhere.relayed(), everywhereEnv, fromNodeId = "x", onLink = true)
+                router.handleInbound(everywhere.relayed(), everywhereEnv, fromNodeId = "f", onLink = true)
+                advanceUntilIdle()
+                assertEquals("$type sent where every neighbour has it", 1, transport.sent.size)
+
+                // Off a link the sender a copy names is a claim (#283, the security review of 2026-12-01): f's id claimed
+                // on an overhear, or on the first copy, never keeps f out of the relay.
+                val (overheard, overheardEnv) = frame("$type-claimed-overhear", ttl = 1, type = type)
+                router.handleInbound(overheard, overheardEnv, fromNodeId = "a", onLink = true)
+                router.handleInbound(overheard.relayed(), overheardEnv, fromNodeId = "f")
+                advanceUntilIdle()
+                assertEquals(type, listOf("f", "x"), sentTo(transport, "$type-claimed-overhear").sorted())
+                val (first, firstEnv) = frame("$type-claimed-first", ttl = 1, type = type)
+                router.handleInbound(first, firstEnv, fromNodeId = "f")
+                advanceUntilIdle()
+                assertEquals(type, listOf("a", "f", "x"), sentTo(transport, "$type-claimed-first").sorted())
+            }
+            val metrics = MeshMetrics()
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val router = MeshRouter(transport, this, metrics = metrics, jitter = { 100L }) { _, _, _, _, _, _ -> }
+            val (chat, chatEnv) = frame("chat-overheard")
+            router.handleInbound(chat, chatEnv, fromNodeId = "a")
+            advanceTimeBy(40)
+            router.handleInbound(chat.relayed(), chatEnv, fromNodeId = "x")
+            advanceUntilIdle()
+            assertTrue(transport.sent.isEmpty())
+            assertEquals(1, metrics.frames().framesSuppressed)
+        }
+
+    /**
+     * A neighbour's relay of a group walkie frame that reaches us before the speaker's own copy (it has spent its one hop,
+     * so it schedules nothing) does not stop us relaying: the speaker's copy, come after, is relayed then, to every
+     * neighbour not yet heard sending it. One that never comes sends nothing, and a chat frame in the same order is not
+     * relayed, as before.
+     */
+    @Test
+    fun aGroupWalkieFrameWhoseRelayedCopyCameFirstIsRelayedOnTheSpeakersOwn() =
+        runTest {
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val transport = RecordingTransport(setOf("a", "x", "f"))
+                val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
+
+                val (wire, env) = frame("$type-late", ttl = 1, type = type)
+                router.handleInbound(wire.relayed(), env, fromNodeId = "x", onLink = true)
+                advanceUntilIdle()
+                assertTrue(type, transport.sent.isEmpty())
+                router.handleInbound(wire, env, fromNodeId = "a", onLink = true)
+                advanceUntilIdle()
+                assertEquals(type, listOf("f"), transport.sent.map { (_, to) -> to?.nodeId })
+
+                val (never, neverEnv) = frame("$type-never", ttl = 1, type = type)
+                router.handleInbound(never.relayed(), neverEnv, fromNodeId = "x", onLink = true)
+                router.handleInbound(never.relayed(), neverEnv, fromNodeId = "f", onLink = true)
+                advanceUntilIdle()
+                assertEquals("$type relayed with no copy left to relay", 1, transport.sent.size)
+            }
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+            val (chat, chatEnv) = frame("chat-late", ttl = 1)
+            router.handleInbound(chat.relayed(), chatEnv, fromNodeId = "x")
+            router.handleInbound(chat, chatEnv, fromNodeId = "a")
+            advanceUntilIdle()
+            assertTrue(transport.sent.isEmpty())
+        }
+
+    /**
+     * What a spent copy's duplicates may do to the late relay, bounded (the security review of 2026-11-27): a thousand
+     * distinct senders fill its set no further than its cap, so a neighbour named after them is still sent the frame; a
+     * sender claimed off a link (the side channel, a hop-less fast frame, LoRa) is never left out; a forged copy with a
+     * hop left, whose signature fails, does not use up the relay ahead of the originator's own; and a stream of forged
+     * copies is verified three times, then no more.
+     */
+    @Test
+    fun aSpentGroupWalkieCopysDuplicatesNeitherGrowItsMemoNorKeepAMemberOutNorSpendItsRelay() =
+        runTest {
+            val metrics = MeshMetrics()
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val forged = byteArrayOf(1)
+            val router =
+                MeshRouter(
+                    transport,
+                    this,
+                    metrics = metrics,
+                    jitter = { 0L },
+                    verifyOneHop = { wire, _ -> !wire.sig.contentEquals(forged) },
+                ) { _, _, _, _, _, _ -> }
+
+            fun sentTo(label: String) =
+                transport.sent
+                    .filter { (wire, _) -> checkNotNull(WireCodec.decodeEnvelope(wire.signed)).id == frameIdOf(label) }
+                    .map { (_, to) -> to?.nodeId }
+
+            val (flooded, floodedEnv) = frame("flooded", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(flooded.relayed(), floodedEnv, fromNodeId = "x", onLink = true)
+            repeat(1_000) { router.handleInbound(flooded.relayed(), floodedEnv, fromNodeId = "s$it", onLink = true) }
+            router.handleInbound(flooded.relayed(), floodedEnv, fromNodeId = "f", onLink = true)
+            router.handleInbound(flooded, floodedEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals("the cap held, so f was never left out", listOf("f"), sentTo("flooded"))
+
+            val (claimed, claimedEnv) = frame("claimed", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(claimed.relayed(), claimedEnv, fromNodeId = "x", onLink = true)
+            router.handleInbound(claimed.relayed(), claimedEnv, fromNodeId = "f") // f's id, claimed off a link
+            router.handleInbound(claimed, claimedEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(listOf("f"), sentTo("claimed"))
+
+            val (genuine, genuineEnv) = frame("genuine", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(genuine.relayed(), genuineEnv, fromNodeId = "x", onLink = true)
+            router.handleInbound(
+                WireEnvelope(ttl = 1, hops = 0, relay = true, sig = forged, signed = genuine.signed),
+                genuineEnv,
+                fromNodeId = "x",
+                onLink = true,
+            )
+            advanceUntilIdle()
+            assertTrue("a forged copy was relayed", sentTo("genuine").isEmpty())
+            assertEquals(1L, metrics.frames().dropsByReason[DropReason.ONE_HOP_UNVERIFIED])
+            router.handleInbound(genuine, genuineEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(listOf("f"), sentTo("genuine"))
+
+            // A stream of forged copies costs three verifies, then none.
+            val (spammed, spammedEnv) = frame("spammed", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(spammed.relayed(), spammedEnv, fromNodeId = "x", onLink = true)
+            repeat(100) {
+                router.handleInbound(
+                    WireEnvelope(ttl = 1, hops = 0, relay = true, sig = forged, signed = spammed.signed),
+                    spammedEnv,
+                    fromNodeId = "x",
+                    onLink = true,
+                )
+            }
+            advanceUntilIdle()
+            assertEquals(4L, metrics.frames().dropsByReason[DropReason.ONE_HOP_UNVERIFIED])
+            assertTrue(sentTo("spammed").isEmpty())
+        }
+
+    /**
+     * A spent copy writes the late-relay memo only when it came on a link (the security review of 2026-12-01): off one its
+     * sender is a claim the walkie meter cannot hold to a rate (#280), so fresh ids claimed off a link, more than the memo
+     * holds, never flush an honest entry. The speaker's own copy of the honest frame is still relayed when it comes.
+     */
+    @Test
+    fun spentGroupWalkieCopiesClaimedOffALinkNeverFlushTheLateRelayMemo() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
+
+            val (kept, keptEnv) = frame("kept", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(kept.relayed(), keptEnv, fromNodeId = "x", onLink = true)
+            // Past the memo's 256 entries.
+            repeat(300) {
+                val (flush, flushEnv) = frame("flush-$it", ttl = 1, type = FrameType.GROUP_TALK)
+                router.handleInbound(flush.relayed(), flushEnv, fromNodeId = "c$it")
+            }
+            router.handleInbound(kept, keptEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(listOf("f"), sentTo(transport, "kept"))
         }
 
     /**
@@ -337,9 +538,9 @@ class MeshRouterTest {
 
             for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
                 val (junk, junkEnv) = frame("junk-$type", ttl = 1, type = type)
-                router.handleInbound(junk, junkEnv, fromNodeId = "b")
+                router.handleInbound(junk, junkEnv, fromNodeId = "b", onLink = true)
                 val (good, goodEnv) = frame("good-$type", ttl = 1, type = type)
-                router.handleInbound(good, goodEnv, fromNodeId = "b")
+                router.handleInbound(good, goodEnv, fromNodeId = "b", onLink = true)
             }
             val (chat, chatEnv) = frame("chat", ttl = 1)
             router.handleInbound(chat, chatEnv, fromNodeId = "b")

@@ -182,6 +182,15 @@ class GroupCallManager(
     private var rosterClock: Long? = null
     private var rekeyDue = false
 
+    // The members the own key may go to: the roster it was minted for, less everyone who has left the roster since. A
+    // pairwise HERE hands the key only to one of them, or to a member whose rejoin was inside the group's rejoin-rekey
+    // floor, who is sent that epoch's seed anyway (ADR 2026-11.ry36's amendment, the crypto design pass of 2026-11-27).
+    // A member who left meanwhile and came back past the floor is never handed a key minted while they were out.
+    private var entitled: Set<String> = emptySet()
+
+    // The members owed this phone's HERE sealed to them alone ([PairwiseWindows]).
+    private val pairwise = PairwiseWindows()
+
     // A member's key, the stamp of the first beacon this session took it from and the newest, on the member's own clock.
     private class Held(
         val key: TalkKey,
@@ -302,6 +311,7 @@ class GroupCallManager(
             val key = mintKey()
             own = key
             this.roster = roster
+            entitled = roster
             rosterClock = null
             rekeyDue = false
             val s = GroupCallState(id = id, groupId = groupId, members = others, joinedAt = now, callId = newId(), kid = key.kid)
@@ -346,6 +356,89 @@ class GroupCallManager(
 
     /** This phone's talk key for the joined session, for its chunks and its beacon; null outside a session. */
     fun ownKey(): TalkKey? = synchronized(lock) { own }
+
+    /**
+     * [memberId] came back to [groupId] by their own signed frame, and the rejoin committed (`InboundPipeline.reconcileGroup`);
+     * [floored] when it was inside the group's rejoin-rekey floor (ADR 2026-09.v6fu), so the group's chains were not
+     * rekeyed and the rejoiner is sent our current seed. Their own leave dropped every group chain they held, so they may
+     * open none of our HEREs: while this phone is in a session of [groupId], it opens a pairwise window toward them
+     * ([PairwiseWindows]). Never from a third party's roster: only the member's own rejoin calls this.
+     */
+    fun onRejoin(
+        groupId: String,
+        memberId: String,
+        floored: Boolean,
+    ) = synchronized(lock) {
+        val s = _state.value?.takeIf { it.groupId == groupId } ?: return@synchronized
+        val key = own ?: return@synchronized
+        if (pairwise.open(groupId, memberId, s.id, key.kid, rejoinFloored = floored, clock())) {
+            log("group walkie: $memberId rejoined $groupId${if (floored) " inside the floor" else ""}; our here goes to them pairwise")
+        }
+    }
+
+    /**
+     * The members of [groupId] this phone owes its HERE for session [sid] sealed to them alone, now (ADR 2026-11.ry36's
+     * amendment): an open window, a member of the session the caller still hands, the budget, and the key's roster rule —
+     * the own key goes only to a member of the roster it was minted for who has not left since, or to one whose rejoin was
+     * inside the floor. Empty outside the session.
+     */
+    fun pairwiseDue(
+        groupId: String,
+        sid: String,
+    ): List<String> =
+        synchronized(lock) {
+            val s = _state.value?.takeIf { it.groupId == groupId && it.id == sid } ?: return emptyList()
+            val key = own ?: return emptyList()
+            pairwise.due(groupId, sid, key.kid, clock()) { member, floored -> mayHand(s, member, floored) }
+        }
+
+    /**
+     * Whether [memberId] is still owed a pairwise HERE for [sid] under own key [kid]: [pairwiseDue]'s rule, read again by
+     * the seal under its own lock (`MeshManager.sendGroupTalkKeyTo`), so a rekey, a departure or a leave between the round
+     * and the seal sends nothing.
+     */
+    fun owesPairwise(
+        groupId: String,
+        sid: String,
+        memberId: String,
+        kid: Int,
+    ): Boolean =
+        synchronized(lock) {
+            val s = _state.value?.takeIf { it.groupId == groupId && it.id == sid } ?: return false
+            if (own?.kid != kid) return false
+            pairwise.owes(groupId, sid, memberId, kid, clock()) { member, floored -> mayHand(s, member, floored) }
+        }
+
+    /** One pairwise HERE went to [memberId] of [groupId]: booked against their hourly budget. */
+    fun pairwiseSent(
+        groupId: String,
+        memberId: String,
+    ) = synchronized(lock) { pairwise.sent(groupId, memberId, clock()) }
+
+    // Under [lock]: whether the joined session [s] may hand its own key to [member] pairwise.
+    private fun mayHand(
+        s: GroupCallState,
+        member: String,
+        floored: Boolean,
+    ): Boolean = member in s.members && (member in entitled || floored)
+
+    // Under [lock]: the newest HERE from [senderId] naming [sid], while this phone is in [s]. One for another session of
+    // the group, from a member of [s], says the member is not in ours and may never have opened our HERE (a member whose
+    // leave this phone never heard, or one that came back and started a call of its own): a window opens, floored as their
+    // latest rejoin was. One for [s] itself closes nothing: it says the member is in our session, not that it holds our
+    // key, since it may have entered from an offer our HERE had not reached yet (glare counts the HEREs it opened). Closing
+    // there stranded it, our HERE sealed on a group chain it no longer holds (the lab sweep of 2026-12-01), so the window
+    // runs to its age, a rekey, a leave or the member's budget.
+    private fun pairwiseOnHere(
+        s: GroupCallState,
+        senderId: String,
+        sid: String,
+        now: Long,
+    ) {
+        if (sid == s.id) return
+        val key = own ?: return
+        if (senderId in s.members) pairwise.open(s.groupId, senderId, s.id, key.kid, rejoinFloored = null, now)
+    }
 
     /**
      * One opened `gcall` beacon from [senderId] on [groupId], [stamp] its signed `sentAt` on the sender's clock; true when
@@ -393,6 +486,7 @@ class GroupCallManager(
                     // A HERE behind the member's LEAVE of the same session is a recording: it gives no key.
                     val leftSince = !newest && before.left && before.sid == beacon.sid
                     if (s?.id == beacon.sid && !leftSince) took = takeKey(s, senderId, beacon.kid, bytes, stamp)
+                    if (newest && s != null) pairwiseOnHere(s, senderId, beacon.sid, now)
                 } else if (newest && before?.anotherKeyThan(beacon) == true) {
                     // A LEAVE naming a key older than the member's newest HERE of the session is an earlier join's, sent
                     // after the member joined again (the app sends it once the leave settles): that key goes, not the member.
@@ -575,10 +669,13 @@ class GroupCallManager(
         (s.members - kept.toSet()).forEach { gone ->
             retireAll(gone)
             floors.keys.removeAll { it.first == gone }
+            pairwise.close(gone)
         }
         val clockMoved = rosterClock?.let { before -> clock != null && clock != before } == true
         if (roster != this.roster || clockMoved) rekeyDue = true
         this.roster = roster
+        // Whoever has left the roster since the key was minted is no longer entitled to it, even once back.
+        entitled = entitled intersect roster
         if (clock != null) rosterClock = clock
         val next = rekeyIfDue(s.copy(members = kept, heard = s.heard.filterKeys { it in kept }), now)
         if (next != s) publish(next)
@@ -619,6 +716,8 @@ class GroupCallManager(
         own?.wipe()
         val key = mintKey()
         own = key
+        entitled = roster
+        pairwise.closeAll()
         log("group walkie: ${s.id}'s roster changed; a new key")
         return s.copy(kid = key.kid)
     }
@@ -687,6 +786,7 @@ class GroupCallManager(
         forgetKeys(now)
         val key = mintKey()
         own = key
+        entitled = roster
         rekeyDue = false
         val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap())
         publish(next)
@@ -775,6 +875,8 @@ class GroupCallManager(
     private fun forgetKeys(now: Long) {
         own?.wipe()
         own = null
+        entitled = emptySet()
+        pairwise.closeAll()
         keys.values.forEach { held -> held.forEach { it.key.wipe() } }
         keys.clear()
         keptFloors = HashMap(floors)

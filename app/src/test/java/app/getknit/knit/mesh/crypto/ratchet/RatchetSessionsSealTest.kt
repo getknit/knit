@@ -107,6 +107,35 @@ class RatchetSessionsSealTest {
         }
 
     /**
+     * A seal's guard (the group walkie's pairwise HERE, ADR 2026-11.ry36's amendment) runs inside the seal's critical
+     * section, ahead of everything: false seals nothing, persists nothing and moves no chain, whether or not a session
+     * exists; true seals as `sealDm` does, `confirmedOnly` still applying.
+     */
+    @Test
+    fun aGuardThatSaysNoSealsNothingAndMovesNoChain() =
+        runTest {
+            val (a, b) = pair()
+            var asked = 0
+
+            suspend fun guarded(owed: Boolean) =
+                a.sessions.sealDm(b.nodeId, b.ik.pub, a.prekey(1), "here".toByteArray(), AAD, T, confirmedOnly = true) {
+                    asked++
+                    owed
+                }
+            assertNull(guarded(owed = false))
+            assertNull("no session opened", a.store.session(b.nodeId))
+            // Bob opens the session: Alice holds it as its confirmed responder.
+            assertTrue(a.open(checkNotNull(b.seal("hello", T)), T) is OpenOutcome.Opened)
+            val steps = checkNotNull(a.store.session(b.nodeId)).sendCount
+            assertNull(guarded(owed = false))
+            assertEquals("a refused seal moved the chain", steps, checkNotNull(a.store.session(b.nodeId)).sendCount)
+            val sealed = checkNotNull(guarded(owed = true))
+            assertNull(sealed.r?.init)
+            assertTrue(b.open(sealed, T) is OpenOutcome.Opened)
+            assertEquals(3, asked)
+        }
+
+    /**
      * No session and no prekey to start one is still a decline, never `CannotSeal`: every caller has checked the peer
      * reads the ratchet, and a cleartext receipt in its place would purge a compact-first DM's signed copy everywhere.
      */
