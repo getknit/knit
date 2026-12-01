@@ -137,6 +137,16 @@ contributor's Mac in the cross-platform check) had its 2 GB daemon stopped for G
 `compileDebugUnitTestKotlin`. The workstation's user-home file sets 6 GB and overrides it, so a heap regression never
 shows here; check one on a clean `GRADLE_USER_HOME`.
 
+## Dependency resolution retries a rate limit for a minute
+
+`gradle.properties` sets `systemProp.org.gradle.internal.repository.max.tentatives=6` and `initial.backoff=2000`
+(Gradle's defaults: 3 tries from 1 s, doubling). Maven Central answers 429 when a push starts GitHub's ~20 Gradle jobs
+at once, and the default gave up inside 3 s. Gradle then disables the repository for the rest of the build. For a
+plugin marker (`settings.gradle.kts` lets only Central serve `org.jetbrains.kotlin*`) the 429 is reported as
+"Plugin [id: '…'] was not found … could not resolve plugin artifact", with no status code. Only a failed request
+retries (429, 5xx, socket errors), so a healthy or a 404 lookup never waits. `org.gradle.internal.network.retry.*`
+is the publishing retry and does nothing for resolution.
+
 ## Static analysis: detekt / ktlint Gradle plugins
 
 `detekt` runs via the **`dev.detekt` Gradle plugin** (detekt 2.0.x — the first line that supports
