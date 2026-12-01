@@ -11,7 +11,9 @@ name: Stale
 # 2. Everything else — 90 days of silence, closed 14 days after that. This is the honest version of
 #    the CONTRIBUTING.md posture: issues may never be triaged, so an untouched tracker shouldn't
 #    imply someone is on it. Exempt: `pinned`, `deferred` (deliberately-parked roadmap scope, which
-#    the deferred canned reply promises is exempt), and `needs-repro` / `needs-info` (owned by sweep 1).
+#    the deferred canned reply promises is exempt), `adr` (an ADR's discussion closes when the ADR's
+#    status changes, and a proposal can stay open longer than 90 days for good reason) and
+#    `needs-repro` / `needs-info` (owned by sweep 1).
 #
 # Pull requests are left alone entirely (`days-before-pr-stale: -1`) — auto-closing a contributor's
 # work on a project that already warns reviews may be slow would be hostile. `pull-requests: write`
@@ -59,7 +61,7 @@ jobs:
     steps:
       - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
-          exempt-issue-labels: 'pinned,deferred,needs-repro,needs-info'
+          exempt-issue-labels: 'pinned,deferred,adr,needs-repro,needs-info'
           exempt-all-issue-milestones: true
           days-before-issue-stale: 90
           days-before-issue-close: 14

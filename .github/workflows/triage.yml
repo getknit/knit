@@ -20,6 +20,10 @@ name: Triage
 # store-and-forward") — so body keywords tagged nearly every request `area: mesh` + `area: crypto`
 # (#5, #6, #15). A regex can't read negation; the maintainer adds the real area by hand.
 #
+# ADR issues (.github/ISSUE_TEMPLATE/proposed_adr.yml) are read the same way, for the same reason: an
+# ADR names the subsystems it leaves out of scope. Their "Compatibility" boxes reuse the feature form's
+# CBOR, custody and crypto-envelope wording, so the same structural mapping applies.
+#
 # Filed from the app: About's "Report a problem" opens the bug form with the build and device facts
 # filled in under "Logs / screenshots", behind `<!-- knit-app-report -->` (crash/CrashIssueUrl.kt's
 # `forProblem`). That block is the app's text, not the reporter's — an F-Droid install's
@@ -62,9 +66,17 @@ jobs:
               /^\s*\[Feature\]/i.test(issue.title || '') ||
               /^###\s*Proposed solution\s*$/m.test(body);
 
+            const isAdr =
+              (issue.labels || []).some((l) => l.name === 'adr') ||
+              /^\s*\[ADR\b/i.test(issue.title || '') ||
+              /^###\s*What this issue is for\s*$/m.test(body);
+
+            // Title plus ticked boxes only: both forms name the subsystems they leave alone.
+            const structural = isFeature || isAdr;
+
             const checked = (re) => new RegExp(`^\\s*[-*]\\s*\\[[xX]\\]\\s.*${re.source}`, 'im').test(body);
 
-            const scrubbed = isFeature
+            const scrubbed = structural
               ? issue.title || ''
               : [
                   issue.title || '',
@@ -89,8 +101,8 @@ jobs:
               RULES.filter(([, re]) => re.test(scrubbed)).map(([name]) => name),
             );
 
-            // The feature form's scope boxes, when the reporter actually ticked one.
-            if (isFeature) {
+            // The feature form's scope boxes and the ADR form's compatibility boxes, when one was actually ticked.
+            if (structural) {
               if (checked(/CBOR wire format/) || checked(/custody \/ convergence/)) labels.add('area: mesh');
               if (checked(/crypto envelope/)) labels.add('area: crypto');
             }

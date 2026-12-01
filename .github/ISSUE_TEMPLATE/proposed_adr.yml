@@ -1,0 +1,133 @@
+# Architecture decision records (ADRs), opened for visibility and comment.
+#
+# The record is the file in .agents/memory/decisions/; this issue is where it is discussed. The maintainer
+# opens one when an ADR lands with `Status: Proposed`, adds `Discussion: getknit/knit#NN` to that ADR's
+# Status paragraph, and closes the issue with a comment naming the outcome when the status changes
+# (Accepted, Rejected, Superseded). Anyone may use the form to comment on an existing ADR or to put a
+# formal proposal forward (.agents/rules/issues.md).
+#
+# The filename sorts it after bug_report.yml and feature_request.yml in the template chooser. Leave the
+# bug form's filename and field ids alone: the app links to them (crash/CrashIssueUrl.kt).
+#
+# The form applies only a label and an issue type that already exist: the `adr` label in getknit/knit and the
+# `Decision` issue type in the getknit organization. stale.yml exempts `adr` from its aged sweep, and triage.yml
+# reads only the title and the ticked compatibility boxes, mapped structurally (a ticked "CBOR" box adds
+# `area: mesh`). Keep those boxes' wording in step with that mapping, and with the GitLab mirror in
+# .gitlab/issue_templates/ADR.md, which keeps the same headings.
+name: 📐 Architecture decision (ADR)
+description: Discuss a proposed or accepted architecture decision record, or propose a new one.
+title: "[ADR]: "
+labels: ["adr"]
+type: Decision
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Knit records its structural decisions as **architecture decision records (ADRs)**: one file per
+        decision in [`.agents/memory/decisions/`](https://github.com/getknit/knit/tree/main/.agents/memory/decisions),
+        indexed in [`decisions.md`](https://github.com/getknit/knit/blob/main/.agents/memory/decisions.md).
+        The file is the record; this issue is where it is discussed.
+
+        Use this form to:
+
+        - comment on a **proposed** ADR before it is accepted;
+        - comment on, or challenge, an ADR that is already **accepted**;
+        - put forward a **new proposal**. A feature request asks for something Knit should do. An ADR
+          proposal says how Knit should be built, and what that costs.
+
+        **Title:** the decision stated as a claim, with the ADR's id when it has one:
+        `[ADR 2026-11.spw6]: knit-dist is readied to rotate in place to an offline P-384 key`.
+
+        The maintainer decides: a proposal may be accepted, amended or declined. Knit is a best-effort
+        project with no timeline (see `CONTRIBUTING.md`). A proposal that would reveal an unfixed
+        vulnerability goes to `SECURITY.md` first, privately.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What this issue is for
+      options:
+        - A proposed ADR, open for comment
+        - Feedback on an accepted ADR
+        - A new proposal (no ADR yet)
+    validations:
+      required: true
+  - type: input
+    id: adr
+    attributes:
+      label: ADR
+      description: >-
+        The id as the ADR's heading spells it (`2026-11.spw6`, or a legacy number such as `014`), or a link
+        to its file. Leave it empty for a new proposal: the maintainer mints an id if the proposal is taken up.
+      placeholder: "2026-11.spw6"
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision
+      description: >-
+        What Knit will do, in one or two sentences, stated as a claim. Feedback on an existing ADR quotes
+        the part it is about.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: >-
+        Why this needs deciding now: what was observed, and what it was mistaken for. Give numbers where
+        there are numbers, with how they were measured, and absolute dates. When the ADR is already written,
+        a short summary is enough; its file has the rest. Feedback says what the ADR does not account for,
+        and the evidence.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: >-
+        Other ways to decide this, including the one a reader would reach for first, and why each does not
+        work here.
+  - type: textarea
+    id: consequences
+    attributes:
+      label: Consequences and limits
+      description: >-
+        What it costs and who pays: people who must reinstall, re-pair or update; peers on older versions;
+        battery, airtime or storage. What it does not cover. The test, gate or check that will keep it true.
+  - type: checkboxes
+    id: compatibility
+    attributes:
+      label: Compatibility
+      description: >-
+        Check any that apply. These areas carry commitments to phones already in the field
+        (`docs/WIRE_COMPAT.md`, `docs/ARCHITECTURE.md`).
+      options:
+        - label: Changes the CBOR wire format
+        - label: Changes store-and-forward custody / convergence
+        - label: Changes the end-to-end crypto envelope or key handling
+        - label: Changes release signing or distribution (Google Play, F-Droid, peer updates)
+        - label: Changes data stored on the phone, or needs a migration
+        - label: Supersedes or amends an existing ADR
+        - label: None of the above / not sure
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Feedback wanted
+      description: >-
+        The open questions, and who could answer them. Add the date a decision is expected, if there is one.
+  - type: textarea
+    id: related
+    attributes:
+      label: Related
+      description: >-
+        Other ADRs, issues and pull requests, and outside references such as specs, papers and upstream bugs.
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and the ADR index, and this is not a duplicate.
+          required: true
+        - label: This does not disclose an unfixed security vulnerability (those go to SECURITY.md privately).
+          required: true
+        - label: I understand the maintainer decides, and that Knit is a best-effort project.
+          required: true

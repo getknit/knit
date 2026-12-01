@@ -37,7 +37,7 @@ Build, tooling and process:
   `python3 scripts/doc-lint.py` and fix what it names (an intended old name carries
   `<!-- doc-lint: allow <name> — <why> -->`).
 - **When adding to `CHANGELOG.md`'s `## Unreleased` or a fastlane changelog:** obey `.agents/rules/changelog.md`.
-- **When filing or rewriting a GitLab issue:** obey `.agents/rules/issues.md`.
+- **When filing or rewriting a GitLab issue, or opening an ADR for comment:** obey `.agents/rules/issues.md`.
 - **When a prompt opens with "# Paired change", or a `knit-pair` / `knit-ios-*` message arrives:** obey
   `.agents/rules/paired-change.md`.
 - **Before an architectural choice:** CONSULT `.agents/memory/decisions.md` (generated; open the ADR files whose rows
