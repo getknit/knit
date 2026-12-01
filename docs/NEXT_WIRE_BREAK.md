@@ -586,6 +586,61 @@ the bound form, and any tag, with iOS before MeshCore reaches iOS** (gsqu's defe
 comes while the MeshCore plane still has no fielded receivers, a new tag on that plane is additive, like `0x07`: record it
 in `WIRE_COMPAT.md` then and take it off this list.
 
+### 17. Make post-quantum key agreement mandatory, and every signature width agile
+
+**What.** The enforcement half of ADR 2026-11.d97g (Proposed). Its Phase 1 ships post-quantum confidentiality
+additively, before any break:
+
+- PQXDH as DM scheme v4: an ML-KEM-768 prekey mixed into the X3DH root.
+- A post-quantum pair secret for the LoRa compact DM.
+- An X-Wing link key share.
+- An ML-DSA-65 identity key that the classical identity endorses and peers pin.
+
+This item is what only a break can do with it:
+
+- Refuse a peer without the post-quantum keys.
+- Retire the classical DM forms.
+- Stop assuming a 64-byte signature and a 32-byte key in every fixed-width format, so a small post-quantum per-frame
+  signature can arrive additively later.
+
+**Why it is parked.** While any fielded build lacks the post-quantum bit, a sender must still seal v3 (or v2, or v1)
+toward it. Inbound v1 is accepted forever by design (item 4), so a classical session stays harvestable for as long
+as that build exists. The fixed widths are format bytes every shipped build reads:
+
+- `FastFrameCodec.SIG_BYTES` (a `WireEnvelope` with any other `sig` width is unrepresentable).
+- The spool frame seal's `pt = sig(64) ‖ signed`.
+- `LinkProof.PAYLOAD_BYTES` (exactly 128).
+- `ContactCard`'s 64-byte `pk`.
+- `ScopeCrypto.SIG_BYTES`.
+- `PublicKeyBundle.RAW_KEY_BYTES`.
+
+Widening any of them is the break's.
+
+**At the break.**
+
+- Require the post-quantum capability bit, a verified ML-KEM prekey and a pinned ML-DSA identity on every peer.
+  Refuse a classical-only profile.
+- Retire v1 (item 4) together with v2 and v3 in both directions, keeping the unknown-version rule (drop locally,
+  still carry).
+- Make every signature and public-key field an (algorithm, length) pair, and give the spool frame seal a new
+  `sealv`.
+- Keep the per-frame Ed25519 signature as relay and custody anti-abuse. The end-to-end authenticator becomes the
+  PQ-rooted ratchet AEAD plus the pinned ML-DSA identity.
+- Take item 11 with it: `groupupdate` and `groupleave` are authenticated only by the flood signature, which a forger
+  holding a quantum computer can make.
+- Keep the node id: the trust anchor is the post-quantum pin. Re-minting the node id as a hash of both keys would
+  invalidate every pin, group id, scope, badge and MeshCore bind.
+- Raise knit-ios's deployment target to iOS 26 (CryptoKit's ML-KEM and ML-DSA start there), or vendor an
+  implementation, as one paired change.
+- Regenerate `vectors/` and `GoldenVectorTest`; move `docs/SPOOL_PROTOCOL.md` §13 and `knit-spool`'s `SpecVectorTest`
+  if the seal layout moves.
+
+**Watch out.** Retiring v2 and v3 removes the last fallback toward a phone that cannot set the bit. On Android 10–11
+that is a phone without a bundled ML-KEM and ML-DSA implementation (Tink 1.24 needs Conscrypt for them). On iOS it is
+any phone below iOS 26. The dependency choice therefore has to land with Phase 1, not here. The break does not make a
+per-frame post-quantum signature fit: the smallest candidates (SQIsign, MAYO, UOV) are in NIST's third round, so agility
+here only keeps that step from needing another break.
+
 ---
 
 ## Deliberately *not* on this list
