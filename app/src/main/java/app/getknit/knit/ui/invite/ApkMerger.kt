@@ -18,7 +18,7 @@ import java.util.function.Predicate
 // and re-sign it (apksig) with a per-install AndroidKeyStore key (ShareSigningKey) — the merge rewrites
 // the manifest, which breaks the Play signature, so a self-signed key is required. The result is cached
 // per app version. See ShareApk.prepareKnitApk for the monolithic (already-single-APK) fast path. minSdk
-// is 33, so v1 (JAR) signing is never needed.
+// is 29, so v1 (JAR) signing is never needed.
 
 private const val APK_CACHE_DIR = "apk"
 
@@ -28,7 +28,11 @@ private const val MERGE_FORMAT_REV = 1
 /** Require this many times the input size free before merging (stage copy + unsigned + signed churn). */
 private const val STORAGE_HEADROOM_FACTOR = 3
 
-/** apksig target: the receiver must be >= Knit's minSdk to install at all, so v1 signing is unnecessary. */
+/**
+ * apksig's min SDK for the re-sign. 33 is left over from when minSdk was 33 (it is 29 since 75a7da667), and is
+ * harmless: apksig still writes v2 and v3 blocks that API 29–32 verify (a P-256 APK signed this way installed on an
+ * API 29 emulator, 2026-11-30, ADR 2026-11.spw6), and v1 is unnecessary at any value from 24.
+ */
 private const val SIGN_MIN_SDK = 33
 
 /** Play/Vending-injected `<meta-data>` name prefixes; none are needed once the app is a single APK. */
@@ -174,7 +178,7 @@ private fun splitMetaDataPredicate(): Predicate<ResXmlElement> =
 
 /**
  * Re-signs [input] into [output] with this install's per-install AndroidKeyStore key ([ShareSigningKey];
- * v2+v3, v1 off since the receiver is always >= minSdk 33). apksig re-aligns as it writes,
+ * v2+v3, v1 off since the receiver is always >= minSdk 29). apksig re-aligns as it writes,
  * 16 KB-page-aligning the uncompressed native libs. [input] and [output] must be different files.
  */
 private fun signApk(

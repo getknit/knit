@@ -15,22 +15,25 @@ import java.util.Date
 import javax.security.auth.x500.X500Principal
 
 /**
- * The per-install key that re-signs offline-shared universal APKs (see `signApk` in [ApkMerger]).
+ * The per-install key that re-signs the universal APK a Play install shares offline (see `signApk` in [ApkMerger]).
+ * Only a Play (split) install uses it: a single-APK install (F-Droid, GitHub, sideload, peer update) shares its
+ * installed APK unchanged, `knit-dist` certificate and all (`prepareKnitApk`).
  *
  * Generated once in AndroidKeyStore on first share and reused for this install's lifetime. The private
  * key is a non-extractable hardware key handle (StrongBox-preferred, TEE fallback); apksig signs through
  * the JCA [java.security.Signature] API, so the key material never leaves the keystore. AndroidKeyStore
  * auto-creates the self-signed certificate the signer needs, so no cert-builder dependency (Bouncy
- * Castle) is required — EC P-256 signs as ECDSA-SHA256, accepted for APK v2/v3 signatures at minSdk 33.
+ * Castle) is required — EC P-256 signs as ECDSA-SHA256, accepted for APK v2/v3 signatures from API 24, below
+ * minSdk 29.
  *
  * This replaces the old repo-checked-in RSA key, whose public private-half let anyone sign a trojaned
  * "Knit" that share-installed devices accepted as a **legitimate in-place update** (see
- * `docs/ARCHITECTURE_REVIEW.md` #7). Now every install signs with its own device-private identity, so
- * no attacker holds a key any victim's device would honor.
+ * `docs/ARCHITECTURE_REVIEW.md` #7). Now each Play install that shares signs with its own device-private
+ * identity, so no attacker holds a key any victim's device would honor.
  *
- * Tradeoff (accepted, by design): because each install — really each share-tree root that first merged
- * an APK — signs with a distinct key, a share-installed Knit can be updated in place only by the device
- * that produced its APK; a differently-keyed shared APK is rejected as a signature mismatch and needs an
+ * Tradeoff (accepted, by design): because each Play install — really each share-tree root that first merged
+ * an APK — signs with a distinct key, a Knit installed from such a copy can be updated in place only by the
+ * device that produced its APK; a differently-keyed shared APK is rejected as a signature mismatch and needs an
  * uninstall/reinstall. Offline share is primarily first-install distribution, which is unaffected, and
  * this fully closes the forge-an-update attack the shared key opened.
  */

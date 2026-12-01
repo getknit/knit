@@ -19,9 +19,15 @@ signature worth protecting, because one distribution-key-signed APK serves GitHu
 direct sideload, **and Knit's own offline app-share** (`ui/invite/ShareApk.kt`). A phone handed Knit over
 the mesh can still take an in-place update from F-Droid. That property is the whole reason we use
 F-Droid's `Binaries:` + `AllowedAPKSigningKeys` flow instead of letting F-Droid sign with its own key.
+(Only a single-APK install shares its own APK unchanged. A Play install is split, so `ApkMerger` merges its copy and
+re-signs it with a per-install P-256 key, `ShareSigningKey`; a phone installed from that copy updates only from the
+phone that made it.)
 
 `AllowedAPKSigningKeys` pins the distribution certificate publicly in fdroiddata, so **rotating
-`knit-dist.jks` forces every off-Play user to uninstall and reinstall.** Treat it as permanent.
+`knit-dist.jks` forces every off-Play user to uninstall and reinstall.** Treat it as permanent. ADR 2026-11.spw6
+(Proposed) found that this is F-Droid's limit, not Android's: a v2-only install rotates in place on API 28+ through a
+v3 lineage, but the F-Droid client never offers an update indexed under a new signer. Until that ADR is decided, the
+key stays put.
 
 **Peer updates add a second reason the off-Play key matters** (ADR 2026-11.29m7). Two `knit-dist` phones in range can
 trade a newer build over Direct transfer and Knit installs it over itself (`update/`), which only works while both
