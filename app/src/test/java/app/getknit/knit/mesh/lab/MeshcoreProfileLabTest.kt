@@ -64,6 +64,17 @@ class MeshcoreProfileLabTest {
         lab.tryAwait(1) { if (viewer.peer(holder)?.meshcoreKey == key) 1 else 0 },
     )
 
+    /**
+     * [stranger]'s DM to [owner] has landed and been ticked. [owner]'s ✓✓ is its first seal on a session [stranger] opened,
+     * and only that seal lets [owner]'s sealed-profile fan-out see the session (`RatchetSessions.neverSealed` /
+     * `exportsQuiet`, ADR 2026-11.sc3w). A session it sees only after a heal is sealed at the next heal alone (#375). A
+     * wait on the message row would not do: the tick comes after it.
+     */
+    private suspend fun awaitStrangerSeen(
+        owner: LabNode,
+        stranger: LabNode,
+    ) = lab.assertConverged(listOf(owner, stranger), atLeast = 1) { it.dmWith(if (it === owner) stranger else owner) }
+
     @Test
     fun theSealedProfileCarriesTheBoardToAContactAndNeverToACarrier() =
         runBlocking {
@@ -178,6 +189,9 @@ class MeshcoreProfileLabTest {
             assertTrue(dave.sendDm(alice, "hello?"))
             assertTrue(eve.sendDm(alice, "hey"))
             lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+            // Before the claim, so the heal below seals both (#375).
+            awaitStrangerSeen(alice, dave)
+            awaitStrangerSeen(alice, eve)
 
             alice.driveMeshcoreBoard(SEED)
             awaitKey(bob, alice, KEY)
@@ -261,6 +275,8 @@ class MeshcoreProfileLabTest {
             // carrier, never writes her.
             listOf(bob, carol).forEach { exchange(alice, it, atLeast = 2) }
             assertTrue(dave.sendDm(alice, "hello?"))
+            // Before the claim, so the heal below seals Dave too (#375).
+            awaitStrangerSeen(alice, dave)
 
             alice.driveMeshcoreBoard(SEED)
             awaitKey(bob, alice, KEY)
@@ -386,6 +402,8 @@ class MeshcoreProfileLabTest {
             lab.awaitAcquainted(alice, bob, carol, dave)
             listOf(bob, carol).forEach { exchange(alice, it, atLeast = 2) }
             assertTrue(dave.sendDm(alice, "hello?"))
+            // Before the claim, so the heal below seals Dave too (#375).
+            awaitStrangerSeen(alice, dave)
             alice.driveMeshcoreBoard(SEED)
             awaitKey(bob, alice, KEY)
             awaitKey(carol, alice, KEY)
