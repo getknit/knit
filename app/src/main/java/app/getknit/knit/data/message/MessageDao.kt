@@ -108,6 +108,18 @@ interface MessageDao :
     @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id)")
     suspend fun exists(id: String): Boolean
 
+    /**
+     * Rewrites the body of row [id] of [kind], never inserting one: a group call's card after its first write
+     * (`GroupCallLog`), so a card the person deleted, or whose thread they left or deleted, is never brought back.
+     * The number of rows changed, 0 when the row is gone.
+     */
+    @Query("UPDATE messages SET body = :body WHERE id = :id AND kind = :kind")
+    suspend fun updateBody(
+        id: String,
+        kind: Int,
+        body: String,
+    ): Int
+
     /** The stored row for [id], or null — a one-shot read, unlike [observeById]. */
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun findById(id: String): MessageEntity?

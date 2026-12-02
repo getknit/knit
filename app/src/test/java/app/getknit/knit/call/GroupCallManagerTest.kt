@@ -499,13 +499,13 @@ class GroupCallManagerTest {
             groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 20_100)
             val s = groups.state.value!!
             assertEquals(ids[0], s.id)
-            // The same call throughout, under a new key, with Bob's key held at once; the old session's LEAVE is owed,
-            // and no record.
+            // The same call throughout, under a new key, with Bob's key held at once; the old session's LEAVE is owed, a
+            // move.
             assertEquals("call-1", s.callId)
             assertEquals(2, s.kid)
             assertEquals(ids[0], groups.talkKey("bob", 5)?.sid)
             runCurrent()
-            assertEquals(listOf(GroupCallLeft("g1", ids[1], 1, "call-1", 1_000, now, record = false)), left)
+            assertEquals(listOf(GroupCallLeft("g1", ids[1], 1, "call-1", 1_000, now, moved = true)), left)
         }
 
     @Test
@@ -633,11 +633,11 @@ class GroupCallManagerTest {
             now += 5_000
             val ended = groups.leaveGroup("g1")
             val kid = groups.latest.value!!.kid
-            assertEquals(GroupCallLeft("g1", "s1", kid, "session-1", 1_000, 6_000, record = true, sendLeave = false), ended)
+            assertEquals(GroupCallLeft("g1", "s1", kid, "session-1", 1_000, 6_000, sendLeave = false), ended)
             groups.join("s2", "g1", listOf("bob"))
             assertTrue(groups.leave())
             runCurrent()
-            assertEquals(listOf(true, true), left.map { it.record })
+            assertEquals(listOf(false, false), left.map { it.moved })
             assertEquals(listOf(false, true), left.map { it.sendLeave })
         }
 

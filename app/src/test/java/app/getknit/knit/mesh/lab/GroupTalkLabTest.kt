@@ -1710,7 +1710,7 @@ class GroupTalkLabTest {
                 )
             }
             val loser = if (a == winner) bob else alice
-            lab.await(1) { loser.groupLeavesSent.count { it.sid == maxOf(a, b) && !it.record } }
+            lab.await(1) { loser.groupLeavesSent.count { it.sid == maxOf(a, b) && it.moved } }
 
             keyAll(groupId, pair)
             val (heard, jobs) = collect(pair)
@@ -1748,7 +1748,7 @@ class GroupTalkLabTest {
                 alice.transport.awaitInboundDrained()
                 lab.clock.advance(GroupCallManager.GLARE_FLOOR_MS + 1_000L)
             }
-            val moves = alice.groupCallsLeft.count { !it.record }
+            val moves = alice.groupCallsLeft.count { it.moved }
             assertTrue("Alice moved $moves times", moves in 1..GroupCallManager.GLARE_PER_HOUR)
             assertTrue(alice.sendGroup(pod.groupId, "still talking"))
             lab.assertConverged(pod.members, atLeast = 3) { pod.groupId }

@@ -17,6 +17,11 @@ import app.getknit.knit.ui.chat.EmojiPickerSheetLoadingPreview
 import app.getknit.knit.ui.chat.EmojiPickerSheetPreview
 import app.getknit.knit.ui.chat.EmptyStatePreview
 import app.getknit.knit.ui.chat.FileAttachmentArrivingPreview
+import app.getknit.knit.ui.chat.GroupCallCardEndedPreview
+import app.getknit.knit.ui.chat.GroupCallCardInItPreview
+import app.getknit.knit.ui.chat.GroupCallCardLeftPreview
+import app.getknit.knit.ui.chat.GroupCallCardLivePreview
+import app.getknit.knit.ui.chat.GroupCallCardMissedPreview
 import app.getknit.knit.ui.chat.LinkPreviewCardHiddenPreview
 import app.getknit.knit.ui.chat.LinkPreviewCardPreview
 import app.getknit.knit.ui.chat.LinkPreviewLoadingRowPreview
@@ -247,6 +252,31 @@ fun EmojiPickerSheetEmptySearch() = EmojiPickerSheetEmptySearchPreview()
 @ComponentShots
 @Composable
 fun FileAttachmentArriving() = FileAttachmentArrivingPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun GroupCallCardLive() = GroupCallCardLivePreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun GroupCallCardInIt() = GroupCallCardInItPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun GroupCallCardLeft() = GroupCallCardLeftPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun GroupCallCardEnded() = GroupCallCardEndedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun GroupCallCardMissed() = GroupCallCardMissedPreview()
 
 @PreviewTest
 @ComponentShots

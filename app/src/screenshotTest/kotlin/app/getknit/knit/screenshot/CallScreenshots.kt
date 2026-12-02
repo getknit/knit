@@ -37,6 +37,8 @@ import app.getknit.knit.ui.call.CallScreenWalkieTranscriptDownloadingPreview
 import app.getknit.knit.ui.call.CallScreenWalkieTranscriptNoModelPreview
 import app.getknit.knit.ui.call.CallScreenWalkieTranscriptPreview
 import app.getknit.knit.ui.call.CallScreenWalkieUnlinkedPreview
+import app.getknit.knit.ui.call.ParticipantStripCrowdedPreview
+import app.getknit.knit.ui.call.ParticipantStripPreview
 import com.android.tools.screenshot.PreviewTest
 
 // Screenshot tests over the previews in `ui.call`.
@@ -222,3 +224,13 @@ fun CallBarRinging() = CallBarRingingPreview()
 @ComponentShots
 @Composable
 fun CallBarIncoming() = CallBarIncomingPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ParticipantStrip() = ParticipantStripPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ParticipantStripCrowded() = ParticipantStripCrowdedPreview()

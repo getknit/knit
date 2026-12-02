@@ -271,10 +271,17 @@
     <string name="chat_call_no_relay">“所有通话经由服务器”已开启，但没有可用的 TURN 服务器，因此此通话无法接通。如仍要拨打，请在“设置 → 通话”中关闭此项。</string>
     <string name="chat_call_mic_denied">Knit 需要麦克风权限才能通话</string>
     <string name="chat_mesh_call">Mesh 通话</string>
-    <plurals name="chat_group_call_band">
-        <item quantity="other">Mesh 通话 · %d 人参与</item>
-    </plurals>
     <string name="chat_group_call_join">加入</string>
+    <string name="chat_group_call_rejoin">重新加入</string>
+    <string name="chat_group_call_open">打开</string>
+    <string name="chat_group_call_on_now">进行中</string>
+    <string name="chat_group_call_you_in">你在这个通话中</string>
+    <string name="chat_group_call_you_left">进行中 · 你已离开</string>
+    <string name="chat_group_call_not_joined">你没有参加</string>
+    <string name="chat_group_call_joined_for">你参加了 %1$s</string>
+    <plurals name="chat_group_call_people_more">
+        <item quantity="other">%1$s 和另外 %2$d 人</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">对方需要支持 Mesh 通话的 Knit 版本才能接听</string>
     <string name="chat_call_record_outgoing">呼出通话</string>
     <string name="chat_call_record_incoming">呼入通话</string>
@@ -345,6 +352,11 @@
     <string name="call_talk_hands_free">声控发送</string>
     <string name="call_talk_listening">正在聆听，直接说话即可。</string>
     <string name="call_walkie_pill">对讲 · Mesh</string>
+    <plurals name="call_group_in_call">
+        <item quantity="other">%d 人在通话中</item>
+    </plurals>
+    <string name="call_group_more">+%1$d</string>
+    <string name="call_group_talking">%1$s 正在说话</string>
     <string name="call_caller_locked">解锁即可查看最近的消息</string>
     <string name="call_caller_you">你</string>
     <string name="call_caller_last_message">%1$s · %2$s</string>

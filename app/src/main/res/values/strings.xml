@@ -367,12 +367,21 @@
     <string name="chat_call_no_relay">Relay all calls is on, but no TURN server is available, so this call can\'t connect. Turn it off in Settings → Calls to call anyway.</string>
     <string name="chat_call_mic_denied">Knit needs the microphone to call</string>
     <string name="chat_mesh_call">Mesh call</string>
-    <!-- A group thread's band while a mesh call this phone is not in is on (ADR 2026-11.ry36); Join joins it. -->
-    <plurals name="chat_group_call_band">
-        <item quantity="one">Mesh call · %d in it</item>
-        <item quantity="other">Mesh call · %d in it</item>
-    </plurals>
+    <!-- A group mesh call's card in its thread (ADR 2026-11.ry36): its status line and buttons while the call is on. -->
     <string name="chat_group_call_join">Join</string>
+    <string name="chat_group_call_rejoin">Rejoin</string>
+    <string name="chat_group_call_open">Open</string>
+    <string name="chat_group_call_on_now">On now</string>
+    <string name="chat_group_call_you_in">You\'re in this call</string>
+    <string name="chat_group_call_you_left">On now · you left</string>
+    <!-- After the call: whether this phone was in it, and for how long ("You were in it for 3:10"). -->
+    <string name="chat_group_call_not_joined">You weren\'t in it</string>
+    <string name="chat_group_call_joined_for">You were in it for %1$s</string>
+    <!-- Who was in a group call when more than three were: "Alex, Dae, Emma Jean and 2 more". -->
+    <plurals name="chat_group_call_people_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">They need a build of Knit with mesh calls to take one</string>
     <!-- A call's line in its thread and its chat-list preview (call/CallLog, docs/VOICE_CALLS.md §3.12) -->
     <string name="chat_call_record_outgoing">Outgoing call</string>
@@ -454,6 +463,15 @@
     <!-- Hands-free is on and nothing is being said: the next thing you say is sent. -->
     <string name="call_talk_listening">Listening. Just talk.</string>
     <string name="call_walkie_pill">Walkie-talkie · mesh</string>
+    <!-- A group mesh call's screen (ADR 2026-11.ry36): who is in the call now, this phone included. -->
+    <plurals name="call_group_in_call">
+        <item quantity="one">%d in the call</item>
+        <item quantity="other">%d in the call</item>
+    </plurals>
+    <!-- The rest of a group mesh call's members past the six the screen draws. -->
+    <string name="call_group_more">+%1$d</string>
+    <!-- Spoken for a member's face while their burst plays (or for You while this phone talks). -->
+    <string name="call_group_talking">%1$s, talking</string>
     <string name="call_caller_locked">Unlock to see your last messages</string>
     <string name="call_caller_you">You</string>
     <!-- Who wrote the caller's last message, then how long ago: "Ada · 5 minutes ago". -->

@@ -145,7 +145,8 @@ lines.
   `ui/call/WalkieTalk.kt`, `TalkIn.speaker`, `TranscriptLine.speaker`, `CallManager`'s `busyElsewhere` / `groupAdmit` /
   `onGroupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`, `SystemCallRequest.group`, `CallFaces.ofCall` /
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
-  button and band (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCallOffer`, `GroupCallNotice`),
+  button and card (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCall`, `ui/chat/GroupCallCard`,
+  `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `HeldTime`,
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
   READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-14). `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
@@ -155,7 +156,7 @@ lines.
   claim, #283). Every phone holding the group reads the beacons, joined or not: each member is in one session of a group at a time, the one its newest-stamped beacon
   names, so a recording or a LEAVE re-aired never moves anyone (C-3.15-5); a session this phone is not in is an
   `offers` row, which the heads-up (`GroupCallAlerts`: one per group, never for a session joined or left, sound at most
-  once in 10 minutes) and the thread's band offer. Glare moves a joined phone to a session more members are in (ties to
+  once in 10 minutes) and the call's card in the thread offer. Glare moves a joined phone to a session more members are in (ties to
   the smaller id) only once it was beaconed twice, at most once a minute and three times an hour (`GLARE_FLOOR_MS`,
   `GLARE_PER_HOUR`): each move seals two beacons, and the design passes of 2026-11-26 found a member grinding ever-
   smaller ids could otherwise burn every joined phone's group chain past its receivers' daily adoption budget. A change
@@ -165,11 +166,12 @@ lines.
   joined phone past its receivers' daily adoption budget. Past that budget a member who came back is handed each joined
   member's HERE pairwise on their DM ratchet (`GroupCallManager.onRejoin` / `pairwiseDue`, `PairwiseWindows`, `beaconRound`,
   `MeshManager.sendGroupTalkKeyTo`; C-3.15-14, the crypto rules in `crypto.md`'s group walkie entry). A block only filters what plays. Leaving emits `GroupCallLeft`:
-  `GroupCallUpkeep` sends the LEAVE and writes the record under the join's own `callId`, never a peer-chosen id;
+  `GroupCallUpkeep` sends the LEAVE; the thread's card (`GroupCallLog`, C-3.15-10) is one row per call under an id this
+  phone minted, never a peer-chosen one;
   `GroupWalkieEntry.leaveGroup` sends the LEAVE itself before a local group leave. No intent, route extra or
   notification action joins a call: the thread's button alone. One call at a time across the two managers; the
   members' bursts play one after another in arrival order, none more than `WalkiePolicy.GROUP_MAX_LAG_MS` behind
-  (`TalkQueue.maxLagMs`); a group session takes no reports (C-3.11-10) or casts, and its transcript names each line's
+  (`TalkQueue.maxLagMs`), the time this phone held its own talk button left out (`HeldTime`); a group session takes no reports (C-3.11-10) or casts, and its transcript names each line's
   speaker. The call surfaces (the system's call, `CallService`, `CallBar`, `CallActionReceiver`, `CallActivity`) follow
   `CallControl`, which is `ActiveCalls` where the group walkie is wired: the session drawn as a connected, outgoing
   walkie call on its group under `callId`, ended once left; answering, declining, ringing and calling back stay the

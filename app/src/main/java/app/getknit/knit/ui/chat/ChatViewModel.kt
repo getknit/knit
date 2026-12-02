@@ -13,6 +13,7 @@ import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallRefusal
 import app.getknit.knit.call.GroupJoin
+import app.getknit.knit.call.LiveGroupCall
 import app.getknit.knit.call.NoteStt
 import app.getknit.knit.call.SttModelState
 import app.getknit.knit.call.VoiceNoteSpeech
@@ -456,6 +457,9 @@ data class ChatRow(
     // A call's record ([MessageEntity.KIND_CALL], §3.12), decoded. Null on every other row; a row carrying one is a
     // call line, never a bubble.
     val call: CallRecord? = null,
+    // A group call's card ([call] with `group`): the names of the members seen in it other than this phone, as the
+    // thread labels them.
+    val callPeople: Map<String, String> = emptyMap(),
     // A contact's ask for this phone's Knit ([MessageEntity.KIND_APP_UPDATE_REQUEST], ADR 2026-11.29m7), decoded. Null
     // on every other row; a row carrying one is the newer phone's card, never a bubble.
     val updateRequest: UpdateRequestRecord? = null,
@@ -1269,13 +1273,14 @@ class ChatViewModel(
             .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     /**
-     * While a mesh call on this group is on and this phone is not in it (ADR 2026-11.ry36): how many members are in it,
-     * for the thread's band and its Join; null otherwise, and in every thread but a group where the group walkie is wired.
+     * This group's mesh call while it is on (ADR 2026-11.ry36's amendment of 2026-12-01): its card's row, who is in it and
+     * whether this phone is, for the card's Join, Open and Rejoin; null otherwise, and in every thread but a group where
+     * the group walkie is wired.
      */
-    val groupCallOffer: StateFlow<Int?> =
+    val groupCall: StateFlow<LiveGroupCall?> =
         groupWalkie
             ?.takeIf { Conversations.kindFor(conversationId) == ConversationKind.GROUP }
-            ?.offerSize(conversationId)
+            ?.live(conversationId)
             ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
             ?: MutableStateFlow(null)
 
@@ -1927,6 +1932,7 @@ class ChatViewModel(
                     val senderLabel = if (mine || origin != null) null else label(m.senderId)
                     // Our own name above our own bubble where we set one; the pinned bar says "You" instead.
                     val name = senderName(origin, m.senderId, me, selfName = myName.ifBlank { selfLabel }) { label(it).text }
+                    val call = if (m.kind == MessageEntity.KIND_CALL) CallRecord.decode(m.body) else null
                     val tallies =
                         reactionsByMessage[m.id]
                             .orEmpty()
@@ -2069,8 +2075,22 @@ class ChatViewModel(
                             } else {
                                 null
                             },
-                        call = if (m.kind == MessageEntity.KIND_CALL) CallRecord.decode(m.body) else null,
-                        updateRequest = if (m.kind == MessageEntity.KIND_APP_UPDATE_REQUEST) UpdateRequestRecord.decode(m.body) else null,
+                        call = call,
+                        callPeople =
+                            call
+                                ?.takeIf { it.group }
+                                ?.participants
+                                .orEmpty()
+                                .filter { it != me }
+                                .associateWith { label(it).text },
+                        updateRequest =
+                            if (m.kind == MessageEntity.KIND_APP_UPDATE_REQUEST) {
+                                UpdateRequestRecord.decode(
+                                    m.body,
+                                )
+                            } else {
+                                null
+                            },
                     )
                 }
             val rows = foldAskedTransfers(mapped)
@@ -4243,6 +4263,11 @@ class ChatViewModel(
             val joined = entry.join(conversationId) ?: return@launch
             if (joined.join == GroupJoin.BUSY) _events.tryEmit(R.string.chat_call_busy)
         }
+    }
+
+    /** The call screen, for the card of the group call this phone is in. */
+    fun openGroupCall() {
+        groupWalkie?.open()
     }
 
     private fun placeCall(kind: CallKind) {

@@ -63,9 +63,16 @@ data class CallRecord(
     val endedAt: Long? = null,
     // Ours, ended no_route because nothing this phone could see reached the peer (C-3.3-5), not a failed connect.
     val unreached: Boolean = false,
-    // A group mesh call's session (ADR 2026-11.ry36): written by this phone as it left, in the group's thread, the
-    // conversation being the group. Always [outgoing] and a [walkie]; each member keeps its own.
+    // A group mesh call (ADR 2026-11.ry36): the card in the group's thread, the conversation being the group, for the
+    // whole call as this phone saw it, from its first sight ([connectedAt]) to its end ([endedAt], null while on).
+    // Always [outgoing] and a [walkie]; each member keeps its own (GroupCallEpisodes, the amendment of 2026-12-01).
     val group: Boolean = false,
+    // A group call's members seen in it, this phone among them when it joined; local, never sent.
+    val participants: List<String> = emptyList(),
+    // A group call: how long this phone was in it, or null when it never joined.
+    val joinedMs: Long? = null,
+    // A group call: when this phone last saw it on, so a card a process death left open reads as ended then.
+    val lastSeenAt: Long? = null,
 ) {
     fun encode(): String = json.encodeToString(this)
 
@@ -85,11 +92,14 @@ data class CallRecord(
                 else -> CallOutcome.Failed
             }
 
-    /** How long it was connected, or null when it never was (or its end was not seen). */
+    /**
+     * How long it was connected, or null when it never was (or its end was not seen). A group call's card a process death
+     * left open ends at [lastSeenAt].
+     */
     val durationMs: Long?
         get() {
             val from = connectedAt ?: return null
-            val to = endedAt ?: return null
+            val to = endedAt ?: lastSeenAt?.takeIf { group } ?: return null
             return (to - from).coerceAtLeast(0L)
         }
 

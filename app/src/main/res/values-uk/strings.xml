@@ -292,13 +292,20 @@
     <string name="chat_call_no_relay">Увімкнено «Усі дзвінки через сервер», але сервер TURN недоступний, тому дзвінок не з’єднається. Вимкніть цей параметр у розділі «Налаштування → Дзвінки», щоб усе одно подзвонити.</string>
     <string name="chat_call_mic_denied">Для дзвінків Knit потрібен мікрофон</string>
     <string name="chat_mesh_call">Дзвінок через mesh</string>
-    <plurals name="chat_group_call_band">
-        <item quantity="one">Дзвінок через mesh · %d учасник</item>
-        <item quantity="few">Дзвінок через mesh · %d учасники</item>
-        <item quantity="many">Дзвінок через mesh · %d учасників</item>
-        <item quantity="other">Дзвінок через mesh · %d учасників</item>
-    </plurals>
     <string name="chat_group_call_join">Приєднатися</string>
+    <string name="chat_group_call_rejoin">Повернутися</string>
+    <string name="chat_group_call_open">Відкрити</string>
+    <string name="chat_group_call_on_now">Триває</string>
+    <string name="chat_group_call_you_in">Ви в цьому дзвінку</string>
+    <string name="chat_group_call_you_left">Триває · ви вийшли</string>
+    <string name="chat_group_call_not_joined">Вас там не було</string>
+    <string name="chat_group_call_joined_for">Ви були в ньому %1$s</string>
+    <plurals name="chat_group_call_people_more">
+        <item quantity="one">%1$s і ще %2$d</item>
+        <item quantity="few">%1$s і ще %2$d</item>
+        <item quantity="many">%1$s і ще %2$d</item>
+        <item quantity="other">%1$s і ще %2$d</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">Щоб прийняти дзвінок, співрозмовнику потрібна версія Knit із дзвінками через mesh</string>
     <string name="chat_call_record_outgoing">Вихідний дзвінок</string>
     <string name="chat_call_record_incoming">Вхідний дзвінок</string>
@@ -369,6 +376,14 @@
     <string name="call_talk_hands_free">Голосова активація</string>
     <string name="call_talk_listening">Мікрофон слухає. Просто говоріть.</string>
     <string name="call_walkie_pill">Рація · mesh</string>
+    <plurals name="call_group_in_call">
+        <item quantity="one">У дзвінку: %d</item>
+        <item quantity="few">У дзвінку: %d</item>
+        <item quantity="many">У дзвінку: %d</item>
+        <item quantity="other">У дзвінку: %d</item>
+    </plurals>
+    <string name="call_group_more">+%1$d</string>
+    <string name="call_group_talking">%1$s говорить</string>
     <string name="call_caller_locked">Розблокуйте, щоб побачити останні повідомлення</string>
     <string name="call_caller_you">Ви</string>
     <string name="call_caller_last_message">%1$s · %2$s</string>

@@ -271,10 +271,17 @@
     <string name="chat_call_no_relay">“Semua panggilan lewat server” aktif, tetapi tidak ada server TURN yang tersedia, jadi panggilan ini tidak dapat terhubung. Nonaktifkan di Setelan → Panggilan agar tetap bisa menelepon.</string>
     <string name="chat_call_mic_denied">Knit memerlukan mikrofon untuk menelepon</string>
     <string name="chat_mesh_call">Panggilan mesh</string>
-    <plurals name="chat_group_call_band">
-        <item quantity="other">Panggilan mesh · %d di dalamnya</item>
-    </plurals>
     <string name="chat_group_call_join">Gabung</string>
+    <string name="chat_group_call_rejoin">Gabung lagi</string>
+    <string name="chat_group_call_open">Buka</string>
+    <string name="chat_group_call_on_now">Sedang berlangsung</string>
+    <string name="chat_group_call_you_in">Anda ada di panggilan ini</string>
+    <string name="chat_group_call_you_left">Sedang berlangsung · Anda keluar</string>
+    <string name="chat_group_call_not_joined">Anda tidak ikut</string>
+    <string name="chat_group_call_joined_for">Anda ikut selama %1$s</string>
+    <plurals name="chat_group_call_people_more">
+        <item quantity="other">%1$s dan %2$d lainnya</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">Mereka perlu build Knit yang mendukung panggilan mesh untuk menerimanya</string>
     <string name="chat_call_record_outgoing">Panggilan keluar</string>
     <string name="chat_call_record_incoming">Panggilan masuk</string>
@@ -345,6 +352,11 @@
     <string name="call_talk_hands_free">Aktivasi suara</string>
     <string name="call_talk_listening">Mendengarkan. Bicara saja.</string>
     <string name="call_walkie_pill">Walkie-talkie · mesh</string>
+    <plurals name="call_group_in_call">
+        <item quantity="other">%d dalam panggilan</item>
+    </plurals>
+    <string name="call_group_more">+%1$d</string>
+    <string name="call_group_talking">%1$s sedang berbicara</string>
     <string name="call_caller_locked">Buka kunci untuk melihat pesan terakhir Anda</string>
     <string name="call_caller_you">Anda</string>
     <string name="call_caller_last_message">%1$s · %2$s</string>

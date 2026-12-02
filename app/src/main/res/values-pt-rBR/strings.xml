@@ -285,12 +285,19 @@
     <string name="chat_call_no_relay">Retransmitir todas as chamadas está ativado, mas nenhum servidor TURN está disponível, então esta chamada não pode ser conectada. Desative em Configurações → Chamadas para ligar mesmo assim.</string>
     <string name="chat_call_mic_denied">O Knit precisa do microfone para ligar</string>
     <string name="chat_mesh_call">Chamada pela mesh</string>
-    <plurals name="chat_group_call_band">
-        <item quantity="one">Chamada pela mesh · %d nela</item>
-        <item quantity="many">Chamada pela mesh · %d nela</item>
-        <item quantity="other">Chamada pela mesh · %d nela</item>
-    </plurals>
     <string name="chat_group_call_join">Entrar</string>
+    <string name="chat_group_call_rejoin">Entrar de novo</string>
+    <string name="chat_group_call_open">Abrir</string>
+    <string name="chat_group_call_on_now">Em andamento</string>
+    <string name="chat_group_call_you_in">Você está nesta chamada</string>
+    <string name="chat_group_call_you_left">Em andamento · você saiu</string>
+    <string name="chat_group_call_not_joined">Você não participou</string>
+    <string name="chat_group_call_joined_for">Você participou por %1$s</string>
+    <plurals name="chat_group_call_people_more">
+        <item quantity="one">%1$s e mais %2$d</item>
+        <item quantity="many">%1$s e mais %2$d</item>
+        <item quantity="other">%1$s e mais %2$d</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">A pessoa precisa de uma versão do Knit com chamadas pela mesh para atender</string>
     <string name="chat_call_record_outgoing">Chamada feita</string>
     <string name="chat_call_record_incoming">Chamada recebida</string>
@@ -361,6 +368,13 @@
     <string name="call_talk_hands_free">Ativação por voz</string>
     <string name="call_talk_listening">Ouvindo. É só falar.</string>
     <string name="call_walkie_pill">Walkie-talkie · mesh</string>
+    <plurals name="call_group_in_call">
+        <item quantity="one">%d na chamada</item>
+        <item quantity="many">%d na chamada</item>
+        <item quantity="other">%d na chamada</item>
+    </plurals>
+    <string name="call_group_more">+%1$d</string>
+    <string name="call_group_talking">%1$s está falando</string>
     <string name="call_caller_locked">Desbloqueie para ver suas últimas mensagens</string>
     <string name="call_caller_you">Você</string>
     <string name="call_caller_last_message">%1$s · %2$s</string>

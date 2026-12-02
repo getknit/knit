@@ -2,8 +2,10 @@ package app.getknit.knit.ui.call
 
 import android.content.Context
 import android.content.Intent
+import app.getknit.knit.call.GroupCallLog
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupJoin
+import app.getknit.knit.call.LiveGroupCall
 import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
@@ -52,6 +54,8 @@ class GroupWalkieEntry(
     private val scope: CoroutineScope,
     // The LEAVE beacon for a session (`MeshManager.sendGroupCallLeave`), sent by [leaveGroup] before the group is left.
     private val sendLeave: suspend (groupId: String, sid: String, kid: Int) -> Boolean = { _, _, _ -> false },
+    // The calls on now with their thread cards (null: no cards, as in a rig).
+    private val log: GroupCallLog? = null,
 ) {
     /**
      * Joins [groupId]'s call — the offered session, or a new one — or session [session] where the bridge names one; null
@@ -75,16 +79,19 @@ class GroupWalkieEntry(
             }
         val joined = GroupWalkieJoined(join, sid, members)
         if (join == GroupJoin.JOINED) watchMembers(groupId, me)
-        if (joined.joined && open) {
-            calls.state.value?.callId?.let { id ->
-                context.startActivity(CallActivity.intent(context, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
-        }
+        if (joined.joined && open) open()
         return joined
     }
 
-    /** How many members are in the call this phone could join on [groupId] ([GroupCallManager.offers]); null when none. */
-    fun offerSize(groupId: String): Flow<Int?> = calls.offers.map { it[groupId]?.members?.size }.distinctUntilChanged()
+    /** [groupId]'s call while it is on, with its thread card's row ([GroupCallLog.live]); null when none is. */
+    fun live(groupId: String): Flow<LiveGroupCall?> = (log?.live ?: NONE).map { it[groupId] }.distinctUntilChanged()
+
+    /** Brings the call screen up on this phone's group session, if it is in one; false when it is not. */
+    fun open(): Boolean {
+        val id = calls.state.value?.callId ?: return false
+        context.startActivity(CallActivity.intent(context, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return true
+    }
 
     /**
      * Leaves this phone's call on [groupId], if it is in one, before this phone leaves the group itself: the LEAVE goes out
@@ -148,3 +155,5 @@ class GroupWalkieEntry(
         const val MEMBERS_SETTLE_MS = 2_000L
     }
 }
+
+private val NONE = kotlinx.coroutines.flow.MutableStateFlow<Map<String, LiveGroupCall>>(emptyMap())

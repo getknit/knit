@@ -220,6 +220,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.TextLimits
+import app.getknit.knit.call.LiveGroupCall
 import app.getknit.knit.call.SttModelState
 import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.data.VoiceAudio
@@ -397,7 +398,7 @@ fun ChatScreen(
     val showPublicConsent by viewModel.showPublicConsent.collectAsStateWithLifecycle()
     val stagedLocation by viewModel.stagedLocation.collectAsStateWithLifecycle()
     val meshCallFirst by viewModel.meshCallFirst.collectAsStateWithLifecycle()
-    val groupCallOffer by viewModel.groupCallOffer.collectAsStateWithLifecycle()
+    val groupCall by viewModel.groupCall.collectAsStateWithLifecycle()
     val peerOnline by viewModel.peerOnline.collectAsStateWithLifecycle()
     val showLocationConsent by viewModel.showLocationConsent.collectAsStateWithLifecycle()
     val showTransferConsent by viewModel.showTransferConsent.collectAsStateWithLifecycle()
@@ -762,7 +763,8 @@ fun ChatScreen(
         onStartCall = viewModel::startCall,
         onStartMeshCall = viewModel::startMeshCall,
         meshCallFirst = meshCallFirst,
-        groupCallOffer = groupCallOffer,
+        groupCall = groupCall,
+        onOpenGroupCall = viewModel::openGroupCall,
         peerOnline = peerOnline,
         // A peer update's first transfer reads the same disclosure: an Ask takes the receiving side's, a Send the sending side's.
         showTransferConsent = showTransferConsent ?: updateConsent?.let { TransferConsent(incoming = it == UpdateConsent.Ask) },
@@ -1112,8 +1114,10 @@ internal fun ChatScreenContent(
     // bar shows, the live call going to the overflow; else the other way round.
     onStartMeshCall: () -> Unit = {},
     meshCallFirst: Boolean = false,
-    // A group's mesh call this phone is not in (ADR 2026-11.ry36): how many are in it, for the band's Join; null when none.
-    groupCallOffer: Int? = null,
+    // A group's mesh call while it is on (ADR 2026-11.ry36): its card's row and who is in it, for the card's Join, Open
+    // and Rejoin; null when none is.
+    groupCall: LiveGroupCall? = null,
+    onOpenGroupCall: () -> Unit = {},
     // A DM's peer seen by a radio of ours right now ([ChatViewModel.peerOnline]): the header avatar's dot.
     peerOnline: Boolean = false,
     showTransferConsent: TransferConsent? = null,
@@ -1971,7 +1975,6 @@ internal fun ChatScreenContent(
                         )
                     }
                     if (state.commonsStale) CommonsStaleNotice(onClick = { onOpenCommonsDetails(conversationId) })
-                    if (groupCallOffer != null && state.canMeshCall) GroupCallNotice(inCall = groupCallOffer, onJoin = onStartMeshCall)
                 }
                 // Cold open: the state is a five-way combine, and its Room arm reads the *whole* thread and folds
                 // every row before it first emits. On a conversation with a lot of history that gap is long
@@ -2045,6 +2048,7 @@ internal fun ChatScreenContent(
                                         when {
                                             row == null -> "day_separator"
                                             row.transfer != null -> "transfer"
+                                            row.call?.group == true -> "group_call"
                                             row.call != null -> "call"
                                             row.updateRequest != null -> "update_request"
                                             row.kind == MessageEntity.KIND_NORMAL -> "bubble"
@@ -2078,7 +2082,21 @@ internal fun ChatScreenContent(
                                     val transfer = row.transfer
                                     val call = row.call
                                     val asked = row.updateRequest
-                                    if (call != null) {
+                                    if (call?.group == true) {
+                                        // A group call's card: Join and Rejoin ask for the microphone as the top bar's call
+                                        // button does.
+                                        val gate = rememberCallMicGate()
+                                        GroupCallCard(
+                                            record = call,
+                                            sentAt = row.sentAt,
+                                            live = groupCall?.takeIf { it.rowId == row.id && state.canMeshCall },
+                                            people = row.callPeople,
+                                            onJoin = { gate.runOrRequestThen(onStartMeshCall) },
+                                            onOpen = onOpenGroupCall,
+                                            modifier = itemMotion,
+                                            joinEnabled = gate.hasMicrophone,
+                                        )
+                                    } else if (call != null) {
                                         CallNotice(record = call, sentAt = row.sentAt, modifier = itemMotion)
                                     } else if (asked != null) {
                                         UpdateRequestCard(
@@ -2706,43 +2724,6 @@ internal fun PinnedBar(
                     modifier = Modifier.size(18.dp),
                 )
             }
-        }
-    }
-}
-
-/**
- * A group's mesh call this phone is not in (ADR 2026-11.ry36, docs/VOICE_CALLS.md C-3.15-9): "Mesh call · [inCall] in
- * it", pinned under the header while its members' beacons say it is on, with Join, which asks for the microphone as the
- * top bar's call button does and then joins the call.
- */
-@Composable
-private fun GroupCallNotice(
-    inCall: Int,
-    onJoin: () -> Unit,
-) {
-    val gate = rememberCallMicGate()
-    Surface(
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = Modifier.fillMaxWidth().testTag("chat_group_call"),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(imageVector = Icons.Filled.WifiCalling3, contentDescription = null, modifier = Modifier.size(16.dp))
-            Text(
-                text = pluralStringResource(R.plurals.chat_group_call_band, inCall, inCall),
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.weight(1f),
-            )
-            // Joining is this button's alone: no intent and no notification action joins a call (C-3.15-8).
-            TextButton(
-                onClick = { gate.runOrRequestThen(onJoin) },
-                enabled = gate.hasMicrophone,
-                modifier = Modifier.testTag("chat_group_call_join"),
-            ) { Text(stringResource(R.string.chat_group_call_join)) }
         }
     }
 }

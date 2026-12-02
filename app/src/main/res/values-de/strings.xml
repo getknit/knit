@@ -278,11 +278,18 @@
     <string name="chat_call_no_relay">„Alle Anrufe über Server“ ist an, aber kein TURN-Server ist verfügbar, daher kann dieser Anruf keine Verbindung herstellen. Schalte es unter Einstellungen → Anrufe aus, um trotzdem anzurufen.</string>
     <string name="chat_call_mic_denied">Knit braucht das Mikrofon, um anzurufen</string>
     <string name="chat_mesh_call">Mesh-Anruf</string>
-    <plurals name="chat_group_call_band">
-        <item quantity="one">Mesh-Anruf · %d dabei</item>
-        <item quantity="other">Mesh-Anruf · %d dabei</item>
-    </plurals>
     <string name="chat_group_call_join">Beitreten</string>
+    <string name="chat_group_call_rejoin">Wieder beitreten</string>
+    <string name="chat_group_call_open">Öffnen</string>
+    <string name="chat_group_call_on_now">Läuft gerade</string>
+    <string name="chat_group_call_you_in">Du bist in diesem Anruf</string>
+    <string name="chat_group_call_you_left">Läuft gerade · du hast ihn verlassen</string>
+    <string name="chat_group_call_not_joined">Du warst nicht dabei</string>
+    <string name="chat_group_call_joined_for">Du warst %1$s dabei</string>
+    <plurals name="chat_group_call_people_more">
+        <item quantity="one">%1$s und %2$d weitere</item>
+        <item quantity="other">%1$s und %2$d weitere</item>
+    </plurals>
     <string name="chat_mesh_call_peer_too_old">Die andere Person braucht eine Knit-Version mit Mesh-Anrufen, um einen anzunehmen</string>
     <string name="chat_call_record_outgoing">Ausgehender Anruf</string>
     <string name="chat_call_record_incoming">Eingehender Anruf</string>
@@ -353,6 +360,12 @@
     <string name="call_talk_hands_free">Sprachaktivierung</string>
     <string name="call_talk_listening">Hört zu. Sprich einfach.</string>
     <string name="call_walkie_pill">Walkie-Talkie · Mesh</string>
+    <plurals name="call_group_in_call">
+        <item quantity="one">%d im Anruf</item>
+        <item quantity="other">%d im Anruf</item>
+    </plurals>
+    <string name="call_group_more">+%1$d</string>
+    <string name="call_group_talking">%1$s spricht</string>
     <string name="call_caller_locked">Entsperren, um die letzten Nachrichten zu sehen</string>
     <string name="call_caller_you">Du</string>
     <string name="call_caller_last_message">%1$s · %2$s</string>

@@ -132,6 +132,13 @@ class MessageRepository(
 
     suspend fun exists(id: String): Boolean = dao.exists(id)
 
+    /** Rewrites the body of [message]'s row, never inserting it; false when the row is gone ([MessageDao.updateBody]). */
+    suspend fun updateBody(message: MessageEntity): Boolean {
+        val updated = dao.updateBody(message.id, message.kind, message.body) > 0
+        if (updated) changes.emit(DataChange.Message(message.id, message.conversationId))
+        return updated
+    }
+
     /** The stored row for [id], or null. */
     suspend fun find(id: String): MessageEntity? = dao.findById(id)
 

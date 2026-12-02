@@ -24,6 +24,7 @@ import app.getknit.knit.call.CaptureHealth
 import app.getknit.knit.call.CaptureJournal
 import app.getknit.knit.call.CustomIce
 import app.getknit.knit.call.DirectCallPath
+import app.getknit.knit.call.GroupCallLog
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallUpkeep
 import app.getknit.knit.call.IceProbe
@@ -44,11 +45,11 @@ import app.getknit.knit.call.VoxSensitivity
 import app.getknit.knit.call.WalkieRoute
 import app.getknit.knit.call.WalkieTranscriber
 import app.getknit.knit.call.beaconRound
+import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.blob.BlobDao
-import app.getknit.knit.data.message.CallRecord
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.relay.RelayStatusRepository
 import app.getknit.knit.data.settings.CallIntake
@@ -71,7 +72,6 @@ import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.indirectPeers
 import app.getknit.knit.mesh.power.AppVisibility
-import app.getknit.knit.mesh.protocol.CallPayload
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.spool.spoolPresentPeers
 import app.getknit.knit.moderation.ModelLoadGuard
@@ -641,26 +641,40 @@ private fun Module.groupWalkieGraph() {
     }
     // The group chat's Mesh call button, its band and the debug bridge join a group's call through it.
     single {
-        GroupWalkieEntry(androidContext(), get(), get(), get(), get(), get(), get(), get<CoroutineScope>(), sendLeave = groupLeave())
+        GroupWalkieEntry(
+            androidContext(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get<CoroutineScope>(),
+            sendLeave = groupLeave(),
+            log = get(),
+        )
     }
-    // Each session left: its LEAVE and its record in the group's thread; and time passing for the offers.
+    // Each session left: its LEAVE; and time passing for the offers.
     single {
         GroupCallUpkeep(
             calls = get(),
             sendLeave = groupLeave(),
-            saveRecord = { left ->
-                val record =
-                    CallRecord(
-                        id = left.callId,
-                        outgoing = true,
-                        walkie = true,
-                        group = true,
-                        reason = CallPayload.REASON_USER,
-                        connectedAt = left.joinedAt,
-                        endedAt = left.endedAt,
-                    )
-                get<MessageRepository>().save(record.toEntity(left.groupId, get<Identity>().nodeId(), startedAt = left.joinedAt))
+            scope = get<CoroutineScope>(),
+            log = { line -> Log.i(TAG, line) },
+        )
+    }
+    // Each call's card in its group's thread, from its first sight to its end (ADR 2026-11.ry36's amendment of 2026-12-01).
+    single {
+        GroupCallLog(
+            calls = get(),
+            // Inserted once, then rewritten in place, so a card the person deleted, or a thread they left or deleted, is
+            // never brought back; and only into a group this phone holds and has not left.
+            save = { row ->
+                val entity = row.record.toEntity(row.groupId, get<Identity>().nodeId(), startedAt = row.startedAt)
+                if (row.first) get<MessageRepository>().saveIfAbsent(entity) else get<MessageRepository>().updateBody(entity)
             },
+            held = { groupId -> get<GroupRepository>().find(groupId)?.takeIf { !it.left } != null },
+            selfId = { get<Identity>().nodeId() },
             scope = get<CoroutineScope>(),
             log = { line -> Log.i(TAG, line) },
         )
@@ -834,6 +848,7 @@ fun startCallsIfWired(koin: Koin) {
         if (WALKIE_WIRED) runCatching { koin.get<WalkieTalk>().start() }.onFailure { Log.w(TAG, "walkie not started", it) }
         if (GROUP_WALKIE_WIRED) {
             runCatching { koin.get<GroupCallUpkeep>().start() }.onFailure { Log.w(TAG, "group calls' upkeep not started", it) }
+            runCatching { koin.get<GroupCallLog>().start() }.onFailure { Log.w(TAG, "group calls' cards not started", it) }
             runCatching { koin.get<GroupCallNotices>().start() }.onFailure { Log.w(TAG, "group call notices not started", it) }
         }
         if (STT_WIRED) {

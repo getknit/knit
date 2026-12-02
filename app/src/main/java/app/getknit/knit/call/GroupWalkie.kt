@@ -18,7 +18,7 @@ import java.security.SecureRandom
  * [GroupCallManager.HEARD_STEP_MS]. [inCall] are the members whose live HERE beacon names [id].
  *
  * [callId] is this join's own id, minted here and kept across a glare switch, which moves [id]: what the call surfaces
- * draw and the call's record is saved under, never an id a peer chose. [kid] names this phone's talk key now (a rekey or
+ * draw, never an id a peer chose (the thread's card has its own, `GroupCallEpisodes`). [kid] names this phone's talk key now (a rekey or
  * a switch mints another, and the beacon loop follows it). [muted] holds the hands-free microphone shut, as a call's Mute
  * does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone.
  */
@@ -50,9 +50,8 @@ data class GroupCallOffer(
 
 /**
  * This phone left session [sid] of group [groupId] (ADR 2026-11.ry36). Its LEAVE goes out under [kid], the key it last
- * beaconed, unless [sendLeave] is false (the caller sends it itself, before the group is left). [record] says the call
- * ended here, so the thread gets its line under [callId], joined [joinedAt] and left [endedAt]; a glare switch, which
- * keeps the call, has none.
+ * beaconed, unless [sendLeave] is false (the caller sends it itself, before the group is left). [callId] is the join's
+ * own id, joined [joinedAt] and left [endedAt]; [moved] says a glare switch left it, and the call goes on in another.
  */
 data class GroupCallLeft(
     val groupId: String,
@@ -61,8 +60,8 @@ data class GroupCallLeft(
     val callId: String,
     val joinedAt: Long,
     val endedAt: Long,
-    val record: Boolean,
     val sendLeave: Boolean = true,
+    val moved: Boolean = false,
 )
 
 /**
@@ -143,7 +142,7 @@ enum class GroupJoin {
  * - **Rekey:** a change of the group's roster ([setMembers]) mints a new own key, which the next HERE carries, sealed
  *   after the departure's forced rekey, at most once a [REKEY_FLOOR_MS] and [REKEYS_PER_DAY] times a day, since each
  *   mints an epoch; a blocked or unaccepted member is only left out of what plays.
- * - **Leaving** ([leave]) emits a [GroupCallLeft] on [left]: the app sends the LEAVE and writes the record.
+ * - **Leaving** ([leave]) emits a [GroupCallLeft] on [left]: the app sends the LEAVE (the thread's card follows [latest]).
  *
  * One call at a time: [busyElsewhere] says a 1:1 call is live, and [CallManager] asks [state] the same of a session here.
  * Pure, clocked by its caller ([tick] for time passing without a beacon) and thread-safe, so `GroupCallManagerTest` runs
@@ -255,7 +254,7 @@ class GroupCallManager(
      */
     val offers: StateFlow<Map<String, GroupCallOffer>> = _offers.asStateFlow()
 
-    /** Each session this phone left, as it leaves it: for its LEAVE and its record. */
+    /** Each session this phone left, as it leaves it: for its LEAVE. */
     val left: SharedFlow<GroupCallLeft> = _left.asSharedFlow()
 
     // Every change of the session, under [lock]: the joined one, and the latest with it.
@@ -324,17 +323,16 @@ class GroupCallManager(
     }
 
     /** Leaves the session; false when there was none. */
-    fun leave(): Boolean = end(record = true, sendLeave = true, groupId = null) != null
+    fun leave(): Boolean = end(sendLeave = true, groupId = null) != null
 
     /**
      * Leaves the session if it is on [groupId], before this phone leaves the group itself: the event goes out with
      * [GroupCallLeft.sendLeave] false and is returned, for the caller to send the LEAVE while the group is still held.
      */
-    fun leaveGroup(groupId: String): GroupCallLeft? = end(record = true, sendLeave = false, groupId = groupId)
+    fun leaveGroup(groupId: String): GroupCallLeft? = end(sendLeave = false, groupId = groupId)
 
     // Ends the joined session (on [groupId] only, where one is named) and emits what was left.
     private fun end(
-        record: Boolean,
         sendLeave: Boolean,
         groupId: String?,
     ): GroupCallLeft? {
@@ -347,7 +345,7 @@ class GroupCallManager(
                 _latest.value = s.copy(endedAt = now)
                 forgetKeys(now)
                 refresh(now)
-                GroupCallLeft(s.groupId, s.id, kid, s.callId, s.joinedAt, now, record, sendLeave)
+                GroupCallLeft(s.groupId, s.id, kid, s.callId, s.joinedAt, now, sendLeave)
             }
         _left.tryEmit(left)
         log("group walkie: left ${left.sid}")
@@ -782,7 +780,7 @@ class GroupCallManager(
         if (rekeyDue && !rekeyAllowed(s.groupId, now)) return emptyList()
         book(switches, s.groupId, now)
         if (rekeyDue) book(rekeys, s.groupId, now)
-        val leaving = GroupCallLeft(s.groupId, s.id, own?.kid ?: s.kid, s.callId, s.joinedAt, now, record = false)
+        val leaving = GroupCallLeft(s.groupId, s.id, own?.kid ?: s.kid, s.callId, s.joinedAt, now, moved = true)
         forgetKeys(now)
         val key = mintKey()
         own = key

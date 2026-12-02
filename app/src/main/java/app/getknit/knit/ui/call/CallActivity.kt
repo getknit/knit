@@ -123,6 +123,8 @@ import app.getknit.knit.call.CallState
 import app.getknit.knit.call.CaptionStatus
 import app.getknit.knit.call.Captions
 import app.getknit.knit.call.CaptureWatch
+import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.GroupCallState
 import app.getknit.knit.call.SttModelState
 import app.getknit.knit.call.SystemCallSync
 import app.getknit.knit.call.TalkCue
@@ -137,6 +139,7 @@ import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.settings.TranscriptStore
+import app.getknit.knit.di.GROUP_WALKIE_WIRED
 import app.getknit.knit.di.LIVE_CALLS_WIRED
 import app.getknit.knit.di.STT_WIRED
 import app.getknit.knit.di.WALKIE_WIRED
@@ -155,6 +158,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -192,6 +196,9 @@ class CallActivity :
 
     // Null in a build with the walkie off (`di/CallWiring.WALKIE_WIRED`): no call is ever a walkie there.
     private val walkie: WalkieTalk? = if (WALKIE_WIRED) getKoin().get<WalkieTalk>() else null
+
+    // The group walkie's sessions, for who is in the joined one (null where `GROUP_WALKIE_WIRED` is off).
+    private val groupCalls: GroupCallManager? = if (GROUP_WALKIE_WIRED) getKoin().get<GroupCallManager>() else null
 
     // The walkie's transcript (null where the walkie is off) and a live call's captions (null where live calls are),
     // and the speech model both use: all null where speech is off (`STT_WIRED`).
@@ -273,6 +280,16 @@ class CallActivity :
         val speakerId by (walkie?.speaking ?: NO_SPEAKER).collectAsState()
         var speaking by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(speakerId, group) { speaking = speakerId?.takeIf { group != null }?.let { callerName(peers, it) } }
+        // Who is in the group session now: this phone and each member whose live HERE names it.
+        val session by (groupCalls?.state ?: NO_GROUP_SESSION).collectAsState()
+        val inCall = session?.takeIf { it.groupId == group }?.inCall
+        var others by remember { mutableStateOf<List<CallParticipant>>(emptyList()) }
+        var me by remember { mutableStateOf<CallParticipant?>(null) }
+        LaunchedEffect(inCall) {
+            if (inCall == null) return@LaunchedEffect
+            me = CallParticipant(identity.nodeId(), settings.displayName.first(), settings.ownAvatarHash.first())
+            others = inCall.map { CallParticipant(it, callerName(peers, it), peers.find(it)?.avatarHash) }
+        }
         // Over the lock screen the last message stays hidden; unlocking with the call up shows it without a restart.
         val keyguard = remember { getSystemService(KeyguardManager::class.java) }
         var locked by remember { mutableStateOf(keyguard?.isKeyguardLocked == true) }
@@ -352,6 +369,8 @@ class CallActivity :
             onClose = ::finish,
             onMute = { on -> lifecycleScope.launch { active.setMuted(on) } },
             speaking = speaking,
+            participants =
+                me?.takeIf { inCall != null }?.let { participantsInCall(it, others, speakerId, talking = talk is Talk.Recording) },
             routing = routing,
             onRoute = { route -> lifecycleScope.launch { system.request(route) } },
             talk = talk,
@@ -462,6 +481,7 @@ private val NO_TALK = MutableStateFlow<Talk>(Talk.Idle())
 private val NO_HANDS_FREE = MutableStateFlow(false)
 private val NO_LINK = MutableStateFlow<TalkLink?>(null)
 private val NO_SPEAKER = MutableStateFlow<String?>(null)
+private val NO_GROUP_SESSION = MutableStateFlow<GroupCallState?>(null)
 private val NO_LINES = MutableStateFlow<List<TranscriptLine>>(emptyList())
 private val NO_MODEL = MutableStateFlow<SttModelState>(SttModelState.Absent)
 private val NO_SWITCH = emptyFlow<Boolean>()
@@ -532,6 +552,8 @@ internal fun CallScreen(
     onCaptions: (Boolean) -> Unit = {},
     // In a group walkie session, who is talking now (the group mesh call's Phase 1); [name] is then the group's.
     speaking: String? = null,
+    // In a group walkie session, who is in it now, this phone first (ParticipantStrip); null draws no strip.
+    participants: List<CallParticipant>? = null,
 ) {
     val phase = state?.phase
     var showStats by rememberSaveable { mutableStateOf(statsShown) }
@@ -596,6 +618,7 @@ internal fun CallScreen(
                         if (card) Spacer(Modifier.height(CompactFaceGap)) else Spacer(Modifier.weight(FACE_SPACER_WEIGHT))
                         StackedFace(state, name, avatarHash, caller?.status, view, note, compact = card, clock)
                     }
+                    if (walkieUp && participants != null) ParticipantStrip(participants, Modifier.padding(top = 8.dp))
                     if (transcribed != null) {
                         // The transcript scrolls itself, to keep its newest line in view.
                         Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {

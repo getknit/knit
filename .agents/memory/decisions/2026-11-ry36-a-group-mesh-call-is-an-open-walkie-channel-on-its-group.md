@@ -305,3 +305,71 @@ the trials it skips stay owed before a stable release.
 loss, delay and battery), the clock-skew trial, #355, and the follow-ups the reviews of 2026-12-01 left: the member a
 pairwise HERE is addressed to relays it on, and a heal now runs its window's full ten minutes (about 30 pairwise HEREs
 per member per joined phone), where a proof that the member holds our key would let it stop sooner.
+
+## Amendment 2026-12-01 — the call is a card in its thread; held time is not lag
+
+**What was observed.** The field test of 2026-12-01 (P7, P8, P9, three calls in one group). The call worked on the wire,
+and the maintainer asked for three changes before the alpha. A call showed as a pinned band under the thread's header
+while on and as a line per leave afterwards, so a phone that never joined kept nothing of it and each join wrote its
+own line. The call screen named the group but not who was in the call. And a member holding the talk button while
+another spoke heard only the last half second of that burst: playback waits while the button is held, and once it was
+up the burst was more than `GROUP_MAX_LAG_MS` (8 s) behind its arrival, so `TalkQueue` dropped or cut it (3 of P9's 4
+"over the lag limit" lines).
+
+**What changed.**
+
+- **A card per call.** `GroupCallEpisodes`, a pure class, follows `GroupCallManager.offers` and `latest`. A call runs
+  from this phone's first sight of a session of the group, offered or joined, until none has been for `GRACE_MS`
+  (2 min). A glare move, a leave and rejoin, and a call started again inside the grace fold into one card. The card's
+  row is a `KIND_CALL` `CallRecord` with `group = true` under `call:<id>`, an id this phone mints (`FrameId.new`), never
+  a session id a peer chose, as the record's was. `GroupCallLog` writes it, an upsert, local and never sent. It stores
+  who was seen in the call (`participants`), how long this phone was in it (`joinedMs`, null if never) and its end
+  (`endedAt`), and refreshes `lastSeenAt` every `SEEN_STEP_MS` (1 min) while on, so a card a process death left open
+  reads as ended there. Every member whose phone saw the call gets the card (maintainer, 2026-12-01).
+- **Bounded.** A group opens at most `PER_HOUR` (6) cards an hour; past that a call folds into its last card, so a
+  member starting call after call, or grinding session ids, cannot fill the thread. The rows are written only when what
+  the card shows changes, or at the seen step while the call is on.
+- **A card removed stays removed** (the security review of 2026-12-01). Only a card's first write inserts its row
+  (`saveIfAbsent`); every later one rewrites the body in place (`MessageDao.updateBody`), and nothing is written into a
+  group this phone does not hold or has left. A write that finds the row gone retires the card
+  (`GroupCallEpisodes.retire`): nothing of that call is written again and no later call folds into it, so a card the
+  person deleted, or a thread they left or deleted, never comes back with the names and times they removed. Nothing is
+  written for a group this phone left (`GroupCallLog`'s `held`), whose heads-up `GroupCallNotices` already refuses. What
+  its members beaconed before the leave stays for its minute: the rejoin above ("back within a minute of the last HERE
+  it heard") takes its keys from it, and a lab sweep found a member coming back twice stranded without it.
+- **The thread.** `ui/chat/GroupCallCard` draws the row where the call began. While the call is on (`GroupCallLog.live`,
+  matched by row id) it names who is in it and offers Join, Rejoin for a phone that left, or Open for a phone in it;
+  Join and Rejoin take the top bar's microphone gate and join as the Mesh call button does. Once ended it shows how long
+  the call ran, when it began, who was in it and whether this phone was. The pinned band is gone (maintainer).
+  `GroupCallUpkeep` no longer writes a line per leave, and `GroupCallLeft.record` became `moved`, a glare switch.
+- **Who is connected.** The call screen draws `ParticipantStrip` under the group's face: this phone and each member of
+  `GroupCallState.inCall`, the speaker ringed, four faces and then "+N" (maintainer: connected members only).
+- **Held time is not lag.** `HeldTime` records the spans this phone held its talk button (`WalkieTalk.hold`), and
+  `TalkQueue` leaves the part of them since a burst's first chunk out of that burst's lag, so what came while this phone
+  talked plays whole after the release. The credit is one press at most (`MAX_BURST_MS`, 30 s), and the talk channel
+  holds about two and a half minutes of chunks, so nothing waiting is lost. Two other members speaking at once still
+  play one after the other under the 8 s rule. Since nothing ages out while the button is held, what waits has bounds
+  of its own whatever a sender numbers (the security review of 2026-12-01): a burst takes no chunk past
+  `TalkQueue.MAX_CHUNKS` (the longest burst a receiver plays), a chunk carries at most `MAX_CHUNK_BYTES` (refused first,
+  so one oversized chunk evicts nobody), and the queue holds at most `MAX_QUEUED_BYTES`, past which its oldest burst
+  not playing goes.
+
+**A pairwise HERE goes only to a build that reads one** (the crypto review of 2026-12-01). `MeshManager.sendGroupTalkKeyTo`
+seals nothing to a member whose pinned profile lacks `CAP_GROUP_WALKIE`: a 2.13 phone, or a build with group calls off,
+drops it unread, and each seal would cost the pair a DM chain step the receiver keeps as a skipped key for nothing. A
+send refused this way is not booked against the member's budget, and the next round asks again, so a member whose new
+profile arrives mid-call is handed it then. The lab's nodes say they carry the bit, as `di/CallWiring` does.
+
+**Not done.** A card a process death left open is not reopened when the same call is seen again after the restart: the
+old card reads as ended at its last sight and the call gets a new one. The lab carries no scenario of its own for the
+card: it is a local view of `GroupCallManager`'s state, whose offers and sessions the lab already covers, and nothing of
+it crosses the wire.
+
+**What keeps it true.** `GroupCallEpisodesTest` (the card's life, the fold, the hourly cap, the seen step, a retired
+card), `GroupCallLogTest` (with the real `GroupCallManager`; a failed write costs that write; a card whose row is gone;
+a group left gets no card), `MeshManagerTest.aPairwiseHereIsSealedOnlyUnderAConfirmedSessionToACurrentMemberAndNamesNoGroupInTheClear`
+(no seal for a build without the bit), `ChatCallLineTest` (each card
+state in the thread), `WalkieStreamTest` (`aGroupBurstThatCameWhileTheButtonWasHeldPlaysWholeAfterTheRelease`,
+`aHeldBurstResumesAfterTheReleaseAndLagOutsideTheHoldStillCounts`, 
+`whileTheButtonIsHeldWhatWaitsStaysBoundedWhateverTheSenderNumbers`, `theHeldCreditIsOnePressAtMost`, `HeldTime`), and the card's and the strip's screenshots.
+
