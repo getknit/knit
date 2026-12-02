@@ -4463,7 +4463,7 @@ class MeshManagerTest {
                 spkPrivFor = { null },
             )
 
-        fun pinBob(capabilities: Long = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_INET_LINK) =
+        fun pinBob(capabilities: Long = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_INET_LINK or Protocol.CAP_GROUP_WALKIE) =
             rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, capabilities)
 
         /** Bob's opening DM, opened and committed here: this phone's session is the confirmed responder's. */
@@ -4564,6 +4564,12 @@ class MeshManagerTest {
             assertTrue(pair.rig.sentFrames().isEmpty())
             pair.confirm()
             val steps = pair.sendCount()
+
+            // Bob's build reads no group walkie (a 2.13 phone): it would drop the frame unread, so none is sealed.
+            pair.pinBob(capabilities = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_INET_LINK)
+            assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { true })
+            assertEquals("a here for a build that drops it spent a chain step", steps, pair.sendCount())
+            pair.pinBob()
 
             // The call layer no longer owes it, the member departed, the group left, or no radio link: nothing moves.
             assertFalse(pair.manager.sendGroupTalkKeyTo("g-1", sid, bob, key) { false })

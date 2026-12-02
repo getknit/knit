@@ -6936,6 +6936,10 @@ class MeshManager(
         // Hoisted ahead of the seal's transaction: a DataStore read cannot enroll in it.
         if (peerId in settings.blockedNodeIds.first()) return false
         val peer = peers.find(peerId)
+        // Only to a member whose pinned profile says its build reads one (`CAP_GROUP_WALKIE`): a build without the group
+        // walkie drops it unread, and every seal toward it would cost the pair a DM chain step the receiver holds as a
+        // skipped key for nothing (the crypto review of 2026-12-01).
+        if ((peer?.capabilities ?: 0L) and Protocol.CAP_GROUP_WALKIE == 0L) return false
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()

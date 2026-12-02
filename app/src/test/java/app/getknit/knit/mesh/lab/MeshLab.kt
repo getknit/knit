@@ -1707,9 +1707,13 @@ class LabNode internal constructor(
     internal fun doorEnd(): LabDoor.End =
         LabDoor.End(nodeId, limits.linkDoor, LinkProver(keyStore.keys().publicBundle, messageCrypto::signRaw), metrics)
 
-    /** The bits beyond `LOCAL_CAPABILITIES` the node's profile carries at this boot, as `MeshManager.extraCapabilities`. */
+    /**
+     * The bits beyond `LOCAL_CAPABILITIES` the node's profile carries at this boot, as `MeshManager.extraCapabilities`.
+     * Every lab node wires the group walkie (`groupWalkieWired`), so it says so, as `di/CallWiring` does.
+     */
     private fun profileCapabilities(): Long =
-        (if (internet != null) Protocol.CAP_INET_LINK else 0L) or (if (blindAdvert) Protocol.CAP_BLIND_ADVERT else 0L)
+        (if (internet != null) Protocol.CAP_INET_LINK else 0L) or (if (blindAdvert) Protocol.CAP_BLIND_ADVERT else 0L) or
+            Protocol.CAP_GROUP_WALKIE
 
     // --- persistent across restarts ---
 
