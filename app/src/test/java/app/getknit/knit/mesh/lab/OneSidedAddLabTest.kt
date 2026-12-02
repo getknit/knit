@@ -108,8 +108,11 @@ class OneSidedAddLabTest {
             // Each post crosses; each side's tick for it, its first sealed frame to the other, parks behind the pipe.
             lab.await(1) { alice.transport.held(bob.transport).count { it.isRoomPostFrom(alice.nodeId) } }
             lab.await(1) { bob.transport.held(alice.transport).count { it.isRoomPostFrom(bob.nodeId) } }
-            alice.transport.release(bob.transport, keepHolding = true)
-            bob.transport.release(alice.transport, keepHolding = true)
+            // Only the posts go: with every node a board a post also crosses the air, which no pipe holds, so one side's
+            // tick may already be parked here. Let through with the posts, it reaches the other before that side ticks,
+            // and nothing then parks for the wait below.
+            alice.transport.releaseWhere(bob.transport) { it.isRoomPost() }
+            bob.transport.releaseWhere(alice.transport) { it.isRoomPost() }
             lab.await(1) { alice.transport.held(bob.transport).count { it.isAddressedChatFrom(alice) } }
             lab.await(1) { bob.transport.held(alice.transport).count { it.isAddressedChatFrom(bob) } }
             alice.transport.release(bob.transport)
@@ -172,6 +175,10 @@ class OneSidedAddLabTest {
             // Adding her later still connects: the accept answers the init the re-send left owed.
             addBackAndConverge(alice, bob) { bob.accept(alice.nodeId) }
         }
+
+    /** A Nearby-room post by either side, the original or a copy one relays back to its author. */
+    private fun WireEnvelope.isRoomPost(): Boolean =
+        WireCodec.decodeEnvelope(signed)?.let { it.type == FrameType.CHAT && it.recipientId == null && it.group == null } == true
 
     /** A chat frame [node] addressed to someone: a sealed DM-form frame, here the tick for the other's post. */
     private fun WireEnvelope.isAddressedChatFrom(node: LabNode): Boolean =
