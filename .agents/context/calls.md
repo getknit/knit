@@ -141,14 +141,14 @@ lines.
   is written out only on the person's tap, kept on the row, never during a call, and never on the wire (ADR 2026-10.am8d).
   **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupCallOffer`,
   `GroupCallLeft`, `GroupBeacon`, `GroupJoin`, `SpeakerBursts`), `call/GroupCallAlerts`, `call/GroupCallUpkeep`,
-  `ui/call/GroupCallNotices`, `TalkSession` and `WalkieTalk.speaking` / `sendToAll` / `groupPath` in
+  `ui/call/GroupCallNotices`, `TalkSession` and `WalkieTalk.speaking` / `sendToAll` / `groupPath` / `linking` (a session holds no link, C-3.15-15) in
   `ui/call/WalkieTalk.kt`, `TalkIn.speaker`, `TranscriptLine.speaker`, `CallManager`'s `busyElsewhere` / `groupAdmit` /
   `onGroupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`, `SystemCallRequest.group`, `CallFaces.ofCall` /
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
   button and card (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCall`, `ui/chat/GroupCallCard`,
   `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `HeldTime`,
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-14). `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-15). `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and
   each chunk is one signed `gtalk` frame per link, one relay hop, never custodied; an overhear on a link leaves its sender out

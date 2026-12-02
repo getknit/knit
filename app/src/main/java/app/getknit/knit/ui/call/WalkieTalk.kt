@@ -401,9 +401,17 @@ internal class WalkieTalk(
         }
     }
 
-    // A group session's links: the best one any member's chunk would take, and the Wi-Fi Aware holds (groupLinking).
+    /**
+     * A group session's link: the best one any member's chunk would take. It holds none (C-3.15-15): a group chunk is one
+     * frame broadcast over the radios, each member's taking Bluetooth wherever a Bluetooth link holds it and never a
+     * direct link (`MeshManager.sendGroupTalk`), so a held Wi-Fi Aware link carried nothing and its window's teardown
+     * and re-raise only took airtime from the Bluetooth links the chunks rode (#362).
+     */
     private suspend fun linking(group: GroupCallState) {
-        groupLinking(links ?: return, group.members, { _link.value = it }) { holding = it }
+        val mesh = links ?: return
+        holding = false
+        combine(group.members.map { m -> mesh.linkTo(m) { false } }) { links -> links.minBy { it.ordinal } }
+            .collect { _link.value = it }
     }
 
     /** The session's numbers now, for the call screen's diagnostics card; read once a second while it shows. */
@@ -1017,9 +1025,6 @@ internal fun groupPath(paths: List<TalkPath>): TalkPath =
             }
         }.minByOrNull { it.ordinal } ?: TalkPath.NONE
 
-// Wi-Fi Aware links a group session holds at once: all `NanLinkHolds` keeps.
-private const val GROUP_LINKS_HELD = 2
-
 /**
  * A group session's talk key, beaconed from the join until the session ends ([beacon], `MeshManager.sendGroupTalkKey`):
  * each key [kids] names (the join's, and each a roster change mints) at once, again [GROUP_BEACON_AGAIN_MS] later, then
@@ -1040,26 +1045,5 @@ private suspend fun beaconing(
             if (!beacon(groupId, sid)) log("walkie: no beacon for $sid went out")
             delay(GROUP_BEACON_MS)
         }
-    }
-}
-
-/**
- * A group session's links (the group mesh call's Phase 1): [link] the best one any of [members]' chunks would take, and
- * [held] whether a Wi-Fi Aware link to any of the first [GROUP_LINKS_HELD], all the radio keeps (`NanLinkHolds`), is held;
- * Bluetooth carries the rest. Until cancelled.
- */
-private suspend fun groupLinking(
-    mesh: TalkLinks,
-    members: List<String>,
-    link: (TalkLink) -> Unit,
-    held: (Boolean) -> Unit,
-) = coroutineScope {
-    launch {
-        val each = members.map { m -> mesh.linkTo(m) { false } }
-        combine(each) { links -> links.minBy { it.ordinal } }.collect(link)
-    }
-    while (true) {
-        held(members.take(GROUP_LINKS_HELD).map { mesh.raise(it) }.any { it })
-        delay(WalkiePolicy.LINK_ASK_MS)
     }
 }

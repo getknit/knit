@@ -662,3 +662,25 @@ radio contention for its own Bluetooth back-offs (`BluetoothAudioMonitor`, `BtAu
 
 Owed: the group trial of #362 with one phone on a headset. Pass: a held pair re-links within about 10 s of each
 window, the headset phone receives most chunks on Wi-Fi Aware, and no `onSessionConfigFailed` from the re-arms.
+
+## Amendment 2026-12-02 (17): the trial, and a group session holds nothing
+
+The device trial of amendment (16) ran the same day (notes in the lab's trial directory, 2026-12-02-sco-362). The held
+link now comes back: each held pair re-linked within about 2 s of every window. But a group session's chunks never rode
+it. Since ADR 2026-11.ry36 a group chunk is one `gtalk` frame broadcast over the radios (`MeshManager.sendGroupTalk`),
+and a broadcast reaches each member over Bluetooth wherever a Bluetooth link holds it. Only a 1:1 walkie's chunk goes
+through `sendLive`, which prefers Wi-Fi Aware. The 2026-11-25 trial that amendment (16) answered ran an earlier build
+that sent a group's chunks pairwise.
+
+So in a group session the hold only churned. Each held link closed its window with nothing sent and came back 2 s
+later, and a phone that held two members flipped its one initiator NDI between them about every 8 s, 56 link events in
+5 minutes. The hold also covered members who had left the call. On the phone whose call ran over Pixel Buds Pro 2 the
+inbound p95 was 4–7 s with that churn, 2.3 s with its Wi-Fi Aware off and 0.95 s on its loudspeaker. A second phone
+lost its access point three times while its held link ran almost without a break; Android's Wi-Fi scorer judged the
+connection unusable. That link may have caused it; this was not proven.
+
+A group session now holds no link (ADR 2026-11.ry36's amendment of 2026-12-02, C-3.15-15). A 1:1 walkie keeps
+amendment (16) whole, and the same day's 1:1 trial bore it out: with the calling phone's audio on the Pixel Buds Pro 2,
+122 of the 124 chunks it heard came over the held link, none late, and the link came back 2.1–2.9 s after each window.
+The phone that answered kept its access point with the link up about 90 % of the time, so a held link alone is not
+what cost the other phone its Wi-Fi in the group run.

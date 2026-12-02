@@ -373,3 +373,15 @@ state in the thread), `WalkieStreamTest` (`aGroupBurstThatCameWhileTheButtonWasH
 `aHeldBurstResumesAfterTheReleaseAndLagOutsideTheHoldStillCounts`, 
 `whileTheButtonIsHeldWhatWaitsStaysBoundedWhateverTheSenderNumbers`, `theHeldCreditIsOnePressAtMost`, `HeldTime`), and the card's and the strip's screenshots.
 
+
+## Amendment 2026-12-02 — a session holds no link
+
+A group session no longer asks the mesh to hold a link to its members (`MeshTransport.holdLink`, C-3.15-15). Its chunks
+are one frame broadcast over the radios, which reaches each member over Bluetooth wherever a Bluetooth link holds it
+and never over a direct link, so a held Wi-Fi Aware or direct link carried none of them. The #362 trial of 2026-12-02
+measured the cost: the held links were torn down and re-raised every 8–30 s, and on the phone whose call ran over a
+Bluetooth headset that churn took the inbound p95 from 2.3 s to 4–7 s (ADR 2026-10.79yb's amendment (17)). The session
+still shows the best link any member's chunk would take (`WalkieTalk.linking`).
+
+Carrying a group's chunks over Wi-Fi Aware would take a broadcast that prefers it per member and a held link that
+outlasts its window. Both are still open.

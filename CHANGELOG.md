@@ -50,8 +50,8 @@ document:
 - Once a message in a chat was a day old, Knit could ask your relay for that chat's whole message list every
   minute until the connection dropped. It now stops asking once it has everything, which saves data (#366).
 - With your audio on a Bluetooth headset, a walkie-talkie call could go silent for seconds at a time, for you
-  and for the people you were talking to. Knit now uses Wi-Fi more and Bluetooth less during these calls, and
-  the call screen offers the speaker, which sounds clearer (#362).
+  and for the people you were talking to. Knit now puts less load on Bluetooth during these calls, and the
+  call screen offers the speaker, which sounds clearer (#362).
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 
