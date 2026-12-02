@@ -6,6 +6,7 @@ import app.getknit.knit.call.CallState
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallState
 import app.getknit.knit.call.HeardLedger
+import app.getknit.knit.call.HeldTime
 import app.getknit.knit.call.OpusPackets
 import app.getknit.knit.call.SpeakerBursts
 import app.getknit.knit.call.TalkChunk
@@ -307,6 +308,9 @@ internal class WalkieTalk(
     // played out: the armed gate's guard against the loudspeaker (VoxPolicy.ECHO_GUARD_MS).
     @Volatile
     private var talking = false
+
+    // When this phone held its talk button: a group burst's lag leaves that time out (TalkQueue).
+    private val heldTime = HeldTime()
 
     @Volatile
     private var playing = false
@@ -619,11 +623,14 @@ internal class WalkieTalk(
     // The button at rest, armed or not.
     private fun rest(note: Talk.Note? = null): Talk = if (_handsFree.value) Talk.Listening(note) else Talk.Idle(note)
 
-    // Talking holds the player, and the meter's reckoning of what it has left to play with it.
+    // Talking holds the player, and the meter's reckoning of what it has left to play with it, and a group's lag limit
+    // leaves the held time out ([heldTime]): what came meanwhile plays after the release.
     private fun hold(on: Boolean) {
         talking = on
         player.hold(on)
-        meter.held(on, clock())
+        val now = clock()
+        meter.held(on, now)
+        heldTime.hold(on, now)
     }
 
     private suspend fun idle() {
@@ -787,7 +794,7 @@ internal class WalkieTalk(
     ) = coroutineScope {
         val inbox = calls.talk.filter { it.callId == call.id }.produceIn(this)
         // A group's playback never falls more than GROUP_MAX_LAG_MS behind (a 1:1 session's keeps every burst).
-        val queue = TalkQueue(maxLagMs = WalkiePolicy.GROUP_MAX_LAG_MS.takeIf { call.group != null })
+        val queue = TalkQueue(maxLagMs = WalkiePolicy.GROUP_MAX_LAG_MS.takeIf { call.group != null }, held = heldTime)
         // A group's speakers' bursts in one numbering, in the order each began to arrive; a 1:1 session's keep their own.
         val numbering = if (call.group != null) SpeakerBursts() else null
         var skipped = 0

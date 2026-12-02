@@ -380,13 +380,23 @@ class TalkChunker(
  * With [maxLagMs] (a group session's, [WalkiePolicy.GROUP_MAX_LAG_MS]), no burst is heard more than that far behind
  * its arrival: a burst's lag is the time since its first chunk came less the audio of it already played, and one past
  * the limit is dropped while it waits ([dropped]) or cut while it plays ([cutShort]). A slow link or a long queue then
- * costs speech instead of piling up delay. Null, as in a 1:1 session, never drops one.
+ * costs speech instead of piling up delay. Null, as in a 1:1 session, never drops one. The time this phone held its own
+ * talk button since a burst came ([held]) is not lag, up to one press ([WalkiePolicy.MAX_BURST_MS]): playback waits for
+ * the release, and what came meanwhile then plays whole (the field test of 2026-12-01, where a member talking over
+ * another heard only its last half second).
+ *
+ * What waits is bounded whatever a sender numbers, since a member's own client can send a chunk under every `q` there
+ * is: a burst takes no chunk past [MAX_CHUNKS] (the longest burst a receiver plays, [WalkiePolicy.MAX_HEARD_BURST_MS]),
+ * a chunk carries at most [MAX_CHUNK_BYTES], and the queue holds at most [MAX_QUEUED_BYTES] of audio, past which the
+ * oldest burst not playing goes, and then a chunk that would still pass it is refused (the security review of
+ * 2026-12-01). The chunk cap comes first, so one oversized chunk never evicts another speaker's waiting burst.
  */
 class TalkQueue(
     private val prebufferMs: Long = WalkiePolicy.PREBUFFER_MS,
     private val gapMs: Long = WalkiePolicy.GAP_MS,
     private val endMs: Long = WalkiePolicy.END_MS,
     private val maxLagMs: Long? = null,
+    private val held: HeldTime? = null,
 ) {
     sealed interface Step {
         /**
@@ -418,6 +428,9 @@ class TalkQueue(
 
         // The audio of this burst handed to the player so far, for its lag ([maxLagMs]).
         var playedUs = 0L
+
+        // The audio of this burst waiting in [chunks], for the queue's bound ([MAX_QUEUED_BYTES]).
+        var bytes = 0L
     }
 
     private val bursts = TreeMap<Int, Burst>()
@@ -449,9 +462,18 @@ class TalkQueue(
         chunk: TalkChunk,
         at: Long,
     ): Boolean {
-        if (late(chunk)) return false
+        if (late(chunk) || chunk.q !in 0 until MAX_CHUNKS || chunk.a.size > MAX_CHUNK_BYTES) return false
+        // Past the bound, the oldest bursts not playing go first; a chunk that would still pass it is refused.
+        while (queuedBytes() + chunk.a.size > MAX_QUEUED_BYTES) {
+            val oldest = bursts.keys.firstOrNull { it != playing && it != chunk.b } ?: return false
+            bursts.remove(oldest)
+            droppedIds += oldest
+            dropped++
+            while (droppedIds.size > MAX_DROPPED) droppedIds.remove(droppedIds.first())
+        }
         val burst = bursts.getOrPut(chunk.b) { Burst(at) }
         if (burst.chunks.putIfAbsent(chunk.q, chunk) != null) return false
+        burst.bytes += chunk.a.size
         burst.lastAt = maxOf(burst.lastAt, at)
         // A peer that keeps opening bursts it never ends loses the oldest it is not playing.
         while (bursts.size > MAX_BURSTS) bursts.remove(bursts.keys.first { it != playing })
@@ -470,6 +492,7 @@ class TalkQueue(
             val burst = bursts.getValue(id)
             val chunk = burst.chunks.remove(next)
             if (chunk != null) {
+                burst.bytes -= chunk.a.size
                 next++
                 stalledAt = null
                 val first = !started
@@ -503,7 +526,7 @@ class TalkQueue(
     private fun lagged(now: Long): Step? {
         val limit = maxLagMs ?: return null
 
-        fun lag(b: Burst) = now - b.firstAt - b.playedUs / US_PER_MS
+        fun lag(b: Burst) = now - b.firstAt - b.playedUs / US_PER_MS - minOf(held?.between(b.firstAt, now) ?: 0L, WalkiePolicy.MAX_BURST_MS)
         val stale = bursts.entries.filter { (id, b) -> id != playing && lag(b) > limit }.map { it.key }
         for (id in stale) {
             bursts.remove(id)
@@ -543,10 +566,71 @@ class TalkQueue(
         bursts.headMap(id, true).clear()
     }
 
+    // The audio waiting in every burst held.
+    private fun queuedBytes(): Long = bursts.values.sumOf { it.bytes }
+
+    companion object {
+        private const val MAX_BURSTS = 8
+        private const val MAX_DROPPED = 32
+        private const val US_PER_MS = 1_000L
+
+        /** The most chunks a burst takes: the longest a receiver plays ([WalkiePolicy.MAX_HEARD_BURST_MS]), and a few more. */
+        const val MAX_CHUNKS = (WalkiePolicy.MAX_HEARD_BURST_MS / WalkiePolicy.CHUNK_MS).toInt() + 8
+
+        /** The most audio one chunk carries: [WalkiePolicy.CHUNK_MS] at the walkie's rate, eight times over. */
+        const val MAX_CHUNK_BYTES = (WalkiePolicy.CHUNK_MS * WalkiePolicy.BIT_RATE / 8L / 1_000L * 8L).toInt()
+
+        /** The most audio the queue holds: [MAX_BURSTS] bursts of the longest a receiver plays, at twice the walkie's rate. */
+        const val MAX_QUEUED_BYTES = 8L * WalkiePolicy.MAX_HEARD_BURST_MS / 1_000L * WalkiePolicy.BIT_RATE / 8L * 2L
+    }
+}
+
+/**
+ * How long this phone held its own talk button, as spans of its clock: what [TalkQueue] leaves out of a burst's lag,
+ * since playback waits while the button is held (half duplex). [hold] is called from the button's coroutine and
+ * [between] from the hear loop's, so both take the lock. Keeps the latest [MAX_SPANS] spans, which reach further back
+ * than any burst waits.
+ */
+class HeldTime {
+    private val spans = ArrayDeque<LongArray>()
+    private var since: Long? = null
+
+    /** The button went down ([on]) or up at [at]. */
+    @Synchronized
+    fun hold(
+        on: Boolean,
+        at: Long,
+    ) {
+        val start = since
+        when {
+            on && start == null -> {
+                since = at
+            }
+
+            !on && start != null -> {
+                spans.addLast(longArrayOf(start, maxOf(start, at)))
+                while (spans.size > MAX_SPANS) spans.removeFirst()
+                since = null
+            }
+        }
+    }
+
+    /** How long the button was held between [from] and [to], the span still open counted to [to]. */
+    @Synchronized
+    fun between(
+        from: Long,
+        to: Long,
+    ): Long {
+        fun overlap(
+            start: Long,
+            end: Long,
+        ) = (minOf(end, to) - maxOf(start, from)).coerceAtLeast(0L)
+        val closed = spans.sumOf { overlap(it[0], it[1]) }
+        return closed + (since?.let { overlap(it, to) } ?: 0L)
+    }
+
     private companion object {
-        const val MAX_BURSTS = 8
-        const val MAX_DROPPED = 32
-        const val US_PER_MS = 1_000L
+        const val MAX_SPANS = 32
     }
 }
 

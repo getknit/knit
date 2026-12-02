@@ -284,6 +284,133 @@ class WalkieStreamTest {
         assertFalse(queue.offer(TalkChunk(b = 0, q = 6, a = speech()), at = 13_000))
     }
 
+    /**
+     * The field test of 2026-12-01: Carol spoke while this phone held its talk button for 12 s. Her burst waited in the
+     * queue and, once the button was up, was more than 8 s behind its arrival, so only its last half second played. The
+     * held time is not lag: after the release it plays whole.
+     */
+    @Test
+    fun aGroupBurstThatCameWhileTheButtonWasHeldPlaysWholeAfterTheRelease() {
+        val held = HeldTime()
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000, held = held)
+        held.hold(true, at = 0)
+        // Playback waits while held: her ten chunks queue unpolled.
+        for (q in 0 until 10) queue.offer(TalkChunk(b = 0, q = q, a = speech(), e = q == 9), at = 1_000 + q * 480L)
+        held.hold(false, at = 12_000)
+        val played = mutableListOf<Step.Play>()
+        while (true) played += queue.poll(12_000) as? Step.Play ?: break
+        assertEquals(10, played.size)
+        assertTrue(played.last().last && !played.last().cutShort)
+        assertEquals(0, queue.dropped)
+        // Without the held time the same burst is 11 s behind, and goes.
+        val unheld = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000)
+        for (q in 0 until 10) unheld.offer(TalkChunk(b = 0, q = q, a = speech(), e = q == 9), at = 1_000 + q * 480L)
+        unheld.poll(12_000)
+        assertEquals(1, unheld.dropped)
+    }
+
+    /** A burst playing when the button went down resumes after it, not cut; lag outside the hold still counts. */
+    @Test
+    fun aHeldBurstResumesAfterTheReleaseAndLagOutsideTheHoldStillCounts() {
+        val held = HeldTime()
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000, held = held)
+        queue.offer(TalkChunk(b = 0, q = 0, a = speech()), at = 0)
+        queue.offer(TalkChunk(b = 0, q = 1, a = speech()), at = 480)
+        assertTrue(queue.poll(480) is Step.Play)
+        held.hold(true, at = 600)
+        for (q in 2..5) queue.offer(TalkChunk(b = 0, q = q, a = speech(), e = q == 5), at = q * 480L)
+        held.hold(false, at = 15_000)
+        val rest = mutableListOf<Step.Play>()
+        while (true) rest += queue.poll(15_000) as? Step.Play ?: break
+        // Chunks 1 to 5, the last closing it.
+        assertEquals(5, rest.size)
+        assertFalse(rest.any { it.cutShort })
+
+        // Bob's burst comes at 16 s, after the hold: first asked for 8.001 s later, it is past the limit and goes.
+        queue.offer(TalkChunk(b = 1, q = 0, a = speech()), at = 16_000)
+        assertNull(queue.poll(24_001) as? Step.Play)
+        assertEquals(1, queue.dropped)
+    }
+
+    /**
+     * The security review of 2026-12-01: while this phone talks nothing ages out of the queue, so a member's own client
+     * numbering a chunk under every `q` must not pile audio up. A burst takes no chunk past [TalkQueue.MAX_CHUNKS], the
+     * queue holds at most [TalkQueue.MAX_QUEUED_BYTES], and the held credit is one press at most.
+     */
+    @Test
+    fun whatWaitsStaysBoundedWhateverTheSenderNumbers() {
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000)
+        assertFalse(queue.offer(TalkChunk(b = 0, q = TalkQueue.MAX_CHUNKS, a = ByteArray(1)), at = 10))
+        assertFalse(queue.offer(TalkChunk(b = 0, q = -1, a = ByteArray(1)), at = 10))
+        // Eight bursts, as many as the queue keeps, each a thousand-byte chunk under every q a burst may carry: more than
+        // the byte bound, so the oldest burst goes and what is left plays within it.
+        val last = TalkQueue.MAX_CHUNKS - 1
+        for (b in 0 until 8) {
+            for (q in 0..last) queue.offer(TalkChunk(b = b, q = q, a = ByteArray(1_000), e = q == last), at = 20)
+        }
+        assertTrue(8L * TalkQueue.MAX_CHUNKS * 1_000 > TalkQueue.MAX_QUEUED_BYTES)
+        assertEquals(1, queue.dropped)
+        var waiting = 0L
+        while (true) {
+            when (val step = queue.poll(1_000_000)) {
+                is Step.Play -> waiting += step.audio.size
+                else -> break
+            }
+        }
+        assertTrue("$waiting bytes waiting", waiting <= TalkQueue.MAX_QUEUED_BYTES)
+        assertEquals(7L * TalkQueue.MAX_CHUNKS * 1_000, waiting)
+    }
+
+    /** One chunk past [TalkQueue.MAX_CHUNK_BYTES] is refused before it can push anyone else's waiting burst out. */
+    @Test
+    fun anOversizedChunkIsRefusedAndEvictsNobody() {
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000)
+        // Filled to its byte bound, so a check made after the eviction would push the oldest burst out first.
+        var queued = 0L
+        var b = 0
+        while (queued + 1_000 <= TalkQueue.MAX_QUEUED_BYTES) {
+            for (q in 0 until TalkQueue.MAX_CHUNKS) {
+                if (queued + 1_000 > TalkQueue.MAX_QUEUED_BYTES) break
+                assertTrue(queue.offer(TalkChunk(b = b, q = q, a = ByteArray(1_000)), at = 0))
+                queued += 1_000
+            }
+            b++
+        }
+        assertFalse(queue.offer(TalkChunk(b = b - 1, q = TalkQueue.MAX_CHUNKS - 1, a = ByteArray(TalkQueue.MAX_CHUNK_BYTES + 1)), at = 0))
+        assertEquals(0, queue.dropped)
+    }
+
+    @Test
+    fun theHeldCreditIsOnePressAtMost() {
+        val held = HeldTime()
+        val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000, held = held)
+        held.hold(true, at = 0)
+        queue.offer(TalkChunk(b = 0, q = 0, a = speech()), at = 0)
+        // Held for 30 s and 8 s more: at the limit, still there.
+        held.hold(false, at = 60_000)
+        assertNull(queue.poll(WalkiePolicy.MAX_BURST_MS + 8_000) as? TalkQueue.Step.Wait)
+        assertEquals(0, queue.dropped)
+        // A press and 8 s past it, though the button was held longer: dropped.
+        val later = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000, maxLagMs = 8_000, held = held)
+        later.offer(TalkChunk(b = 0, q = 0, a = speech()), at = 0)
+        later.poll(WalkiePolicy.MAX_BURST_MS + 8_001)
+        assertEquals(1, later.dropped)
+    }
+
+    @Test
+    fun heldTimeCountsOnlyTheSpansInsideTheWindowAndTheOpenOneToItsEnd() {
+        val held = HeldTime()
+        held.hold(true, at = 1_000)
+        held.hold(true, at = 1_500) // a second press while down changes nothing
+        held.hold(false, at = 3_000)
+        held.hold(false, at = 3_500) // nor a second release
+        held.hold(true, at = 5_000)
+        assertEquals(2_000L, held.between(0, 4_000))
+        assertEquals(1_000L, held.between(2_000, 4_000))
+        assertEquals(2_000L + 1_000L, held.between(0, 6_000))
+        assertEquals(0L, held.between(3_000, 5_000))
+    }
+
     @Test
     fun aOneToOneBurstHasNoLagLimit() {
         val queue = TalkQueue(prebufferMs = 400, gapMs = 500, endMs = 4_000)
