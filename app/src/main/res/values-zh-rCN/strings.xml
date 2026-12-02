@@ -337,6 +337,8 @@
     <string name="call_walkie_link_spool">与 %1$s 之间没有无线连接。正在经由你的中继传送</string>
     <string name="call_walkie_link_direct_link">与 %1$s 之间没有无线连接。正在通过直连传送</string>
     <string name="call_walkie_link_mesh">与 %1$s 之间没有无线连接。正在经由其他手机传送</string>
+    <string name="call_walkie_headset_note">使用 Bluetooth 耳机时，声音可能断断续续。扬声器会更清晰。</string>
+    <string name="call_walkie_headset_speaker">使用扬声器</string>
     <string name="call_talk_recording">正在讲话 %1$d:%2$02d</string>
     <string name="call_talk_sending">正在发送…</string>
     <string name="call_talk_hearing">%1$s 正在讲话…</string>

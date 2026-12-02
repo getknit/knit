@@ -13,7 +13,11 @@ package app.getknit.knit.mesh.wifiaware
  * - a sliding [ttlMs] per entry (re-armed only by [note], i.e. a fresh want/serve attempt — never by reads);
  * - a [maxEntries] cap (oldest-expiry evicted — realistic bulk demand is one or two peers);
  * - a per-peer [failCooldownMs] after [noteFailed] (a failed initiate), so the 60 s blobreq re-offer can't
- *   re-mark a NAN-dark peer into an initiate→timeout loop on the single NDI.
+ *   re-mark a NAN-dark peer into an initiate→timeout loop on the single NDI. Not for a peer a live call holds
+ *   (`held`, `NanLinkHolds`, #362): a walkie's first dial after its held link's window closes can fast-fail, and
+ *   120 s without Wi-Fi Aware is most of a call. A held peer stays on the connect backoff alone
+ *   (`NanConnectPolicy`, 2 → 60 s) and the held re-arm's per-episode cap; its mark still needs a fresh sighting
+ *   to be renewed, so a peer gone dark drops out within the sighting window and the TTL.
  *
  * Cleared eagerly on link-up to the peer ([clear] — the mark's job is done; the transfer either rides the
  * link or the next attempt re-marks) and on transport stop ([clearAll]). Pure (no Android deps) ⇒
@@ -31,13 +35,17 @@ internal class BulkWantTracker(
 
     /**
      * Mark a bulk transfer pending with [nodeId]; re-arming slides the TTL. Refused (false) while the peer
-     * is on a post-failure cooldown — the caller should not wait for a link that won't come.
+     * is on a post-failure cooldown — the caller should not wait for a link that won't come — unless a live
+     * call [held] it, which no cooldown refuses (#362).
      */
     @Synchronized
-    fun note(nodeId: String): Boolean {
+    fun note(
+        nodeId: String,
+        held: Boolean = false,
+    ): Boolean {
         val now = clock()
         prune(now)
-        cooldownUntil[nodeId]?.let { if (now < it) return false else cooldownUntil.remove(nodeId) }
+        cooldownUntil[nodeId]?.let { if (now < it && !held) return false else cooldownUntil.remove(nodeId) }
         if (nodeId !in wantedUntil && wantedUntil.size >= maxEntries) {
             wantedUntil.entries.minByOrNull { it.value }?.let { wantedUntil.remove(it.key) }
         }
@@ -65,12 +73,19 @@ internal class BulkWantTracker(
 
     /**
      * An initiate to [nodeId] failed: drop its mark and refuse re-marks for [failCooldownMs], so retry
-     * pressure stays with the existing digest-driven backoff instead of bulk demand stacking on top.
+     * pressure stays with the existing digest-driven backoff instead of bulk demand stacking on top. A peer
+     * a live call [held] keeps its mark and gets no cooldown: the connect backoff alone paces its retries
+     * (#362). Returns whether the cooldown was set.
      */
     @Synchronized
-    fun noteFailed(nodeId: String) {
+    fun noteFailed(
+        nodeId: String,
+        held: Boolean = false,
+    ): Boolean {
+        if (held) return false
         wantedUntil.remove(nodeId)
         cooldownUntil[nodeId] = clock() + failCooldownMs
+        return true
     }
 
     /** Link to [nodeId] came up (or its transfer resolved): the mark's job is done. Also lifts its cooldown. */

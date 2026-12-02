@@ -55,6 +55,88 @@ class NanLinkHoldTest {
     }
 
     @Test
+    fun aHoldEpisodeSpendsItsReArmsAndOnlyALinkOrANewHoldRefundsThem() {
+        val holds = NanLinkHolds(clock = { now }, ttlMs = 25_000, maxRearms = 3)
+        assertFalse("nothing held, nothing to hunt", holds.mayRearm("p"))
+        holds.noteRearm("p") // an unheld peer's re-arm costs nothing that a later hold would inherit
+        holds.note("p")
+        repeat(3) {
+            assertTrue(holds.mayRearm("p"))
+            holds.noteRearm("p")
+        }
+        assertFalse("the episode's three are spent", holds.mayRearm("p"))
+        // The call's next ask renews the hold, never the budget: the hunt can't refund itself.
+        now += 10_000
+        holds.note("p")
+        assertFalse(holds.mayRearm("p"))
+        // A link to the peer does.
+        holds.noteLinked("p")
+        assertTrue(holds.mayRearm("p"))
+        holds.noteRearm("p")
+        // So does a hold that lapsed and began again (the next call).
+        now += 25_000
+        assertFalse(holds.mayRearm("p"))
+        holds.note("p")
+        repeat(3) {
+            assertTrue(holds.mayRearm("p"))
+            holds.noteRearm("p")
+        }
+        assertFalse(holds.mayRearm("p"))
+        holds.clearAll()
+        holds.note("p")
+        assertTrue("a stop clears the episode with the hold", holds.mayRearm("p"))
+    }
+
+    @Test
+    fun anEvictedHoldKeepsItsEpisodeUntilItLapsesOnTheClock() {
+        // Three held peers against a cap of two: each ask cycle evicts one hold. Its next ask must not refund its budgets.
+        val holds = NanLinkHolds(clock = { now }, ttlMs = 25_000, maxEntries = 2, maxRearms = 3, maxSlowFails = 2)
+        holds.note("a")
+        repeat(3) { holds.noteRearm("a") }
+        holds.noteSlowFail("a")
+        holds.noteSlowFail("a")
+        assertFalse(holds.mayRearm("a"))
+        assertFalse(holds.exemptsCooldown("a"))
+        repeat(6) {
+            now += 1
+            holds.note("b")
+            now += 1
+            holds.note("c") // evicts a, then b, in turn
+            now += 1
+            holds.note("a")
+            assertFalse("an eviction refunds no re-arm", holds.mayRearm("a"))
+            assertFalse("nor a slow failure", holds.exemptsCooldown("a"))
+        }
+        // A lapse on the clock does: the next ask is a new episode.
+        now += 25_000
+        holds.note("a")
+        assertTrue(holds.mayRearm("a"))
+        assertTrue(holds.exemptsCooldown("a"))
+    }
+
+    @Test
+    fun twoSlowFailsSpendTheCooldownExemptionAndALinkOrANewHoldRefundsIt() {
+        val holds = NanLinkHolds(clock = { now }, ttlMs = 25_000, maxSlowFails = 2)
+        assertFalse("nothing held, nothing exempt", holds.exemptsCooldown("p"))
+        holds.note("p")
+        assertTrue(holds.exemptsCooldown("p"))
+        holds.noteSlowFail("p")
+        assertTrue("one slow fail: a responder busy for a moment", holds.exemptsCooldown("p"))
+        holds.noteSlowFail("p")
+        assertFalse("two: a wedged one, back under the cooldown", holds.exemptsCooldown("p"))
+        now += 10_000
+        holds.note("p")
+        assertFalse("the call's next ask refunds nothing", holds.exemptsCooldown("p"))
+        holds.noteLinked("p")
+        assertTrue("a link does", holds.exemptsCooldown("p"))
+        holds.noteSlowFail("p")
+        holds.noteSlowFail("p")
+        now += 25_000
+        holds.note("p")
+        assertTrue("so does a new hold episode", holds.exemptsCooldown("p"))
+    }
+
+    @Test
     fun aHeldLinkOutlastsItsIdleTeardownButNotItsWindow() {
         // Unheld: idle past quiescence ends it, as every sync link ends.
         assertTrue(NanLinkLife.done(idleMs = 5_000, ageMs = 6_000, quiescenceMs = 5_000, windowMs = 30_000, held = false))

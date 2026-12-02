@@ -55,6 +55,25 @@ class CallAudioPolicyTest {
     }
 
     @Test
+    fun aWalkieOnABluetoothHeadsetIsOfferedTheLoudspeaker() {
+        assertEquals(speaker, CallAudioPolicy.walkieSpeakerOffer(CallRouting(buds, listOf(earpiece, speaker, buds))))
+    }
+
+    @Test
+    fun noOtherRouteIsOfferedTheLoudspeaker() {
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(CallRouting(wired, listOf(earpiece, speaker, wired))))
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(CallRouting(speaker, listOf(earpiece, speaker, buds))))
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(CallRouting(earpiece, listOf(earpiece, speaker, buds))))
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(CallRouting(null, listOf(earpiece, speaker, buds))))
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(null))
+    }
+
+    @Test
+    fun aHeadsetWithNoLoudspeakerBesideItIsOfferedNothing() {
+        assertNull(CallAudioPolicy.walkieSpeakerOffer(CallRouting(buds, listOf(earpiece, buds))))
+    }
+
+    @Test
     fun theNotificationMovesOntoTheLoudspeakerOrOffItToTheBestOtherRoute() {
         assertEquals(speaker, CallAudioPolicy.notificationTarget(CallRouting(earpiece, listOf(earpiece, speaker))))
         assertEquals(speaker, CallAudioPolicy.notificationTarget(CallRouting(buds, listOf(earpiece, speaker, buds))))

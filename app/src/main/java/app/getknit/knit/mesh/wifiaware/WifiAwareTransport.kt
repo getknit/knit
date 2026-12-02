@@ -423,16 +423,27 @@ class WifiAwareTransport(
 
         // Stamped with the data path that carried it, and its proof ([NanLinkStamp], custody-carry-policy §3 and §6).
         override suspend fun onInbound(frame: InboundFrame) {
+            noteRead()
             _inbound.tryEmit(conn?.let { NanLinkStamp.frame(frame, it.link) } ?: frame)
         }
 
         // A digest off a path no longer the peer's current one (displaced, or torn down while its reader finished the
         // record) is still answered, but stamped unproven, so custody takes nothing from it.
         override fun onDigest(digest: ReceivedDigest) {
+            noteRead()
             _incomingDigests.tryEmit(conn?.let { c -> NanLinkStamp.digest(digest, c.link, current = peers[c.nodeId] === c) } ?: digest)
         }
 
+        // A record read off the peer's current proven path is a sighting of the peer itself (#362): [lastSeenAt] only, so a
+        // link we just had keeps a call's bulk arm ([expectBulkTransfer]) and its held re-arm inside BULK_FRESH_MS. Never
+        // [lastSightingAt], the message plane's coordination-plane evidence, nor [noteReachable]'s dormancy reset. An
+        // unproven path names no one for sure, and a displaced one is no longer the peer's.
+        private fun noteRead() {
+            conn?.let { c -> if (c.link.proven && peers[c.nodeId] === c) lastSeenAt[c.nodeId] = SystemClock.elapsedRealtime() }
+        }
+
         override fun onFile(file: ReceivedFile) {
+            noteRead()
             // Dropped — a full buffer, or no collector yet (a value with no subscriber is discarded): nothing will take it.
             if (_incomingFiles.subscriptionCount.value == 0 || !_incomingFiles.tryEmit(file)) landing.take(file.fromNodeId, file.key)
         }
@@ -584,6 +595,11 @@ class WifiAwareTransport(
     // know for it, so [_reachable] can linger a peer briefly after its ephemeral link drops.
     private val lastSeenAt = ConcurrentHashMap<String, Long>()
     private val reachablePeers = ConcurrentHashMap<String, Peer>()
+
+    // When each peer's last data path with us ended ([teardownPeer]): the held re-arm's other proof the peer is still here
+    // ([NanSyncPolicy.PeerFacts.fresh], #362), since a quiet held link reads nothing for up to its window. Never a sighting:
+    // the bulk arm, the reachable set and the prune read [lastSeenAt] alone.
+    private val linkEndedAt = ConcurrentHashMap<String, Long>()
 
     // (session, handle) → the neighbor a cue/advert named on it, so a fast frame is credited to the hop that
     // delivered it and never to the author its envelope names (ADR 061). Learned alongside [cueTarget].
@@ -1052,7 +1068,8 @@ class WifiAwareTransport(
                 "init=${initiatorPolicy.snapshot()} claimRefused=[${claimRefusals.debug()}] " +
                 "msg=${msgInFlight.size}/$msgFailsSinceAck/${now - lastMsgAckAt}ms " +
                 "icm=${icmVerdict(now).let { "${it.reason}/${it.band.takeIf { _ -> instantSupported && it.allowed } ?: "off"}" }} " +
-                "dormant=${_dormant.value} idle=${if (dormantIdleSince == 0L) 0L else now - dormantIdleSince}ms",
+                "dormant=${_dormant.value} idle=${if (dormantIdleSince == 0L) 0L else now - dormantIdleSince}ms " +
+                "hold[${linkHolds.debug()}]",
         )
     }
 
@@ -1135,6 +1152,11 @@ class WifiAwareTransport(
                 bulkWanted = bulkSyncWanted(id),
                 lingerReachable = peers.containsKey(id) || (lastSeenAt[id]?.let { now - it <= REACHABLE_LINGER_MS } == true),
                 corroborated = corroboratedPresent(id),
+                nodeId = id,
+                held = linkHolds.mayRearm(id),
+                fresh =
+                    lastSeenAt[id]?.let { now - it <= BULK_FRESH_MS } == true ||
+                        linkEndedAt[id]?.let { now - it <= BULK_FRESH_MS } == true,
             )
         }
     }
@@ -1382,6 +1404,7 @@ class WifiAwareTransport(
         msgPlaneEpisodeSince = 0L
         msgPlaneCycles = 0
         lastSeenAt.clear()
+        linkEndedAt.clear()
         reachablePeers.clear()
         digestTracker.clear()
         bulkWanted.clearAll()
@@ -1597,12 +1620,27 @@ class WifiAwareTransport(
             Log.d(TAG, "bulk arm $nodeId: refused (sighting ${ageMs ?: "never"}ms old, cue=${cueTarget.containsKey(nodeId)})")
             return false
         }
-        if (!bulkWanted.note(nodeId)) {
-            Log.d(TAG, "bulk arm $nodeId: refused (post-failure cooldown / cap)")
+        if (!noteBulkMark(nodeId, ageMs)) return false
+        healSignal.trySend(Unit) // re-evaluate driveSync now instead of waiting out the idle tick
+        return true
+    }
+
+    /**
+     * [expectBulkTransfer]'s mark, past its sighting gate: refused while the peer is on the bulk fail-cooldown, except a
+     * peer a live call holds while its hold episode exempts it (#362, [NanLinkHolds.exemptsCooldown]): the connect backoff
+     * alone paces that one, until two slow failures put it back under the cooldown. Logs which rule decided.
+     */
+    private fun noteBulkMark(
+        nodeId: String,
+        ageMs: Long,
+    ): Boolean {
+        val exempt = linkHolds.exemptsCooldown(nodeId)
+        if (!bulkWanted.note(nodeId, exempt)) {
+            val spent = if (linkHolds.isHeld(nodeId)) " held, slow fails spent" else ""
+            Log.d(TAG, "bulk arm $nodeId: refused (post-failure cooldown / cap)$spent")
             return false
         }
-        Log.d(TAG, "bulk arm $nodeId (seen ${ageMs}ms ago)")
-        healSignal.trySend(Unit) // re-evaluate driveSync now instead of waiting out the idle tick
+        Log.d(TAG, "bulk arm $nodeId (seen ${ageMs}ms ago${if (exempt) ", held: no fail-cooldown" else ""})")
         return true
     }
 
@@ -1625,7 +1663,8 @@ class WifiAwareTransport(
      * A live call's hold on its link to [nodeId] (docs/VOICE_CALLS.md §3.11): while it lasts, [superviseLink] does not
      * tear the link down for being idle, and the peer stays bulk-wanted, so a link its window ends (or the radio drops)
      * is raised again at once — through [expectBulkTransfer]'s own gates when there is none. Renewed by the call's next
-     * ask; it lapses on its own ([NanLinkHolds]).
+     * ask; it lapses on its own ([NanLinkHolds]). A held peer whose subscribe handle the firmware expired (`onServiceLost`)
+     * is hunted by the discovery loop's held re-arm ([NanSyncPolicy.heldRediscovery], #362), a few per hold episode.
      */
     override fun holdLink(nodeId: String): Boolean {
         linkHolds.note(nodeId)
@@ -2256,9 +2295,7 @@ class WifiAwareTransport(
                 offScreenBlocked -> {}
 
                 needsRediscovery() && now - lastRearmAt > rearmCooldown -> {
-                    lastRearmAt = now
-                    Log.i(TAG, "re-arm subscribe (lonely=${lonelyForMs(now)}ms cooldown=${rearmCooldown}ms heal=$healDemand)")
-                    rearmSubscribe()
+                    rearmForDiscovery(now, rearmCooldown, healDemand)
                 }
 
                 // Pure-responder ICM keepalive. A node that only ever *responds* — notably the smallest nodeId,
@@ -2276,6 +2313,29 @@ class WifiAwareTransport(
                 else -> {}
             }
         }
+    }
+
+    /**
+     * The discovery loop's re-arm, once [needsRediscovery] and the cooldown let it: says why ([NanSyncPolicy.rediscovery])
+     * and, for a held peer's re-arm, charges its hold episode ([NanLinkHolds.noteRearm], #362). The `re-arm subscribe
+     * (lonely=` prefix is a harness oracle: `why=` goes after it.
+     */
+    private fun rearmForDiscovery(
+        now: Long,
+        cooldown: Long,
+        healDemand: Boolean,
+    ) {
+        val facts = snapshotPeerFacts(now, storeDigest.current(), includeDiscovered = true)
+        val why = NanSyncPolicy.rediscovery(facts) ?: return
+        lastRearmAt = now
+        val held = if (why == NanSyncPolicy.Rediscover.HELD) NanSyncPolicy.heldRediscovery(facts) else emptyList()
+        held.forEach(linkHolds::noteRearm)
+        Log.i(
+            TAG,
+            "re-arm subscribe (lonely=${lonelyForMs(now)}ms cooldown=${cooldown}ms heal=$healDemand) why=${why.name.lowercase()}" +
+                if (held.isEmpty()) "" else " held=$held hold[${linkHolds.debug()}]",
+        )
+        rearmSubscribe()
     }
 
     /**
@@ -2525,6 +2585,7 @@ class WifiAwareTransport(
             msgInFlight.clear() // a send on a closed session never calls back (jjhg)
             reassembler.clear()
             lastSeenAt.clear()
+            linkEndedAt.clear()
             reachablePeers.clear()
             _reachable.value = emptySet()
             postCureCycledAt = 0L
@@ -3266,7 +3327,21 @@ class WifiAwareTransport(
                 peerHandle: PeerHandle,
                 reason: Int,
             ) {
-                synchronized(lock) { discovered.entries.removeAll { it.value.peerHandle == peerHandle } }
+                val lost =
+                    synchronized(lock) {
+                        val ids = discovered.filterValues { it.peerHandle == peerHandle }.keys.toList()
+                        discovered.keys.removeAll(ids.toSet())
+                        ids
+                    }
+                // The firmware's match expiry: subscribe will not re-fire onServiceDiscovered for this peer until its SSI
+                // digest moves, so with digests converged only a re-arm finds it again — for a peer a call holds, the held
+                // re-arm ([NanSyncPolicy.heldRediscovery], #362). Logged, so a trial sees the expiry; it never was before.
+                val why =
+                    if (reason == WifiAwareManager.WIFI_AWARE_DISCOVERY_LOST_REASON_PEER_NOT_VISIBLE) "not-visible" else "unknown($reason)"
+                val held = lost.filter { linkHolds.isHeld(it) }
+                val linked = lost.filter { peers.containsKey(it) }
+                Log.i(TAG, "service lost: ${if (lost.isEmpty()) "no handle held" else lost} reason=$why held=$held linked=$linked")
+                if (held.isNotEmpty()) healSignal.trySend(Unit) // the loop's held re-arm, once the slot is free
             }
 
             override fun onSessionConfigFailed() {
@@ -4318,6 +4393,7 @@ class WifiAwareTransport(
             journalInitiatorLatch(NanInitiatorLatch.NONE)
         }
         bulkWanted.clear(peerNodeId) // the mark's job is done; the next transfer re-marks if needed
+        linkHolds.noteLinked(peerNodeId) // a held hunt that found its link: its episode's re-arms are refunded (#362)
         framed.start() // launches read + write loops; stamps linkStartedAt/lastActivityAt at link-up
         conn.reaperJob = scope.launch { superviseLink(conn) }
         noteReachable(Peer(peerNodeId, advert.protoVersion, advert.capabilities))
@@ -4498,15 +4574,35 @@ class WifiAwareTransport(
                     failStreak[peerNodeId] ?: 0
                 }
             }
-        // A failed initiate also cools this peer's bulk marking (120 s): the 60 s blobreq re-offer must not
-        // re-mark a NAN-dark peer into repeated initiate→timeout occupancy of the single NDI. Digest-driven
-        // retries keep their own (shorter) backoff above.
-        bulkWanted.noteFailed(peerNodeId)
+        coolBulkMark(peerNodeId, staleHandle)
         // A persistently un-formable data plane despite a sync being owed is caught by the wedge watchdog
         // ([checkWedge]) — we no longer nudge the peer to re-attach (that hint was net-negative: it can't clear
         // a leaked responder requestNetwork, and its churn during a wedge is what leaked one).
         noteLinkEnded() // yield to a different sync-wanted peer once the radio settles
         Log.i(TAG, "handshake with $peerNodeId ended without a link (stale=$staleHandle streak=$streak)")
+    }
+
+    /**
+     * A failed initiate also cools [peerNodeId]'s bulk marking (120 s): the 60 s blobreq re-offer must not re-mark a
+     * NAN-dark peer into repeated initiate→timeout occupancy of the single NDI. Digest-driven retries keep their own
+     * (shorter) backoff in [failConnect]. A peer a live call holds keeps its mark and gets no cooldown (#362): its retries
+     * ride the connect backoff, and a lost handle the held re-arm, three per hold episode. Not past two slow failures
+     * ([staleHandle] false) in the episode: a dial that ran out the handshake timeout is a wedged responder's signature,
+     * and the flat contention backoff would have the one initiator NDI dialling it most of the call
+     * ([NanLinkHolds.exemptsCooldown]). Logs which rule decided.
+     */
+    private fun coolBulkMark(
+        peerNodeId: String,
+        staleHandle: Boolean,
+    ) {
+        val held = linkHolds.isHeld(peerNodeId)
+        if (held && !staleHandle) linkHolds.noteSlowFail(peerNodeId)
+        val cooled = bulkWanted.noteFailed(peerNodeId, held = linkHolds.exemptsCooldown(peerNodeId))
+        if (!cooled) {
+            Log.i(TAG, "bulk fail-cooldown skipped for $peerNodeId (held by a call): connect backoff alone, mark kept")
+        } else if (held) {
+            Log.i(TAG, "bulk fail-cooldown applied to $peerNodeId though held: slow fails spent [${linkHolds.debug()}]")
+        }
     }
 
     /**
@@ -4528,6 +4624,9 @@ class WifiAwareTransport(
             }
         conn.close()
         cutLiveAnswer(peerNodeId)
+        val endedAt = SystemClock.elapsedRealtime()
+        linkEndedAt.values.removeAll { endedAt - it > BULK_FRESH_MS }
+        linkEndedAt[peerNodeId] = endedAt
         // Only client links own a per-peer network callback; server links share the responder — leave it.
         val wasServerLink = !conn.isInitiator
         conn.callback?.let { cb ->
@@ -4861,6 +4960,7 @@ class WifiAwareTransport(
                 cueTarget.clear()
                 hopTable.clear()
                 lastSeenAt.clear()
+                linkEndedAt.clear()
                 reachablePeers.clear()
                 synchronized(linkViewLock) {
                     _neighbors.value = emptySet() // symmetric with stop(); teardownPeer already recomputes it empty

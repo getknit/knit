@@ -1033,7 +1033,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   crosses −72 / −62, and at a drop `bt phy <id> link dropped on <PHY> rssi=… (<reason>)` then
   `bt coded advert fast (…)` / `slow` and any `bt coded advert refused` on the dialed side, `bt hunt <id>: lost at
   range…` (or `bt hunt <id>: cold sighting on Coded, for <ms>ms (rssi=…)` / `bt hunt <id>: cold hunt over
-  (linked|backoff|gone|off)` for a cold one, and `bt coded advert fast (cold <id>, …)` on the dialed side) then `bt scan → hunt (lost=[…] inUse=…)` / `bt scan hunt held (… a2dp)` / `bt scan hunt over` on the dialing side — raise the buffer first (`adb logcat -G 16M`; the default 256 KiB holds ~40 min).
+  (linked|backoff|gone|off)` for a cold one, and `bt coded advert fast (cold <id>, …)` on the dialed side) then `bt scan → hunt (lost=[…] inUse=…)` / `bt scan hunt held (… streaming|call)` / `bt scan hunt over` on the dialing side — raise the buffer first (`adb logcat -G 16M`; the default 256 KiB holds ~40 min).
   Negative control: on a phone without Coded (the Pixel 3) `supported` is false, `advert` stays `off` and no link
   gets a PHY handle; `mode off` restores the legacy scan and lets every handle go, leaving each link on its PHY.
 - `…debug.LINKTUNE` — the **Bluetooth drain trial's lever** (#120; any debug build, no Coded flag needed, so a build

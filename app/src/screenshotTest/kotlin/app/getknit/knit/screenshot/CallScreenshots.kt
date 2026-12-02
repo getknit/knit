@@ -31,6 +31,7 @@ import app.getknit.knit.ui.call.CallScreenWalkieDiagnosticsPreview
 import app.getknit.knit.ui.call.CallScreenWalkieDirectLinkPreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreePreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreeTalkingPreview
+import app.getknit.knit.ui.call.CallScreenWalkieHeadsetPreview
 import app.getknit.knit.ui.call.CallScreenWalkieMeshPreview
 import app.getknit.knit.ui.call.CallScreenWalkiePreview
 import app.getknit.knit.ui.call.CallScreenWalkieTranscriptDownloadingPreview
@@ -149,6 +150,11 @@ fun CallScreenWalkieHandsFree() = CallScreenWalkieHandsFreePreview()
 @ScreenShots
 @Composable
 fun CallScreenWalkieHandsFreeTalking() = CallScreenWalkieHandsFreeTalkingPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun CallScreenWalkieHeadset() = CallScreenWalkieHeadsetPreview()
 
 @PreviewTest
 @ScreenShots

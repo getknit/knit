@@ -1096,14 +1096,19 @@ scope, never on the inbound path. `ui/call/TelecomCalls` is the one importer of 
 | **C-3.13-12** | A live call records from one of two profiles: `VOICE_COMMUNICATION` with the platform's echo canceller and noise suppressor, or the fallback, `VOICE_RECOGNITION` with those off so WebRTC runs its own. A generic system image over an older vendor opens every call on the fallback: its vendor lacks the VoIP record route and hands the call zeros. So does a phone where a call went silent, until the app or the OS updates. The audio module is rebuilt for a new profile between calls, never under an open one. ADR 2026-10.kw29. |
 | **C-3.13-13** | A call's microphone is watched. Three seconds of digital silence while unmuted, or a record error, is a dead microphone, unless the platform muted or silenced it. On the standard profile the call then records from a recorder of its own (`VOICE_RECOGNITION`, then `MIC`) for the rest of the call, with no renegotiation, and the next calls open on the fallback. A microphone dead with nowhere further to switch, or silenced, is the call screen's note. |
 | **C-3.13-14** | The system plays no tones for a self-managed call, so the caller's phone plays its own on the voice-call stream, under Telecom's route. Ringback sounds only once the callee's `RINGING` is back, never while the call only dials. A call that never connected plays busy when the callee declined or was busy, and congestion when no route, the media or an error ended it. A connected call that the peer or the path ended plays one short tone. A hang-up, a ring-out and a walkie play nothing. |
+| **C-3.13-15** | While a walkie session's audio is on a Bluetooth headset and the phone has a loudspeaker, the call screen says the audio can break up there and offers the loudspeaker (`CallAudioPolicy.walkieSpeakerOffer`, #362). The note moves nothing by itself: the route changes only when the user taps, through Telecom (C-3.13-7). Dismissed, it stays away for the rest of the session. |
 
 The system shows the peer's label as the call's name, and `knit:<node id>` as its address. VoIP calls stay out of the
 system call log. A call's line in its thread is §3.12's.
 
-**Known limit: a Bluetooth headset and Coded PHY.** While a headset holds a call link, its eSCO slots share the
-controller with the mesh's Bluetooth links. Over 1M PHY a walkie loses nothing to it. Over Coded PHY, whose packets
-are long, the phone holding the eSCO link received 2 of each 9 chunks in the 2026-10-12 trial, against 9 of 9 with the
-link down; its own sends were all delivered. Nothing steers a link off Coded while eSCO is up yet.
+**Known limit: a Bluetooth headset's call link.** While a headset holds a call link, its eSCO slots share the
+controller with the mesh's Bluetooth links and come first. Over Coded PHY, whose packets are long, the phone holding
+the eSCO link received 2 of each 9 chunks in the 2026-10-12 trial, against 9 of 9 with the link down; its own sends
+were all delivered. Over 1M PHY, in the 2026-11-25 trial (#362), that phone's links stopped for 5–7 s in about one
+burst in three, both ways and on all its links at once, while the chunks that rode Wi-Fi Aware arrived within 0.4 s.
+The phone counts call audio on a headset as radio contention and sheds its own Bluetooth load
+(`BluetoothAudioMonitor`), a held peer's Wi-Fi Aware link comes back within seconds of each window (C-3.11-8), and
+the call screen offers the loudspeaker (C-3.13-15). Nothing steers a link off Coded while eSCO is up yet.
 
 ### 3.14 A person's own STUN and TURN servers
 
@@ -1203,8 +1208,8 @@ block (the session, `callId`, `members`, `inCall`, `heard`, `speaking`) and `gro
   - Call records (§3.12): `CallRecordTest` for the outcome table and the row, the record cases in `CallManagerTest`,
     `CallLogTest`, and the call line in `ChatScreenContentTest` and `ChatListTransferPreviewTest`.
   - The audio route (§3.13): `SystemCallSyncTest` for the system call's lifecycle, glare, refusals, mute and the
-    walkie's correction; `CallAudioPolicyTest` for the start, the correction, the notification's target and
-    when the screen goes dark at the ear.
+    walkie's correction; `CallAudioPolicyTest` for the start, the correction, the notification's target,
+    when the screen goes dark at the ear and the headset note's offer (C-3.13-15).
   - The microphone (C-3.13-12, C-3.13-13): `CaptureHealthTest` for the profile a call opens on, the learned verdict
     and the watch (zeros, a mute, a silenced client, a record error), `CaptureTapTest` for the buffers between a call's
     end and the module's stop, `CallStatsReaderTest` for the two audio levels, and `SystemImageTest` for the image that

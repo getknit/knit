@@ -164,3 +164,11 @@ the verdict went to AUDIO at once, and a forced session cycle while playing file
 and 0; Aware on with the AUDIO verdict (no ICM) 3 (ReTx 1856) and 9 (2709); ICM forced on 2.4 GHz 1 (1449) and 4
 (5920). Small samples at home, but the same shape as the STA: Aware attached is what hurts, ICM or not. Trials A, D and
 E and trial C's delivery arm are still owed.
+
+## Amendment 2026-12-02 — call audio on a headset is not rule 2 (#362)
+
+The Bluetooth plane now counts call audio on a headset (SCO, or LE Audio call audio) as contention for its own
+back-offs, beside A2DP streaming. Rule 2 does not follow: `radioContended` stays A2DP streaming alone. Under a walkie
+call on a headset, Wi-Fi Aware is the path that kept its timing in the 2026-11-25 trial, and ICM off would slow the
+discovery its held links depend on. Whether ICM on 2.4 GHz hurts the headset's call audio is not yet measured; the
+trial for #362 records `icm verdict` beside the stalls.

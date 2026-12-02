@@ -78,6 +78,21 @@ class BulkWantTrackerTest {
     }
 
     @Test
+    fun aPeerACallHoldsKeepsItsMarkAndGetsNoCooldown() {
+        // #362: a walkie's first dial after its held link's window can fast-fail; 120 s off Wi-Fi Aware is most of a call.
+        tracker.note("p", held = true)
+        assertFalse("no cooldown set for a held peer", tracker.noteFailed("p", held = true))
+        assertTrue("its mark stays", tracker.isWanted("p"))
+        now = 1_000
+        assertTrue(tracker.note("p", held = true))
+        // A cooldown from before the call held it refuses an unheld re-mark, never the call's.
+        assertTrue(tracker.noteFailed("q"))
+        assertFalse(tracker.note("q"))
+        assertTrue(tracker.note("q", held = true))
+        assertTrue(tracker.isWanted("q"))
+    }
+
+    @Test
     fun linkUpClearLiftsBothTheMarkAndTheCooldown() {
         tracker.noteFailed("p")
         tracker.clear("p") // link formed after all — the failure evidence is stale

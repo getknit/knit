@@ -625,3 +625,40 @@ its profile at once (`MeshManager`'s `custodyPresentsOtherThan`), so the bit is 
 `ChatUiState.canCall` and `canMeshCall` now ask for `CAP_CALL` and `CAP_WALKIE`, as the profile screen does, whether or
 not the person prefers mesh calls; that preference only orders the buttons. `refusalForCall` stays as the backstop for a
 press that races a profile. Guard: `ChatViewModelTest.aDmOffersOnlyTheCallKindsThePeerTakes`.
+
+## Amendment 2026-12-02 (16): a held link comes back, and a headset is named
+
+The 2026-11-25 group trial (#362) found the held Wi-Fi Aware link up for its 30 s window and then down for 100–180 s,
+so 7–15 % of chunks rode it. They were the only ones that kept their timing while one phone's call audio ran over a
+Bluetooth headset: p95 under 0.4 s on Wi-Fi Aware, against 5–7 s stalls in about one burst in three on Bluetooth.
+Amendment (3)'s "the bulk mark raises it again at once" held between two phones, not in a group. Two things stood in its
+way:
+
+- **The firmware forgets the held peer.** On API 33+ the subscribe session's match expires (`onServiceLost`) while
+  the held link is still up, and it is not reported again until the peer's SSI changes. `needsRediscovery` re-arms
+  only on digest divergence, so with digests converged nothing brought the peer back. The initiator now re-arms
+  subscribe for a peer the call holds, while it is unlinked, undiscovered, wanted and freshly seen
+  (`NanSyncPolicy.heldRediscovery`). This runs under the re-arm cooldown and the off-screen latch, at most three times
+  per hold episode, refunded by a link to that peer (`NanLinkHolds.mayRearm` / `noteLinked`). The watchdog's owed clock
+  and the ICM relight never read it.
+- **A first dial can fail, and the bulk cooldown kept the peer out for 120 s.** A dial just after a window can
+  fast-fail. Amendment (3) kept "the failure cooldown" among the bulk hint's bounds; for a peer the call holds it no
+  longer applies, and `NanConnectPolicy`'s own backoff (2 → 60 s, ADR 2026-09.9dnk) bounds the retries instead. Reads
+  off a proven Aware link now count as a sighting, so the freshness bound passes for a peer just linked. A slow
+  failure (a handshake timeout) is a wedged responder, and every dial to it holds the initiator's one NDI for the
+  timeout, so the exemption covers only a few of them per hold episode, refunded by a link; past that the 120 s
+  cooldown applies again. The mark lapses about 70 s after the peer is last seen, so a peer that leaves stops drawing
+  dials.
+
+The absolute windows stay, so a held link still comes round every 30 s. Keeping it up past them was put off: the
+design pass found that one initiator NDI held for a whole call starves the other held peer and custody, and that a peer
+which does not hold, or an older build, sends nothing to prove it is alive. The trial of this amendment decides
+whether that is needed.
+
+While the session's audio runs over a Bluetooth headset, the call screen says the audio can break up and offers the
+loudspeaker (C-3.13-15). The route still moves only when the user taps. The phone also counts call audio on a headset as
+radio contention for its own Bluetooth back-offs (`BluetoothAudioMonitor`, `BtAudioPolicy`; ADR 2026-10.yvn6's
+2026-12-02 amendment).
+
+Owed: the group trial of #362 with one phone on a headset. Pass: a held pair re-links within about 10 s of each
+window, the headset phone receives most chunks on Wi-Fi Aware, and no `onSessionConfigFailed` from the re-arms.

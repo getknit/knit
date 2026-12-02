@@ -68,8 +68,31 @@ is in `docs/NAN_CONCURRENCY_REAUDIT.md` and `docs/DIGEST_PULL_REATTACH.md`.
   digest parity + BLE suppression" section of `.agents/context/mesh-transport.md` (and ADR 2026-09.m8kc for the
   initiator hold that lives in the same two gates). The bulk term reaches **only** the admission sites (`driveSync`,
   `initiateOwed*`); the watchdog's owed clock, the subscribe re-arm and the ICM relight read the digest-pure gate,
-  because a pending image always has Bluetooth carrying it and is never an outage to heal. A BLE-linked peer is
+  because a pending image always has Bluetooth carrying it and is never an outage to heal (one bounded exception: the
+  held re-arm, next entry). A BLE-linked peer is
   suppressed from every NDP decision. Marks need a fresh sighting (45 s), never the 150 s linger.
+- **When touching `holdLink`, `NanLinkHolds` (`mayRearm` / `noteRearm` / `noteLinked` / `exemptsCooldown` / `noteSlowFail`, `DEFAULT_MAX_REARMS`,
+  `DEFAULT_MAX_SLOW_FAILS`),
+  `NanSyncPolicy.rediscovery` / `heldRediscovery` / `Rediscover`, `PeerFacts.held` / `fresh`, `rearmForDiscovery`,
+  `onServiceLost`, `linkEndedAt`, or `ConnCallbacks.noteRead`:** READ ADR 2026-10.79yb (its 2026-10-09 (3) amendment,
+  `docs/VOICE_CALLS.md` C-3.11-8) and ADR 2026-09.9dnk (its handle half), then the entry above. A walkie call holds its
+  Aware link, and the link's window still closes it every 30 s; the larger id must dial it again. On API 33+ the
+  firmware expires a match (`onServiceLost`, logged `service lost:`), and subscribe re-fires `onServiceDiscovered` only
+  when the peer's SSI digest moves, so with digests converged the held peer has no handle and nothing digest-pure
+  re-arms (#362, trial 2026-11-25: 100–180 s gaps). The held re-arm is the one bounded exception to the digest-pure
+  re-arm: a held peer we initiate to, unlinked, undiscovered, heard (`lastSeenAt`) or linked within `BULK_FRESH_MS`,
+  and wanted at admission (so a dial follows: never under the initiator hold or a refused claim). A held peer gets no
+  bulk fail-cooldown (`BulkWantTracker.note` / `noteFailed`'s `held`, logged `bulk fail-cooldown skipped`): a dial right
+  after a window close can fast-fail, and the connect backoff (`NanConnectPolicy`, 2 → 60 s) alone paces it; unheld
+  bulk wants keep the 120 s. A slow failure (the handshake timeout: a wedged responder) spends the exemption, two per
+  hold episode (`NanLinkHolds.exemptsCooldown` / `noteSlowFail`, logged `bulk fail-cooldown applied … slow fails
+  spent`), or the flat 10 s contention backoff would hold the one initiator NDI most of the call. A hold episode's
+  budgets live apart from the hold cap's entries, so an eviction never refunds them; only a lapse on the clock or a
+  link does. It runs under `REARM_COOLDOWN_MS` and the off-screen latch, logs `why=held`, and spends three re-arms per hold
+  episode, refunded only by a link to that peer or a new hold. It stays out of the watchdog's owed clock, the ICM relight
+  and the fast tick. A record read off the peer's current proven link stamps `lastSeenAt` (never `lastSightingAt`), so a
+  link we just had is a fresh sighting for the next bulk arm. Tests: `NanSyncPolicyTest` (a refusing responder walked
+  for a ten-minute call), `NanLinkHoldTest`, `BulkWantTrackerTest`.
 - **When touching `NanHopTable`, `emitFastWire`, `dispatchFramed`, `noteReachable`, `pruneAbsentPeers`,
   `REACHABLE_LINGER_MS`, `cueTarget`, `NanCueCodec` (the SSI `|d` digest segment), `icmKeepalive` /
   `ICM_REARM_COOLDOWN_MS`, `sendCoord`'s framing, or `shouldFastSend` on this plane:** READ ADR 061, ADR 030, ADR 060

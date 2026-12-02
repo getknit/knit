@@ -10,16 +10,38 @@ internal class NanLinkHolds(
     private val clock: () -> Long,
     private val ttlMs: Long = DEFAULT_TTL_MS,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val maxRearms: Int = DEFAULT_MAX_REARMS,
+    private val maxSlowFails: Int = DEFAULT_MAX_SLOW_FAILS,
 ) {
     private val until = HashMap<String, Long>()
 
-    /** Holds [nodeId]'s link for [ttlMs] from now. */
+    /**
+     * One peer's hold episode (#362): from its first ask until its hold lapses on the clock ([heldUntil], the TTL past its
+     * last ask), or a link to it refunds it ([noteLinked]). Kept apart from [until] on purpose: the [maxEntries] cap evicts a
+     * hold, and an evicted peer's next ask must not start a fresh episode with its budgets refunded — with three held peers
+     * every ask cycle would evict one. Only a lapse on the clock ends an episode; [MAX_EPISODES] bounds the map.
+     */
+    private class Episode(
+        var heldUntil: Long,
+        var rearms: Int = 0,
+        var slowFails: Int = 0,
+    )
+
+    private val episodes = HashMap<String, Episode>()
+
+    /** Holds [nodeId]'s link for [ttlMs] from now. A hold whose episode lapsed starts a new one: its budgets are refunded. */
     @Synchronized
     fun note(nodeId: String) {
         val now = clock()
         until.values.removeAll { it <= now }
         if (nodeId !in until && until.size >= maxEntries) until.entries.minByOrNull { it.value }?.let { until.remove(it.key) }
         until[nodeId] = now + ttlMs
+        episodes.values.removeAll { it.heldUntil <= now } // lapsed on the clock: the next ask is a new episode
+        episodes.getOrPut(nodeId) { Episode(heldUntil = 0L) }.heldUntil = now + ttlMs
+        if (episodes.size > MAX_EPISODES) {
+            val oldest = episodes.entries.filter { it.key != nodeId }.minByOrNull { it.value.heldUntil }
+            oldest?.let { episodes.remove(it.key) }
+        }
     }
 
     /** Whether [nodeId]'s link is held now. */
@@ -33,13 +55,79 @@ internal class NanLinkHolds(
         return until.values.any { it > now }
     }
 
+    /**
+     * Whether [nodeId] is held and its hold episode may spend another subscribe re-arm hunting it: at most [maxRearms]
+     * until a link to it comes up ([noteLinked]) or its hold lapses and a new one begins ([note]). Nothing a re-arm
+     * causes refunds it: a re-arm brings a fresh session and fresh matches, never a link by itself.
+     */
     @Synchronized
-    fun clearAll() = until.clear()
+    fun mayRearm(nodeId: String): Boolean = isHeld(nodeId) && (episodes[nodeId]?.rearms ?: 0) < maxRearms
+
+    /** A subscribe re-arm went out for held [nodeId] ([mayRearm]'s budget). */
+    @Synchronized
+    fun noteRearm(nodeId: String) {
+        if (isHeld(nodeId)) episodes[nodeId]?.let { it.rearms++ }
+    }
+
+    /**
+     * Whether [nodeId] is held and its episode still exempts it from the bulk fail-cooldown (`BulkWantTracker`): until
+     * [maxSlowFails] slow failures ([noteSlowFail]). A fast fail never spends it — a dial right after a held window closes
+     * can fail fast, and the connect backoff paces those — but a dial that ran out the handshake timeout is a wedged
+     * responder's signature, and at the flat 10 s backoff it would hold the one initiator NDI most of the call.
+     */
+    @Synchronized
+    fun exemptsCooldown(nodeId: String): Boolean = isHeld(nodeId) && (episodes[nodeId]?.slowFails ?: 0) < maxSlowFails
+
+    /** A dial to held [nodeId] failed slowly (the handshake timeout, or after its socket was up). */
+    @Synchronized
+    fun noteSlowFail(nodeId: String) {
+        if (isHeld(nodeId)) episodes[nodeId]?.let { it.slowFails++ }
+    }
+
+    /** A link to [nodeId] came up: the hunt worked, so its episode's re-arms and slow failures are refunded. */
+    @Synchronized
+    fun noteLinked(nodeId: String) {
+        episodes[nodeId]?.let {
+            it.rearms = 0
+            it.slowFails = 0
+        }
+    }
+
+    /** `id(re-arms/slow fails spent)` per held peer, for the transport's state and re-arm lines. */
+    @Synchronized
+    fun debug(): String {
+        val now = clock()
+        return until.entries.filter { it.value > now }.joinToString(" ") { (id, _) ->
+            "$id(${episodes[id]?.rearms ?: 0}/${episodes[id]?.slowFails ?: 0})"
+        }
+    }
+
+    @Synchronized
+    fun clearAll() {
+        until.clear()
+        episodes.clear()
+    }
 
     companion object {
         /** Past two of a walkie call's 10 s asks, so one late ask never lets its link go. */
         const val DEFAULT_TTL_MS = 25_000L
         const val DEFAULT_MAX_ENTRIES = 2
+
+        /**
+         * Subscribe re-arms one hold episode may spend hunting its peer (#362). Three at the 15 s re-arm cooldown is about
+         * 45 s of hunting after a held link closes, inside the 45 s freshness the hunt also needs; a peer three fresh
+         * subscribe sessions did not match is not one more re-arm away.
+         */
+        const val DEFAULT_MAX_REARMS = 3
+
+        /**
+         * Slow failures one hold episode takes before its peer is back under the 120 s bulk fail-cooldown (#362): the
+         * second puts it there. One is a responder busy for a moment; two in a row, 25 s apart, is one wedged.
+         */
+        const val DEFAULT_MAX_SLOW_FAILS = 2
+
+        /** Episodes kept at once: far above the peers any call holds, so the bound never refunds a live call's budget. */
+        const val MAX_EPISODES = 16
     }
 }
 

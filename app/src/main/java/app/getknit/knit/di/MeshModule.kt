@@ -359,7 +359,8 @@ val meshModule =
                                     },
                                     field = get<FieldLog>(),
                                     // No ICM while Bluetooth audio streams (A2DP, or a Bluetooth / LE Audio output with
-                                    // music active); a phone without the Bluetooth plane has no such signal.
+                                    // music active); call audio on a headset (SCO, LE Audio) is not this signal (#362,
+                                    // ADR 2026-10.486r). A phone without the Bluetooth plane has no such signal.
                                     audioStreaming = bluetooth?.radioContended ?: NOT_CONTENDED,
                                     // The 5 GHz ICM picks stay debug-only until a cross-band delivery trial passes.
                                     fiveGhzRules = BuildConfig.DEBUG,

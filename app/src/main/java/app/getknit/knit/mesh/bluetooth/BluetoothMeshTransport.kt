@@ -272,6 +272,10 @@ class BluetoothMeshTransport internal constructor(
     // last window's verdict, for one log line per change and the state line.
     private val rangeHunt = RangeHunt()
 
+    // The peers a link of ours lost on its own, at any range, on the side that dials them back: lost under call audio
+    // (BtAudioPolicy, #362), since the links SCO starves drop near and [rangeHunt] holds only drops at range.
+    private val ownDrops = OwnDrops()
+
     // What cold far sightings may still spend (ADR 2026-10.yvn6, the 2026-10-20 amendment): each peer's cooldown, one
     // cold hunt and one cold fast window at a time, and the phone-wide budget. Its grants are [rangeHunt]'s and
     // [codedPace]'s cold holds.
@@ -446,8 +450,9 @@ class BluetoothMeshTransport internal constructor(
     private val backoffs = HashMap<String, ConnectBackoffEntry>()
     private val backoffConfig = BackoffConfig(baseMs = CONNECT_BACKOFF_MS, maxMs = MAX_CONNECT_BACKOFF_MS)
 
-    // Observes A2DP audio so a connect failure can be *attributed* to a busy radio (instrumentation only — see
-    // [BluetoothAudioMonitor]); read at failure time and exposed via [radioContended] + the periodic diag line.
+    // Observes Bluetooth audio, A2DP and a call's on a headset (#362): its [BluetoothAudioMonitor.contended] drives this
+    // plane's own back-offs (the scan floor, the hunt's ban, the link boost, the side scan), its state tags the dial and
+    // failure lines and the diag line, and its A2DP-only [BluetoothAudioMonitor.streaming] is [radioContended].
     private val audioMonitor = BluetoothAudioMonitor(appContext, adapter) { Log.d(TAG, it) }
 
     // [neighbors] and [linkSecurity] are published together from one `links` snapshot under [neighborsLock]
@@ -516,8 +521,9 @@ class BluetoothMeshTransport internal constructor(
     // replicate the link copy the composite sent and add the side-channel page where it applies.
     override val hasFastPlane = true
 
-    // Diagnostic-only: reflects A2DP-audio activity so the Diagnostics BLE row can flag a contended radio.
-    override val radioContended = audioMonitor.contended
+    // A2DP streaming alone, never call audio (#362): Wi-Fi Aware's ICM rule reads it (ADR 2026-10.486r, wired in di/),
+    // and so does the Diagnostics flag. This plane's own back-offs read the wider audioMonitor.contended.
+    override val radioContended = audioMonitor.streaming
 
     private lateinit var localNodeId: String
 
@@ -913,9 +919,20 @@ class BluetoothMeshTransport internal constructor(
         advertJob = scope.launch { advertLoop() }
         silenceJob = scope.launch { silenceLoop() }
         startWriterTurns()
-        // A2DP forces the scan to its floor (audio contends the radio); wake the scan loop on any change so
-        // the falling edge (audio stopped) resumes the normal cadence promptly instead of after the floor gap.
-        audioJob = scope.launch { audioMonitor.contended.drop(1).collect { onAudioChange() } }
+        // Bluetooth audio floors the scan and holds boosts back (BtAudioPolicy, #362); each change of state pokes the boosts,
+        // and one that relaxes the scan (Streaming → Call included, which `contended` alone never shows) wakes it so the
+        // cadence follows promptly instead of after a floored gap. collectLatest: a relaxing change held for its settle is
+        // dropped when the next change lands, and the baseline moves only once a change is handled (AudioBaseline), so the
+        // next one is judged against the state before the dropped one (Streaming → Connected → Call still wakes).
+        audioJob =
+            scope.launch {
+                val baseline = AudioBaseline() // a StateFlow is already distinct: each value after the first is a change
+                audioMonitor.state.collectLatest { next ->
+                    val relaxed = baseline.judge(next) ?: return@collectLatest
+                    onAudioChange(relaxed)
+                    baseline.handled(next)
+                }
+            }
         // The board dial holds an arbiter slot; wake the scan on release so it resumes without waiting out the gap.
         arbiterJob = scope.launch { arbiter.busy.drop(1).collect { wakeScan() } }
         // Knit coming on screen starts a hunt now (CodedPhyPolicy.hunts); leaving it ends one at the next window, 12 s
@@ -986,9 +1003,18 @@ class BluetoothMeshTransport internal constructor(
         boosts.values.forEach(BleLinkBoost::poke)
     }
 
-    /** Bluetooth audio started or stopped: the scan's floor moves, and audio starting lets a boost go. */
-    private fun onAudioChange() {
-        wakeScan()
+    /**
+     * The Bluetooth audio state changed: a change that tightens the scan (audio starting) lets a boost go at once, and the
+     * next gap the scan computes floors on its own, so it wakes no window (a full one would start just as SCO comes up).
+     * One that [relaxed] it ([BtAudioPolicy.relaxes]) waits [AUDIO_FALL_SETTLE_MS] first, then wakes the scan and the
+     * boosts: HFP's codec fallback walks SCO down and up again within about a second, and the collector's
+     * `collectLatest` drops this wait when it does.
+     */
+    private suspend fun onAudioChange(relaxed: Boolean) {
+        if (relaxed) {
+            elapsedWait.sleep(AUDIO_FALL_SETTLE_MS)
+            wakeScan()
+        }
         boosts.values.forEach(BleLinkBoost::poke)
     }
 
@@ -1027,6 +1053,7 @@ class BluetoothMeshTransport internal constructor(
         codedCapable.clear()
         codedTallies.clear()
         rangeHunt.clear()
+        ownDrops.clear()
         coldSightings.clear()
         linkStamps.clear()
         hunting = false
@@ -2438,8 +2465,9 @@ class BluetoothMeshTransport internal constructor(
     private fun earned(feedingLinks: List<FramedLink>): Boolean = feedingLinks.isNotEmpty() && feedingLinks.all { earned(it) }
 
     /**
-     * Whether [link] has earned the boosted budget (#120, ADR 2026-10.g24x). Never while Bluetooth audio streams: the budget was
-     * measured with none, and A2DP takes the air a 15 ms link drains through.
+     * Whether [link] has earned the boosted budget (#120, ADR 2026-10.g24x). Never while Bluetooth audio contends the radio
+     * (A2DP streaming or call audio, #362): the budget was measured with none, and the audio takes the air a 15 ms link
+     * drains through.
      */
     private fun earned(link: FramedLink): Boolean = !audioMonitor.contended.value && boosts[link]?.earned == true
 
@@ -2976,18 +3004,21 @@ class BluetoothMeshTransport internal constructor(
 
     /**
      * Whether this window hunts ([CodedPhyPolicy.hunts]): a peer lost at range is wanted back ([rangeHunt]), or Knit is
-     * open on a lit screen, and no Bluetooth audio contends the radio. Logs one line each time the answer or its reason
-     * changes.
+     * open on a lit screen, and Bluetooth audio does not ban it ([BtAudioPolicy.bansHunt]). Logs one line each time the
+     * answer or its reason changes.
      */
     private fun huntNow(power: PowerState): Boolean {
         val tuning = CodedPhyDiag.tuning
         val inUse = inUse(power)
-        val lost = rangeHunt.wanted(elapsed(), inUse, tuning.fastHoldMs, tuning.huntInUseHoldMs)
-        // Audio streaming over Bluetooth keeps the scan at its floor, a hunt included: the radio it would take is the
-        // one the music and our own dials share (the a2dp floor). The lost peer stays held, so the hunt resumes.
+        val now = elapsed()
+        val lost = rangeHunt.wanted(now, inUse, tuning.fastHoldMs, tuning.huntInUseHoldMs)
+        // A2DP streaming keeps the scan at its floor, a hunt included: the radio it would take is the one the music and
+        // our own dials share. Call audio bans only a hunt with nobody lost (#362). The lost peer stays held either way,
+        // so the hunt resumes.
         val wants = CodedPhyPolicy.hunts(codedOn(), lost.isNotEmpty(), inUse)
-        val hunt = wants && !audioMonitor.contended.value
-        val why = if (wants) "lost=$lost inUse=$inUse" + (if (hunt) "" else " a2dp") else ""
+        val audio = audioMonitor.state.value
+        val hunt = wants && !BtAudioPolicy.bansHunt(audio, lostUnderCall(lost.isNotEmpty(), now))
+        val why = if (wants) "lost=$lost inUse=$inUse" + (if (audio.contends) " ${BtAudioPolicy.label(audio)}" else "") else ""
         if (why != huntWhy) {
             huntWhy = why
             Log.i(
@@ -3002,6 +3033,22 @@ class BluetoothMeshTransport internal constructor(
         hunting = hunt
         return hunt
     }
+
+    /** Whether [rangeHunt] holds anyone now, as [huntNow] reads it. */
+    private fun huntedNow(now: Long): Boolean {
+        val tuning = CodedPhyDiag.tuning
+        return rangeHunt.wanted(now, inUse(powerState.state.value), tuning.fastHoldMs, tuning.huntInUseHoldMs).isNotEmpty()
+    }
+
+    /**
+     * Whether a peer counts as lost for [BtAudioPolicy] under call audio: one [rangeHunt] holds ([rangeLost]), or one whose
+     * link of ours dropped on its own within [PhyTuning.fastHoldMs], at any range, on the side that dials it back
+     * ([ownDrops]).
+     */
+    private fun lostUnderCall(
+        rangeLost: Boolean,
+        now: Long,
+    ): Boolean = rangeLost || ownDrops.held(now, CodedPhyDiag.tuning.fastHoldMs)
 
     /**
      * Treats each cold far sighting the window left — an unlinked peer heard on Coded alone ([ScanPlan.far]) — as a
@@ -3295,10 +3342,11 @@ class BluetoothMeshTransport internal constructor(
     }
 
     /**
-     * Whether to idle at the settled *floor* (energy saver) rather than the boosted cadence: true when A2DP audio
-     * contends the radio, or when [ScanDemandPolicy] finds no promotion work — no BLE-sighted candidate we'd
-     * initiate to (above the RSSI floor, not linked, not backing off) and no foreign peer still inside its chase
-     * window, with at least one link held. Logs the tier on change so on-device behavior is greppable.
+     * Whether to idle at the settled *floor* (energy saver) rather than the boosted cadence: true when Bluetooth audio
+     * floors it ([BtAudioPolicy.floors]: A2DP streaming, or call audio with a link held and nobody lost), or when
+     * [ScanDemandPolicy] finds no promotion work — no BLE-sighted candidate we'd initiate to (above the RSSI floor, not
+     * linked, not backing off) and no foreign peer still inside its chase window, with at least one link held. Logs the
+     * tier on change so on-device behavior is greppable.
      */
     private fun floorScan(): Boolean {
         val now = elapsed()
@@ -3318,10 +3366,12 @@ class BluetoothMeshTransport internal constructor(
                 now = now,
                 boostUntil = legacyBoostUntil,
             )
-        val floor = audioMonitor.contended.value || demand == ScanDemandPolicy.Demand.Floor
+        val audio = audioMonitor.state.value
+        val audioFloors = audio.contends && BtAudioPolicy.floors(audio, links.size, lostUnderCall(huntedNow(now), now))
+        val floor = audioFloors || demand == ScanDemandPolicy.Demand.Floor
         if (scanFloored != floor) {
             scanFloored = floor
-            val reason = if (audioMonitor.contended.value) "a2dp" else "settled"
+            val reason = if (audioFloors) BtAudioPolicy.label(audio) else "settled"
             Log.d(
                 TAG,
                 if (floor) {
@@ -4991,6 +5041,7 @@ class BluetoothMeshTransport internal constructor(
         ensurePhyControl(framed)
         codedPace.onLinkUp(nodeId)
         rangeHunt.onLinkUp(nodeId)
+        ownDrops.onLinkUp(nodeId)
         coldSightings.end(nodeId, elapsed()) // a cold spell that ends in a link spends only the time it ran
         if (codedFast) schedulePace(AdvertReassertPolicy.SETTLE_MS) // its peer is back: slow again, after the settle
         synchronized(lock) {
@@ -5147,6 +5198,8 @@ class BluetoothMeshTransport internal constructor(
         if (links.isEmpty()) noLinkSince = elapsed() // the lonely dial's clock runs from the last link's end (hj4a)
         linkStamps.onLinkEvent(nodeId, elapsed())
         val form = linkForms.remove(fl)
+        // A link lost on its own, on the side that dials its peer back: a lost peer while call audio runs (#362).
+        if (reason in OWN_DROP_REASONS && dialsBack(nodeId, form)) ownDrops.onDrop(nodeId, elapsed())
         dialedByMe.remove(fl)
         // Here and not at the flap's bump: a link closed for silence may never report its end (2ec2eb5b).
         synchronized(lock) { heldStreaks.ended(fl, heldMs(fl), backoffs) }
@@ -6088,6 +6141,14 @@ class BluetoothMeshTransport internal constructor(
 
         // A silent link's close (#203) that has not returned by now is logged `bt link close slow`: it holds nothing up.
         private const val CLOSE_SLOW_MS = 5_000L
+
+        // A fall of Bluetooth audio waits this long before it wakes the scan and the boosts (#362): HFP's codec fallback
+        // walks SCO CONNECTING → DISCONNECTED → CONNECTED within about a second, and a window started then would land
+        // just as SCO returns.
+        private const val AUDIO_FALL_SETTLE_MS = 2_000L
+
+        // The teardown reasons of a link lost on its own, which [ownDrops] holds: never our stop, an eviction, a claim.
+        private val OWN_DROP_REASONS = setOf("eof", "silent")
 
         // A stop() that waited longer than this for a start body's raise logs `bt stop waited` (#292): the trial's measure.
         private const val STOP_WAIT_LOG_MS = 1_000L

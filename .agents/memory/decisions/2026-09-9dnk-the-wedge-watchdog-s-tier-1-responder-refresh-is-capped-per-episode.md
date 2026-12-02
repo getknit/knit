@@ -130,3 +130,12 @@ and a Bluetooth link to it suppresses its NAN sync (`suppressDataPath`, `digestS
 Tier 1, its 45 s clock and its three-per-episode cap are unchanged, so the cost is no last resort where another Aware
 client holds NAN up; where Knit is the sole Aware client, Tier 1's session cycle is already a NAN restart. Nothing in
 `mesh/wifiaware/` moves: the rule reads `near` as before, and the narrowing is what the Bluetooth plane puts in it.
+
+## Amendment 2026-12-02 — a match the firmware expires (#362)
+
+`discovered` also loses entries one at a time: on API 33+ `onServiceLost` drops a peer whose match the firmware
+expired, which happens while a data path to it is up. The subscribe session does not report that peer again until its
+SSI changes. The handle rule is unchanged (a handle belongs to the session it was learned on, and a fresh subscribe
+re-matches at once). `onServiceLost` now logs the ids, the reason and whether a walkie holds them (`service lost:`).
+A held peer it drops is the one case outside the digest that re-arms subscribe, under the walkie's own bound (ADR
+2026-10.79yb, amendment 16), and the watchdog's owed clock never counts it.

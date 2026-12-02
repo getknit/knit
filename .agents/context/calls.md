@@ -42,7 +42,7 @@ lines.
   never logged or put in a frame. A call's line in its thread (`data/message/CallRecord`, `MessageEntity.KIND_CALL`,
   `call/CallLog`) is §3.12: a record this phone writes when the call ends, never sent, saved off the inbound path.
   **Before touching `call/SystemCalls` (`SystemCallSync`, `CallControl`), `call/CallAudioRoute` (`CallAudioPolicy`),
-  `ui/call/TelecomCalls`, `AudioRouteButton`, the call notification's route action, `TalkPlayer`'s usage,
+  `ui/call/TelecomCalls`, `AudioRouteButton`, `CallAudioPolicy.walkieSpeakerOffer` (the walkie's headset note, C-3.13-15, #362), the call notification's route action, `TalkPlayer`'s usage,
   `TalkRecorder`'s sources or `ui/call/ProximityLock` (`CallAudioPolicy.screenOffNearEar`):** READ ADR 2026-10.wbua
   and `docs/VOICE_CALLS.md` §3.13. Every call, live or walkie, is
   a self-managed Telecom call through core-telecom (packaged only with calls, an RC by a recorded exception in

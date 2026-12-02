@@ -27,28 +27,63 @@ class BleSmallPolicyTest {
 
     @Test
     fun audioStreamsWhileA2dpPlaysOrMusicPlaysToABluetoothOutput() {
-        assertEquals(BtAudioState.Streaming, BtAudioState.of(playing = true, connected = true, btOutputPresent = false) { false })
+        assertEquals(
+            BtAudioState.Streaming,
+            BtAudioState.of(call = false, playing = true, connected = true, btOutputPresent = false) { false },
+        )
         // The A2DP playing edge missed (the monitor started mid-stream): music to a Bluetooth output is streaming.
-        assertEquals(BtAudioState.Streaming, BtAudioState.of(playing = false, connected = false, btOutputPresent = true) { true })
+        assertEquals(
+            BtAudioState.Streaming,
+            BtAudioState.of(call = false, playing = false, connected = false, btOutputPresent = true) { true },
+        )
     }
 
     @Test
     fun aBluetoothOutputOrA2dpWithNoMusicIsConnectedElseIdle() {
-        assertEquals(BtAudioState.Connected, BtAudioState.of(playing = false, connected = true, btOutputPresent = false) { true })
-        assertEquals(BtAudioState.Connected, BtAudioState.of(playing = false, connected = false, btOutputPresent = true) { false })
+        assertEquals(
+            BtAudioState.Connected,
+            BtAudioState.of(call = false, playing = false, connected = true, btOutputPresent = false) { true },
+        )
+        assertEquals(
+            BtAudioState.Connected,
+            BtAudioState.of(call = false, playing = false, connected = false, btOutputPresent = true) { false },
+        )
         assertEquals(
             "music on the phone's speaker",
             BtAudioState.Idle,
-            BtAudioState.of(playing = false, connected = false, btOutputPresent = false) { true },
+            BtAudioState.of(call = false, playing = false, connected = false, btOutputPresent = false) { true },
         )
     }
 
     @Test
     fun musicIsAskedAboutOnlyWithABluetoothOutputAndNoA2dpPlaying() {
         var reads = 0
-        BtAudioState.of(playing = true, connected = false, btOutputPresent = true) { reads++ > 0 }
-        BtAudioState.of(playing = false, connected = true, btOutputPresent = false) { reads++ > 0 }
+        BtAudioState.of(call = false, playing = true, connected = false, btOutputPresent = true) { reads++ > 0 }
+        BtAudioState.of(call = false, playing = false, connected = true, btOutputPresent = false) { reads++ > 0 }
         assertEquals(0, reads)
+    }
+
+    @Test
+    fun callAudioOnAHeadsetBeatsEverythingElse() {
+        assertEquals(BtAudioState.Call, BtAudioState.of(call = true, playing = true, connected = true, btOutputPresent = true) { true })
+        // LE Audio's call audio, or HFP alone: no A2DP connected at all.
+        assertEquals(BtAudioState.Call, BtAudioState.of(call = true, playing = false, connected = false, btOutputPresent = false) { false })
+    }
+
+    @Test
+    fun musicIsNotAskedAboutDuringACall() {
+        var reads = 0
+        BtAudioState.of(call = true, playing = false, connected = false, btOutputPresent = true) { reads++ > 0 }
+        assertEquals(0, reads)
+    }
+
+    @Test
+    fun streamingAndCallContendIdleAndConnectedDoNot() {
+        assertEquals(
+            listOf(BtAudioState.Streaming, BtAudioState.Call),
+            BtAudioState.entries.filter { it.contends },
+        )
+        assertEquals("Call orders last: the most air", BtAudioState.Call, BtAudioState.entries.last())
     }
 
     // --- BleSideChannel sizing and slot status ---

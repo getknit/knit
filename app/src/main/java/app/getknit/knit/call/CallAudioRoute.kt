@@ -54,6 +54,17 @@ object CallAudioPolicy {
     }
 
     /**
+     * The loudspeaker a walkie session's screen offers while its audio runs over a Bluetooth headset (#362): the
+     * headset's call link takes a share of the airtime the phone's Bluetooth mesh links need, so bursts to and from this
+     * phone arrive late and break up. Null when the route is anything else or there is no loudspeaker. A suggestion
+     * only: the system keeps the route until the user moves it.
+     */
+    fun walkieSpeakerOffer(routing: CallRouting?): CallAudioRoute? {
+        if (routing?.current?.kind != CallAudioRoute.Kind.BLUETOOTH) return null
+        return routing.available.firstOrNull { it.kind == CallAudioRoute.Kind.SPEAKER }
+    }
+
+    /**
      * The notification's one route action: onto the loudspeaker, or off it to the best other route — a Bluetooth
      * headset, then a wired one, then the earpiece. Null when there is nowhere to go.
      */

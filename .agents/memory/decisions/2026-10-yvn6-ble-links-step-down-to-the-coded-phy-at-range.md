@@ -671,3 +671,21 @@ window, the least grant, the LRU, `clear`, `endReason`), `RangeHuntTest` (a cold
 - The parked-peer cost: 30 min with a peer parked just under the floor (`bt coded heard … eff=` under −90): no cold
   line at all. Then parked just over it, where its dials fail: at most one cold line per peer per 30 min, each hunt
   ending at its first backoff (`cold hunt over (backoff)`), and no more than 3 min of cold `bt scan → hunt` in any 30.
+
+## Amendment 2026-12-02 — call audio on a headset floors less than music (#362)
+
+The audio floor and the hunt ban above were written for A2DP. `BluetoothAudioMonitor` now also reads call audio on a
+headset (HFP SCO, or LE Audio call audio on API 31+) as `BtAudioState.Call`, and `BtAudioPolicy` decides what each
+state holds off:
+
+- **Streaming** (A2DP playing) floors the scan and bans every hunt, as before.
+- **Call** floors the scan only while the phone holds a link and nobody is lost, and bans the hunt only while nobody is
+  lost. "Lost" is a peer `RangeHunt` holds, or one whose link this phone dials back ended `eof` or `silent` within the
+  hunt's `fastHoldMs` (`OwnDrops`), since a link a headset's eSCO starves drops close by, where `RangeHunt` holds
+  nothing. A walkie is where a lost peer matters most, and the smaller id cannot dial it back for minutes.
+- A change to a state that holds off less wakes the scan after a 2 s settle; one that holds off more waits for the
+  next gap.
+
+The record changes with it: `bt scan hunt held (… streaming|call)` replaces `(… a2dp)`, the floor line gives
+`(streaming|call, links=…)`, and a hunt under a call ends ` call`. `radioContended`, which ICM reads (ADR 2026-10.486r),
+stays A2DP streaming alone. Owed: the #362 trial legs in `.agents/context/bluetooth.md`'s entry for the monitor.

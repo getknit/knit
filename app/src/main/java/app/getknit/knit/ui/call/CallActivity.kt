@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.outlined.BluetoothAudio
 import androidx.compose.material.icons.outlined.ClosedCaptionDisabled
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Hub
@@ -71,6 +72,7 @@ import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -112,6 +114,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import app.getknit.knit.MainActivity
 import app.getknit.knit.R
+import app.getknit.knit.call.CallAudioPolicy
 import app.getknit.knit.call.CallAudioRoute
 import app.getknit.knit.call.CallCaptioner
 import app.getknit.knit.call.CallControl
@@ -1052,6 +1055,13 @@ private fun WalkieControls(
             LinkNotice(link, name)
             Spacer(Modifier.height(12.dp))
         }
+        // Dismissed for the rest of this session: a headset kept after the note is the user's choice (#362).
+        val speakerOffer = CallAudioPolicy.walkieSpeakerOffer(routing)
+        var headsetNoted by rememberSaveable(state.id) { mutableStateOf(false) }
+        if (speakerOffer != null && !headsetNoted) {
+            HeadsetNotice(onSpeaker = { onRoute(speakerOffer) }, onDismiss = { headsetNoted = true })
+            Spacer(Modifier.height(12.dp))
+        }
         if (state.degraded) {
             Text(
                 stringResource(R.string.call_walkie_degraded),
@@ -1173,6 +1183,38 @@ private fun LinkNotice(
                 ),
                 style = MaterialTheme.typography.bodyMedium,
             )
+        }
+    }
+}
+
+/**
+ * While a walkie's audio runs over a Bluetooth headset, the headset's call link shares the airtime this phone's Bluetooth
+ * mesh links need, so bursts to and from it can arrive late and break up (#362): a note that says so, the loudspeaker
+ * one tap away, and a dismissal for the rest of the session.
+ */
+@Composable
+private fun HeadsetNotice(
+    onSpeaker: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp)) {
+            Row(
+                Modifier.padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Outlined.BluetoothAudio, contentDescription = null, modifier = Modifier.size(20.dp))
+                Text(stringResource(R.string.call_walkie_headset_note), style = MaterialTheme.typography.bodyMedium)
+            }
+            Row(Modifier.align(Alignment.End)) {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_dismiss)) }
+                TextButton(onClick = onSpeaker) { Text(stringResource(R.string.call_walkie_headset_speaker)) }
+            }
         }
     }
 }
@@ -1926,6 +1968,12 @@ fun CallScreenWalkieHandsFreePreview() = PreviewCall(CallPhase.Connected, walkie
 @Composable
 fun CallScreenWalkieHandsFreeTalkingPreview() =
     PreviewCall(CallPhase.Connected, walkie = true, handsFree = true, talk = Talk.Recording(2_400, 0.5f))
+
+// The walkie's audio on a Bluetooth headset (#362): the note offers the loudspeaker.
+@Preview(name = "Walkie, on a Bluetooth headset", widthDp = 411, heightDp = 891)
+@Preview(name = "Walkie, on a Bluetooth headset, dark", widthDp = 411, heightDp = 891, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+fun CallScreenWalkieHeadsetPreview() = PreviewCall(CallPhase.Connected, walkie = true, routing = PREVIEW_ON_BUDS)
 
 @Preview(name = "Walkie, not linked", widthDp = 411, heightDp = 891)
 @Preview(name = "Walkie, not linked, dark", widthDp = 411, heightDp = 891, uiMode = Configuration.UI_MODE_NIGHT_YES)

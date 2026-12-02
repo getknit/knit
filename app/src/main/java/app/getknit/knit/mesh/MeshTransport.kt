@@ -66,7 +66,7 @@ enum class LinkSecurity { SEALED, PROVEN, LEGACY }
  * A per-radio status line for the Diagnostics screen, produced by [CompositeMeshTransport.statuses]. [linked]
  * is the count of live data-path links right now (≤1 for Wi-Fi Aware's ephemeral NDP, up to the link budget
  * for Bluetooth); [nearby] is the smoothed coordination-plane [MeshTransport.reachable] count. [contended] is
- * this radio's [MeshTransport.radioContended] hint (Bluetooth ↔ A2DP audio), shown as a diagnostic flag;
+ * this radio's [MeshTransport.radioContended] (Bluetooth: A2DP streaming, never call audio), shown as a diagnostic flag;
  * [initiatorHeld] is its [MeshTransport.initiatorHeld] (Wi-Fi Aware has stopped starting data paths from this
  * phone), shown as a flag and a Diagnostics section with the way back. [switchedOff] is its
  * [MeshTransport.switchedOff]: Knit itself has the plane off (the Settings switch, low-power mode, or a debug build's
@@ -414,10 +414,12 @@ interface MeshTransport {
     val viaInternet: Boolean get() = false
 
     /**
-     * Whether this transport currently believes its radio is contended by another user of the same radio —
-     * for Bluetooth, A2DP audio streaming to a speaker (which can starve an L2CAP connect). Diagnostic-only:
-     * surfaced in the Diagnostics transport row; connections are **not** gated on it. Defaults to never
-     * contended ([NOT_CONTENDED]); only the Bluetooth plane overrides it.
+     * Whether this transport's radio is contended by another user of the same radio — for Bluetooth, A2DP audio
+     * streaming (`BtAudioState.Streaming`) and nothing else: call audio on a headset (SCO, LE Audio) does not set it,
+     * though the Bluetooth plane's own back-offs read that too (`BluetoothAudioMonitor.contended`, #362). Read by the
+     * Wi-Fi Aware plane's ICM rule (`NanIcmPolicy`, wired in `di/MeshModule`, ADR 2026-10.486r) and shown in the
+     * Diagnostics transport row; no transport gates its connections on it. Defaults to never contended
+     * ([NOT_CONTENDED]); only the Bluetooth plane overrides it.
      */
     val radioContended: StateFlow<Boolean> get() = NOT_CONTENDED
 

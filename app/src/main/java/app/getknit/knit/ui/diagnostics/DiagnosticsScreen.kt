@@ -977,7 +977,8 @@ private fun LiveTransportStatus(
             TransportTag(stringResource(R.string.diagnostics_transport_blinded))
             Spacer(Modifier.width(8.dp))
         }
-        // Diagnostic flag: this radio reports itself contended (Bluetooth ↔ A2DP audio streaming).
+        // Diagnostic flag: this radio reports itself contended (Bluetooth: A2DP streaming only, MeshTransport.radioContended;
+        // call audio on a headset backs the Bluetooth plane off without lighting it, #362).
         if (status.contended) {
             TransportTag(stringResource(R.string.diagnostics_transport_audio))
             Spacer(Modifier.width(8.dp))

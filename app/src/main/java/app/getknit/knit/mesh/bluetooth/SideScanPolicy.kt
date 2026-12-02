@@ -38,7 +38,7 @@ internal object SideScanPolicy {
         val streamInFlight: Boolean,
         /** An initiator L2CAP connect is in flight, or the Meshtastic board dial holds [BleConnectArbiter]. */
         val connectBusy: Boolean,
-        /** [BluetoothAudioMonitor.contended] — A2DP audio is streaming on this controller. */
+        /** [BluetoothAudioMonitor.contended] — A2DP streaming or call audio on this controller (#362). */
         val audioContended: Boolean,
         val power: PowerState,
     )

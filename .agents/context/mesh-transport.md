@@ -309,12 +309,18 @@ suppression + digest gates. The split is load-bearing: the bulk term reaches ONL
 (`driveSync`/`initiateOwed`/`initiateOwedToReachable`), while `anyReachableSyncOwed` (the wedge watchdog's
 owed clock — Tier-2 is a process kill), `needsRediscovery` (subscribe re-arm churn is its own wedge
 trigger), `needsIcmRelight`, and `rediscoverDelayMs` read the digest-pure gate — a pending
-image always has the BLE fallback carrying it, so it is never an outage to "heal". This whole predicate
+image always has the BLE fallback carrying it, so it is never an outage to "heal". One bounded exception
+reaches the re-arm (#362): a peer a live walkie call holds (`NanLinkHolds`), unlinked and undiscovered — the
+firmware expired its match (`onServiceLost`) and subscribe re-fires only on an SSI change — heard within
+`BULK_FRESH_MS` and wanted at admission, re-arms subscribe (`NanSyncPolicy.heldRediscovery`, `why=held`) under
+`REARM_COOLDOWN_MS`, the off-screen latch and three per hold episode, refunded by a link to it; it never reaches the
+watchdog's owed clock, the ICM relight or the fast tick (`.agents/context/wifi-aware.md`). This whole predicate
 family is now a **pure `NanSyncPolicy`** (per-candidate `PeerFacts` snapshots carry `digestWanted` and
 `bulkWanted` as sibling flags so the split is structural and JVM-tested); the transport keeps thin wrappers
 that build the snapshot and call the policy. The two-tier watchdog clock is `NanWatchdogPolicy` and the
 cue/SSI codec is `NanCueCodec` — both pure and tested alongside `NanConnectPolicy`/`NanServePolicy`. Marks are gated on a
-fresh sighting (`BULK_FRESH_MS` 45 s, not the 150 s linger), fail-cooled 120 s on a failed initiate, and
+fresh sighting (`BULK_FRESH_MS` 45 s, not the 150 s linger), fail-cooled 120 s on a failed initiate (never for a
+peer a live call holds, which the connect backoff alone paces until two slow failures in its hold episode, #362), and
 never bypass connect backoff / single-slot admission / SETTLE. The composite grace-waits ≤ 10 s for the
 NDP **off the inbound dispatch coroutine** (`onRequest`→`sendFile` runs inline in the router's single
 inbound collector — a suspension there stalls both radios) then falls back to the link holder;
@@ -373,7 +379,8 @@ adaptive throttle (`ScanDemandPolicy`) fixes this by driving Boost/Floor from an
 check and splitting a dedicated `scanWake` channel (only `scanLoop` drains it; `connectLoop` keeps
 `healSignal`) that `onScanResult` pokes **only for a genuine boost trigger** (a peer we'd initiate to,
 above the RSSI floor, unlinked, off backoff). Floor (`settledIdleAfterScan`, ~2 min) engages only with
-≥1 link and no candidate/chase — or while A2DP audio contends the radio. An isolated node never floors; it
+≥1 link and no candidate/chase — or while Bluetooth audio floors it (`BtAudioPolicy.floors`: A2DP streaming always, call
+audio on a headset only with a link held and nobody lost, #362). An isolated node never floors for a call; it
 hunts at `PowerPolicy.idleAfterScan`'s 12 s gap for three minutes from its last link's end (`noLinkSince`), then — on battery — relaxes: screen on
 to a 60 s gap between its 12 s BALANCED windows (ADR 2026-09.w3xk, ≈ 4 % receiver duty from 12.5 %), screen
 off to the duty cycle (120 s / 300 s); charging never. Every wake below (heal, a power edge, the adapter
@@ -672,7 +679,7 @@ that reports `isLeCodedPhySupported`:
 - **…and the dialing side hunts it.** For the same drop, the larger id holds the peer in `RangeHunt` and its scan
   hunts (`CodedPhyPolicy.hunts`): the 12 s lonely gap (`PowerPolicy.HUNT_IDLE_MS`, on the elapsed clock), every
   other window Coded-only, never the settled floor, whatever other links it holds, and a window that a dial ends;
-  A2DP still floors it. That lasts 3 min (`fastHoldMs`),
+  A2DP still floors it; call audio bans only the in-use hunt with nobody lost (#362). That lasts 3 min (`fastHoldMs`),
   or up to 30 min from the drop while Knit is in use (`huntInUseHoldMs`), until the peer links again. "In use" is
   `AppVisibility` (`MainActivity` started, kept off `PowerState` so NAN does not heal on it) with the screen lit,
   and it hunts on its own too, with nobody lost. A NAN chase of a peer heard on Coded before also gets Coded-only
@@ -717,7 +724,7 @@ that reports `isLeCodedPhySupported`:
   whose screen is on asks for `CONNECTION_PRIORITY_HIGH` (and the ATT MTU once: Android 12 sends 27-byte PDUs until
   one) through the link's one `BleLinkTuner` (a GATT client on the ACL, no discovery, held for the link's life; boost
   asks never wait for their reports). It asks for BALANCED 15 s after neither direction streamed, or at once when the
-  screen goes off, A2DP starts or the link reads Coded; nothing earns while A2DP streams. A dark side only listens, so a sender in a pocket earns a watching
+  screen goes off, Bluetooth audio starts (A2DP or a call on a headset, #362) or the link reads Coded; nothing earns while it runs. A dark side only listens, so a sender in a pocket earns a watching
   receiver's ask. A link earns the boosted budget only by *reporting* ≤ 15 ms through `onConnectionUpdated`, whoever
   asked, and loses it with the client that heard it. While every feeding 1M/2M link has, the budget is 18 KiB/s
   (`PhyTuning.boostPaceBytesPerSec`), or 12 KiB/s (`crowdedBoostPaceBytesPerSec`) past four LE connections (the host's

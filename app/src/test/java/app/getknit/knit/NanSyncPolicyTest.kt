@@ -2,6 +2,9 @@ package app.getknit.knit
 
 import app.getknit.knit.mesh.CustodyProgress
 import app.getknit.knit.mesh.DigestTracker
+import app.getknit.knit.mesh.wifiaware.BulkWantTracker
+import app.getknit.knit.mesh.wifiaware.NanConnectPolicy
+import app.getknit.knit.mesh.wifiaware.NanLinkHolds
 import app.getknit.knit.mesh.wifiaware.NanSyncPolicy
 import app.getknit.knit.mesh.wifiaware.NanSyncPolicy.PeerFacts
 import org.junit.Assert.assertEquals
@@ -20,7 +23,194 @@ class NanSyncPolicyTest {
         bulkWanted: Boolean = false,
         lingerReachable: Boolean = false,
         corroborated: Boolean = false,
-    ) = PeerFacts(initiator, linked, discovered, digestWanted, bulkWanted, lingerReachable, corroborated)
+        nodeId: String = "p",
+        held: Boolean = false,
+        fresh: Boolean = false,
+    ) = PeerFacts(initiator, linked, discovered, digestWanted, bulkWanted, lingerReachable, corroborated, nodeId, held, fresh)
+
+    /** A peer a walkie holds whose handle the firmware expired (#362): converged digests, the call's bulk mark, heard lately. */
+    private fun heldLost(
+        initiator: Boolean = true,
+        linked: Boolean = false,
+        discovered: Boolean = false,
+        bulkWanted: Boolean = true,
+        held: Boolean = true,
+        fresh: Boolean = true,
+    ) = peer(
+        initiator = initiator,
+        linked = linked,
+        discovered = discovered,
+        bulkWanted = bulkWanted,
+        lingerReachable = true,
+        corroborated = true,
+        nodeId = "p7",
+        held = held,
+        fresh = fresh,
+    )
+
+    @Test
+    fun aHeldPeerWhoseHandleExpiredReArmsSubscribeAndTripsNoOtherRecoverySite() {
+        // P8 → P7, 2026-11-25: the held link closed at its window with digests converged, and onServiceLost had already
+        // taken P7's handle, so nothing re-armed subscribe for 100 s. The held fact re-arms; nothing digest-pure moves.
+        val f = listOf(heldLost())
+        assertEquals(NanSyncPolicy.Rediscover.HELD, NanSyncPolicy.rediscovery(f))
+        assertTrue(NanSyncPolicy.needsRediscovery(f))
+        assertEquals(listOf("p7"), NanSyncPolicy.heldRediscovery(f))
+        assertFalse("the watchdog's owed clock is untouched", NanSyncPolicy.anyReachableSyncOwed(f))
+        assertFalse(NanSyncPolicy.anySyncOwed(f))
+        assertFalse("the fast tick is untouched", NanSyncPolicy.anyInitiatorDigestOwed(f))
+        assertFalse("the ICM relight is untouched", NanSyncPolicy.needsIcmRelight(f))
+    }
+
+    @Test
+    fun theHeldReArmNeedsEveryOneOfItsFacts() {
+        assertTrue(NanSyncPolicy.needsRediscovery(listOf(heldLost())))
+        // The smallest id is everyone's responder: it has no dial to make, so no handle to hunt.
+        assertFalse("we don't initiate to it", NanSyncPolicy.needsRediscovery(listOf(heldLost(initiator = false))))
+        assertFalse("a live link", NanSyncPolicy.needsRediscovery(listOf(heldLost(linked = true))))
+        assertFalse("a handle held: driveSync dials", NanSyncPolicy.needsRediscovery(listOf(heldLost(discovered = true))))
+        assertFalse("not held, or the episode's re-arms spent", NanSyncPolicy.needsRediscovery(listOf(heldLost(held = false))))
+        assertFalse("not heard for BULK_FRESH_MS", NanSyncPolicy.needsRediscovery(listOf(heldLost(fresh = false))))
+        // No dial would follow the handle: the initiator hold, a refused claim or an unheld peer's bulk fail-cooldown clear
+        // the admission gate, so they stop the hunt too.
+        assertFalse("not wanted at admission", NanSyncPolicy.needsRediscovery(listOf(heldLost(bulkWanted = false))))
+    }
+
+    @Test
+    fun aDigestReasonOutranksTheHeldOne() {
+        // A digest-owed undiscovered peer re-arms as before, and the re-arm finds the held peer too without charging its
+        // hold episode (the transport charges a HELD re-arm alone).
+        val f = listOf(heldLost(), peer(initiator = true, digestWanted = true, nodeId = "q"))
+        assertEquals(NanSyncPolicy.Rediscover.DIGEST, NanSyncPolicy.rediscovery(f))
+        assertEquals(NanSyncPolicy.Rediscover.BLIND, NanSyncPolicy.rediscovery(emptyList()))
+        assertEquals(null, NanSyncPolicy.rediscovery(listOf(heldLost(discovered = true))))
+    }
+
+    /**
+     * A held peer whose responder fast-fails every dial, for a ten-minute call at the real cadence: the walkie's ask every
+     * 10 s, the connect backoff at its midpoint (`NanConnectPolicy`, 2 → 60 s, the handle dropped on the first fast fail
+     * and kept from the second), the held re-arm under its 15 s cooldown and its episode cap, and no bulk fail-cooldown for
+     * a held peer (#362). Returns the dials and re-arms it cost. The peer keeps cueing, so it stays fresh throughout.
+     */
+    private fun refusingResponderCall(held: Boolean): Pair<Int, Int> {
+        var now = 0L
+        val holds = NanLinkHolds(clock = { now })
+        val bulk = BulkWantTracker(clock = { now })
+        var discovered = true
+        var rediscoveredAt = Long.MAX_VALUE
+        var retryAfter = 0L
+        var streak = 0
+        var lastRearmAt = -REARM_COOLDOWN_MS - 1
+        var dials = 0
+        var rearms = 0
+        while (now < CALL_MS) {
+            if (now % LINK_ASK_MS == 0L) {
+                if (held) holds.note("p7")
+                bulk.note("p7", held = holds.exemptsCooldown("p7")) // the call's ask, or an attachment's re-offer
+            }
+            if (now >= rediscoveredAt) {
+                discovered = true
+                rediscoveredAt = Long.MAX_VALUE
+            }
+            if (discovered && now >= retryAfter && bulk.isWanted("p7")) {
+                dials++
+                streak++
+                retryAfter = now + NanConnectPolicy.backoffMs(streak) { 0.5 }
+                if (NanConnectPolicy.dropHandleOnFastFail(streak)) discovered = false
+                bulk.noteFailed("p7", held = holds.exemptsCooldown("p7")) // a fast fail never spends the exemption
+            } else if (!discovered && now - lastRearmAt > REARM_COOLDOWN_MS) {
+                val f = listOf(heldLost(held = holds.mayRearm("p7"), bulkWanted = bulk.isWanted("p7")))
+                if (NanSyncPolicy.rediscovery(f) == NanSyncPolicy.Rediscover.HELD) {
+                    lastRearmAt = now
+                    NanSyncPolicy.heldRediscovery(f).forEach(holds::noteRearm)
+                    rearms++
+                    rediscoveredAt = now + TICK_MS // a fresh subscribe session matches within a discovery window
+                }
+            }
+            now += TICK_MS
+        }
+        return dials to rearms
+    }
+
+    @Test
+    fun aRefusingResponderCostsAHeldCallOneReArmAndTheConnectBackoffsDials() {
+        val (dials, rearms) = refusingResponderCall(held = true)
+        // Dials at 0, 2, 6, 14, 30 and 62 s (the backoff doubling), then one a minute at the 60 s cap to the call's end.
+        assertEquals("one re-arm: the first fast fail drops the handle, the second on keeps it", 1, rearms)
+        assertEquals(14, dials)
+        assertTrue("never faster than the connect backoff's cap once it is reached", dials <= 6 + CALL_MS / 60_000L)
+        // Unheld, the bulk fail-cooldown stops it after the first dial, as before: the exemption is the call's alone.
+        assertEquals(1 to 0, refusingResponderCall(held = false))
+    }
+
+    /**
+     * A held peer whose responder is wedged: every dial runs out the handshake timeout (15 s) and backs off the flat
+     * contention backoff (10 s), handle kept, for a ten-minute call. Returns the dials' start times.
+     */
+    private fun wedgedResponderCall(): List<Long> {
+        var now = 0L
+        val holds = NanLinkHolds(clock = { now })
+        val bulk = BulkWantTracker(clock = { now })
+        var retryAfter = 0L
+        var inFlightUntil = -1L
+        val dials = ArrayList<Long>()
+        while (now < CALL_MS) {
+            if (now % LINK_ASK_MS == 0L) {
+                holds.note("p7")
+                bulk.note("p7", held = holds.exemptsCooldown("p7"))
+            }
+            if (now == inFlightUntil) {
+                retryAfter = now + CONNECT_BACKOFF_MS
+                holds.noteSlowFail("p7") // failConnect's slow branch
+                bulk.noteFailed("p7", held = holds.exemptsCooldown("p7"))
+            } else if (now > inFlightUntil && now >= retryAfter && bulk.isWanted("p7")) {
+                dials += now
+                inFlightUntil = now + HANDSHAKE_TIMEOUT_MS
+            }
+            now += TICK_MS
+        }
+        return dials
+    }
+
+    @Test
+    fun aWedgedResponderSpendsTheSlowFailExemptionAndTheCooldownFollows() {
+        val dials = wedgedResponderCall()
+        // Two slow fails 25 s apart spend the episode's exemption; from the second on, each fail starts the 120 s
+        // cooldown and the next dial waits for the first ask after it: one dial per ~140 s, as for any bulk want.
+        assertEquals(listOf(0L, 25_000L, 160_000L, 300_000L, 440_000L, 580_000L), dials)
+        dials.zipWithNext().drop(1).forEach { (a, b) ->
+            assertTrue("the 120 s cooldown follows the spent exemption", b - a >= HANDSHAKE_TIMEOUT_MS + BULK_FAIL_COOLDOWN_MS)
+        }
+    }
+
+    @Test
+    fun aHeldHuntAtTheRealCadenceSpendsItsEpisodeAndALinkRefundsIt() {
+        // The walkie renews its hold every 10 s; the loop may re-arm once per REARM_COOLDOWN_MS (15 s). A held peer that
+        // no fresh subscribe session finds, though it keeps cueing (fresh), costs three re-arms in the whole call, not
+        // one per cooldown: re-arm churn is what drove onSessionConfigFailed (9ea0187b).
+        var now = 0L
+        val holds = NanLinkHolds(clock = { now })
+        var lastRearmAt = -REARM_COOLDOWN_MS - 1
+        var rearms = 0
+
+        fun tick() {
+            if (now % LINK_ASK_MS == 0L) holds.note("p7")
+            val f = listOf(heldLost(held = holds.mayRearm("p7")))
+            if (now - lastRearmAt > REARM_COOLDOWN_MS && NanSyncPolicy.rediscovery(f) == NanSyncPolicy.Rediscover.HELD) {
+                lastRearmAt = now
+                NanSyncPolicy.heldRediscovery(f).forEach(holds::noteRearm)
+                rearms++
+            }
+            now += TICK_MS
+        }
+        while (now < CALL_MS) tick()
+        assertEquals("three re-arms per hold episode, however long the call", NanLinkHolds.DEFAULT_MAX_REARMS, rearms)
+        // The hunt worked once: a link to the peer refunds the episode, and the next window close may hunt again.
+        holds.noteLinked("p7")
+        val end = now + CALL_MS
+        while (now < end) tick()
+        assertEquals(2 * NanLinkHolds.DEFAULT_MAX_REARMS, rearms)
+    }
 
     @Test
     fun aBulkOnlyMarkRaisesAnInitiateButTripsNoRecoverySite() {
@@ -275,6 +465,19 @@ class NanSyncPolicyTest {
     }
 
     private companion object {
+        // The held re-arm's cadence: the walkie's hold ask (WalkiePolicy.LINK_ASK_MS), the loop's re-arm cooldown
+        // (WifiAwareTransport.REARM_COOLDOWN_MS), a loop tick, and a ten-minute call.
+        const val LINK_ASK_MS = 10_000L
+        const val REARM_COOLDOWN_MS = 15_000L
+        const val TICK_MS = 1_000L
+        const val CALL_MS = 600_000L
+
+        // failConnect's slow branch: the handshake timeout, the flat contention backoff and the bulk fail-cooldown
+        // (WifiAwareTransport.HANDSHAKE_TIMEOUT_MS / CONNECT_BACKOFF_MS, BulkWantTracker.DEFAULT_FAIL_COOLDOWN_MS).
+        const val HANDSHAKE_TIMEOUT_MS = 15_000L
+        const val CONNECT_BACKOFF_MS = 10_000L
+        const val BULK_FAIL_COOLDOWN_MS = BulkWantTracker.DEFAULT_FAIL_COOLDOWN_MS
+
         // The larger's worst idle tick (REDISCOVER_IDLE_MS doubled, 240 s), the handshake timeout, and the test's step.
         const val DIAL_TICK_MS = 240_000L
         const val HANDSHAKE_MS = 15_000L

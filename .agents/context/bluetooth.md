@@ -477,6 +477,23 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   `BoardGatt.connect`'s close discipline (closed on every exit but the one a kind keeps, `Link.close` unregistering
   when the disconnect throws, `Hold.release` once); the GATT behaviour itself is device-verified.
 
+- **When touching `BluetoothAudioMonitor`, `BtAudioState` (`of`, `contends`), `BtAudioPolicy`, `OwnDrops`,
+  `MeshTransport.radioContended` / `BluetoothMeshTransport.onAudioChange`, or the audio reads of `huntNow` / `floorScan`
+  / `earned` / `SideScanPolicy.Inputs.audioContended`:** READ GitLab #362 (the 2026-11-25 group-walkie trial: links
+  stalled 5–7 s under HFP SCO while the monitor read A2DP only) and, for the ICM half, ADR 2026-10.486r. The monitor has
+  two views. `contended` is A2DP `Streaming` or `Call` (HFP SCO from `BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED` plus
+  the HEADSET proxy re-read, or on API 31+ a SCO / LE Audio communication device in a call mode) and drives only this
+  plane's own back-offs: the scan floor, the hunt's ban, the link boost's `earned` / `eligible`, `BleFeedPolicy.canEarn`
+  and the side scan's LowPower. `streaming` (A2DP alone) is `radioContended`, which ICM and the Diagnostics flag read;
+  what ICM does under SCO is the Wi-Fi Aware plane's call. Under `Call` the scan keeps the hunt for a lost peer (a
+  `RangeHunt` drop, or an `OwnDrops` one: a link lost on its own at any range on the side that dials back, for
+  `fastHoldMs`) and floors only with a link held and nobody lost, since the SCO phone may be its pair's only dialer.
+  The A2DP and headset receivers are `RECEIVER_EXPORTED` (sent by the Bluetooth app, uid 1002; shape 7), each in its
+  own guard; `recompute` is `@Synchronized` (main thread and the diag loop). The transport follows the state, not `contended`:
+  a change that tightens wakes no scan; one that relaxes (`BtAudioPolicy.relaxes`, Streaming → Call included) waits 2 s
+  on the elapsed clock (HFP's codec-fallback retry) before it wakes the scan; every change pokes the boosts. Tests:
+  `BleSmallPolicyTest` (`BtAudioState.of`), `BtAudioPolicyTest`; the signals themselves are device-verified.
+
 ## Adding an entry
 
 A new decision about this plane gets a bullet here — the symbols that trigger it, the ADR, and the invariant in a
