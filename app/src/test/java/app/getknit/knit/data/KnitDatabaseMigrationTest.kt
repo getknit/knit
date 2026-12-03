@@ -1592,12 +1592,39 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 43 to 44 adds empty sticker pack tables`() =
+        runTest {
+            helper.createDatabase(43).use { }
+            helper.runMigrationsAndValidate(44, listOf(KnitMigrations.MIGRATION_43_44)).use { c ->
+                for (table in listOf("sticker_packs", "sticker_pack_items")) {
+                    c.prepare("SELECT COUNT(*) FROM $table").use { s ->
+                        assertTrue(s.step())
+                        assertEquals("no build before this kept one", 0L, s.getLong(0))
+                    }
+                }
+                // Rows of the repository's shape (ADR 2026-12.xhy9); `StickerPackRepositoryTest` runs its own SQL.
+                c.execSQL(
+                    "INSERT INTO sticker_packs (packKey, callerPackage, callerCertSha256, callerLabel, packId, version, title, " +
+                        "publisher, addedAt, updatedAt) VALUES ('a/p', 'a', 'cc', 'A', 'p', 1, 'T', 'P', 5, 5)",
+                )
+                c.execSQL(
+                    "INSERT INTO sticker_pack_items (packKey, stickerId, ord, label, mime, animated, bytes) " +
+                        "VALUES ('a/p', 's', 0, 'L', 'image/webp', 0, x'52494646')",
+                )
+                c.prepare("SELECT bytes FROM sticker_pack_items WHERE packKey = 'a/p'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(4, s.getBlob(0).size)
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 43
+        const val CURRENT_VERSION = 44
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

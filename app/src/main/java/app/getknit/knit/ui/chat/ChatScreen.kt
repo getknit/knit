@@ -643,6 +643,8 @@ fun ChatScreen(
                     saved = viewModel.savedStickers,
                     recent = viewModel.recentStickers,
                     onSend = { sticker -> viewModel.sendSticker(sticker, replyingTo) },
+                    packs = viewModel.stickerPackTabs,
+                    onSendPack = { sticker -> viewModel.sendPackSticker(sticker, replyingTo) },
                 )
             }
         } else {

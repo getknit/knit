@@ -33,6 +33,7 @@ import app.getknit.knit.data.settings.MeshcoreClaimStore
 import app.getknit.knit.data.settings.OwnIceStore
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.settings.TicketKeyStore
+import app.getknit.knit.data.sticker.StickerPackSource
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.linkpreview.LinkPreviewService
 import app.getknit.knit.location.LocationSource
@@ -174,6 +175,7 @@ val uiModule =
                 faces = if (FACE_REDACTION_WIRED) get<FaceDetector>() else null,
                 mutes = get<ChatMutes>(),
                 stickers = get<StickerRepository>(),
+                stickerPacks = if (STICKER_PACKS_WIRED) get<StickerPackSource>() else null,
                 previewThumbs = get<PreviewThumbs>(),
             )
         }

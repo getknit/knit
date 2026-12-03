@@ -44,6 +44,7 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.di.CALL_SETTINGS_WIRED
 import app.getknit.knit.di.DEV_VIEW_WIRED
+import app.getknit.knit.di.STICKER_PACKS_WIRED
 import app.getknit.knit.legal.License
 import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.mesh.MeshService
@@ -92,6 +93,7 @@ import app.getknit.knit.ui.settings.ChatSettingsScreen
 import app.getknit.knit.ui.settings.SettingsScreen
 import app.getknit.knit.ui.share.ShareInbox
 import app.getknit.knit.ui.share.ShareTargetScreen
+import app.getknit.knit.ui.stickers.StickerPacksScreen
 import app.getknit.knit.ui.theme.KnitMotion
 import app.getknit.knit.ui.theme.LocalReduceMotion
 import app.getknit.knit.ui.whatsnew.WhatsNew
@@ -113,6 +115,7 @@ private object Routes {
     const val CONTACTS = "contacts"
     const val SETTINGS = "settings"
     const val CHAT_SETTINGS = "chatSettings"
+    const val STICKER_PACKS = "stickerPacks"
     const val STARTING_POINT = "startingPoint"
     const val BACKGROUND_RUNNING = "backgroundRunning"
     const val PROFILE = "profile"
@@ -678,7 +681,16 @@ fun KnitApp(startRoute: String? = null) {
                 )
             }
             composable(Routes.CHAT_SETTINGS) { entry ->
-                ChatSettingsScreen(onBack = { navController.popFrom(entry) })
+                ChatSettingsScreen(
+                    onBack = { navController.popFrom(entry) },
+                    onOpenStickerPacks = { navController.navigate(Routes.STICKER_PACKS) },
+                )
+            }
+            // Only in a build that takes packs: its view model is di/StickerPackWiring's.
+            if (STICKER_PACKS_WIRED) {
+                composable(Routes.STICKER_PACKS) { entry ->
+                    StickerPacksScreen(onBack = { navController.popFrom(entry) })
+                }
             }
             composable(Routes.STARTING_POINT) { entry ->
                 StartingPointScreen(onBack = { navController.popFrom(entry) })

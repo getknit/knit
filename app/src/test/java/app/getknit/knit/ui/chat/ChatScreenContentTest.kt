@@ -24,6 +24,7 @@ import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
@@ -66,6 +67,8 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.GroupFace
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.TransferPhase
+import app.getknit.knit.data.sticker.HeldStickerPack
+import app.getknit.knit.data.sticker.PackStickerItem
 import app.getknit.knit.data.sticker.Sticker
 import app.getknit.knit.location.GeoPoint
 import app.getknit.knit.location.LocationFix
@@ -1387,16 +1390,36 @@ class ChatScreenContentTest {
     private val savedStickers = mutableListOf<Sticker>()
     private val removedStickers = mutableListOf<String>()
     private val sentStickers = mutableListOf<Sticker>()
+    private val sentPack = mutableListOf<PackStickerItem>()
 
     private fun stickerUi(
         savedHashes: Set<String> = emptySet(),
         saved: List<Sticker> = emptyList(),
         recent: List<Sticker> = emptyList(),
+        packs: List<HeldStickerPack> = emptyList(),
     ) = StickerUi(
         actions = StickerActions(savedHashes, onSave = { savedStickers += it }, onRemove = { removedStickers += it }),
         saved = flowOf(saved),
         recent = flowOf(recent),
         onSend = { sentStickers += it },
+        packs = flowOf(packs),
+        onSendPack = { sentPack += it },
+    )
+
+    private val circle = PackStickerItem("com.example/garden", "circle", "Coral circle", "image/webp", animated = false)
+
+    private fun pack(
+        title: String = "Garden friends",
+        stickers: List<PackStickerItem> = listOf(circle),
+    ) = HeldStickerPack(
+        packKey = stickers.firstOrNull()?.packKey ?: "com.example/$title",
+        callerPackage = "com.example",
+        callerLabel = "Example Stickers",
+        packId = "garden",
+        version = 1,
+        title = title,
+        publisher = "Example Studio",
+        stickers = stickers,
     )
 
     private fun stickerRow(
@@ -1516,6 +1539,70 @@ class ChatScreenContentTest {
 
         assertEquals(listOf(tracked), savedStickers)
         assertTrue(sentStickers.isEmpty())
+    }
+
+    @Test
+    fun anEmptyTrayOpensOnTheFirstPackAndATapSendsWhileItStaysOpen() {
+        // ADR 2026-12.xhy9: nothing saved or sent yet, so the tray opens on the first pack another app added.
+        compose.setContent(content(input = "", state = ChatUiState(myNodeId = "me"), stickers = stickerUi(packs = listOf(pack()))))
+        compose.onNodeWithContentDescription("Stickers").performClick()
+
+        compose.onNodeWithTag("sticker_tab_pack").assertIsSelected().assertTextEquals("Garden friends")
+        // TalkBack reads the label the pack gave the sticker.
+        compose.onNodeWithContentDescription("Coral circle", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("sticker_pack_cell", useUnmergedTree = true).performClick()
+
+        assertEquals(listOf(circle), sentPack)
+        assertTrue(sentStickers.isEmpty())
+        compose.onNodeWithTag("sticker_tray").assertExists()
+    }
+
+    @Test
+    fun aPackStickerOffersNothingToKeepAndTheTrayStillOpensOnWhatWasSaved() {
+        compose.setContent(
+            content(
+                input = "",
+                state = ChatUiState(myNodeId = "me"),
+                stickers = stickerUi(saved = listOf(tracked), packs = listOf(pack())),
+            ),
+        )
+        compose.onNodeWithContentDescription("Stickers").performClick()
+
+        compose.onNodeWithTag("sticker_tab_saved").assertIsSelected()
+        compose.onNodeWithTag("sticker_tab_pack").performClick()
+        // Always there, so nothing to save or remove: a long-press opens no menu.
+        compose.onNodeWithTag("sticker_pack_cell", useUnmergedTree = true).performTouchInput { longClick() }
+        compose.onNodeWithText("Save sticker").assertDoesNotExist()
+        assertTrue(sentPack.isEmpty())
+    }
+
+    @Test
+    fun noPackShowsNoPackTabAndEachPackHeldIsATabOfItsOwn() {
+        compose.setContent(content(input = "", state = ChatUiState(myNodeId = "me"), stickers = stickerUi()))
+        compose.onNodeWithContentDescription("Stickers").performClick()
+
+        compose.onNodeWithTag("sticker_tab_saved").assertExists()
+        compose.onNodeWithTag("sticker_tab_pack").assertDoesNotExist()
+    }
+
+    @Test
+    fun twoPacksAreTwoTabsAndEachShowsItsOwnStickers() {
+        val star = PackStickerItem("com.other/space", "star", "Violet star", "image/webp", animated = false)
+        compose.setContent(
+            content(
+                input = "",
+                state = ChatUiState(myNodeId = "me"),
+                stickers = stickerUi(packs = listOf(pack(), pack(title = "Space", stickers = listOf(star)))),
+            ),
+        )
+        compose.onNodeWithContentDescription("Stickers").performClick()
+
+        compose.onAllNodesWithTag("sticker_tab_pack").assertCountEquals(2)
+        compose.onNodeWithText("Space").performClick()
+        compose.onNodeWithContentDescription("Violet star", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("Coral circle", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("sticker_pack_cell", useUnmergedTree = true).performClick()
+        assertEquals(listOf(star), sentPack)
     }
 
     @Test

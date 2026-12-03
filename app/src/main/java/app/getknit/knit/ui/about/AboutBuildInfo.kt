@@ -107,6 +107,7 @@ internal val BUILD_FLAGS: List<Pair<String, Boolean>> =
         "STT" to BuildConfig.STT,
         "TRANSLATE" to BuildConfig.TRANSLATE,
         "FACE_REDACTION" to BuildConfig.FACE_REDACTION,
+        "STICKER_PACKS" to BuildConfig.STICKER_PACKS,
         "KNIT_ANYWHERE" to BuildConfig.KNIT_ANYWHERE,
         "SEED_DEMO" to BuildConfig.SEED_DEMO,
         "DEMO_DIRECTOR" to BuildConfig.DEMO_DIRECTOR,

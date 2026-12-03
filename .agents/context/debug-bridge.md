@@ -71,8 +71,16 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   (each `plainHash`, `blobHash`, `keyed`, `held`); `save --es id <messageId>` saves the sticker a row shows (an error on a
   row that is not one, or a sealed one whose plaintext name is not learned yet); `remove --es plain <plainHash>` lets
   one go (`blobHeld` after); `send --es plain <plainHash> --es conv <id>` sends a saved or recent one as the tray does,
-  through `ingestPicked` (`reused` names the identity it went out under, `sticker` the flag read at ingest). The
-  receiver's oracle is `STATE`'s `attachmentSticker` on the row.
+  through `ingestPicked` (`reused` names the identity it went out under, `sticker` the flag read at ingest). The sticker
+  packs other apps hand Knit (ADR 2026-12.xhy9): `packs` lists them (`packKey`, `caller`, `version`, `title`,
+  `stickers`); `import` runs the import past its consent dialog on the debug build's test pack (`--es pack <id>`,
+  default `fixture`; `--ei version <n>`, default 1, to try an update), as caller `app.getknit.knit.debug`, replying
+  the importer's result, `packKey`, and a refusal's `reason` and `index`; `unpack --es pack <key>` removes one; and
+  `packsend --es pack <key> --es id <stickerId> --es conv <id>` sends a pack sticker the same way, replying `plainHash`
+  too: the kept bytes pass the ingest unchanged, so a second send's `reused` names the first. The receiver's oracle is
+  `STATE`'s `attachmentSticker` on the row. A build made with `-PstickerPacks=false` answers these four pack ops with an
+  error. `import` passes the asset URIs it builds as its own (no provider owner to check), so the real door's owner and
+  signer checks are the activity's tests, not this op's.
 - `…debug.STATE` — self id/name, transport health, reachable peers, and mesh metrics. Each `transports[]` row carries
   `switchedOff` (Knit has the plane off: the person's Settings switch, `AWARE`, low-power mode or `NANOFF`) and
   `dormant` (Wi-Fi Aware resting, detached, while no phone nearby can use it — GitHub #44, `NANDORM`), and `lowPower`

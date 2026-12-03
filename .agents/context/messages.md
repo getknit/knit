@@ -313,6 +313,27 @@ lines.
   so a caption wraps to the picture. Previews of loaded media wrap in `PreviewMedia` (a Coil preview handler), and the
   picture's spinner starts settled under `LocalInspectionMode`. Tests: `BubbleMediaTest`, `BorderlessMediaBubbleTest`,
   the `MessageBubblePhoto*` / `MessageBubbleVideo` / `MessageBubbleLinkCard` screenshots.
+- **When touching the sticker-pack import — `data/sticker/StickerPackContract`, `StickerPackImporter`
+  (`StickerPackCaller.lineage`), `StickerPackRepository` (`StickerPackSource`, `StickerPackStore`, `Replaced`,
+  `HeldStickerPack`, `PackStickerItem`), `StickerPackEntities.kt` (`sticker_packs`, `sticker_pack_items`),
+  `ContentStickerReader`, `AttachmentStore.stickerBytes` / `door`, `ui/stickers/` (`StickerPackImportActivity` with
+  `ownedBy` / `callerOf`, its view model and screen, `StickerPacksScreen`), `StickerTab` / `PackGrid` in
+  `ui/chat/StickerTray.kt`, `ui/image/PackStickerImage.kt`, `ChatViewModel.sendPackSticker` / `sendStickerBytes` /
+  `stickerPackTabs`, `STICKER_PACKS_WIRED` / `stickerPackModule` / `-PstickerPacks` / `src/stickerPacks/`, or
+  `docs/STICKER_PACKS.md`:** READ ADR 2026-12.xhy9 and the public contract in `docs/STICKER_PACKS.md`. The whole
+  feature is behind `-PstickerPacks` (`BuildConfig.STICKER_PACKS`, read once as `STICKER_PACKS_WIRED` in
+  `di/StickerPackWiring`): on in debug, off in a shipped artifact, where the import activity is not in the manifest and
+  no tab, row or route shows; the tables are in every build. Any app may offer a pack (`ADD_STICKER_PACK`); the person's
+  consent is the gate, the caller is the package Android names (never the request's word), every sticker URI must be on
+  a provider that package owns, a stored pack is pinned to the certificate the caller signs with now, and an update
+  must come from a caller whose rotation history holds that pin. Nothing is read from the provider before Add, and the
+  held-pack check runs again inside the write's transaction. Each sticker is kept as the bytes the sticker door makes of it
+  (`stickerBytes`), so every send passes them through unchanged and reuses its identity; one sticker that is not a
+  sticker refuses the pack. Pack bytes live in their own rows, never in `blobs` (a blob is served to any asker). Knit's
+  code names no sticker app: that keeps the universal APK free of F-Droid's `NonFreeAdd`. Sent as bytes, no wire field.
+  Tests: `StickerPackContractTest`, `StickerPackImporterTest`, `StickerPackRepositoryTest`, `ContentStickerReaderTest`,
+  `StickerPackImportTest`, `StickerPackImportViewModelTest`, `AttachmentStoreIngestTest`'s door cases,
+  `ChatViewModelTest`'s and `ChatScreenContentTest`'s pack cases.
 - **When touching picture previews — `data/image/ThumbHash.kt` / `ThumbFrom.kt` / `PreviewThumbs.kt`,
   `mesh/protocol/Thumb.kt` (`Thumb`, `ThumbSerializer`), `Ingested.thumb`, `MessageContent.thumb` / `ChatContent.thumb`
   (`th`, `MessageContentV2` label 21), `MessageEntity.sealedContent(thumb)`, `compactCopyOf`'s thumb shed,

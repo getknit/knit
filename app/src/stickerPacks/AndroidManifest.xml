@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a build with sticker packs adds to the manifest (docs/STICKER_PACKS.md, ADR 2026-12.xhy9). Not a source set:
+     the build adds this file to a variant only where `BuildConfig.STICKER_PACKS` is on (`-PstickerPacks=`; on in debug,
+     off in a shipped artifact). Without it the action resolves to nothing, which is how a caller learns Knit takes no
+     packs. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- The import: another app offers Knit a pack and the person agrees or not. Exported with no permission, since
+             any app may offer one: the consent is the gate. The caller is whoever Android says started it for a result,
+             never a name the request carries; nothing is read from the caller's provider before the person taps Add,
+             and only content:// URIs on a provider the caller owns are read (OutsideUris, ownedBy). Standard launch
+             mode and its own translucent window, so the result goes back to the caller's task and the window filters
+             obscured touches. -->
+        <activity
+            android:name="app.getknit.knit.ui.stickers.StickerPackImportActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:theme="@style/Theme.Knit.Translucent">
+            <intent-filter>
+                <action android:name="app.getknit.knit.action.ADD_STICKER_PACK" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

@@ -95,10 +95,17 @@ import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.settings.TicketKeyStore
 import app.getknit.knit.data.settings.TranscriptStore
 import app.getknit.knit.data.sticker.Sticker
+import app.getknit.knit.data.sticker.StickerPackCaller
+import app.getknit.knit.data.sticker.StickerPackContract
+import app.getknit.knit.data.sticker.StickerPackImporter
+import app.getknit.knit.data.sticker.StickerPackRepository
+import app.getknit.knit.data.sticker.StickerSourceRead
+import app.getknit.knit.data.sticker.StickerSourceReader
 import app.getknit.knit.data.webp.WebpTranscode
 import app.getknit.knit.demo.DemoCalls
 import app.getknit.knit.di.GROUP_WALKIE_WIRED
 import app.getknit.knit.di.LIVE_CALLS_WIRED
+import app.getknit.knit.di.STICKER_PACKS_WIRED
 import app.getknit.knit.di.WALKIE_WIRED
 import app.getknit.knit.di.demoGoRequested
 import app.getknit.knit.di.loraPlane
@@ -575,7 +582,7 @@ class DebugBridgeReceiver :
                         }
 
                         ACTION_STICKER -> {
-                            handleSticker(intent)
+                            handleSticker(context, intent)
                         }
 
                         ACTION_STATE -> {
@@ -1130,8 +1137,18 @@ class DebugBridgeReceiver :
      * `ChatViewModel.sendSticker` does: the plaintext opened from the named blob, through `ingestPicked` (the identity
      * this phone holds it by, screened for the room), then `sendChat` with no words. It is not the view model's code: a
      * refusal here is a reply, never the composer's toast.
+     *
+     * The sticker packs other apps hand Knit (ADR 2026-12.xhy9): `packs` lists them; `import` runs the import past its
+     * consent dialog on the debug build's own test pack (`assets/stickers/fixture/`, `scripts/gen-sticker-fixture.py`),
+     * through the same checks and store as a real request, as caller `app.getknit.knit.debug` (`--ei version`, default 1,
+     * to try an update; `--es pack` names the pack's id, default `fixture`); `unpack --es pack <key>` removes one; and
+     * `packsend --es pack <key> --es id --es conv` sends a pack sticker as `ChatViewModel.sendPackSticker` does. A build
+     * without sticker packs (`-PstickerPacks=false`) answers each of these four with an error.
      */
-    private suspend fun handleSticker(intent: Intent): JSONObject {
+    private suspend fun handleSticker(
+        context: Context,
+        intent: Intent,
+    ): JSONObject {
         val repo = getKoin().get<StickerRepository>()
         val me = identity.nodeId()
 
@@ -1143,7 +1160,9 @@ class DebugBridgeReceiver :
                 .put("mime", mime)
                 .put("animated", animated)
                 .put("held", false)
-        return when (intent.getStringExtra(EXTRA_OP) ?: "list") {
+        val op = intent.getStringExtra(EXTRA_OP) ?: "list"
+        if (op in PACK_OPS && !STICKER_PACKS_WIRED) return reply("error", "this build takes no sticker packs (-PstickerPacks=false)")
+        return when (op) {
             "list" -> {
                 val saved = repo.observeSaved().first()
                 val recent = repo.observeRecent(me).first()
@@ -1182,8 +1201,53 @@ class DebugBridgeReceiver :
                 sendSticker(intent, repo, me)
             }
 
+            "packs" -> {
+                val packs = getKoin().get<StickerPackRepository>().observePacks().first()
+                reply("ok", "${packs.size} pack(s)").put(
+                    "packs",
+                    JSONArray(
+                        packs.map { pack ->
+                            JSONObject()
+                                .put("packKey", pack.packKey)
+                                .put("caller", pack.callerPackage)
+                                .put("version", pack.version)
+                                .put("title", pack.title)
+                                .put("publisher", pack.publisher)
+                                .put("stickers", JSONArray(pack.stickers.map { it.stickerId }))
+                        },
+                    ),
+                )
+            }
+
+            "import" -> {
+                importFixturePack(context, intent)
+            }
+
+            "unpack" -> {
+                val key = intent.getStringExtra(EXTRA_PACK) ?: return reply("error", "missing 'pack' extra")
+                if (getKoin().get<StickerPackRepository>().remove(key)) reply("ok", "removed $key") else reply("error", "no pack $key")
+            }
+
+            "packsend" -> {
+                val key = intent.getStringExtra(EXTRA_PACK) ?: return reply("error", "missing 'pack' extra")
+                val id = intent.getStringExtra(EXTRA_ID) ?: return reply("error", "missing 'id' extra")
+                val conv = intent.getStringExtra(EXTRA_CONV) ?: return reply("error", "missing 'conv' extra")
+                val packs = getKoin().get<StickerPackRepository>()
+                val mime =
+                    packs
+                        .observePacks()
+                        .first()
+                        .firstOrNull { it.packKey == key }
+                        ?.stickers
+                        ?.firstOrNull { it.stickerId == id }
+                        ?.mime
+                        ?: return reply("error", "no sticker $id in $key")
+                val plain = packs.bytes(key, id) ?: return reply("error", "sticker $id's bytes do not read")
+                sendStickerBytes(plain, mime, conv).put("plainHash", sha256Hex(plain))
+            }
+
             else -> {
-                reply("error", "op is list, save, remove or send")
+                reply("error", "op is list, save, remove, send, packs, import, unpack or packsend")
             }
         }
     }
@@ -1202,9 +1266,82 @@ class DebugBridgeReceiver :
         val key = sticker.blobKey
         val plain =
             if (key == null) stored else AttachmentCrypto.open(stored, b64d(key)) ?: return reply("error", "the key does not open it")
+        return sendStickerBytes(plain, sticker.mime, conv)
+    }
+
+    /**
+     * The import (ADR 2026-12.xhy9) run on the debug build's test pack, past the consent dialog: the same request shape
+     * ([StickerPackContract.parse]), the same importer and store, its stickers read from this APK's assets instead of a
+     * caller's provider. Replies with the importer's result, and the reason and index of a refusal.
+     */
+    private suspend fun importFixturePack(
+        context: Context,
+        intent: Intent,
+    ): JSONObject {
+        val dir = "stickers/fixture"
+        val assets = context.assets
+        val rows =
+            assets.open("$dir/pack.tsv").bufferedReader().useLines { lines ->
+                lines
+                    .filter { it.isNotBlank() && !it.startsWith("#") }
+                    .map { it.split('\t') }
+                    .filter { it.size == 3 }
+                    .toList()
+            }
+        val packId = intent.getStringExtra(EXTRA_PACK) ?: "fixture"
+        val parsed =
+            StickerPackContract.parse(
+                contract = StickerPackContract.VERSION,
+                packId = packId,
+                version = intent.getIntExtra(EXTRA_PACK_VERSION, 1),
+                title = "Test stickers",
+                publisher = "Knit",
+                ids = rows.map { it[0] },
+                labels = rows.map { it[2] },
+                uris = rows.map { "asset:$dir/${it[1]}" },
+                admits = { it.startsWith("asset:$dir/") },
+            )
+        val request =
+            when (parsed) {
+                is StickerPackContract.Parsed.Ok -> parsed.request
+                is StickerPackContract.Parsed.Refused -> return reply("error", "refused: ${parsed.refusal.reason.wire}")
+            }
+        val reader =
+            StickerSourceReader { uri, max ->
+                runCatching { assets.open(uri.removePrefix("asset:")).use { it.readBytes() } }
+                    .fold(
+                        { if (it.size > max) StickerSourceRead.TooLarge else StickerSourceRead.Bytes(it) },
+                        { StickerSourceRead.Unreadable },
+                    )
+            }
+        val importer = StickerPackImporter(getKoin().get<StickerPackRepository>(), reader, attachments::stickerBytes)
+        val caller =
+            StickerPackCaller(
+                packageName = "${context.packageName}.debug",
+                certSha256 = "debug",
+                label = "Knit debug bridge",
+                lineage = setOf("debug"),
+            )
+        val outcome =
+            when (val before = importer.before(request, caller)) {
+                is StickerPackImporter.Before.Done -> before.outcome
+                is StickerPackImporter.Before.Ask -> importer.import(request, caller)
+            }
+        return reply(if (outcome.result.ok) "ok" else "error", outcome.result.wire)
+            .put("packKey", StickerPackContract.packKey(caller.packageName, packId))
+            .put("reason", outcome.refusal?.reason?.wire ?: JSONObject.NULL)
+            .put("index", outcome.refusal?.index ?: JSONObject.NULL)
+    }
+
+    /** A sticker's [plain] bytes through `ingestPicked` (screened for the room) and `sendChat` with no words, to [conv]. */
+    private suspend fun sendStickerBytes(
+        plain: ByteArray,
+        mime: String,
+        conv: String,
+    ): JSONObject {
         val isRoom = Conversations.kindFor(conv) == ConversationKind.NEARBY
         val picked =
-            attachments.ingestPicked(plain, sticker.mime, screen = isRoom) as? AttachmentStore.IngestResult.Success
+            attachments.ingestPicked(plain, mime, screen = isRoom) as? AttachmentStore.IngestResult.Success
                 ?: return reply("error", "ingest failed")
         if (isRoom && picked.flagged) {
             blobs.deleteIfUnreferenced(picked.ingested.hash)
@@ -5825,6 +5962,11 @@ class DebugBridgeReceiver :
         const val EXTRA_INTO = "into"
         const val EXTRA_TYPED = "typed"
         const val EXTRA_ID = "id"
+        const val EXTRA_PACK = "pack"
+        const val EXTRA_PACK_VERSION = "version"
+
+        /** The `STICKER` ops that need sticker packs in the build (`-PstickerPacks`). */
+        private val PACK_OPS = setOf("packs", "import", "unpack", "packsend")
 
         // FLAGBLOB's switches: a poster verdict, the attachment's own (on unless false), and removing it again.
         const val EXTRA_POSTER = "poster"

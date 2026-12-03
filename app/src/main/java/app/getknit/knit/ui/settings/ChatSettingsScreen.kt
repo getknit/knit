@@ -29,6 +29,7 @@ import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.data.settings.BluetoothDownloadLimit
 import app.getknit.knit.di.FACE_REDACTION_WIRED
+import app.getknit.knit.di.STICKER_PACKS_WIRED
 import app.getknit.knit.di.TRANSLATE_WIRED
 import app.getknit.knit.translate.TranslateLang
 import app.getknit.knit.ui.components.BarTitle
@@ -58,6 +59,7 @@ internal data class ChatSettingsForm(
 @Composable
 fun ChatSettingsScreen(
     onBack: () -> Unit,
+    onOpenStickerPacks: () -> Unit = {},
     viewModel: ChatSettingsViewModel = koinViewModel(),
 ) {
     val typingIndicatorsEnabled by viewModel.typingIndicatorsEnabled.collectAsStateWithLifecycle()
@@ -81,6 +83,7 @@ fun ChatSettingsScreen(
                 translateInto = translateInto,
             ),
         onBack = onBack,
+        onOpenStickerPacks = onOpenStickerPacks,
         onToggleTypingIndicators = viewModel::setTypingIndicatorsEnabled,
         onToggleReadReceipts = viewModel::setReadReceiptsEnabled,
         onToggleCoverFaces = viewModel::setCoverFacesEnabled,
@@ -96,6 +99,7 @@ fun ChatSettingsScreen(
 internal fun ChatSettingsScreenContent(
     form: ChatSettingsForm,
     onBack: () -> Unit,
+    onOpenStickerPacks: () -> Unit = {},
     onToggleTypingIndicators: (Boolean) -> Unit = {},
     onToggleReadReceipts: (Boolean) -> Unit = {},
     onToggleCoverFaces: (Boolean) -> Unit = {},
@@ -108,6 +112,7 @@ internal fun ChatSettingsScreenContent(
     // parameter rather than a bare BuildConfig read so the hidden case is previewable and testable.
     showLinkPreviews: Boolean = BuildConfig.INTERNET_PLANE,
     showCoverFaces: Boolean = FACE_REDACTION_WIRED,
+    showStickerPacks: Boolean = STICKER_PACKS_WIRED,
     // Whether this phone has Wi-Fi Aware at all, so the large-download row never promises a plane it lacks.
     wifiAware: Boolean = rememberWifiAwareSupported(),
 ) {
@@ -217,6 +222,17 @@ internal fun ChatSettingsScreenContent(
                         )
                     }
                 }
+            }
+
+            // The sticker packs other apps added (ADR 2026-12.xhy9), to look over and remove. Names no app that offers one;
+            // only in a build that takes packs (`-PstickerPacks`).
+            if (showStickerPacks) {
+                NavigatingRow(
+                    title = stringResource(R.string.settings_sticker_packs_title),
+                    subtitle = stringResource(R.string.settings_sticker_packs_subtitle),
+                    onClick = onOpenStickerPacks,
+                    modifier = Modifier.testTag("settings_sticker_packs"),
+                )
             }
         }
     }

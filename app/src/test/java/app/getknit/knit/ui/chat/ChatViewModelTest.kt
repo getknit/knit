@@ -62,7 +62,10 @@ import app.getknit.knit.data.relay.RelayReach
 import app.getknit.knit.data.settings.ChatMutes
 import app.getknit.knit.data.settings.FakeChatMutes
 import app.getknit.knit.data.settings.SettingsStore
+import app.getknit.knit.data.sticker.HeldStickerPack
+import app.getknit.knit.data.sticker.PackStickerItem
 import app.getknit.knit.data.sticker.Sticker
+import app.getknit.knit.data.sticker.StickerPackSource
 import app.getknit.knit.identity.Alias
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.legal.repoFile
@@ -380,6 +383,7 @@ class ChatViewModelTest {
         faces: FaceDetector? = null,
         mutes: ChatMutes? = null,
         stickers: StickerRepository? = null,
+        stickerPacks: StickerPackSource? = null,
         recorder: VoiceRecorder? = null,
         translation: ChatTranslation? = null,
         previewThumbs: PreviewThumbs? = null,
@@ -424,6 +428,7 @@ class ChatViewModelTest {
         faces = faces,
         mutes = mutes,
         stickers = stickers,
+        stickerPacks = stickerPacks,
         newRecorder = { scope -> recorder ?: VoiceRecorder(context, scope) },
         translation = translation,
         previewThumbs = previewThumbs,
@@ -6965,6 +6970,110 @@ class ChatViewModelTest {
             assertTrue(mesh.sentChats.isEmpty())
             assertEquals(listOf(R.string.sticker_unavailable), events)
             coVerify(exactly = 0) { attachments.ingestPicked(any(), any(), any(), any()) }
+        }
+
+    // --- The sticker packs other apps hand Knit (ADR 2026-12.xhy9) ---
+
+    private val circle = PackStickerItem("com.example/garden", "circle", "Coral circle", "image/webp", animated = false)
+
+    /** One pack holding [circle], whose bytes read as [bytes], or as nothing when null. */
+    private fun packs(bytes: ByteArray?) =
+        object : StickerPackSource {
+            override fun observePacks() =
+                flowOf(
+                    listOf(
+                        HeldStickerPack(
+                            packKey = circle.packKey,
+                            callerPackage = "com.example",
+                            callerLabel = "Example Stickers",
+                            packId = "garden",
+                            version = 1,
+                            title = "Garden friends",
+                            publisher = "Example Studio",
+                            stickers = listOf(circle),
+                        ),
+                    ),
+                )
+
+            override suspend fun bytes(
+                packKey: String,
+                stickerId: String,
+            ) = bytes.takeIf { packKey == circle.packKey && stickerId == circle.stickerId }
+        }
+
+    @Test
+    fun aPackStickerGoesOutAloneAsItsKeptBytesAnswersTheReplyAndSkipsTheFaceReview() =
+        runTest {
+            stubDm(BOB)
+            coEvery { groups.find(BOB) } returns null
+            val webp = "RIFF".toByteArray() + ByteArray(4) + "WEBPVP8X".toByteArray() + ByteArray(18).also { it[4] = 0x10 }
+            val ingested = AttachmentStore.Ingested(hash = "plain", mime = "image/webp", sticker = true)
+            val opened = slot<ByteArray>()
+            coEvery { attachments.ingestPicked(capture(opened), "image/webp", false, any()) } returns
+                AttachmentStore.IngestResult.Success(ingested, flagged = false)
+            val vm = vm(conversationId = BOB, stickerPacks = packs(webp))
+            coverFacesFlow.value = true
+            val sent = mutableListOf<Unit>()
+            val cleared = mutableListOf<Unit>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.stickerSent.collect { sent += it } }
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.clearInput.collect { cleared += it } }
+            val reply = ReplyRef(messageId = "m1", authorId = BOB, author = "Bob", snippet = "lunch?")
+
+            assertEquals(
+                listOf(circle),
+                vm.stickerPackTabs
+                    .first()
+                    .single()
+                    .stickers,
+            )
+            vm.sendPackSticker(circle, reply)
+            advanceUntilIdle()
+
+            assertArrayEquals(webp, opened.captured)
+            val chat = mesh.sentChats.single()
+            assertEquals("", chat.text)
+            assertEquals(ingested, chat.attachment)
+            assertEquals(BOB, chat.recipientId)
+            assertEquals(reply, chat.replyTo)
+            assertEquals(1, sent.size)
+            assertTrue(cleared.isEmpty())
+            assertFalse("the send guard stuck", vm.isSending.value)
+        }
+
+    @Test
+    fun aPackStickerIsScreenedInTheRoomAndRefusedInTheBridgedRoom() =
+        runTest {
+            val webp = byteArrayOf(1, 2, 3)
+            coEvery { attachments.ingestPicked(any(), any(), true, any()) } returns
+                AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash = "plain", mime = "image/webp"), flagged = true)
+            val room = vm(stickerPacks = packs(webp)) // the Nearby room, the one scope that screens
+            room.sendPackSticker(circle, replyTo = null)
+            advanceUntilIdle()
+            assertTrue(mesh.sentChats.isEmpty())
+            coVerify { blobs.deleteIfUnreferenced("plain") }
+
+            val bridged = vm(conversationId = Conversations.MESHTASTIC, stickerPacks = packs(webp))
+            bridged.sendPackSticker(circle, replyTo = null)
+            advanceUntilIdle()
+            coVerify(exactly = 1) { attachments.ingestPicked(any(), any(), any(), any()) }
+            assertTrue(mesh.sentChats.isEmpty())
+        }
+
+    @Test
+    fun aPackStickerWhosePackWasRemovedSaysSoAndARigWithoutPacksShowsNone() =
+        runTest {
+            stubDm(BOB)
+            val vm = vm(conversationId = BOB, stickerPacks = packs(bytes = null))
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+
+            vm.sendPackSticker(circle, replyTo = null)
+            advanceUntilIdle()
+
+            assertTrue(mesh.sentChats.isEmpty())
+            assertEquals(listOf(R.string.sticker_unavailable), events)
+            coVerify(exactly = 0) { attachments.ingestPicked(any(), any(), any(), any()) }
+            assertTrue(vm(conversationId = BOB).stickerPackTabs.first().isEmpty())
         }
 
     @Test

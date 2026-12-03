@@ -88,9 +88,11 @@ inside SQLite (`DatabaseExport`). The mesh keeps running: the live database's wr
 
 Carried (`BackupTables.CARRIED`): `blobs`, `blob_verdicts`, `photo_refusals`, `attachment_holders`, `peers`, `peer_profiles`,
 `peer_badges`, `peer_pq_pins`, `peer_pq_keys`, `met_peers`, `groups`, `group_member_clocks`, `group_roots`, `commons`, `commons_members`,
-`commons_outbox`, `messages`, `reactions`, `pins`, `stickers`, `message_receipts`, `drafts`, `scope_configs`,
-`spool_declared`, `dm_scope_anchors`. Rebuilt on arrival: `messages_fts` (the triggers fill it as the rows land).
-`stickers` is the user's saved stickers (ADR 2026-11.rk6d), each naming a carried blob.
+`commons_outbox`, `messages`, `reactions`, `pins`, `stickers`, `sticker_packs`, `sticker_pack_items`, `message_receipts`,
+`drafts`, `scope_configs`, `spool_declared`, `dm_scope_anchors`. Rebuilt on arrival: `messages_fts` (the triggers fill
+it as the rows land). `stickers` is the user's saved stickers (ADR 2026-11.rk6d), each naming a carried blob.
+`sticker_packs` and `sticker_pack_items` are the sticker packs other apps added (ADR 2026-12.xhy9), each sticker's bytes
+in its own row.
 `peer_profiles` is the signed profile frame each pin came from, public by construction; carried so a restored
 phone can still prove the key of every peer whose frames it will carry again (ADR 2026-09.g64k).
 `peer_pq_pins` and `peer_pq_keys` (DB v42, ADR 2026-11.d97g) are each peer's post-quantum pin and its newest signed

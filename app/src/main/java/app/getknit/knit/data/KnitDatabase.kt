@@ -83,6 +83,9 @@ import app.getknit.knit.data.spoolledger.SpoolUploadDao
 import app.getknit.knit.data.spoolledger.SpoolUploadEntity
 import app.getknit.knit.data.sticker.StickerDao
 import app.getknit.knit.data.sticker.StickerEntity
+import app.getknit.knit.data.sticker.StickerPackDao
+import app.getknit.knit.data.sticker.StickerPackEntity
+import app.getknit.knit.data.sticker.StickerPackItemEntity
 import net.zetetic.database.sqlcipher.SQLiteGlobal
 import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
 
@@ -90,7 +93,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 43
+internal const val KNIT_DB_SCHEMA_VERSION = 44
 
 @Database(
     entities = [
@@ -109,7 +112,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 43
         OwnPresenceKeyEntity::class, PeerPresenceKeyEntity::class, LinkOwedResetEntity::class,
         DmScopeAnchorEntity::class, SpoolUploadEntity::class, SpoolAccountedEntity::class, ReadMarkEntity::class,
         MeshcoreSetupEntity::class, StickerEntity::class, PeerPqPinEntity::class, PeerPqKeysEntity::class,
-        PendingEditEntity::class, EditSeenEntity::class,
+        PendingEditEntity::class, EditSeenEntity::class, StickerPackEntity::class, StickerPackItemEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -356,6 +359,9 @@ internal const val KNIT_DB_SCHEMA_VERSION = 43
     //     tables: `pending_edits`, an edit that landed before its original, and `edit_seen`, every edit frame opened, by
     //     id and author, for 48 h. Both transient, never in a backup. Zero, null and empty on arrival. Migrated by
     //     KnitMigrations.MIGRATION_42_43.
+    // v44: two tables, `sticker_packs` and `sticker_pack_items`, the sticker packs other apps handed Knit through the
+    //     import (`docs/STICKER_PACKS.md`, ADR 2026-12.xhy9), each sticker's bytes in its row and never in `blobs`.
+    //     Local only and carried in a backup; empty on arrival. Migrated by KnitMigrations.MIGRATION_43_44.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -427,6 +433,8 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun pendingEditDao(): PendingEditDao
 
     abstract fun editSeenDao(): EditSeenDao
+
+    abstract fun stickerPackDao(): StickerPackDao
 
     companion object {
         /** The schema version the annotation above declares, for code that must compare against it. */

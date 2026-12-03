@@ -274,6 +274,57 @@ class AttachmentStoreIngestTest {
             assertTrue(again.ingested.sticker)
         }
 
+    // --- The sticker door the sticker-pack import keeps its bytes from (ADR 2026-12.xhy9) ---
+
+    /** The debug build's test pack (`scripts/gen-sticker-fixture.py`), as the unit tests' merged assets carry it. */
+    private fun fixturePack(): List<ByteArray> =
+        listOf("circle", "square", "triangle", "star").map { id ->
+            context.assets.open("stickers/fixture/$id.webp").use { it.readBytes() }
+        }
+
+    @Test
+    fun aCleanPackStickerIsKeptAsItsOwnBytesAndEverySendCarriesThem() =
+        runTest {
+            // The import keeps what the door makes; for a clean lossy WebP that is the file itself, so every send of it
+            // carries the same plaintext and a second send finds the identity the first made (ADR 2026-10.mptm).
+            for (bytes in fixturePack()) {
+                val kept = checkNotNull(store.stickerBytes(bytes))
+                assertTrue(kept.bytes.contentEquals(bytes))
+                assertEquals("image/webp", kept.mime)
+                assertFalse(kept.animated)
+
+                val result = success(store.ingestPicked(kept.bytes, kept.mime))
+                assertEquals(sha256Hex(bytes), result.ingested.hash)
+                assertNull("nothing changed, so no source hash", result.ingested.sourceHash)
+                assertTrue(result.ingested.sticker)
+            }
+        }
+
+    @Test
+    fun aTransparentPngIsKeptAsKnitsOwnWebpWhichTheDoorThenPassesThroughUnchanged() =
+        runTest {
+            val kept = checkNotNull(store.stickerBytes(stickerPng(512)))
+            assertEquals("image/webp", kept.mime)
+            assertTrue(StickerShape.isSticker(kept.bytes))
+
+            // What the import keeps must come back out of the door byte for byte, or each send would change its hash.
+            val again = checkNotNull(store.stickerBytes(kept.bytes))
+            assertTrue(again.bytes.contentEquals(kept.bytes))
+            assertEquals(sha256Hex(kept.bytes), success(store.ingestPicked(kept.bytes, kept.mime)).ingested.hash)
+        }
+
+    @Test
+    fun anythingTheDoorWouldNotSendAsAStickerIsNoPackSticker() =
+        runTest {
+            assertNull("opaque", store.stickerBytes(stickerPng(512, transparent = false)))
+            assertNull("past the sticker canvas", store.stickerBytes(stickerPng(1024)))
+            assertNull("a photo", store.stickerBytes(noisyPhoto()))
+            assertNull("not a picture", store.stickerBytes("hello".toByteArray()))
+            assertNull("cut short", store.stickerBytes(fixturePack().first().copyOf(64)))
+            assertNull("empty", store.stickerBytes(ByteArray(0)))
+            coVerify(exactly = 0) { blobs.insert(any(), any(), any()) }
+        }
+
     // --- The ThumbHash a picture carries (ADR 2026-11.sv25) ---
 
     @Test

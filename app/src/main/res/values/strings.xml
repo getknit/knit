@@ -800,6 +800,39 @@
     <string name="sticker_saved_empty">Long-press a sticker in a chat to save it here.</string>
     <string name="sticker_recent_empty">Stickers you send show up here, including ones from your keyboard.</string>
     <string name="sticker_send">Send sticker</string>
+    <!-- The sticker-pack import (docs/STICKER_PACKS.md): another app offers Knit a pack. %1$s is that app's name as
+         Android gives it; the pack's title and maker are the pack's own words, shown on their own lines. -->
+    <string name="sticker_import_pane">Add sticker pack</string>
+    <string name="sticker_import_request">%1$s wants to add a sticker pack to Knit</string>
+    <string name="sticker_import_update_request">%1$s wants to update a sticker pack in Knit</string>
+    <!-- %1$s is who made the pack, in the pack's own words. -->
+    <string name="sticker_import_by">by %1$s</string>
+    <plurals name="sticker_import_count">
+        <item quantity="one">%d sticker</item>
+        <item quantity="other">%d stickers</item>
+    </plurals>
+    <string name="sticker_import_note">Its name and pictures come from %1$s. You can remove it any time in Settings › Chats › Sticker packs.</string>
+    <string name="sticker_import_add">Add</string>
+    <string name="sticker_import_update">Update</string>
+    <string name="sticker_import_not_now">Not now</string>
+    <string name="sticker_import_adding">Adding stickers…</string>
+    <!-- Toasts after the import; %1$s is the pack's title. -->
+    <string name="sticker_import_added">Added %1$s to your stickers</string>
+    <string name="sticker_import_updated">Updated %1$s</string>
+    <string name="sticker_import_failed">Couldn\'t add this sticker pack</string>
+    <string name="sticker_import_not_ready">Open Knit, then try adding the pack again</string>
+    <string name="sticker_import_signer_changed">A different version of this app added this pack. Remove it in Settings › Chats › Sticker packs, then try again.</string>
+    <string name="sticker_import_storage_full">Knit holds as many sticker packs as it can. Remove one in Settings › Chats › Sticker packs, then try again.</string>
+    <!-- Settings › Chats › Sticker packs: the packs other apps added. -->
+    <string name="settings_sticker_packs_title">Sticker packs</string>
+    <string name="settings_sticker_packs_subtitle">Packs other apps added to your sticker tray</string>
+    <string name="sticker_packs_empty">No sticker packs yet. An app that offers stickers can add a pack to Knit, and its stickers show up in your sticker tray.</string>
+    <!-- Under a pack's name: %1$s is the app that added it, %2$s its sticker count (“24 stickers”). -->
+    <string name="sticker_packs_summary">From %1$s · %2$s</string>
+    <string name="sticker_packs_remove">Remove</string>
+    <!-- %1$s is the pack's title. -->
+    <string name="sticker_packs_remove_title">Remove %1$s?</string>
+    <string name="sticker_packs_remove_body">Its stickers leave your sticker tray. Stickers you already sent stay in your chats.</string>
     <string name="chat_voice_saved_recordings">Saved to Recordings/Knit</string>
     <string name="chat_voice_saved_music">Saved to Music/Knit</string>
     <string name="chat_voice_already_saved">Already saved</string>

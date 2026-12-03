@@ -1,6 +1,5 @@
 package app.getknit.knit.ui.chat
 
-import androidx.annotation.StringRes
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -25,6 +24,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -41,36 +41,62 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.getknit.knit.R
+import app.getknit.knit.data.sticker.HeldStickerPack
+import app.getknit.knit.data.sticker.PackStickerItem
 import app.getknit.knit.data.sticker.Sticker
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.image.PackStickerImage
 import app.getknit.knit.ui.preview.KnitPreview
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 /**
  * What the chat hands the sticker tray and the bubbles (ADR 2026-11.rk6d): the long-press menu's [actions], the tray's
- * two lists as flows the open tray alone collects, and the send a tap makes — the screen's, which adds the reply being
- * drafted.
+ * lists as flows the open tray alone collects, and the sends a tap makes — the screen's, which add the reply being
+ * drafted. [packs] are the sticker packs other apps handed Knit and [onSendPack] sends one of their stickers (ADR
+ * 2026-12.xhy9); each pack is a tab of its own.
  */
 class StickerUi(
     val actions: StickerActions,
     val saved: Flow<List<Sticker>>,
     val recent: Flow<List<Sticker>>,
     val onSend: (Sticker) -> Unit,
+    val packs: Flow<List<HeldStickerPack>> = flowOf(emptyList()),
+    val onSendPack: (PackStickerItem) -> Unit = {},
 )
 
-/** The tray's two tabs. */
-enum class StickerTab(
-    @param:StringRes val label: Int,
-) {
-    Saved(R.string.sticker_tab_saved),
-    Recent(R.string.sticker_tab_recent),
+/**
+ * The tray's tabs: [Saved], [Recent], then a [Pack] per pack held (ADR 2026-12.xhy9). [key] is what the tray remembers
+ * across a configuration change, a plain string so it saves, and the tab's test tag.
+ */
+sealed interface StickerTab {
+    val key: String
+
+    data object Saved : StickerTab {
+        override val key = "saved"
+    }
+
+    data object Recent : StickerTab {
+        override val key = "recent"
+    }
+
+    data class Pack(
+        val pack: HeldStickerPack,
+    ) : StickerTab {
+        override val key = "pack:${pack.packKey}"
+    }
 }
 
 /** The composer's sticker button, at the start of the field: opens the tray. The trailing buttons' shape and inset. */
@@ -107,6 +133,7 @@ internal fun StickerTraySheet(
 ) {
     val saved by stickers.saved.collectAsStateWithLifecycle(initialValue = null)
     val recent by stickers.recent.collectAsStateWithLifecycle(initialValue = null)
+    val packs by stickers.packs.collectAsStateWithLifecycle(initialValue = null)
     InWindowSheet(
         paneTitle = stringResource(R.string.sticker_tray_title),
         onDismiss = onDismiss,
@@ -119,14 +146,18 @@ internal fun StickerTraySheet(
             onSend = stickers.onSend,
             onSave = stickers.actions.onSave,
             onRemove = stickers.actions.onRemove,
+            packs = packs,
+            onSendPack = stickers.onSendPack,
         )
     }
 }
 
 /**
- * The tray's body, stateless apart from the tab and an open cell menu: [saved] and [recent] are null until their first
- * read. It opens on Saved, or on Recent when nothing is saved and something was sent; [initialTab] exists for the
- * previews. A long-press on a cell offers Remove from stickers on a saved one, else Save sticker.
+ * The tray's body, stateless apart from the tab and an open cell menu: [saved], [recent] and [packs] are null until
+ * their first read. It opens on Saved, or on Recent when nothing is saved and something was sent, or on the first pack
+ * when both are read and empty; [initialTab] (a [StickerTab.key]) exists for the previews. A long-press on a saved or
+ * recent cell offers Remove from stickers on a saved one, else Save sticker. Each pack held is a tab named by the pack's
+ * own title, and its cells only send: a pack sticker is always there, so there is nothing to keep.
  */
 @Composable
 internal fun StickerTraySheetContent(
@@ -137,25 +168,33 @@ internal fun StickerTraySheetContent(
     onSave: (Sticker) -> Unit,
     onRemove: (plainHash: String) -> Unit,
     modifier: Modifier = Modifier,
-    initialTab: StickerTab? = null,
+    initialTab: String? = null,
+    packs: List<HeldStickerPack>? = emptyList(),
+    onSendPack: (PackStickerItem) -> Unit = {},
 ) {
     var chosen by rememberSaveable { mutableStateOf(initialTab) }
-    val tab = chosen ?: if (saved.isNullOrEmpty() && !recent.isNullOrEmpty()) StickerTab.Recent else StickerTab.Saved
+    val tabs = listOf(StickerTab.Saved, StickerTab.Recent) + packs.orEmpty().map(StickerTab::Pack)
+    val tab =
+        tabs.firstOrNull { it.key == chosen } ?: when {
+            !saved.isNullOrEmpty() -> StickerTab.Saved
+
+            !recent.isNullOrEmpty() -> StickerTab.Recent
+
+            // Only once both are read: a pack tab that flashed before the saved list landed would be a jump.
+            saved != null && recent != null && !packs.isNullOrEmpty() -> StickerTab.Pack(packs.first())
+
+            else -> StickerTab.Saved
+        }
     Column(
         modifier =
             modifier
                 .fillMaxWidth()
                 .fillMaxHeight(TRAY_HEIGHT_FRACTION),
     ) {
-        PrimaryTabRow(selectedTabIndex = tab.ordinal) {
-            StickerTab.entries.forEach { entry ->
-                Tab(
-                    selected = entry == tab,
-                    onClick = { chosen = entry },
-                    text = { Text(stringResource(entry.label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    modifier = Modifier.testTag("sticker_tab_${entry.name.lowercase()}"),
-                )
-            }
+        StickerTabs(tabs = tabs, selected = tab, onSelect = { chosen = it.key })
+        if (tab is StickerTab.Pack) {
+            PackGrid(tab.pack.stickers, onSendPack)
+            return@Column
         }
         // Nothing until the first read lands: an empty state that flashed before the list would be a lie.
         val shown = (if (tab == StickerTab.Saved) saved else recent) ?: return@Column
@@ -192,6 +231,90 @@ internal fun StickerTraySheetContent(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * The tray's tab row. Saved and Recent alone fill the row as before; with packs it scrolls, each pack's tab its own
+ * title, so a long one or a dozen packs never squeeze the rest.
+ */
+@Composable
+private fun StickerTabs(
+    tabs: List<StickerTab>,
+    selected: StickerTab,
+    onSelect: (StickerTab) -> Unit,
+) {
+    val index = tabs.indexOf(selected)
+    val content: @Composable () -> Unit = {
+        tabs.forEach { entry ->
+            Tab(
+                selected = entry == selected,
+                onClick = { onSelect(entry) },
+                text = { Text(tabLabel(entry), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.testTag(if (entry is StickerTab.Pack) "sticker_tab_pack" else "sticker_tab_${entry.key}"),
+            )
+        }
+    }
+    if (tabs.size <= 2) {
+        PrimaryTabRow(selectedTabIndex = index, tabs = content)
+    } else {
+        PrimaryScrollableTabRow(selectedTabIndex = index, edgePadding = 0.dp, tabs = content)
+    }
+}
+
+@Composable
+private fun tabLabel(tab: StickerTab): String =
+    when (tab) {
+        StickerTab.Saved -> stringResource(R.string.sticker_tab_saved)
+        StickerTab.Recent -> stringResource(R.string.sticker_tab_recent)
+        is StickerTab.Pack -> tab.pack.title
+    }
+
+/** A pack's stickers, in the pack's own order: a tap sends. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PackGrid(
+    pack: List<PackStickerItem>,
+    onSend: (PackStickerItem) -> Unit,
+) {
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(CELL_MIN),
+        modifier = Modifier.fillMaxSize().testTag("sticker_pack_grid"),
+        contentPadding = PaddingValues(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        items(pack, key = { it.stickerId }) { sticker ->
+            val label = sticker.label
+            val sendLabel = stringResource(R.string.sticker_send)
+            Box(
+                modifier =
+                    Modifier
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        // A long-press keeps a plain click's tap from sending what a person held to see a menu, as the
+                        // other tabs offer one; there is nothing to keep, so it does nothing.
+                        .combinedClickable(onClick = { onSend(sticker) }, onLongClick = {}, hapticFeedbackEnabled = false)
+                        // One node TalkBack reads by name and sends with a tap, offering no long-press that does nothing.
+                        .clearAndSetSemantics {
+                            contentDescription = label
+                            role = Role.Button
+                            testTag = "sticker_pack_cell"
+                            onClick(label = sendLabel) {
+                                onSend(sticker)
+                                true
+                            }
+                        }.padding(6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                AsyncImage(
+                    model = PackStickerImage(sticker.packKey, sticker.stickerId, sticker.mime),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().stickerOutline(stickerOutlineColor()),
+                )
             }
         }
     }
@@ -278,5 +401,35 @@ fun StickerTraySavedPreview() =
             onSend = {},
             onSave = {},
             onRemove = {},
+        )
+    }
+
+// Two packs with no bytes behind them, so each cell draws empty: the preview shows the scrolling tabs and the grid.
+private val PREVIEW_PACKS =
+    listOf("Garden friends" to "Example Studio", "Very long sticker pack title" to "Someone").mapIndexed { p, (title, publisher) ->
+        HeldStickerPack(
+            packKey = "com.example/p$p",
+            callerPackage = "com.example",
+            callerLabel = "Example stickers",
+            packId = "p$p",
+            version = 1,
+            title = title,
+            publisher = publisher,
+            stickers = List(6) { PackStickerItem("com.example/p$p", "s$it", "Sticker $it", "image/webp", animated = false) },
+        )
+    }
+
+@Preview
+@Composable
+fun StickerTrayPackPreview() =
+    KnitPreview {
+        StickerTraySheetContent(
+            saved = emptyList(),
+            recent = emptyList(),
+            savedHashes = emptySet(),
+            onSend = {},
+            onSave = {},
+            onRemove = {},
+            packs = PREVIEW_PACKS,
         )
     }

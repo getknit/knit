@@ -14,6 +14,10 @@ import app.getknit.knit.data.crypto.KeystoreSecret
 import app.getknit.knit.data.settings.ContributionJournal
 import app.getknit.knit.data.settings.InboundSettings
 import app.getknit.knit.data.settings.ModelLoadJournal
+import app.getknit.knit.data.sticker.StickerPackCaller
+import app.getknit.knit.data.sticker.StickerPackContract
+import app.getknit.knit.data.sticker.StickerPackStore
+import app.getknit.knit.data.sticker.StickerSourceReader
 import app.getknit.knit.fieldlog.FieldJournal
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.fieldlog.FieldTap
@@ -65,8 +69,21 @@ class KoinGraphVerifyTest {
         // ADR 2026-10.a5yj) where this variant wires them: both on in debug, so a definition either lacks crashes there.
         val translate = listOfNotNull(translateModule()).toTypedArray()
         val directLinks = listOfNotNull(directLinkModule()).toTypedArray()
+        // And the sticker-pack import's (di/StickerPackWiring, ADR 2026-12.xhy9) where this variant wires it.
+        val stickerPacks = listOfNotNull(stickerPackModule()).toTypedArray()
         module {
-            includes(appModule, meshModule, moderationModule, uiModule, *calls, *devView, *faceRedaction, *translate, *directLinks)
+            includes(
+                appModule,
+                meshModule,
+                moderationModule,
+                uiModule,
+                *calls,
+                *devView,
+                *faceRedaction,
+                *translate,
+                *directLinks,
+                *stickerPacks,
+            )
         }.verify(extraTypes = extraTypes + noLiveCalls)
     }
 
@@ -142,6 +159,13 @@ class KoinGraphVerifyTest {
                 CoroutineDispatcher::class,
                 // OutsideUris' authority set, read off the installed manifest by `OutsideUris.of` (#284).
                 Set::class,
+                // The sticker-pack import (ADR 2026-12.xhy9): `get<StickerPackRepository>()` as its store, the
+                // ContentStickerReader built in its definition, and its consent view model's request and caller, handed
+                // over as parameters by the activity.
+                StickerPackStore::class,
+                StickerSourceReader::class,
+                StickerPackContract.Request::class,
+                StickerPackCaller::class,
                 // The LoRa planes by board kind (ADR 2026-11.gsqu, Stage 2): LoraDirectRouter's sinks and LoraStatusRepository's
                 // faces, built in their definitions from each kind's qualified single.
                 Map::class,

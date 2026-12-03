@@ -45,6 +45,10 @@ object BackupTables {
             // The stickers saved to the composer's tray (ADR 2026-11.rk6d): the user's own collection, naming blobs this
             // list carries first.
             "stickers",
+            // The sticker packs other apps handed Knit (ADR 2026-12.xhy9): the user's own choice, re-addable but carried so
+            // a moved phone keeps its tray. Each pack before its stickers.
+            "sticker_packs",
+            "sticker_pack_items",
             "message_receipts",
             "drafts",
             "scope_configs",

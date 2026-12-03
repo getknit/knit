@@ -1,0 +1,339 @@
+package app.getknit.knit.ui.stickers
+
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.ProviderInfo
+import android.content.pm.Signature
+import android.content.pm.SigningInfo
+import android.net.Uri
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.getknit.knit.data.sticker.HeldStickerPack
+import app.getknit.knit.data.sticker.PackStickerItem
+import app.getknit.knit.data.sticker.StickerPackContract
+import app.getknit.knit.data.sticker.StickerPackContract.Parsed
+import app.getknit.knit.data.sticker.StickerPackContract.Reason
+import app.getknit.knit.ui.settings.ChatSettingsForm
+import app.getknit.knit.ui.settings.ChatSettingsScreenContent
+import app.getknit.knit.ui.share.OutsideUris
+import app.getknit.knit.ui.stickers.StickerPackImportViewModel.State
+import app.getknit.knit.ui.theme.KnitTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.GraphicsMode
+import java.security.MessageDigest
+
+/**
+ * The import's Android end (ADR 2026-12.xhy9): a request read off its intent, whose provider owns its URIs, who the
+ * caller is as Android names and signs it, the consent card, and Settings' list.
+ * [app.getknit.knit.data.sticker.StickerPackContractTest] and [app.getknit.knit.data.sticker.StickerPackImporterTest]
+ * cover the rules themselves.
+ */
+@RunWith(AndroidJUnit4::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class StickerPackImportTest {
+    @Suppress("DEPRECATION") // junit4.v2 rules swap in StandardTestDispatcher — a test-semantics migration, see roadmap.md
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val outside = OutsideUris(setOf("${context.packageName}.fileprovider"))
+
+    private fun request(vararg uris: String) =
+        Intent(StickerPackContract.ACTION).apply {
+            putExtra(StickerPackContract.EXTRA_CONTRACT, StickerPackContract.VERSION)
+            putExtra(StickerPackContract.EXTRA_PACK_ID, "garden")
+            putExtra(StickerPackContract.EXTRA_PACK_VERSION, 3)
+            putExtra(StickerPackContract.EXTRA_PACK_TITLE, "Garden friends")
+            putExtra(StickerPackContract.EXTRA_PACK_PUBLISHER, "Example Studio")
+            putExtra(StickerPackContract.EXTRA_STICKER_IDS, Array(uris.size) { "s$it" })
+            putExtra(StickerPackContract.EXTRA_STICKER_LABELS, Array(uris.size) { "Sticker $it" })
+            if (uris.isNotEmpty()) {
+                val clip = ClipData.newUri(context.contentResolver, "stickers", Uri.parse(uris[0]))
+                uris.drop(1).forEach { clip.addItem(ClipData.Item(Uri.parse(it))) }
+                clipData = clip
+            }
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+    @Test
+    fun aRequestIsReadOffItsExtrasAndClipDataInOrder() {
+        val parsed =
+            StickerPackImportActivity.parse(
+                request(
+                    "content://com.example.packs/a",
+                    "content://com.example.packs/b",
+                ),
+                outside,
+                owns = {
+                    true
+                },
+            )
+
+        val ok = (parsed as Parsed.Ok).request
+        assertEquals(3, ok.version)
+        assertEquals(listOf("content://com.example.packs/a", "content://com.example.packs/b"), ok.stickers.map { it.uri })
+        assertEquals(listOf("Sticker 0", "Sticker 1"), ok.stickers.map { it.label })
+    }
+
+    @Test
+    fun knitsOwnProviderAFileUriNoItemsOrAnotherActionAreRefused() {
+        fun reason(intent: Intent) = ((StickerPackImportActivity.parse(intent, outside, owns = { true })) as Parsed.Refused).refusal.reason
+
+        assertEquals(Reason.BadRequest, reason(request("content://${context.packageName}.fileprovider/fieldlog/x")))
+        assertEquals(Reason.BadRequest, reason(request("file:///data/data/${context.packageName}/files/x")))
+        assertEquals(Reason.BadRequest, reason(request()))
+        assertEquals(Reason.BadRequest, reason(request("content://com.example.packs/a").setAction(Intent.ACTION_SEND)))
+    }
+
+    @Test
+    fun oneUriOnAProviderTheCallerDoesNotOwnRefusesTheWholeRequest() {
+        val owned = { uri: Uri -> uri.authority == "com.example.packs" }
+        val parsed =
+            StickerPackImportActivity.parse(
+                request("content://com.example.packs/a", "content://media/external/images/media/7"),
+                outside,
+                owned,
+            )
+
+        assertEquals(Reason.BadRequest, (parsed as Parsed.Refused).refusal.reason)
+    }
+
+    @Test
+    fun aProviderIsTheCallersOnlyWhenAndroidResolvesItsAuthorityToTheCallersPackage() {
+        shadowOf(context.packageManager).installPackage(
+            PackageInfo().apply {
+                packageName = "com.example"
+                applicationInfo = ApplicationInfo().apply { packageName = "com.example" }
+                providers =
+                    arrayOf(
+                        ProviderInfo().apply {
+                            authority = "com.example.packs"
+                            packageName = "com.example"
+                            name = "com.example.PackProvider"
+                        },
+                    )
+            },
+        )
+        val owns = StickerPackImportActivity.ownedBy(context, "com.example")
+
+        assertTrue(owns(Uri.parse("content://com.example.packs/s/0")))
+        assertFalse(
+            "another app's caller",
+            StickerPackImportActivity.ownedBy(context, "org.other")(Uri.parse("content://com.example.packs/s/0")),
+        )
+        assertFalse("an authority Android does not resolve", owns(Uri.parse("content://com.example.unknown/s/0")))
+        assertFalse("another user's", owns(Uri.parse("content://10@com.example.packs/s/0")))
+    }
+
+    @Test
+    fun aPackageAndroidDoesNotKnowIsNoCaller() {
+        assertNull(StickerPackImportActivity.callerOf(context, "com.example.not.installed"))
+    }
+
+    private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun install(
+        packageName: String,
+        signing: SigningInfo,
+    ) = shadowOf(context.packageManager).installPackage(
+        PackageInfo().apply {
+            this.packageName = packageName
+            applicationInfo =
+                ApplicationInfo().apply {
+                    this.packageName = packageName
+                    nonLocalizedLabel = "Example\u202E Stickers"
+                }
+            signingInfo = signing
+        },
+    )
+
+    @Test
+    fun aCallerThatNeverRotatedIsPinnedToItsOneKey() {
+        install("com.example.plain", SigningInfo().also { shadowOf(it).setSignatures(arrayOf(Signature(byteArrayOf(8, 8)))) })
+
+        val caller = checkNotNull(StickerPackImportActivity.callerOf(context, "com.example.plain"))
+
+        assertEquals(sha256(byteArrayOf(8, 8)), caller.certSha256)
+        assertEquals(setOf(sha256(byteArrayOf(8, 8))), caller.lineage)
+    }
+
+    @Test
+    fun aRotatedCallerIsPinnedToItsCurrentKeyWithItsWholeHistoryAsItsLineage() {
+        val original = Signature(byteArrayOf(1, 2, 3))
+        val current = Signature(byteArrayOf(4, 5, 6))
+        install(
+            "com.example",
+            SigningInfo().also {
+                shadowOf(it).setSignatures(arrayOf(current))
+                shadowOf(it).setPastSigningCertificates(arrayOf(original, current))
+            },
+        )
+
+        val caller = checkNotNull(StickerPackImportActivity.callerOf(context, "com.example"))
+
+        assertEquals(sha256(byteArrayOf(4, 5, 6)), caller.certSha256)
+        assertEquals(setOf(sha256(byteArrayOf(1, 2, 3)), sha256(byteArrayOf(4, 5, 6))), caller.lineage)
+        assertEquals("the label is cleaned like the request's words", "Example Stickers", caller.label)
+    }
+
+    @Test
+    fun aCallerWithSeveralSignersIsPinnedToAllOfThemTogether() {
+        val a = Signature(byteArrayOf(9))
+        val b = Signature(byteArrayOf(7))
+        install("com.example.multi", SigningInfo().also { shadowOf(it).setSignatures(arrayOf(a, b)) })
+
+        val caller = checkNotNull(StickerPackImportActivity.callerOf(context, "com.example.multi"))
+
+        val joined = listOf(sha256(byteArrayOf(9)), sha256(byteArrayOf(7))).sorted().joinToString(":")
+        assertEquals(joined, caller.certSha256)
+        assertEquals("one signer alone is not the app", setOf(joined), caller.lineage)
+    }
+
+    private val ask =
+        StickerPackAsk("Example Stickers", callerIcon = null, title = "Garden friends", publisher = "Example Studio", count = 2)
+
+    @Test
+    fun theCardNamesTheCallerAndThePackAndAddsOnlyWhileAsking() {
+        var added = 0
+        var declined = 0
+        compose.setContent {
+            KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = { declined++ }) }
+        }
+
+        compose.onNodeWithText("Example Stickers wants to add a sticker pack to Knit").assertExists()
+        compose.onNodeWithTag("sticker_import_title").assertExists()
+        compose.onNodeWithText("by Example Studio").assertExists()
+        compose.onNodeWithText("2 stickers").assertExists()
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+        compose.onNodeWithTag("sticker_import_add").assertIsEnabled().performClick()
+        compose.onNodeWithTag("sticker_import_decline").performClick()
+        assertEquals(1, added)
+        assertEquals(1, declined)
+    }
+
+    @Test
+    fun addTakesNoTapUntilTheCardHasBeenShownForTheArmingDelay() {
+        // A caller in the foreground can start the import just before a tap it has the person making anyway.
+        var added = 0
+        compose.mainClock.autoAdvance = false
+        compose.setContent { KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = {}) } }
+
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled().performClick()
+        assertEquals(0, added)
+
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+        compose.onNodeWithTag("sticker_import_add").assertIsEnabled().performClick()
+        assertEquals(1, added)
+    }
+
+    /** A window whose focus the test moves, as another window coming over the card would. */
+    private class TestWindow : WindowInfo {
+        override var isWindowFocused by mutableStateOf(true)
+    }
+
+    @Test
+    fun addDisarmsWhenTheWindowLosesFocusAndArmsAgainOnlyAfterTheDelay() {
+        var added = 0
+        val window = TestWindow()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CompositionLocalProvider(LocalWindowInfo provides window) {
+                KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = {}) }
+            }
+        }
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+        compose.onNodeWithTag("sticker_import_add").assertIsEnabled()
+
+        // waitForIdle hands the write to the recomposer; the one frame after it is the composition that sees it.
+        window.isWindowFocused = false
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled()
+
+        // Focus back: a tap that lands at once is the one an app covering the card had the person make.
+        window.isWindowFocused = true
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled().performClick()
+        assertEquals(0, added)
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+        compose.onNodeWithTag("sticker_import_add").assertIsEnabled().performClick()
+        assertEquals(1, added)
+    }
+
+    @Test
+    fun aBuildWithoutStickerPacksShowsNoSettingsRow() {
+        var show by mutableStateOf(true)
+        compose.setContent {
+            KnitTheme { ChatSettingsScreenContent(form = ChatSettingsForm(), onBack = {}, showStickerPacks = show, wifiAware = true) }
+        }
+        compose.onNodeWithTag("settings_sticker_packs").assertExists()
+
+        show = false
+        compose.onNodeWithTag("settings_sticker_packs").assertDoesNotExist()
+    }
+
+    @Test
+    fun anUpdateSaysSoAndNothingCanBeAddedWhileStillChecking() {
+        val state = mutableStateOf<State>(State.Checking)
+        compose.setContent { KnitTheme { StickerPackImportScreen(ask, state.value, onAdd = {}, onDecline = {}) } }
+
+        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled()
+        state.value = State.Asking(update = true)
+        compose.onNodeWithText("Example Stickers wants to update a sticker pack in Knit").assertExists()
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+        compose.onNodeWithText("Update").assertIsEnabled()
+    }
+
+    @Test
+    fun removingAPackAsksFirst() {
+        val removed = mutableListOf<String>()
+        val pack =
+            HeldStickerPack(
+                packKey = "com.example/garden",
+                callerPackage = "com.example",
+                callerLabel = "Example Stickers",
+                packId = "garden",
+                version = 1,
+                title = "Garden friends",
+                publisher = "Example Studio",
+                stickers = listOf(PackStickerItem("com.example/garden", "s", "S", "image/webp", animated = false)),
+            )
+        compose.setContent { KnitTheme { StickerPacksScreenContent(packs = listOf(pack), onBack = {}, onRemove = { removed += it }) } }
+
+        compose.onNodeWithText("From Example Stickers · 1 sticker").assertExists()
+        compose.onNodeWithTag("sticker_pack_remove").performClick()
+        assertTrue("nothing goes before the person confirms", removed.isEmpty())
+        compose.onNodeWithTag("sticker_packs_remove_confirm").performClick()
+        assertEquals(listOf("com.example/garden"), removed)
+    }
+
+    @Test
+    fun noPacksSaysWhatAPackIsAndNamesNoApp() {
+        compose.setContent { KnitTheme { StickerPacksScreenContent(packs = emptyList(), onBack = {}, onRemove = {}) } }
+        compose.onNodeWithTag("sticker_packs_empty").assertExists()
+    }
+}

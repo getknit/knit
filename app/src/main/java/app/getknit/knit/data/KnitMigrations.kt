@@ -965,6 +965,28 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v43 → v44: the sticker packs other apps handed Knit (`docs/STICKER_PACKS.md`, ADR 2026-12.xhy9), one row per
+     * pack and one per sticker, its bytes beside it. Empty on arrival. The SQL must stay byte-equivalent to what Room
+     * generates for `app/schemas/**/44.json`.
+     */
+    val MIGRATION_43_44 =
+        object : Migration(43, 44) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sticker_packs` (`packKey` TEXT NOT NULL, `callerPackage` TEXT NOT NULL, " +
+                        "`callerCertSha256` TEXT NOT NULL, `callerLabel` TEXT NOT NULL, `packId` TEXT NOT NULL, " +
+                        "`version` INTEGER NOT NULL, `title` TEXT NOT NULL, `publisher` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL, PRIMARY KEY(`packKey`))",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `sticker_pack_items` (`packKey` TEXT NOT NULL, `stickerId` TEXT NOT NULL, " +
+                        "`ord` INTEGER NOT NULL, `label` TEXT NOT NULL, `mime` TEXT NOT NULL, `animated` INTEGER NOT NULL, " +
+                        "`bytes` BLOB NOT NULL, PRIMARY KEY(`packKey`, `stickerId`))",
+                )
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -1010,5 +1032,6 @@ object KnitMigrations {
             MIGRATION_40_41,
             MIGRATION_41_42,
             MIGRATION_42_43,
+            MIGRATION_43_44,
         )
 }

@@ -194,6 +194,25 @@ the real PNGs. Keep the `.gitattributes` pattern that narrow. Anything a release
 `preBuild` dependency checks, stays a plain blob; if a future LFS candidate is a release input, it is a plain
 blob too, whatever its size.
 
+## Art that is not GPLv3: sticker packs come from other apps
+
+Knit carries no sticker art of its own beyond the debug build's test pack (`app/src/debug/assets/stickers/fixture/`,
+drawn by `scripts/gen-sticker-fixture.py`, GPLv3). Packs reach Knit through the import (ADR 2026-12.xhy9,
+`docs/STICKER_PACKS.md`): a generic, documented action any app may call, which names no app. The Knit Kins art (©
+Knit Kins, all rights reserved) ships in a separate, private gallery app instead, outside this repository.
+
+The import is behind `-PstickerPacks` (on in debug, off in a shipped artifact). The default lives in source, so
+F-Droid's `-P`-free rebuild resolves it off as the release does; on, the build adds `src/stickerPacks/AndroidManifest.xml`
+(the exported activity) and nothing else that packages. Turning it on in a release changes the manifest, so it is a
+release decision, recorded as an amendment to the ADR.
+
+- **Why not in Knit's APK:** one distribution-key APK serves GitHub, F-Droid, sideload and app-share, and F-Droid
+  accepts non-free art only under a licence that allows redistribution (`NonFreeAssets`); all rights reserved is not
+  enough.
+- **Why Knit's code names no app:** F-Droid labels an app that promotes non-free apps or add-ons `NonFreeAdd`. A link
+  to the gallery may live in the Play bundle only (`bundleRequested`, as `peerUpdateBuilt` is split), never in the
+  universal APK. Not built yet (roadmap).
+
 ## The F-Droid source scanner flagged TensorFlow Lite — and the from-source replacement is broken
 
 **Resolved upstream; kept because the litert decision it explains is permanent.** F-Droid's source scanner

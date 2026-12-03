@@ -330,6 +330,17 @@ val faceRedaction = (project.findProperty("faceRedaction") as? String)?.toBoolea
 val faceRedactionInDebug = faceRedaction
 val faceRedactionInRelease = faceRedaction
 
+// Sticker packs from other apps (ADR 2026-12.xhy9, docs/STICKER_PACKS.md): another app offers Knit a pack through
+// `ADD_STICKER_PACK`, and the person adds it or not. ON in debug, OFF in a shipped artifact until the contract settles,
+// overridable with `-PstickerPacks=true|false`. On, it adds the exported import activity
+// (`src/stickerPacks/AndroidManifest.xml`), so off the action resolves to nothing and no app can reach the door; and it
+// is read once, as `STICKER_PACKS_WIRED` in `di/`, which wires the import, the tray's pack tabs and Settings › Chats ›
+// Sticker packs. The tables (DB v44) are in every build: the schema never depends on a flag. No library of its own, so no
+// lock state moves; not a code strip, and the defaults live in source so F-Droid's -P-free rebuild stays identical.
+val stickerPacks = (project.findProperty("stickerPacks") as? String)?.toBoolean()
+val stickerPacksInDebug = stickerPacks ?: true
+val stickerPacksInRelease = stickerPacks ?: false
+
 // ABIs packaged into the **debug** APK. Debug is unminified and carries both tflite models, so it is
 // ~150 MB before native libs; the four-ABI default adds ~28 MB more, of which the two 32-bit slices are
 // dead weight — every lab Pixel is arm64-v8a and every Gradle-managed emulator image is x86_64, so
@@ -542,6 +553,8 @@ android {
         buildConfigField("boolean", "KNIT_ANYWHERE", (knitAnywhere ?: true).toString())
         // Face redaction is ON unless slim; see `faceRedaction` above.
         buildConfigField("boolean", "FACE_REDACTION", faceRedactionInDebug.toString())
+        // Sticker packs from other apps are ON in debug so the unit suite and a lab build run the import; see `stickerPacks`.
+        buildConfigField("boolean", "STICKER_PACKS", stickerPacksInDebug.toString())
         // Fault injection for the model poison-pill's acceptance test (ADR 037):
         // `-PmodelFaultOnLoad=segv` raises SIGSEGV, `=kill` sends SIGKILL, inside ModelLoadGuard right
         // after the in-flight marker is durably written. They test opposite things: only `segv` produces
@@ -685,6 +698,8 @@ android {
             buildConfigField("boolean", "KNIT_ANYWHERE", (knitAnywhere ?: true).toString())
             // Face redaction is introduced at 2.13.0: on in a shipped artifact, off in the slim APK; see `faceRedaction` above.
             buildConfigField("boolean", "FACE_REDACTION", faceRedactionInRelease.toString())
+            // Sticker packs from other apps are not shipped yet: `-PstickerPacks=true` lights them; see `stickerPacks`.
+            buildConfigField("boolean", "STICKER_PACKS", stickerPacksInRelease.toString())
             // Never ship a fault injector, whatever `-PmodelFaultOnLoad` said.
             buildConfigField("String", "MODEL_FAULT_ON_LOAD", "\"\"")
             // Unsigned when no keystore.properties / KNIT_UPLOAD_* creds are present (see signingConfigs).
@@ -1097,9 +1112,9 @@ androidComponents {
     }
     // What a build with voice calls adds beyond main (see `calls` up top): the call screen's manifest entries, the keep
     // rules libwebrtc's native half needs, and the speech model's download service and Moonshine's keep rule; and the
-    // face detector's model for one with face redaction (see `faceRedaction`). The
-    // runtime is the dependencies block's; these follow the same flags. `keepRules` is @Incubating in AGP 9; it is the
-    // only per-variant door for a keep-rules directory.
+    // face detector's model for one with face redaction (see `faceRedaction`); and the sticker-pack import's activity for
+    // one with sticker packs (see `stickerPacks`). The runtime is the dependencies block's; these follow the same flags.
+    // `keepRules` is @Incubating in AGP 9; it is the only per-variant door for a keep-rules directory.
     @Suppress("UnstableApiUsage")
     onVariants { variant ->
         val debug = variant.buildType == "debug"
@@ -1118,6 +1133,9 @@ androidComponents {
         }
         if (peerUpdateBuilt) {
             variant.sources.manifests.addStaticManifestFile("src/peerUpdate/AndroidManifest.xml")
+        }
+        if (if (debug) stickerPacksInDebug else stickerPacksInRelease) {
+            variant.sources.manifests.addStaticManifestFile("src/stickerPacks/AndroidManifest.xml")
         }
     }
 }
@@ -1651,7 +1669,8 @@ dependencies {
 //   detektDebugAndroidTest    src/androidTest
 //   detektDebugScreenshotTest src/screenshotTest
 //   detektReleaseStubs        src/release (below)
-// src/calls, src/liveCalls and src/stt hold only manifests and keep rules; src/faceRedaction only assets.
+// src/calls, src/liveCalls and src/stt hold only manifests and keep rules; src/faceRedaction only assets; src/peerUpdate
+// and src/stickerPacks only manifests.
 //
 // src/release holds the no-op demo/keystore stubs that release, staging and nonMinifiedRelease compile in place of
 // src/debug's. detektRelease would compile all of release and read src/main a second time for them, so these two

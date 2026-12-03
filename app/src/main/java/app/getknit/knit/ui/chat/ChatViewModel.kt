@@ -85,7 +85,10 @@ import app.getknit.knit.data.relay.planeFor
 import app.getknit.knit.data.relay.reachFor
 import app.getknit.knit.data.settings.ChatMutes
 import app.getknit.knit.data.settings.SettingsStore
+import app.getknit.knit.data.sticker.HeldStickerPack
+import app.getknit.knit.data.sticker.PackStickerItem
 import app.getknit.knit.data.sticker.Sticker
+import app.getknit.knit.data.sticker.StickerPackSource
 import app.getknit.knit.data.video.VideoEncodePolicy
 import app.getknit.knit.di.FACE_REDACTION_WIRED
 import app.getknit.knit.di.TRANSLATE_WIRED
@@ -948,6 +951,8 @@ class ChatViewModel(
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
+    // The sticker packs other apps handed Knit (ADR 2026-12.xhy9): null in a rig that wires none, which shows no pack tab.
+    private val stickerPacks: StickerPackSource? = null,
     // A group's Mesh call button and band (ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`): it joins the
     // group's call. Null everywhere else, which offers a group no call.
     private val groupWalkie: GroupWalkieEntry? = null,
@@ -1401,6 +1406,9 @@ class ChatViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     val recentStickers: Flow<List<Sticker>> =
         stickers?.let { repo -> myNodeId.filterNotNull().flatMapLatest { repo.observeRecent(it) } } ?: flowOf(emptyList())
+
+    /** The tray's pack tabs (ADR 2026-12.xhy9): one per pack held, in the order added; none shows no tab. */
+    val stickerPackTabs: Flow<List<HeldStickerPack>> = stickerPacks?.observePacks() ?: flowOf(emptyList())
 
     /**
      * The rows the window returned, paired with the limit that produced them. The pairing is load-bearing:
@@ -3720,7 +3728,36 @@ class ChatViewModel(
         sticker: Sticker,
         replyTo: ReplyRef?,
     ) {
-        if (stickers == null || isBridged || state.value.commonsStale) return
+        if (stickers == null) return
+        sendStickerBytes(sticker.mime, replyTo) { export.plaintext(sticker.blobHash, sticker.blobKey) }
+    }
+
+    /**
+     * Sends [sticker], one of a pack another app handed Knit (ADR 2026-12.xhy9), from the tray at once, as [sendSticker]
+     * sends a saved one: its bytes are read from the pack's rows and take the same ingest, refusal, route and send guard,
+     * with no Cover faces review (a sticker, as the keyboard's are). The import kept the bytes Knit's sticker door makes,
+     * so the ingest passes them through unchanged: a sticker sent twice goes out under the identity its first send made,
+     * and lands in Recent like any sticker this phone sent.
+     */
+    fun sendPackSticker(
+        sticker: PackStickerItem,
+        replyTo: ReplyRef?,
+    ) {
+        val packs = stickerPacks ?: return
+        sendStickerBytes(sticker.mime, replyTo) { packs.bytes(sticker.packKey, sticker.stickerId) }
+    }
+
+    /**
+     * The tray's send: [plaintext] read under the composer's send guard, then through [AttachmentStore.ingestPicked],
+     * [refusalOf] and [route] as a message with no words that answers [replyTo]. Refused where the composer is: the
+     * bridged room and a commons not joined. A send refused or failed keeps nothing it staged.
+     */
+    private fun sendStickerBytes(
+        mime: String,
+        replyTo: ReplyRef?,
+        plaintext: suspend () -> ByteArray?,
+    ) {
+        if (isBridged || state.value.commonsStale) return
         if (_isSending.value) return
         _isSending.value = true
         viewModelScope.launch {
@@ -3730,8 +3767,8 @@ class ChatViewModel(
                     _events.tryEmit(R.string.chat_gone)
                     return@launch
                 }
-                val plain = export.plaintext(sticker.blobHash, sticker.blobKey)
-                val result = plain?.let { attachments.ingestPicked(it, sticker.mime, screen = isRoom, fitBytes = photoFit()) }
+                val plain = plaintext()
+                val result = plain?.let { attachments.ingestPicked(it, mime, screen = isRoom, fitBytes = photoFit()) }
                 if (result !is AttachmentStore.IngestResult.Success) {
                     _events.tryEmit(R.string.sticker_unavailable)
                     return@launch

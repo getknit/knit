@@ -14,4 +14,14 @@
         <item name="android:windowBackground">@color/splash_background</item>
         <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/splash_background</item>
     </style>
+
+    <!-- The sticker-pack import's consent (ui/stickers/StickerPackImportActivity): a see-through window over the app that
+         asked, its scrim and card drawn by Compose, so the dialog lives in one window whose obscured touches are
+         filtered. -->
+    <style name="Theme.Knit.Translucent" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
+    </style>
 </resources>

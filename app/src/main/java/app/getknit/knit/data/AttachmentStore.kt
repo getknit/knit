@@ -598,22 +598,7 @@ class AttachmentStore(
     ): IngestResult {
         val kind = held?.let(FileTypes::imageMimeOf) ?: sourceMime
         val (mime, bytes) =
-            if (kind == "image/gif") {
-                // Re-encode the GIF as a smaller animated WebP (its per-frame VP8 compression beats GIF's
-                // 256-colour LZW even at the same dimensions, and Coil's AnimatedImageDecoder plays it like
-                // a GIF). Keep the raw GIF only if that somehow isn't smaller, so a GIF is never regressed.
-                val raw = readRaw() ?: return IngestResult.Failed(IngestResult.Reason.Unreadable)
-                val webp = WebpTranscode.shrink(raw, GIF_MAX_DIMENSION, GIF_MAX_FPS, GIF_WEBP_QUALITY)
-                if (webp != null) "image/webp" to webp else "image/gif" to raw
-            } else {
-                held?.let(::animated)
-                    ?: fitted(
-                        held?.let(::passThrough)
-                            ?: reencoded(decodeOriented() ?: return IngestResult.Failed(IngestResult.Reason.Unreadable)),
-                        fitBytes,
-                        decodeOriented,
-                    )
-            }
+            door(kind, held, readRaw, decodeOriented, fitBytes) ?: return IngestResult.Failed(IngestResult.Reason.Unreadable)
         failureFor(bytes)?.let { return it }
         // Screen the exact bytes we store and transmit (decoded at the receiver's bound), so the
         // send-side verdict matches what the recipient computes rather than scoring the sharper,
@@ -633,6 +618,60 @@ class AttachmentStore(
             ),
             flagged,
         )
+    }
+
+    /**
+     * The door a picture takes in, by its [kind]: a GIF re-encoded as an animated WebP, an animation kept ([animated]),
+     * a clean still kept as its own pixels ([passThrough]), or anything else decoded and encoded afresh ([reencoded]),
+     * then [fitted] to [fitBytes]. Null when the source will not read or decode.
+     */
+    private fun door(
+        kind: String?,
+        held: ByteArray?,
+        readRaw: () -> ByteArray?,
+        decodeOriented: () -> Bitmap?,
+        fitBytes: Int?,
+    ): Pair<String, ByteArray>? {
+        if (kind == "image/gif") {
+            // Re-encode the GIF as a smaller animated WebP (its per-frame VP8 compression beats GIF's
+            // 256-colour LZW even at the same dimensions, and Coil's AnimatedImageDecoder plays it like
+            // a GIF). Keep the raw GIF only if that somehow isn't smaller, so a GIF is never regressed.
+            val raw = readRaw() ?: return null
+            val webp = WebpTranscode.shrink(raw, GIF_MAX_DIMENSION, GIF_MAX_FPS, GIF_WEBP_QUALITY)
+            return if (webp != null) "image/webp" to webp else "image/gif" to raw
+        }
+        held?.let(::animated)?.let { return it }
+        val still = held?.let(::passThrough) ?: reencoded(decodeOriented() ?: return null)
+        return fitted(still, fitBytes, decodeOriented)
+    }
+
+    /** A sticker as Knit keeps and sends it: [bytes] of type [mime], [animated] when it has frames. */
+    class StickerBytes(
+        val mime: String,
+        val bytes: ByteArray,
+        val animated: Boolean,
+    )
+
+    /**
+     * What a send would make of [raw] — the same door, with no relay to fit, nothing stored and nothing screened — when
+     * that is a sticker ([StickerShape.isSticker]); null for anything else, and for bytes that will not decode. The
+     * sticker-pack import keeps exactly these bytes (ADR 2026-12.xhy9), so every send of a pack sticker passes through
+     * this door again unchanged: a clean lossy WebP and a stripped animation come out as they went in, and a still the
+     * door re-encodes comes out as Knit's own WebP, which it never re-encodes twice. CPU work: call it off the main
+     * thread.
+     */
+    fun stickerBytes(raw: ByteArray): StickerBytes? {
+        if (raw.isEmpty()) return null
+        val (mime, bytes) =
+            door(
+                kind = FileTypes.imageMimeOf(raw),
+                held = raw,
+                readRaw = { raw },
+                decodeOriented = { decodeOrientedBounded(raw, MAX_DIMENSION) },
+                fitBytes = null,
+            ) ?: return null
+        if (failureFor(bytes) != null || !StickerShape.isSticker(bytes)) return null
+        return StickerBytes(mime, bytes, AnimatedImage.isAnimated(bytes))
     }
 
     /** [bitmap] bounded to [MAX_DIMENSION] and encoded afresh — the long way, and one generation of loss. */

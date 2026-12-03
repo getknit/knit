@@ -65,6 +65,7 @@ import app.getknit.knit.ui.chat.StagedLinkTilePreview
 import app.getknit.knit.ui.chat.StagedLocationTileFailedPreview
 import app.getknit.knit.ui.chat.StagedLocationTileReadyPreview
 import app.getknit.knit.ui.chat.StickerTrayEmptyPreview
+import app.getknit.knit.ui.chat.StickerTrayPackPreview
 import app.getknit.knit.ui.chat.StickerTraySavedPreview
 import app.getknit.knit.ui.chat.SystemNoticePreview
 import app.getknit.knit.ui.chat.TapToDownloadBluetoothOnlyPreview
@@ -410,6 +411,11 @@ fun StickerTrayEmpty() = StickerTrayEmptyPreview()
 @ComponentShots
 @Composable
 fun StickerTraySaved() = StickerTraySavedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun StickerTrayPack() = StickerTrayPackPreview()
 
 @PreviewTest
 @ComponentShots

@@ -435,6 +435,9 @@ val appModule =
         // The composer's sticker tray (ADR 2026-11.rk6d): saved stickers name blobs, and BlobRepository lets them go.
         single { get<KnitDatabase>().stickerDao() }
         single { StickerRepository(get(), get(), get()) }
+        // The sticker packs other apps handed Knit (ADR 2026-12.xhy9), kept in their own rows. The DAO is in every build,
+        // as the tables are; the import and what reads the packs are `di/StickerPackWiring`'s.
+        single { get<KnitDatabase>().stickerPackDao() }
         single { GroupRepository(get(), get(), get(), get(), get(), changes = get()) }
         // Store-and-forward custody for DMs, backed by the encrypted forward_store table. Takes the shared
         // StoreDigest (from meshModule) so every carry-store mutation keeps the cue-plane content digest in sync, and the

@@ -13,6 +13,7 @@ import app.getknit.knit.data.blob.BlobDao
 import app.getknit.knit.data.commons.CommonsRepository
 import app.getknit.knit.data.settings.HomeStore
 import app.getknit.knit.data.settings.SettingsStore
+import app.getknit.knit.data.sticker.StickerPackDao
 import app.getknit.knit.di.appModule
 import app.getknit.knit.di.callModule
 import app.getknit.knit.di.devViewModule
@@ -23,6 +24,7 @@ import app.getknit.knit.di.moderationModule
 import app.getknit.knit.di.seedDemoIfEnabled
 import app.getknit.knit.di.startCallsIfWired
 import app.getknit.knit.di.startDemoDirectorIfEnabled
+import app.getknit.knit.di.stickerPackModule
 import app.getknit.knit.di.translateModule
 import app.getknit.knit.di.uiModule
 import app.getknit.knit.mesh.power.AppVisibility
@@ -35,6 +37,8 @@ import app.getknit.knit.ui.image.BlobFetcher
 import app.getknit.knit.ui.image.BlobKeyer
 import app.getknit.knit.ui.image.LinkCardFetcher
 import app.getknit.knit.ui.image.LinkCardKeyer
+import app.getknit.knit.ui.image.PackStickerFetcher
+import app.getknit.knit.ui.image.PackStickerKeyer
 import app.getknit.knit.ui.theme.ThemePreferences
 import app.getknit.knit.update.PeerUpdates
 import app.getknit.knit.update.UpdateStaging
@@ -57,6 +61,7 @@ class KnitApplication :
     // Resolved lazily — first touched in newImageLoader(), which Coil calls well after startKoin().
     private val blobDao: BlobDao by inject()
     private val linkCards: LinkCardStore by inject()
+    private val stickerPacks: StickerPackDao by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -81,12 +86,7 @@ class KnitApplication :
             startKoin {
                 androidLogger()
                 androidContext(this@KnitApplication)
-                // The voice calls' graph exists only in a build that wires them (di/CallWiring, debug today); the translation
-                // spike's only in a debug build made with -Ptranslate=true (di/TranslateWiring).
-                modules(
-                    listOf(appModule, meshModule, moderationModule, uiModule) +
-                        listOfNotNull(callModule(), translateModule(), devViewModule(), directLinkModule(), faceRedactionModule()),
-                )
+                modules(knitModules())
             }
         // Register the message notification channel up front so it appears in system settings.
         koinApp.koin.get<Notifier>().createChannel()
@@ -184,10 +184,27 @@ class KnitApplication :
     }
 
     /**
+     * Every Koin module this build wires. The voice calls' graph exists only in a build that wires them (di/CallWiring,
+     * debug today); the translation spike's only in a debug build made with -Ptranslate=true (di/TranslateWiring); the
+     * sticker-pack import's only with -PstickerPacks (di/StickerPackWiring).
+     */
+    private fun knitModules() =
+        listOf(appModule, meshModule, moderationModule, uiModule) +
+            listOfNotNull(
+                callModule(),
+                translateModule(),
+                devViewModule(),
+                directLinkModule(),
+                faceRedactionModule(),
+                stickerPackModule(),
+            )
+
+    /**
      * App-wide Coil loader. Images come exclusively from the encrypted `blobs` table via
      * [BlobFetcher]/[BlobKeyer] — and, for the picture inside a link-preview card, through the card store via
-     * [LinkCardFetcher]/[LinkCardKeyer]; there is deliberately no network fetcher, so nothing in the app can
-     * load a URL. The disk cache is disabled so decrypted bytes are never persisted to disk (only the
+     * [LinkCardFetcher]/[LinkCardKeyer], and for a sticker of a pack another app handed Knit, from the pack's own rows
+     * via [PackStickerFetcher]/[PackStickerKeyer] (ADR 2026-12.xhy9); there is deliberately no network fetcher, so
+     * nothing in the app can load a URL. The disk cache is disabled so decrypted bytes are never persisted to disk (only the
      * in-memory bitmap cache is used). The animated decoder keeps GIFs/WebP animating.
      */
     override fun newImageLoader(context: PlatformContext): ImageLoader =
@@ -199,6 +216,8 @@ class KnitApplication :
                 add(BlobFetcher.Factory(blobDao))
                 add(LinkCardKeyer())
                 add(LinkCardFetcher.Factory(linkCards))
+                add(PackStickerKeyer())
+                add(PackStickerFetcher.Factory(stickerPacks))
                 add(AnimatedImageDecoder.Factory())
             }.build()
 

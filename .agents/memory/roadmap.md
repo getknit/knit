@@ -185,6 +185,20 @@ doc). **Don't start a deferred item without explicit direction.**
   waits on measured frame sizes, a two-pocket lab scenario and a firmware slot read-back. Stage 1 would be Meshtastic
   on Android behind a build flag, off in release.
 
+- **Sticker packs from other apps, and what comes after the import** (2026-12-02, ADR 2026-12.xhy9). The import
+  is built, behind `-PstickerPacks` (on in debug, off in a shipped artifact); the Knit Kins ship from a separate,
+  private gallery app.
+  - **On in a shipped artifact:** after the device trials the ADR names (a timed tap from a second app, a stalling
+    provider, a malformed bundle on API 29–32, a two-phone send), an ADR amendment and a `CHANGELOG.md` entry.
+  - **A "Find sticker packs" link in the Play bundle only** (`bundleRequested`), once the gallery is on Play. Never in
+    the universal APK: F-Droid's `NonFreeAdd`.
+  - **Paid packs** as Play in-app products in the gallery; ADR 2026-10.fm8z needs a line that sold packs are not
+    supporter perks.
+  - **A pack id on the wire:** a phone holding the pack draws the sticker without pulling it, so it crosses LoRa in one
+    packet. A paired change with knit-ios.
+  - **Emoji tags per sticker** for a tray search, and **a status query** so a gallery can show which packs Knit holds.
+  - **An iOS tray** for packs.
+
 - **Stories, and the stitched ring that marks them** (2026-11-09; designed 2026-11-14 in ADR 2026-11.7527, Proposed,
   for GitHub #20). Knit has no stories or status posts yet. The design: a story to contacts is one DM-form `chat`
   frame addressed to an audience tag and sealed under an audience sender key, which the poster hands each member

@@ -161,6 +161,7 @@ SAFE = {
     "SettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ShareTargetScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
     "StartingPointScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "StickerPacksScreenContent": "Scaffold body: a lazy list last, Remove in each row; the empty state is one short text",
     "StorageUnavailableScreen": "one scrolling column, its buttons inside",
     "WelcomePage": "a scrolling column; the onboarding footer is fixed",
     "YourMeshScreenContent": "Scaffold body: one scrolling column, its controls inside",
