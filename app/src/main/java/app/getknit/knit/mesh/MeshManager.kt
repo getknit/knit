@@ -745,6 +745,23 @@ class MeshManager(
         messages.conversationsOfAttachment(hash).mapNotNull { addresseesOfConversation(it) }
 
     /**
+     * When the newest message naming blob [hash], in a conversation addressed to both this phone and [peerId], reached
+     * this phone on our own clock (`MessageDao.attachmentNamedAt`), or null when none says: what a contact's decline is
+     * weighed against before a direct link is raised for it (`DirectLinks.raiseBulk`, `docs/DIRECT_LINKS.md` L-2-6).
+     */
+    suspend fun blobNamedAt(
+        hash: String,
+        peerId: String,
+    ): Long? {
+        val me = identity.nodeId()
+        return messages
+            .attachmentNamedAt(hash, me)
+            .filter { row -> addresseesOfConversation(row.conversationId)?.let { me in it && peerId in it } == true }
+            .mapNotNull { it.at }
+            .maxOrNull()
+    }
+
+    /**
      * A contact's direct link to [peerId] was adopted (ADR 2026-10.a5yj): a push answered to an earlier link of theirs may
      * have died with it, so custody answers their next digest in full. The only reset: a link replaced under a peer that
      * stays a neighbour never shows in the neighbour set, and the newcomer pass runs after the link-up's first digests

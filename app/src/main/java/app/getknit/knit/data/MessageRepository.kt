@@ -7,6 +7,7 @@ import app.getknit.knit.data.message.AttachmentIdentityRow
 import app.getknit.knit.data.message.AttachmentNamer
 import app.getknit.knit.data.message.CommonsAttachmentRow
 import app.getknit.knit.data.message.ConversationActivity
+import app.getknit.knit.data.message.ConversationAt
 import app.getknit.knit.data.message.ConversationSender
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
@@ -269,6 +270,12 @@ class MessageRepository(
 
     /** Every conversation naming attachment [hash] (`MessageDao.conversationsOfAttachment`). */
     suspend fun conversationsOfAttachment(hash: String): List<String> = dao.conversationsOfAttachment(hash)
+
+    /** Each conversation naming attachment [hash], with when its newest such row reached us (`MessageDao.attachmentNamedAt`). */
+    suspend fun attachmentNamedAt(
+        hash: String,
+        me: String,
+    ): List<ConversationAt> = dao.attachmentNamedAt(hash, me)
 
     /** At most [limit] messages naming attachment [hash], with their threads (`MessageDao.namingAttachment`). */
     suspend fun namingAttachment(

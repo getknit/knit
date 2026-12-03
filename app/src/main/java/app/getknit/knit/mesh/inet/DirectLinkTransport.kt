@@ -97,9 +97,10 @@ class DirectLinkTransport(
     private val onHold: (peerId: String) -> Boolean = { false },
     // Whether the link to a peer was made free (`DirectLinks.freeLinkTo`, L-7-11): stamped before the link is adopted.
     private val freeLink: (peerId: String) -> Boolean = { false },
-    // An attachment's ask for a free link beside a radio (`DirectLinks.raiseBulk`), whether the pair qualifies for one
-    // (`DirectLinks.mayRaiseBulk`), and whether one is up or being raised (`DirectLinks.bulkUnderWay`). The links decide.
-    private val onBulk: suspend (peerId: String) -> Boolean = { false },
+    // An attachment's ask for a free link beside a radio (`DirectLinks.raiseBulk`, with when the pair's newest message
+    // naming it reached this phone), whether the pair qualifies for one (`DirectLinks.mayRaiseBulk`), and whether one is
+    // up or being raised (`DirectLinks.bulkUnderWay`). The links decide.
+    private val onBulk: suspend (peerId: String, namedAt: Long?) -> Boolean = { _, _ -> false },
     private val bulkMay: suspend (peerId: String) -> Boolean = { false },
     private val bulkRaising: (peerId: String) -> Boolean = { false },
     private val handshakeMs: Long = HANDSHAKE_MS,
@@ -453,11 +454,16 @@ class DirectLinkTransport(
     override fun holdLink(nodeId: String): Boolean = running && onHold(nodeId)
 
     // An attachment beside a radio (L-7-11): a free link, held or raised, only for a blob the link would carry to [nodeId]
-    // — one addressed to it, as [sendFile] admits — so no link is raised for a copy it would refuse.
+    // — one addressed to it, as [sendFile] admits — so no link is raised for a copy it would refuse. When the pair's
+    // newest message naming it got here goes with it: a decline holds back only what is not newer (L-2-6).
     override suspend fun raiseFreeLink(
         nodeId: String,
         blobKey: String,
-    ): Boolean = running && blobView(nodeId)?.admitsBlob(blobKey) == true && onBulk(nodeId)
+    ): Boolean {
+        if (!running) return false
+        val view = blobView(nodeId)?.takeIf { it.admitsBlob(blobKey) } ?: return false
+        return onBulk(nodeId, view.blobNamedAt(blobKey))
+    }
 
     // Read whether the plane runs or not: an asker in low-power mode is still asked over a link it will not answer, and
     // waits as long as the holder does (L-7-11).

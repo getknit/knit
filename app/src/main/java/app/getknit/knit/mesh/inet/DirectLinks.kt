@@ -440,11 +440,20 @@ class DirectLinks(
      * composite's `raiseFreeLink`): true when one is up, or an attempt to [peerId] is under way, or one starts now —
      * [LinkWhy.BULK], through [offer]'s own rules. False, so the radio carries it at once, when this phone's network is
      * metered, a link that is not free is up, the contact does not qualify or no lane would carry the offer, it is
-     * waiting out a backoff, it declined (L-2-6) or refused as metered in the last [METERED_RETRY_MS], or
+     * waiting out a backoff, it declined (L-2-6) since [namedAt] or refused as metered in the last [METERED_RETRY_MS], or
      * [LinkDemandPolicy.MAX_LINKS] links are up or being offered. Never waits for the attempt.
+     *
+     * [namedAt] is when the newest message naming the attachment, in a conversation addressed to both ends, reached this
+     * phone, on this phone's clock (`MeshManager.blobNamedAt`), or null when none says. A decline holds back only what is
+     * not newer than it, as it does the demand's rows (L-2-6): a file sent after the contact declined is offered for,
+     * and its person may have switched links back on since. Null counts as older, so a copy re-served to a contact whose
+     * links are off asks nothing.
      */
-    suspend fun raiseBulk(peerId: String): Boolean {
-        bulkVerdict(peerId)?.let { return it }
+    suspend fun raiseBulk(
+        peerId: String,
+        namedAt: Long? = null,
+    ): Boolean {
+        bulkVerdict(peerId, namedAt)?.let { return it }
         // Marked before the attempt is placed, so a copy waiting on [bulkUnderWay] never reads the gap as an attempt ended.
         raising += peerId
         scope.launch {
@@ -473,20 +482,26 @@ class DirectLinks(
     // [raiseBulk]'s answer without starting anything: true when a free link is up or an attempt is under way, false when
     // none will come, null when one may start now.
     @Suppress("ReturnCount") // a ladder of refusals, each sending the file over the radio at once
-    private suspend fun bulkVerdict(peerId: String): Boolean? {
+    private suspend fun bulkVerdict(
+        peerId: String,
+        namedAt: Long?,
+    ): Boolean? {
         if (bulkUnderWay(peerId)) return true
         if (!enabled() || metered(true) || peerId == selfId()) return false
-        if (links.value.containsKey(peerId) || bulkHeldBack(peerId)) return false
+        if (links.value.containsKey(peerId) || bulkHeldBack(peerId, namedAt)) return false
         if (!peers.mayOffer(peerId) || !peers.canSignal(peerId)) return false
         return null
     }
 
-    // Whether [peerId] waits before a [raiseBulk] offers it a link: its backoff, a decline (L-2-6) or a recent metered
-    // refusal of ours to it (L-7-11), or every link slot taken.
-    private fun bulkHeldBack(peerId: String): Boolean {
+    // Whether [peerId] waits before a [raiseBulk] offers it a link: its backoff, a decline (L-2-6) no older than the file
+    // ([namedAt]) or a recent metered refusal of ours to it (L-7-11), or every link slot taken.
+    private fun bulkHeldBack(
+        peerId: String,
+        namedAt: Long?,
+    ): Boolean {
         val now = clock()
         return now < (nextTryAt[peerId] ?: 0L) ||
-            declined.containsKey(peerId) ||
+            declined[peerId]?.let { namedAt == null || namedAt <= it } == true ||
             meteredRefusals[peerId]?.let { now - it < METERED_RETRY_MS } == true ||
             links.value.size + attempts.size >= LinkDemandPolicy.MAX_LINKS
     }

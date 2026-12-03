@@ -368,6 +368,34 @@ class DirectLinksTest {
         }
 
     @Test
+    fun aDeclineHoldsBackABulkRaiseOnlyForAFileNoNewerThanIt() =
+        runTest {
+            val net = FakeLinkNet().withStun()
+            val (a, b) = pair(net.phone(Nat.PORT_RESTRICTED, v4(81, 2, 3, 4)), net.phone(Nat.PORT_RESTRICTED, v4(91, 5, 6, 7)))
+            a.radio = true
+            b.radio = true
+            b.enabled = false
+            b.declining = true
+            assertEquals(LinkOutcome.DECLINED, a.links.offer(b.id, why = LinkWhy.BULK))
+            val declined = checkNotNull(a.links.declinedAt(b.id))
+            assertFalse("a file sent before the decline", a.links.raiseBulk(b.id, namedAt = declined - 1))
+            assertFalse("a file as old as the decline", a.links.raiseBulk(b.id, namedAt = declined))
+            assertFalse("a file nothing dates counts as older", a.links.raiseBulk(b.id))
+            // Any offer a raise launched would have sent its signal by now.
+            testScheduler.runCurrent()
+            assertEquals("no offer for anything older", 1, a.signals)
+
+            // Its person switches links back on, offering nothing: only a file newer than the decline asks again (L-2-6).
+            b.enabled = true
+            b.declining = false
+            assertTrue("a file sent after the decline", a.links.raiseBulk(b.id, namedAt = declined + 1))
+            a.links.links.first { b.id in it }
+            assertTrue(a.links.freeLinkTo(b.id))
+            assertEquals(LinkOutcome.UP to LinkWhy.BULK, tries(a).last { it.out }.let { it.outcome to it.why })
+            assertEquals(null, a.links.declinedAt(b.id))
+        }
+
+    @Test
     fun aContactWithItsSwitchOffDeclinesAtOnceWithNoBackoffAndItsNextOfferClearsIt() =
         runTest {
             val net = FakeLinkNet().withStun()

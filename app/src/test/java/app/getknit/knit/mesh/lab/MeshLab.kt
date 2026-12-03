@@ -1998,6 +1998,7 @@ class LabNode internal constructor(
                     MeshLinkScope(
                         groups = groups,
                         addressees = { manager.blobAddressees(it) },
+                        namedAt = { hash, peer -> manager.blobNamedAt(hash, peer) },
                         ownAvatar = { settings.ownAvatarHash.first() },
                         custody = forwardStore,
                         clock = now,
@@ -2019,7 +2020,7 @@ class LabNode internal constructor(
                 onHold = { peer -> !manager.talkRadioPath(peer) && links?.raise(peer) == true },
                 // Free links beside a radio (L-7-11), as `di/DirectLinkWiring` wires them.
                 freeLink = { peer -> links?.freeLinkTo(peer) == true },
-                onBulk = { peer -> links?.raiseBulk(peer) == true },
+                onBulk = { peer, namedAt -> links?.raiseBulk(peer, namedAt) == true },
                 bulkMay = { peer -> links?.mayRaiseBulk(peer) == true },
                 bulkRaising = { peer -> links?.bulkUnderWay(peer) == true },
             )

@@ -99,6 +99,7 @@ private fun directLinkGraph(): Module =
                         groups = get(),
                         // The mesh resolved late, like [MeshLinkPeers]: its graph reaches the links through its hook.
                         addressees = { hash -> getKoin().get<MeshManager>().blobAddressees(hash) },
+                        namedAt = { hash, peer -> getKoin().get<MeshManager>().blobNamedAt(hash, peer) },
                         ownAvatar = { get<SettingsStore>().ownAvatarHash.first() },
                         custody = get(),
                         clock = System::currentTimeMillis,
@@ -115,7 +116,7 @@ private fun directLinkGraph(): Module =
                 onHold = { peer -> walkieHold(peer) },
                 // Free links beside a radio (L-7-11), the links resolved late like the rest.
                 freeLink = { peer -> getKoin().getOrNull<DirectLinks>()?.freeLinkTo(peer) ?: false },
-                onBulk = { peer -> getKoin().getOrNull<DirectLinks>()?.raiseBulk(peer) ?: false },
+                onBulk = { peer, namedAt -> getKoin().getOrNull<DirectLinks>()?.raiseBulk(peer, namedAt) ?: false },
                 bulkMay = { peer -> getKoin().getOrNull<DirectLinks>()?.mayRaiseBulk(peer) ?: false },
                 bulkRaising = { peer -> getKoin().getOrNull<DirectLinks>()?.bulkUnderWay(peer) ?: false },
                 log = { line -> Log.d(TAG, line) },

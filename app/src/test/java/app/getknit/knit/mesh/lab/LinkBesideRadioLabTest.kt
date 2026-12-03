@@ -91,6 +91,38 @@ class LinkBesideRadioLabTest {
             lab.assertConverged(listOf(alice, bob), atLeast = 1) { it.dmWith(if (it === alice) bob else alice) }
         }
 
+    /**
+     * A decline holds back only what is not newer than it (L-2-6). Bob has links off: Alice's link for one file is
+     * declined, and the file crosses the radio. Bob switches links back on and offers nothing, and Alice's next file, sent
+     * after the decline, raises a free link and crosses it.
+     */
+    @Test
+    fun aFileSentAfterAContactDeclinedRaisesAFreeLinkOnceItsLinksAreBackOn() =
+        runBlocking {
+            val (alice, bob) = onOneLanBesideARadio(filesGatedRelay())
+            bob.linksOn = false
+            val (_, first) = send(alice, bob, BULK_BYTES, "the plan, declined", seed = 2_367)
+            assertTrue(
+                "bob never got the first file\n${alice.linkLog}\n${bob.linkLog}\n${lab.report(listOf(alice, bob))}",
+                lab.tryAwait(1) { if (bob.holdsBlob(first)) 1 else 0 },
+            )
+            val declined = checkNotNull(checkNotNull(alice.links).lastTries()[bob.nodeId]) { "alice raised no link" }
+            assertEquals(LinkOutcome.DECLINED to LinkWhy.BULK, declined.outcome to declined.why)
+            assertEquals("one copy over the radio: ${alice.transport.files}", 1, alice.transport.files.count { first in it })
+
+            bob.linksOn = true
+            val (_, second) = send(alice, bob, BULK_BYTES, "the plan, again", seed = 2_368)
+            assertTrue(
+                "bob never got the second file\n${alice.linkLog}\n${bob.linkLog}\n${lab.report(listOf(alice, bob))}",
+                lab.tryAwait(1) { if (bob.holdsBlob(second)) 1 else 0 },
+            )
+            val raised = checkNotNull(checkNotNull(alice.links).lastTries()[bob.nodeId])
+            assertEquals(LinkOutcome.UP to LinkWhy.BULK, raised.outcome to raised.why)
+            assertEquals("one copy over the link: ${alice.linkFiles}", 1, alice.linkFiles.count { second in it && bob.nodeId in it })
+            assertEquals("a copy over the radio: ${alice.transport.files}", 0, alice.transport.files.count { second in it })
+            lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+        }
+
     /** A small attachment is the radio's: under 128 KiB nothing is raised. */
     @Test
     fun aSmallAttachmentBesideARadioRaisesNoLink() =

@@ -55,6 +55,9 @@ document:
 - With your audio on a Bluetooth headset, a walkie-talkie call could go silent for seconds at a time, for you
   and for the people you were talking to. Knit now puts less load on Bluetooth during these calls, and the
   call screen offers the speaker, which sounds clearer (#362).
+- If a contact turned Connect directly to contacts off and on again, big photos and files you sent them nearby
+  could keep going over Bluetooth, which is slow. Anything you send after they turn it back on uses the Wi-Fi
+  you share again.
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 

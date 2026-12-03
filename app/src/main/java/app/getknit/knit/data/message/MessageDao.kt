@@ -270,6 +270,21 @@ interface MessageDao :
     @Query("SELECT DISTINCT conversationId FROM messages WHERE attachmentHash = :hash")
     suspend fun conversationsOfAttachment(hash: String): List<String>
 
+    /**
+     * Each conversation naming attachment [hash], with when its newest such message reached this phone on our own clock:
+     * a message of ours ([me]) when we sent it (its `sentAt` is ours), anyone else's when it arrived (`arrivedAt`, never
+     * the author's clock); null where no row says, a row older than the arrival stamp. What a contact's decline is
+     * weighed against before a direct link is raised for the blob (`docs/DIRECT_LINKS.md` L-2-6, L-7-11).
+     */
+    @Query(
+        "SELECT conversationId, MAX(CASE WHEN senderId = :me THEN sentAt ELSE arrivedAt END) AS at FROM messages " +
+            "WHERE attachmentHash = :hash GROUP BY conversationId",
+    )
+    suspend fun attachmentNamedAt(
+        hash: String,
+        me: String,
+    ): List<ConversationAt>
+
     /** At most [limit] messages naming attachment [hash], by id and thread: the debug USB control's `attachment.held` events. */
     @Query("SELECT id, conversationId FROM messages WHERE attachmentHash = :hash LIMIT :limit")
     suspend fun namingAttachment(
@@ -976,6 +991,12 @@ interface MessageDao :
 data class PeerSentAt(
     val peerId: String,
     val sentAt: Long,
+)
+
+/** Room projection for [MessageDao.attachmentNamedAt]: a conversation, and when its newest row reached us (or null). */
+data class ConversationAt(
+    val conversationId: String,
+    val at: Long?,
 )
 
 /** Room projection for [MessageDao.ownDmAttachmentsBetween]: one DM attachment of ours, its peer and when it was sent. */

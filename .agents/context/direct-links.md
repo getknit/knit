@@ -146,6 +146,13 @@ and the entry is fixed.
   (`Want.linkableSince`, the a5yj 2026-10-31 amendment), so a download the person's limits hold back on a metered network
   never calls a link, and a link that came and went while it was held never stops one later. Every offer not answered is a `link_try` line on the answering end, and every offer of ours names
   its `why`.
+- **When touching `DirectLinks.bulkHeldBack` or `raiseBulk`'s `namedAt`, `LinkScope.blobNamedAt` / `LinkView.blobNamedAt`,
+  `MeshLinkScope`'s `namedAt`, `MeshManager.blobNamedAt` or `MessageDao.attachmentNamedAt` / `ConversationAt`:** READ
+  `docs/DIRECT_LINKS.md` L-2-6 and L-7-11. A decline holds a BULK raise back only for a blob no newer than it, as it
+  does the demand's rows: the blob's time is the newest message naming it in a conversation addressed to both ends, on
+  this phone's clock (our own one's `sentAt`, anyone else's `arrivedAt`, never the author's stamp), and a blob nothing
+  dates counts as older. The decline itself stays until the contact's next offer or link (found on the 2026-12-03
+  device trial, where a contact that switched links back on kept getting large files over Bluetooth).
 - **When touching `LinkSignal.m`, `DirectLinks.freeLinkTo` / `raiseBulk` / `mayRaiseBulk` / `meteredAt` /
   `METERED_RETRY_MS` / `passMetered`, `LinkOutcome.METERED`, `LinkWhy.BULK`, `MeshTransport.freeLinked` / `freeLinkTo` /
   `raiseFreeLink` / `freeLinkMay` / `freeLinkComing`, `DirectLinkTransport.raiseFreeLink`, `CompositeMeshTransport.fileChildFor` /

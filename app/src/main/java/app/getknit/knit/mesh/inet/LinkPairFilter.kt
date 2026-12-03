@@ -27,6 +27,18 @@ interface LinkScope {
      */
     suspend fun addresseeSetsOf(hash: String): List<Set<String>>
 
+    /**
+     * When the newest message naming blob [hash] in a conversation addressed to both [self] and [peer] reached this phone,
+     * on this phone's clock — our own one's send, another's arrival — or null when none says (a row older than the
+     * arrival stamp, or no such conversation). What a decline is weighed against before a link is raised for the blob
+     * (`DirectLinks.raiseBulk`, L-2-6). None by default: a decline then holds the raise back, as it always did.
+     */
+    suspend fun blobNamedAt(
+        hash: String,
+        self: String,
+        peer: String,
+    ): Long? = null
+
     /** Our own avatar's content hash, if we have one. */
     suspend fun ownAvatarKey(): String?
 
@@ -49,6 +61,9 @@ class LinkView(
         LinkPairFilter.blobHashes(env) == null && LinkPairFilter.admits(env, self, peer, groups)
 
     override suspend fun admitsBlob(hash: String): Boolean = scope.addresseeSetsOf(hash).any { self in it && peer in it }
+
+    /** When the newest message naming blob [hash] between the pair reached this phone ([LinkScope.blobNamedAt]). */
+    suspend fun blobNamedAt(hash: String): Long? = scope.blobNamedAt(hash, self, peer)
 
     /** [env] crossing the link one way: a blob control frame by its hashes going out, always coming in; else [admits]. */
     suspend fun admitsFrame(
