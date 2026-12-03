@@ -854,6 +854,16 @@
     <string name="whats_new_card_dismiss">Neuigkeiten ausblenden</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Alle Änderungen in %1$s auf whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Gruppen-Mesh-Anrufe und Kontakte, die dich ebenfalls hinzufügen</string>
+    <string name="whats_new_2_14_summary">Sprich ohne Internet mit deiner Gruppe, und wen du hinzufügst, bekommt eine Anfrage, dich ebenfalls hinzuzufügen.</string>
+    <string name="whats_new_2_14_group_call_title">Mesh-Anrufe in einer Gruppe</string>
+    <string name="whats_new_2_14_group_call_body">Tippe in einem Gruppenchat auf „Mesh-Anruf“, um ohne Internet mit den Mitgliedern in deiner Nähe oder ein Smartphone weiter zu sprechen. Smartphones nah beieinander übertragen den Anruf per WLAN, sodass Stimmen fast sofort ankommen, auch über ein Bluetooth-Headset. Tritt über die Karte des Anrufs im Chat bei. Mitglieder mit einer älteren Knit-Version hören ihn nicht.</string>
+    <string name="whats_new_2_14_add_back_title">Wen du hinzufügst, wird gebeten, dich ebenfalls hinzuzufügen</string>
+    <string name="whats_new_2_14_add_back_body">Wenn du jemanden über den Kontaktlink oder Kontaktcode der Person hinzufügst, bekommt sie eine Anfrage, dich ebenfalls hinzuzufügen, sobald sich eure Smartphones erreichen. Sie tippt in den Nachrichtenanfragen auf „Hinzufügen“, statt deinen Code zu scannen.</string>
+    <string name="whats_new_2_14_update_title">Knit von einem Kontakt aktualisieren</string>
+    <string name="whats_new_2_14_update_body">Hat ein Kontakt in der Nähe ein neueres Knit, bietet dein Chat mit ihm an, danach zu fragen. Sobald er es schickt, installierst du es mit einem Tippen, ganz ohne Internet.</string>
+    <string name="whats_new_2_14_wifi_title">Fotos über das gemeinsame WLAN</string>
+    <string name="whats_new_2_14_wifi_body">Ist „Direkt mit Kontakten verbinden“ an, senden sich zwei Smartphones in Bluetooth-Reichweite im selben WLAN Fotos und Dateien darüber statt per Bluetooth, auch bei ausgeschalteten Relays oder ohne Internet. Der Schalter ist jetzt unter Einstellungen › Verbindungen, und beide Smartphones brauchen diese Version.</string>
     <string name="whats_new_2_10_headline">Anrufe und kurze Videos</string>
     <string name="whats_new_2_10_summary">Ruf deine Kontakte an, ob in der Nähe oder weit weg, und sende kurze Videos in jedem Chat.</string>
     <string name="whats_new_2_10_calls_title">Ruf deine Kontakte an</string>

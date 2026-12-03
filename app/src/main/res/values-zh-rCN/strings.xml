@@ -836,6 +836,16 @@
     <string name="whats_new_card_dismiss">忽略新功能介绍</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">在 whatsnew.fyi 查看 %1$s 完整更新日志</string>
+    <string name="whats_new_2_14_headline">群组 Mesh 通话，以及联系人回加你的请求</string>
+    <string name="whats_new_2_14_summary">无需互联网即可与群组通话；你添加的人也会收到添加你的请求。</string>
+    <string name="whats_new_2_14_group_call_title">群组 Mesh 通话</string>
+    <string name="whats_new_2_14_group_call_body">在群聊中点按“Mesh 通话”，无需互联网就能与你附近或隔一部手机的成员通话。彼此靠近的手机会通过 WLAN 传送通话，所以声音几乎即时到达，即使使用蓝牙耳机也是如此。从聊天中的通话卡片加入。使用旧版 Knit 的成员听不到通话。</string>
+    <string name="whats_new_2_14_add_back_title">添加对方后，对方会收到添加你的请求</string>
+    <string name="whats_new_2_14_add_back_body">通过联系人链接或二维码添加某人后，一旦你们的手机可以互相连通，对方就会收到添加你的请求。对方只需在“消息请求”中点按“添加”，无需扫描你的二维码。</string>
+    <string name="whats_new_2_14_update_title">从联系人处更新 Knit</string>
+    <string name="whats_new_2_14_update_body">当附近的联系人有更新版本的 Knit 时，你与对方的聊天会提示你向对方请求。对方发送后，点按一下即可安装，无需互联网。</string>
+    <string name="whats_new_2_14_wifi_title">通过共用的 WLAN 传送照片</string>
+    <string name="whats_new_2_14_wifi_body">开启“直接连接联系人”后，处于蓝牙范围内且连接同一 WLAN 的两部手机会通过该 WLAN 而非蓝牙互传照片和文件，即使中继已关闭或没有互联网也可以。该开关现位于“设置 › 连接”中，且两部手机都需要此版本。</string>
     <string name="whats_new_2_10_headline">通话和短视频</string>
     <string name="whats_new_2_10_summary">无论远近，都能与联系人通话；还能在任何聊天中发送短视频。</string>
     <string name="whats_new_2_10_calls_title">与联系人通话</string>

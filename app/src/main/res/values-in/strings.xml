@@ -836,6 +836,16 @@
     <string name="whats_new_card_dismiss">Abaikan yang baru</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Log perubahan lengkap %1$s di whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Panggilan mesh grup, dan kontak yang menambahkan Anda kembali</string>
+    <string name="whats_new_2_14_summary">Bicara dengan grup Anda tanpa internet, dan orang yang Anda tambahkan menerima permintaan untuk menambahkan Anda juga.</string>
+    <string name="whats_new_2_14_group_call_title">Panggilan mesh dalam grup</string>
+    <string name="whats_new_2_14_group_call_body">Ketuk Panggilan mesh di chat grup untuk bicara tanpa internet dengan anggota di dekat Anda, atau yang berjarak satu ponsel. Ponsel yang berdekatan membawa panggilan lewat Wi-Fi, jadi suara sampai hampir seketika, bahkan di headset Bluetooth. Gabung dari kartu panggilan di chat. Anggota dengan Knit versi lama tidak akan mendengarnya.</string>
+    <string name="whats_new_2_14_add_back_title">Menambahkan seseorang memintanya menambahkan Anda juga</string>
+    <string name="whats_new_2_14_add_back_body">Saat Anda menambahkan seseorang dari tautan atau kode kontaknya, dia menerima permintaan untuk menambahkan Anda juga setelah ponsel Anda berdua bisa saling menjangkau. Dia cukup mengetuk Tambah di Permintaan pesan, tanpa memindai kode Anda.</string>
+    <string name="whats_new_2_14_update_title">Perbarui Knit dari kontak</string>
+    <string name="whats_new_2_14_update_body">Saat kontak di dekat Anda punya Knit yang lebih baru, chat Anda dengannya menawarkan untuk memintanya. Setelah dia mengirimnya, Knit terpasang dengan satu ketukan, tanpa internet.</string>
+    <string name="whats_new_2_14_wifi_title">Foto lewat Wi-Fi yang sama</string>
+    <string name="whats_new_2_14_wifi_body">Dengan Hubungkan langsung ke kontak aktif, dua ponsel dalam jangkauan Bluetooth di Wi-Fi yang sama saling mengirim foto dan file lewat Wi-Fi itu, bukan Bluetooth, bahkan saat relai nonaktif atau tanpa internet. Sakelarnya kini ada di Setelan › Koneksi, dan kedua ponsel memerlukan versi ini.</string>
     <string name="whats_new_2_10_headline">Panggilan dan video pendek</string>
     <string name="whats_new_2_10_summary">Telepon kontak Anda, di dekat maupun jauh, dan kirim video pendek di chat mana pun.</string>
     <string name="whats_new_2_10_calls_title">Telepon kontak Anda</string>

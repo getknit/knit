@@ -872,6 +872,16 @@
     <string name="whats_new_card_dismiss">Dispensar novidades</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Todas as mudanças da %1$s no whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Chamadas em grupo pela mesh e contatos que adicionam você de volta</string>
+    <string name="whats_new_2_14_summary">Fale com seu grupo sem internet, e as pessoas que você adiciona recebem uma solicitação para adicionar você também.</string>
+    <string name="whats_new_2_14_group_call_title">Chamadas pela mesh em grupo</string>
+    <string name="whats_new_2_14_group_call_body">Toque em Chamada pela mesh numa conversa em grupo para falar sem internet com os membros perto de você, ou a um celular de distância. Celulares próximos levam a chamada por Wi-Fi, então as vozes chegam quase na hora, mesmo num fone Bluetooth. Entre pelo cartão da chamada na conversa. Membros com uma versão mais antiga do Knit não vão ouvir.</string>
+    <string name="whats_new_2_14_add_back_title">Adicionar alguém pede que a pessoa adicione você também</string>
+    <string name="whats_new_2_14_add_back_body">Quando você adiciona alguém pelo link ou código de contato da pessoa, ela recebe uma solicitação para adicionar você também assim que os celulares de vocês conseguirem se alcançar. Ela toca em Adicionar em Solicitações de mensagem, em vez de escanear seu código.</string>
+    <string name="whats_new_2_14_update_title">Atualize o Knit por um contato</string>
+    <string name="whats_new_2_14_update_body">Quando um contato por perto tem um Knit mais novo, a conversa com ele oferece pedir a versão. Assim que ele enviar, ela é instalada com um toque, sem precisar de internet.</string>
+    <string name="whats_new_2_14_wifi_title">Fotos pelo Wi-Fi que vocês compartilham</string>
+    <string name="whats_new_2_14_wifi_body">Com Conectar direto aos seus contatos ativado, dois celulares no alcance do Bluetooth e no mesmo Wi-Fi enviam fotos e arquivos por esse Wi-Fi em vez do Bluetooth, mesmo com os retransmissores desativados ou sem internet. A chave agora fica em Configurações › Conexões, e os dois celulares precisam desta versão.</string>
     <string name="whats_new_2_10_headline">Chamadas e vídeos curtos</string>
     <string name="whats_new_2_10_summary">Ligue para seus contatos, perto ou longe, e envie vídeos curtos em qualquer conversa.</string>
     <string name="whats_new_2_10_calls_title">Ligue para seus contatos</string>

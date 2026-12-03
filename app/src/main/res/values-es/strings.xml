@@ -872,6 +872,16 @@
     <string name="whats_new_card_dismiss">Descartar novedades</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Registro de cambios completo de %1$s en whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Llamadas mesh en grupo y contactos que te agregan también</string>
+    <string name="whats_new_2_14_summary">Habla con tu grupo sin Internet, y las personas que agregues reciben una solicitud para agregarte también.</string>
+    <string name="whats_new_2_14_group_call_title">Llamadas mesh en un grupo</string>
+    <string name="whats_new_2_14_group_call_body">Toca Llamada mesh en un chat de grupo para hablar sin Internet con los miembros que están cerca de ti o a un teléfono de distancia. Los teléfonos cercanos llevan la llamada por Wi-Fi, así que las voces llegan casi al instante, incluso con auriculares Bluetooth. Únete desde la tarjeta de la llamada en el chat. Los miembros con una versión anterior de Knit no la escucharán.</string>
+    <string name="whats_new_2_14_add_back_title">Al agregar a alguien, le llega una solicitud para agregarte</string>
+    <string name="whats_new_2_14_add_back_body">Cuando agregas a alguien con su enlace o código de contacto, esa persona recibe una solicitud para agregarte también en cuanto sus teléfonos puedan comunicarse. Toca Agregar en Solicitudes de mensaje en lugar de escanear tu código.</string>
+    <string name="whats_new_2_14_update_title">Actualiza Knit desde un contacto</string>
+    <string name="whats_new_2_14_update_body">Cuando un contacto cercano tiene una versión más reciente de Knit, tu chat con esa persona te ofrece pedírsela. Cuando te la envía, se instala con un toque, sin necesidad de Internet.</string>
+    <string name="whats_new_2_14_wifi_title">Fotos por la red Wi-Fi que comparten</string>
+    <string name="whats_new_2_14_wifi_body">Con Conectar directamente con tus contactos activado, dos teléfonos dentro del alcance de Bluetooth y en la misma red Wi-Fi se envían fotos y archivos por esa red en lugar de por Bluetooth, incluso con los retransmisores desactivados o sin Internet. El interruptor ahora está en Configuración › Conexiones, y los dos teléfonos necesitan esta versión.</string>
     <string name="whats_new_2_10_headline">Llamadas y videos cortos</string>
     <string name="whats_new_2_10_summary">Llama a tus contactos, estén cerca o lejos, y envía videos cortos en cualquier chat.</string>
     <string name="whats_new_2_10_calls_title">Llama a tus contactos</string>

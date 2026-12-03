@@ -1072,6 +1072,19 @@
     <string name="whats_new_card_dismiss">Dismiss what\'s new</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Full %1$s changelog on whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Group mesh calls, and contacts who add you back</string>
+    <string name="whats_new_2_14_summary">Talk with your group without the Internet, and the people you add get a request to add you back.</string>
+    <string name="whats_new_2_14_group_call_title">Mesh calls in a group</string>
+    <!-- "Mesh call" quotes the chat's call button, chat_mesh_call. -->
+    <string name="whats_new_2_14_group_call_body">Tap Mesh call in a group chat to talk with the members near you, or one phone away, without the Internet. Phones close together carry the call over Wi-Fi, so voices arrive almost at once, even on a Bluetooth headset. Join from the call\'s card in the chat. Members on an older Knit won\'t hear it.</string>
+    <string name="whats_new_2_14_add_back_title">Adding someone asks them to add you back</string>
+    <!-- "Message requests" and "Add" quote the screen and its button, message_requests_add. -->
+    <string name="whats_new_2_14_add_back_body">When you add someone from their contact link or code, they get a request to add you back once your phones can reach each other. They tap Add in Message requests instead of scanning your code.</string>
+    <string name="whats_new_2_14_update_title">Update Knit from a contact</string>
+    <string name="whats_new_2_14_update_body">When a contact nearby has a newer Knit, your chat with them offers to ask for it. Once they send it, it installs with one tap, no Internet needed.</string>
+    <string name="whats_new_2_14_wifi_title">Photos over the Wi-Fi you share</string>
+    <!-- "Connect directly to contacts" quotes the switch's title, relays_direct_links_title. -->
+    <string name="whats_new_2_14_wifi_body">With Connect directly to contacts on, two phones in Bluetooth range on the same Wi-Fi send photos and files over it instead of Bluetooth, even with relays off or no Internet. The switch is now in Settings › Connections, and both phones need this version.</string>
     <string name="whats_new_2_10_headline">Calls, and short videos</string>
     <string name="whats_new_2_10_summary">Call your contacts, nearby or far away, and send short videos in any chat.</string>
     <string name="whats_new_2_10_calls_title">Call your contacts</string>

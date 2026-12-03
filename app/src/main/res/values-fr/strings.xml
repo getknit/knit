@@ -872,6 +872,16 @@
     <string name="whats_new_card_dismiss">Ignorer les nouveautés</string>
     <string name="whats_new_version">Knit %1$s</string>
     <string name="whats_new_full_changelog">Journal des modifications complet de la version %1$s sur whatsnew.fyi</string>
+    <string name="whats_new_2_14_headline">Appels de groupe par le mesh, et contacts qui vous ajoutent en retour</string>
+    <string name="whats_new_2_14_summary">Parlez avec votre groupe sans Internet, et les personnes que vous ajoutez reçoivent une demande pour vous ajouter en retour.</string>
+    <string name="whats_new_2_14_group_call_title">Appels par le mesh en groupe</string>
+    <string name="whats_new_2_14_group_call_body">Appuyez sur « Appel par le mesh » dans une discussion de groupe pour parler sans Internet avec les membres proches de vous, ou à un téléphone de distance. Les téléphones proches les uns des autres font passer l’appel par le Wi-Fi, si bien que les voix arrivent presque instantanément, même avec un casque Bluetooth. Rejoignez l’appel depuis sa carte dans la discussion. Les membres qui ont une ancienne version de Knit ne l’entendront pas.</string>
+    <string name="whats_new_2_14_add_back_title">Ajouter quelqu’un lui demande de vous ajouter en retour</string>
+    <string name="whats_new_2_14_add_back_body">Quand vous ajoutez quelqu’un avec son lien ou son code de contact, cette personne reçoit une demande pour vous ajouter en retour dès que vos téléphones peuvent se joindre. Elle appuie sur « Ajouter » dans Demandes de message au lieu de scanner votre code.</string>
+    <string name="whats_new_2_14_update_title">Mettre à jour Knit grâce à un contact</string>
+    <string name="whats_new_2_14_update_body">Quand un contact à proximité a une version plus récente de Knit, votre discussion avec lui propose de la lui demander. Une fois qu’il vous l’a envoyée, elle s’installe d’un seul appui, sans Internet.</string>
+    <string name="whats_new_2_14_wifi_title">Les photos via le Wi-Fi que vous partagez</string>
+    <string name="whats_new_2_14_wifi_body">Avec « Se connecter directement aux contacts » activé, deux téléphones à portée Bluetooth sur le même Wi-Fi s’envoient photos et fichiers par ce Wi-Fi plutôt que par Bluetooth, même avec les relais désactivés ou sans Internet. L’option se trouve désormais dans Paramètres › Connexions, et les deux téléphones doivent avoir cette version.</string>
     <string name="whats_new_2_10_headline">Appels et vidéos courtes</string>
     <string name="whats_new_2_10_summary">Appelez vos contacts, à proximité ou au loin, et envoyez de courtes vidéos dans n’importe quelle discussion.</string>
     <string name="whats_new_2_10_calls_title">Appelez vos contacts</string>

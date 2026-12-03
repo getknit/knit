@@ -1,6 +1,7 @@
 package app.getknit.knit.ui.whatsnew
 
 import androidx.annotation.StringRes
+import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.data.settings.WhatsNewRecord
 
@@ -36,6 +37,25 @@ data class WhatsNewEntry(
 object WhatsNew {
     val entries: List<WhatsNewEntry> =
         listOf(
+            WhatsNewEntry(
+                id = "2026-12-group-calls",
+                version = "2.14",
+                release = "2.14.0",
+                headline = R.string.whats_new_2_14_headline,
+                summary = R.string.whats_new_2_14_summary,
+                // An item whose surface a build leaves out is left out with it: a Play bundle carries no peer
+                // updates, and the slim APK no group calls or direct links.
+                items =
+                    listOfNotNull(
+                        WhatsNewItem(R.string.whats_new_2_14_group_call_title, R.string.whats_new_2_14_group_call_body)
+                            .takeIf { BuildConfig.GROUP_MESH_CALLS },
+                        WhatsNewItem(R.string.whats_new_2_14_add_back_title, R.string.whats_new_2_14_add_back_body),
+                        WhatsNewItem(R.string.whats_new_2_14_update_title, R.string.whats_new_2_14_update_body)
+                            .takeIf { BuildConfig.PEER_UPDATE },
+                        WhatsNewItem(R.string.whats_new_2_14_wifi_title, R.string.whats_new_2_14_wifi_body)
+                            .takeIf { BuildConfig.DIRECT_LINKS },
+                    ),
+            ),
             WhatsNewEntry(
                 id = "2026-10-calls",
                 version = "2.10",
