@@ -542,7 +542,18 @@ class DirectLinks(
             if (lane == null) {
                 // Gathered, and then no lane took it: most likely a spool socket's queue was past the limit (an upload under
                 // way) or the radio link dropped, which only this line tells a field log from a missing lane.
-                record(peerId, true, LinkOutcome.NO_SIG, null, null, clock() - started, own, why = why, queued = queued)
+                record(
+                    peerId,
+                    true,
+                    LinkOutcome.NO_SIG,
+                    null,
+                    null,
+                    clock() - started,
+                    own,
+                    why = why,
+                    queued = queued,
+                    ownNet = port.networkKind,
+                )
                 return finish(peerId, attempt, LinkOutcome.NO_SIG)
             }
             // Where an attempt's seconds went: gathering, sealing and handing the offer to its lanes, then the wait.
@@ -554,7 +565,20 @@ class DirectLinks(
                 val outcome = if (superseded) LinkOutcome.SUPERSEDED else LinkOutcome.NO_ANSWER
                 if (!superseded) {
                     val ms = clock() - started
-                    record(peerId, true, outcome, null, null, ms, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
+                    record(
+                        peerId,
+                        true,
+                        outcome,
+                        null,
+                        null,
+                        ms,
+                        own,
+                        why = why,
+                        sentMs = sentMs,
+                        queued = queued,
+                        lane = lane,
+                        ownNet = port.networkKind,
+                    )
                 }
                 return finish(peerId, attempt, outcome)
             }
@@ -567,7 +591,20 @@ class DirectLinks(
                 answer.k.fill(0)
                 noteRefusal(peerId, refused, answer)
                 val net = LinkNet.of(answer.nt)
-                record(peerId, true, refused, null, net, clock() - started, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
+                record(
+                    peerId,
+                    true,
+                    refused,
+                    null,
+                    net,
+                    clock() - started,
+                    own,
+                    why = why,
+                    sentMs = sentMs,
+                    queued = queued,
+                    lane = lane,
+                    ownNet = port.networkKind,
+                )
                 return finish(peerId, attempt, refused)
             }
             val (send, recv) = keys.derive(true, attempt.kOffer, answer.k, attempt.linkId, selfId(), peerId)
@@ -589,6 +626,7 @@ class DirectLinks(
                     queued = queued,
                     free = free,
                     lane = lane,
+                    ownNet = port.networkKind,
                 )
             return finish(peerId, attempt, outcome)
         } finally {
@@ -854,12 +892,34 @@ class DirectLinks(
         session.start()
         if (peers.send(offererId, reply) == null) {
             session.close(LinkSession.EndReason.LOCAL, sayBye = false)
-            record(offererId, false, LinkOutcome.NO_SIG, null, LinkNet.of(offer.nt), clock() - started, own, lane = lane)
+            record(
+                offererId,
+                false,
+                LinkOutcome.NO_SIG,
+                null,
+                LinkNet.of(offer.nt),
+                clock() - started,
+                own,
+                lane = lane,
+                ownNet = port.networkKind,
+            )
             return
         }
         val free = !metered && !offer.m
         val net = LinkNet.of(offer.nt)
-        run(offererId, session, socket, offerer = false, started, net, own, alreadyStarted = true, free = free, lane = lane)
+        run(
+            offererId,
+            session,
+            socket,
+            offerer = false,
+            started,
+            net,
+            own,
+            alreadyStarted = true,
+            free = free,
+            lane = lane,
+            ownNet = port.networkKind,
+        )
     }
 
     @Suppress("LongParameterList") // the attempt's parts, each from a different step of it
@@ -954,17 +1014,31 @@ class DirectLinks(
         queued: Long? = null,
         free: Boolean = false,
         lane: LinkSignalLanes? = null,
+        ownNet: Int? = null,
     ): LinkOutcome {
         if (!alreadyStarted) session.start()
         val outcome = session.awaitOutcome()
         if (outcome !is LinkSession.Outcome.Up) {
             val ms = clock() - startedAt
-            record(peerId, offerer, LinkOutcome.NO_PATH, null, peerNet, ms, own, why = why, sentMs = sentMs, queued = queued, lane = lane)
+            record(
+                peerId,
+                offerer,
+                LinkOutcome.NO_PATH,
+                null,
+                peerNet,
+                ms,
+                own,
+                why = why,
+                sentMs = sentMs,
+                queued = queued,
+                lane = lane,
+                ownNet = ownNet,
+            )
             if (!offerer) noteEmpty(peerId)
             return LinkOutcome.NO_PATH
         }
         val path = pathOf(outcome.kind)
-        record(peerId, offerer, LinkOutcome.UP, path, peerNet, clock() - startedAt, own, outcome.rttMs, why, sentMs, queued, lane)
+        record(peerId, offerer, LinkOutcome.UP, path, peerNet, clock() - startedAt, own, outcome.rttMs, why, sentMs, queued, lane, ownNet)
         val upAt = clock()
         sockets[peerId] = socket
         if (offerer) offeredUpAt[peerId] = upAt else offeredUpAt.remove(peerId)
@@ -1089,6 +1163,7 @@ class DirectLinks(
         sentMs: Long? = null,
         queued: Long? = null,
         lane: LinkSignalLanes? = null,
+        ownNet: Int? = null,
     ) {
         val rtt = rttMs?.let { " rtt ${it}ms" }.orEmpty()
         log("link $outcome ${if (offerer) "→" else "←"} ${peerId.take(SHORT)} ${path ?: ""} ${ms}ms$rtt ${why ?: ""} ${lane ?: ""}")
@@ -1099,7 +1174,9 @@ class DirectLinks(
                 out = offerer,
                 outcome = outcome,
                 path = path,
-                net = LinkNet.of(datagrams.networkKind()),
+                // The network this end's port is on, as its signal names it (L-4-4): beside a radio it may be a Wi-Fi other
+                // than the default. The default only where no port was opened.
+                net = LinkNet.of(ownNet ?: datagrams.networkKind()),
                 peerNet = peerNet,
                 ms = ms,
                 rttMs = rttMs,

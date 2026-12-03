@@ -213,6 +213,7 @@ class DirectLinksTest {
             assertTrue(a.links.freeLinkTo(b.id))
             assertEquals(LinkSignal.NET_WIFI to false, a.sent.single().let { it.nt to it.m })
             assertEquals(LinkPath.HOST, tries(a).single().path)
+            assertEquals("its field log names the Wi-Fi the link rides, not the default", LinkNet.WIFI, tries(a).single().net)
 
             onMobile.leaveWifi()
             a.links.onRouteChanged()
@@ -365,6 +366,29 @@ class DirectLinksTest {
             assertEquals(0, b.signals)
             assertEquals(listOf(LinkOutcome.OFF, LinkOutcome.OFF), tries(b).map { it.outcome })
             assertTrue(tries(b).none { it.out })
+        }
+
+    /**
+     * The answering end's field log names its port's network too: a phone on mobile data answers beside a radio over the
+     * Wi-Fi it is also on, and its `link_try` says Wi-Fi, as its ANSWER does (L-4-4).
+     */
+    @Test
+    fun besideARadioAnAnswererOnMobileDataLogsTheWifiItsLinkRides() =
+        runTest {
+            val net = FakeLinkNet().withStun()
+            val home = v4(81, 2, 3, 4)
+            val onMobile = net.phone(Nat.SYMMETRIC, v4(92, 1, 1, 1), kind = LinkSignal.NET_CELLULAR)
+            onMobile.alsoOnWifi(Nat.PORT_RESTRICTED, home, offline = true)
+            val (a, b) = pair(onMobile, net.phone(Nat.PORT_RESTRICTED, home, offline = true))
+            a.radio = true
+            b.radio = true
+
+            assertEquals(LinkOutcome.UP, b.links.offer(a.id, why = LinkWhy.BULK))
+            a.links.links.first { b.id in it }
+            assertEquals(LinkSignal.NET_WIFI, a.sent.single().nt)
+            val answered = tries(a).single()
+            assertFalse(answered.out)
+            assertEquals(LinkOutcome.UP to LinkNet.WIFI, answered.outcome to answered.net)
         }
 
     @Test

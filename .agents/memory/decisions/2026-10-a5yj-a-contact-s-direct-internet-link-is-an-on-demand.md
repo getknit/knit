@@ -996,7 +996,7 @@ blocking finding). Built and checked on the JVM and in the lab (`LinkOverRadioLa
 `InboundPipelineTest.aLinkSignalReachesTheLinkLayerFromASpoolOrItsAuthorsOwnProvenRadioLinkAlone`;
 `MeshManagerTest.aLinkSignalWithNoSpoolRidesASealedRadioLinkToAPeerWhoseProfileTakesItAndNothingElse`;
 `CompositeMeshTransportTest`'s sealed-radio case; `DirectLinksTest`'s L-4-4 cases; `LinkSessionTest`'s and
-`PunchPolicyTest`'s no-route cases). Device trial owed.
+`PunchPolicyTest`'s no-route cases). Device trial passed 2026-12-03 (below).
 
 Two contacts in Bluetooth range on one Wi-Fi, with relays off or a LAN whose uplink is down, never got the link that
 would move their photos at LAN speed. Every attempt stopped at `NO_SIG`, since the signal rode spool sigs alone (this
@@ -1048,9 +1048,30 @@ to the offer.
   `ANSWER_WAIT_MS`, the late offer reads as a link lost and can close the link the radio's offer just made (L-2-5). This
   needs a lane mismatch plus a relay lag over 15 s. It is owed a lab scenario, and has no fix until one shows it.
 - **The background Wi-Fi.** That a `requestNetwork` for Wi-Fi with the Internet not required keeps an unvalidated Wi-Fi
-  bindable beside mobile data is platform behaviour, owed a device trial with mobile data on and off.
+  bindable beside mobile data is platform behaviour. The 2026-12-03 device trial checked it with mobile data on and
+  off (below).
 - **Two ends that read the radio differently.** As #236 accepted, an answerer that does not see the radio binds its
   default. A metered default makes that end decline with `m`.
 - **The blob plane's fast route** (L-7-10) still reads the default network's metering. A receiver on mobile data beside
   an unmetered Wi-Fi waits for the tap on a download over its limit, though the link would be free. This is a follow-up.
 - **The slim APK** still wires no links, though the radio now carries their offer. This is a follow-up decision.
+
+**Device trial passed 2026-12-03, 13:46 to 14:52**, on the P7 and the P9, a direct Bluetooth link between them and Wi-Fi
+Aware off on both, the P7 on no relay so the radio was the pair's only lane, and Google Fi LTE up on both. On the home
+Wi-Fi, a manual offer each way came up by the radio lane in 1.0 and 2.1 s on `HOST`, and a declined control answered
+`DECLINED` by the radio in 0.5 s. A 2 MB file raised a free link (`BULK`) that came up in 1.4 s and carried the file in
+5.4 s, where the same file over Bluetooth was still crawling after 100 s. For the background Wi-Fi, the P7's Internet
+was cut at the router, its LAN kept, and Android dropped the Wi-Fi's validation and made LTE the default, the Wi-Fi
+staying connected. With mobile data on, an offer came up in 972 ms on `HOST` and a 2 MB file raised a link in 601 ms and
+crossed it in 5.2 s. Mobile data off made the unvalidated Wi-Fi the default with a link up, which stayed up; an offer
+then came up in 882 ms and a 2 MB file crossed a raised link in 4.4 s. Neither leg offered a reflexive candidate (no
+STUN on a port with no route), and every lease the gate requested was released when its link closed. Notes in the lab's
+`2026-12-03-lan-links/RESULTS.md`.
+
+The trial found two faults, both fixed. `DirectLinks.bulkHeldBack` held back every `BULK` raise while a contact's
+decline stood, and a decline stands until the contact offers or links itself, so a contact who switched links off and
+back on kept getting large files over Bluetooth. A decline now holds back only a file no newer than it (L-2-6, L-7-11;
+`fc23ba641`), and a rerun with that fix passed: three files declined one each, then a file sent after the switch came
+back on rode a link up in 641 ms. The field log's `link_try` `net` read the phone's validated default rather than the
+network the link's port is on, so it named the mobile data, or `OTHER`, for a link on the Wi-Fi; it now names the port's
+network, as the signal does (`docs/FIELD_LOG.md`).
