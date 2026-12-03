@@ -148,7 +148,9 @@ lines.
   button and card (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCall`, `ui/chat/GroupCallCard`,
   `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `HeldTime`,
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-15). `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-15); before carrying a group call over
+  Wi-Fi (a Wi-Fi Direct group, its lane, bridges for members off it), also ADR 2026-12.fc65 (Proposed, nothing built).
+  `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and
   each chunk is one signed `gtalk` frame per link, one relay hop, never custodied; an overhear on a link leaves its sender out
