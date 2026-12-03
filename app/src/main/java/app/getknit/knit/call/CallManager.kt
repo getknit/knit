@@ -73,7 +73,8 @@ data class CallState(
  * One chunk of the peer's walkie burst in the connected session [callId] (§3.11), stamped [at] on this phone's clock:
  * its frame was [frameBytes] and stamped [sentAt] by its sender (0: unknown), for the walkie's diagnostics, and a relay
  * cast it rather than a radio when [viaRelay] (C-3.11-10). [speaker] is who spoke it in a group session
- * ([GroupCallManager]); null in a 1:1 session, whose peer it is.
+ * ([GroupCallManager]); null in a 1:1 session, whose peer it is. [kid] is the talk key a group chunk came under, so a
+ * speaker who joined the session again is numbered afresh (`SpeakerBursts`, #378); null in a 1:1 session.
  */
 class TalkIn(
     val callId: String,
@@ -83,6 +84,7 @@ class TalkIn(
     val frameBytes: Int = 0,
     val viaRelay: Boolean = false,
     val speaker: String? = null,
+    val kid: Int? = null,
 )
 
 /** The peer's [report] of a burst of ours in the connected walkie session [callId] (C-3.11-10). */
@@ -609,7 +611,7 @@ class CallManager(
     ) {
         val (tag, chunk) = TalkWire.decode(bytes) ?: return
         val id = groupAdmit(senderId, kid, tag, chunk.b, chunk.q, sentAt) ?: return
-        talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId))
+        talkIn.trySend(TalkIn(id, chunk, clock(), sentAt, frameBytes, viaRelay, speaker = senderId, kid = kid))
     }
 
     // The connected walkie session with [senderId] that a chunk or report tagged [tag] names, if there is one.

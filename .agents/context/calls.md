@@ -148,8 +148,15 @@ lines.
   button and card (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCall`, `ui/chat/GroupCallCard`,
   `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `HeldTime`,
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
-  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-15); before carrying a group call over
-  Wi-Fi (a Wi-Fi Direct group, its lane, bridges for members off it), also ADR 2026-12.fc65 (Proposed, nothing built).
+  READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-19). **Before touching the group call's
+  Wi-Fi Direct lane — `call/GroupLane.kt` (`GroupLaneHandle`, `GroupLaneHooks`, `GroupLaneState`, `GroupLaneTicket`),
+  `call/GroupLaneLink.kt` (`GroupLaneSecurity`), `call/GroupLaneFrames.kt`, `call/GroupLaneController.kt`
+  (`GroupLaneMesh`, `GroupLaneRoute`, `LaneFitness`), `call/GroupBridgePlan.kt`, `mesh/GroupLaneSource.kt`
+  (`GroupLanePort`), `MeshManager.groupLane` / `laneDeliver` / `laneCheck` / `laneSign` / `laneVerify` /
+  `sendLaneInvite`, `MeshRouter.laneMember` / `bridgeSend` / `markOwn` / `debugDeaf`, `InboundPipeline`'s
+  `onGroupFrameTaken` / `onGroupLaneInvite`, `GroupCallState.startedHere`, `BuildConfig.GROUP_LANE` / `GROUP_LANE_WIRED`
+  or `…debug.CALL --es op lanedeaf|laneoff`:** READ ADR 2026-12.fc65, C-3.15-16
+  to C-3.15-19, and `crypto.md`'s lane invite entry.
   `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and

@@ -2433,6 +2433,8 @@ class CallManagerTest {
             assertEquals(1, heard.size)
             assertEquals("group-session", heard[0].callId)
             assertEquals(CAROL, heard[0].speaker)
+            // The talk key it came under goes on with it, so a speaker who joined again is numbered afresh (#378).
+            assertEquals(5, heard[0].kid)
             assertEquals(1, heard[0].chunk.q)
             assertTrue(reports.isEmpty())
         }

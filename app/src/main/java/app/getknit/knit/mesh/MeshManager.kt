@@ -12,6 +12,7 @@ import app.getknit.knit.badge.hexOf
 import app.getknit.knit.badge.sha256
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.GroupBeacon
+import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkKey
 import app.getknit.knit.call.TalkWire
@@ -66,6 +67,8 @@ import app.getknit.knit.isValidReactionEmoji
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.bluetooth.FormKeys
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
+import app.getknit.knit.mesh.crypto.GroupLaneCrypto
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.LinkSignals
 import app.getknit.knit.mesh.crypto.LoraDirectSeal
@@ -116,6 +119,7 @@ import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
+import app.getknit.knit.mesh.protocol.GroupLaneInvite
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupRootPayload
 import app.getknit.knit.mesh.protocol.GroupSeed
@@ -491,6 +495,12 @@ class MeshManager(
     onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
         { _, _, _, _ -> false },
     groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
+    // A group call's lane invite (ADR 2026-12.fc65): the key one opens with (`GroupCallManager.laneKey`, a copy) and the
+    // opened, validated invite (its `k` zeroed once the hook returns), late-bound and bound to return at once like the
+    // seams above. The defaults take nothing.
+    groupLaneKey: (senderId: String, kid: Int) -> LaneKeyLookup = { _, _ -> LaneKeyLookup.NotJoined },
+    onGroupLaneInvite: suspend (senderId: String, groupId: String, sid: String, kid: Int, invite: GroupLaneInvite) -> Unit =
+        { _, _, _, _, _ -> },
     onGroupCallTalk: suspend (senderId: String, kid: Int, chunk: ByteArray, sentAt: Long, frameBytes: Int, viaRelay: Boolean) -> Unit =
         { _, _, _, _, _, _ -> },
     // A member's own signed rejoin of a group committed, [floored] when inside the rejoin-rekey floor (ADR 2026-09.v6fu):
@@ -1135,6 +1145,9 @@ class MeshManager(
             onGroupBeacon = onGroupBeacon,
             onGroupRejoin = onGroupRejoin,
             groupTalkKey = groupTalkKey,
+            groupLaneKey = groupLaneKey,
+            onGroupLaneInvite = onGroupLaneInvite,
+            onGroupFrameTaken = ::laneTaken,
             // A group chunk names no hop off the phone radios, as a `talk` does; it is never cast and never crosses a
             // direct link (LinkPairFilter admits nothing addressed to nobody), so the radios are its only way here.
             onGroupCallTalk = { senderId, kid, chunk, sentAt, frameBytes, hop, kind ->
@@ -6969,6 +6982,7 @@ class MeshManager(
      *
      * False when nothing went: no radio link, no pinned key, a blocked member, no confirmed session or the rule moved.
      */
+    @Suppress("CyclomaticComplexMethod") // each refusal ahead of the seal, and the lane or the radios after it
     suspend fun sendGroupTalkKeyTo(
         groupId: String,
         sid: String,
@@ -6978,7 +6992,9 @@ class MeshManager(
     ): Boolean {
         val me = identity.nodeId()
         val links = radioLinks()
-        if (peerId == me || links.isEmpty()) return false
+        // A member on our call's lane gets it there (ADR 2026-12.fc65); any other over the radios, as before.
+        val lane = groupLane?.takeIf { it.up && peerId in it.onLane }
+        if (peerId == me || (links.isEmpty() && lane == null)) return false
         // Hoisted ahead of the seal's transaction: a DataStore read cannot enroll in it.
         if (peerId in settings.blockedNodeIds.first()) return false
         val peer = peers.find(peerId)
@@ -7027,8 +7043,13 @@ class MeshManager(
                 payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
             )
         val wire = signedOneHop(env)
-        val direct = links.firstOrNull { it.nodeId == peerId }
-        for (link in if (direct != null) listOf(direct) else links) router.sendOwn(wire, id, link)
+        if (lane != null) {
+            router.markOwn(id)
+            lane.send(wire)
+        } else {
+            val direct = links.firstOrNull { it.nodeId == peerId }
+            for (link in if (direct != null) listOf(direct) else links) router.sendOwn(wire, id, link)
+        }
         metrics.onGroupTalkKeyPairwise()
         Log.i(TAG, "group talk key for ${groupId.take(GROUP_LOG_CHARS)} sent to ${peerId.take(GROUP_LOG_CHARS)} pairwise")
         return true
@@ -7089,7 +7110,50 @@ class MeshManager(
                 group = GroupInfo(id = groupId, members = emptyList(), createdBy = me),
                 payload = payload,
             )
-        router.originate(signedOneHop(env), env.id)
+        val wire = signedOneHop(env)
+        // Over the radios always, so who is in the session never depends on a lane's host, and down the lane too.
+        router.originate(wire, env.id)
+        laneSend(wire)
+    }
+
+    /**
+     * Sends a group call's lane [invite] for session [sid] on group [groupId] (experimental, ADR 2026-12.fc65): the Wi-Fi
+     * Direct group this phone hosts for the call and its lane's secret, sealed under this phone's own talk [key]
+     * ([GroupLaneSeal]) in a signed, non-custodial [FrameType.GROUP_CALL] at ttl [GROUP_CALL_TTL], sent like a beacon
+     * ([sendBeacon]: the group named with no members, [MeshRouter.originate] on the radios, relayed one hop).
+     *
+     * Every call seals afresh under a new frame id and `sentAt`, never a verbatim re-send: the seal's nonce is the frame
+     * id's randomness and its AAD binds the stamp, so a receiver takes only an invite newer than the last ([GroupLaneInbox]).
+     * It costs no group-ratchet step, so the caller may send one each beacon round. Nothing is sealed for a group this phone
+     * does not hold, has left or is not in, an invite that does not validate, a key not [GroupLaneSeal.KEY_BYTES] or a
+     * session id [FrameId.new] never minted. The signed frame, for the caller to put on the lane too (one id, so every
+     * copy dedups), or null when nothing was sealed; sent on the radios only when there is a radio link.
+     */
+    suspend fun sendLaneInvite(
+        groupId: String,
+        sid: String,
+        key: TalkKey,
+        invite: GroupLaneInvite,
+    ): WireEnvelope? {
+        heldGroupInfo(groupId) ?: return null
+        if (invite.validated() == null) return null
+        val me = identity.nodeId()
+        val id = FrameId.new()
+        val now = clock()
+        val payload = GroupLaneSeal.seal(key.k, sid, groupId, id, me, now, key.kid, invite) ?: return null
+        val env =
+            RelayEnvelope(
+                type = FrameType.GROUP_CALL,
+                id = id,
+                senderId = me,
+                sentAt = now,
+                group = GroupInfo(id = groupId, members = emptyList(), createdBy = me),
+                payload = payload,
+            )
+        val wire = signedOneHop(env)
+        if (radioLinks().isNotEmpty()) router.originate(wire, id) else router.markOwn(id)
+        laneSend(wire)
+        return wire
     }
 
     // A beacon's payload for (group, [sid], [kid], [phase]): the cached seal, or a new one; [k] is the here's key (copied
@@ -7140,15 +7204,119 @@ class MeshManager(
         key: TalkKey,
         chunk: ByteArray,
     ): Int? {
-        if (radioLinks().isEmpty()) return null
+        val lane = groupLane?.takeIf { it.up }
+        if (radioLinks().isEmpty() && lane == null) return null
         val (_, numbered) = TalkWire.decode(chunk) ?: return null
         val me = identity.nodeId()
         val id = FrameId.new()
         val now = clock()
         val payload = GroupTalkSeal.seal(key.k, sid, id, me, now, key.kid, numbered.b, numbered.q, chunk) ?: return null
         val wire = signedOneHop(RelayEnvelope(type = FrameType.GROUP_TALK, id = id, senderId = me, sentAt = now, payload = payload))
-        router.originate(wire, id)
+        when {
+            lane == null -> router.originate(wire, id)
+
+            // On the lane (ADR 2026-12.fc65): there alone, and a bridge's own chunk on the radios too, hop spent.
+            lane.bridging && radioLinks().isNotEmpty() -> router.originate(hopSpent(wire), id)
+
+            else -> router.markOwn(id)
+        }
+        lane?.send(wire)
         return wire.signed.size
+    }
+
+    /**
+     * The group call's Wi-Fi Direct lane, as the call's wiring hands it (ADR 2026-12.fc65); null with none. While it is
+     * up, this phone's call frames ride it, the router relays none over the radios, and frames this phone takes off a
+     * radio go up it.
+     */
+    @Volatile
+    var groupLane: GroupLanePort? = null
+        set(value) {
+            field = value
+            router.laneMember = { value?.up == true }
+        }
+
+    // A bridge's copies of call frames on the radios: under a receiver's per-link walkie meter, so a bridge never empties
+    // its own bucket at the members it serves (IngressBudget.GROUP_WALKIE_PER_MINUTE).
+    private val bridgeBudget = IngressBudget(BRIDGE_BURST, BRIDGE_PER_MINUTE, clock, IngressBudget::isGroupWalkie)
+
+    private fun laneSend(wire: WireEnvelope) {
+        groupLane?.takeIf { it.up }?.send(wire)
+    }
+
+    // A copy of [wire] whose hop is spent, so no build relays it.
+    private fun hopSpent(wire: WireEnvelope) =
+        WireEnvelope(ttl = GROUP_CALL_TTL, hops = GROUP_CALL_TTL, relay = wire.relay, sig = wire.sig, signed = wire.signed)
+
+    /**
+     * A call frame off the lane whose host is [hostId] (ADR 2026-12.fc65), to the router as any copy: its hop spent, under
+     * the lane's own source ([GroupLaneSource]), so it spends no radio link's walkie budget, adds no relay and is never
+     * radio evidence. Only `gcall` and `gtalk`; anything else, or bytes that will not decode, is dropped.
+     */
+    suspend fun laneDeliver(
+        wire: WireEnvelope,
+        hostId: String,
+    ) {
+        val env = runCatching { WireCodec.decodeEnvelope(wire.signed) }.getOrNull() ?: return
+        if (env.type != FrameType.GROUP_TALK && env.type != FrameType.GROUP_CALL) return
+        // The liveness check counts only a frame its sender signed: a host forging a member's id keeps nobody alive.
+        val lane = groupLane
+        if (lane != null && FrameId.admits(env) && pipeline.verifiesOneHop(wire, env)) lane.onLaneFrame(env.senderId)
+        router.handleInbound(hopSpent(wire), env, GroupLaneSource.of(hostId), TransportKind.Other)
+    }
+
+    /**
+     * Debug builds only (a bridge trial, `…debug.CALL --es op lanedeaf`): radio copies of call frames from link peers
+     * whose id starts with one of [prefixes] are dropped, as if out of range; empty clears it.
+     */
+    internal fun debugDeafTo(prefixes: Set<String>) {
+        if (!BuildConfig.DEBUG) return
+        router.debugDeaf = if (prefixes.isEmpty()) null else { _, from -> prefixes.any { from.startsWith(it) } }
+    }
+
+    /** This phone's identity signature over a lane handshake's [transcript] (ADR 2026-12.fc65). */
+    fun laneSign(transcript: ByteArray): ByteArray = messageCrypto.signRaw(transcript)
+
+    /**
+     * Whether [sig] over a lane handshake's [transcript] is [signer]'s under the key this phone pinned for it (ADR
+     * 2026-12.fc65); false with none pinned.
+     */
+    suspend fun laneVerify(
+        signer: String,
+        transcript: ByteArray,
+        sig: ByteArray,
+    ): Boolean {
+        val bundle = peers.find(signer)?.pubKey?.let { runCatching { PublicKeyBundle.decode(it) }.getOrNull() }
+        return GroupLaneCrypto.verify(transcript, sig, bundle, signer)
+    }
+
+    /**
+     * A lane host's check of a member's call frame before it forwards or delivers it (ADR 2026-12.fc65): a `gcall` or
+     * `gtalk` with a canonical id, fresh, signed under its sender's pinned key (`InboundPipeline.verifiesOneHop`). Its
+     * sender, or null when refused; the call layer checks the sender is in the session. No decrypt.
+     */
+    suspend fun laneCheck(wire: WireEnvelope): String? {
+        val env = runCatching { WireCodec.decodeEnvelope(wire.signed) }.getOrNull() ?: return null
+        if (env.type != FrameType.GROUP_TALK && env.type != FrameType.GROUP_CALL) return null
+        if (!FrameId.admits(env)) return null
+        return env.senderId.takeIf { pipeline.verifiesOneHop(wire, env) }
+    }
+
+    // A call frame this phone took after every check (the pipeline's verdict): a lane's uplink when it came off a radio,
+    // and a bridge's copy on the radios (ADR 2026-12.fc65).
+    private suspend fun laneTaken(
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+        fromNodeId: String,
+        onLink: Boolean,
+    ) {
+        val lane = groupLane ?: return
+        val viaLane = GroupLaneSource.isLaneSource(fromNodeId)
+        if (!viaLane && onLink && fromNodeId == env.senderId) lane.onHeardDirect(env.senderId)
+        if (!viaLane && env.type == FrameType.GROUP_CALL) lane.onHereHeard(env.senderId)
+        if (!lane.up) return
+        if (!viaLane) lane.send(wire)
+        if (lane.bridging && radioLinks().isNotEmpty() && bridgeBudget.admit(BRIDGE)) router.bridgeSend(hopSpent(wire))
     }
 
     // A group walkie frame signed at ttl [GROUP_CALL_TTL]: its sender's neighbours relay it once (the router caps it there too).
@@ -8771,6 +8939,11 @@ class MeshManager(
 
         /** The group walkie's beacon and chunk ttl: one relay hop, the router's `ONE_HOP_TTL`. */
         const val GROUP_CALL_TTL = 1
+
+        // A bridge's radio copies at once and a minute: under IngressBudget's per-link walkie meter at every receiver.
+        private const val BRIDGE_BURST = 48
+        private const val BRIDGE_PER_MINUTE = 480
+        private const val BRIDGE = "bridge"
 
         /** How soon a group walkie beacon whose seal failed is sealed again: a failed distribution may have spent a step. */
         const val TALK_KEY_RESEAL_FLOOR_MS = 5 * 60_000L

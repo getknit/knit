@@ -20,7 +20,9 @@ import java.security.SecureRandom
  * [callId] is this join's own id, minted here and kept across a glare switch, which moves [id]: what the call surfaces
  * draw, never an id a peer chose (the thread's card has its own, `GroupCallEpisodes`). [kid] names this phone's talk key now (a rekey or
  * a switch mints another, and the beacon loop follows it). [muted] holds the hands-free microphone shut, as a call's Mute
- * does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone.
+ * does; [endedAt] is when this phone left it, on [GroupCallManager.latest] alone. [startedHere]: this phone minted the
+ * session's id (it started the call), so it hosts the call's Wi-Fi Direct lane when it can (ADR 2026-12.fc65); false
+ * once glare moves it to another's session.
  */
 data class GroupCallState(
     val id: String,
@@ -33,6 +35,7 @@ data class GroupCallState(
     val callId: String = id,
     val kid: Int = 0,
     val inCall: Set<String> = emptySet(),
+    val startedHere: Boolean = false,
 ) {
     val tag: Int get() = TalkWire.tagOf(id)
 }
@@ -107,6 +110,31 @@ class SessionKey(
     val k: ByteArray,
 ) {
     override fun toString(): String = "SessionKey($sid)"
+}
+
+/**
+ * What [GroupCallManager.laneKey] holds for a lane invite's (sender, kid) (ADR 2026-12.fc65): the key it opens under
+ * ([Newest]), or why there is none. The mesh holds an invite under an [Unknown] kid until that sender's key arrives, and
+ * drops it otherwise.
+ */
+sealed interface LaneKeyLookup {
+    /** The sender's newest key in the joined session [sid] of group [groupId]: a copy, which the mesh zeroes once used. */
+    class Newest(
+        val groupId: String,
+        val sid: String,
+        val k: ByteArray,
+    ) : LaneKeyLookup {
+        override fun toString(): String = "LaneKeyLookup.Newest($sid)"
+    }
+
+    /** The sender has a newer key, or retired this one: an invite under it is out of date. */
+    data object Outlived : LaneKeyLookup
+
+    /** The joined session holds no such key of the sender's (yet). */
+    data object Unknown : LaneKeyLookup
+
+    /** This phone has joined no session, or the sender is not one of its members. */
+    data object NotJoined : LaneKeyLookup
 }
 
 /** What [GroupCallManager.join] came to. */
@@ -270,7 +298,7 @@ class GroupCallManager(
         roster: Set<String> = members.toSet(),
     ): Pair<GroupJoin, String?> {
         val id = newId()
-        val joined = join(id, groupId, members, roster)
+        val joined = join(id, groupId, members, roster, started = true)
         return joined to id.takeIf { joined == GroupJoin.JOINED }
     }
 
@@ -283,17 +311,22 @@ class GroupCallManager(
         members: List<String>,
         roster: Set<String> = members.toSet(),
     ): Pair<GroupJoin, String?> {
-        val id = synchronized(lock) { offerOf(groupId, clock())?.sid } ?: newId()
-        val joined = join(id, groupId, members, roster)
+        val offered = synchronized(lock) { offerOf(groupId, clock())?.sid }
+        val id = offered ?: newId()
+        val joined = join(id, groupId, members, roster, started = offered == null)
         return joined to id.takeIf { joined == GroupJoin.JOINED || joined == GroupJoin.ALREADY }
     }
 
-    /** Joins session [id] on [groupId], whose other members are [members] and whose roster is [roster]. */
+    /**
+     * Joins session [id] on [groupId], whose other members are [members] and whose roster is [roster]; [started] when this
+     * phone minted [id].
+     */
     fun join(
         id: String,
         groupId: String,
         members: List<String>,
         roster: Set<String> = members.toSet(),
+        started: Boolean = false,
     ): GroupJoin {
         if (!enabled) return GroupJoin.OFF
         val others = members.distinct()
@@ -313,7 +346,16 @@ class GroupCallManager(
             entitled = roster
             rosterClock = null
             rekeyDue = false
-            val s = GroupCallState(id = id, groupId = groupId, members = others, joinedAt = now, callId = newId(), kid = key.kid)
+            val s =
+                GroupCallState(
+                    id = id,
+                    groupId = groupId,
+                    members = others,
+                    joinedAt = now,
+                    callId = newId(),
+                    kid = key.kid,
+                    startedHere = started,
+                )
             publish(s)
             takeSeenKeys(s, others, now)
             refresh(now)
@@ -610,6 +652,30 @@ class GroupCallManager(
         }
 
     /**
+     * The key a lane invite (ADR 2026-12.fc65) from [senderId] under [kid] opens with: [LaneKeyLookup.Newest] only when
+     * [kid] is the newest key this session holds of the sender's (its newest beacon stamp), so an invite under a key the
+     * sender has since replaced never moves a member to an older lane; [LaneKeyLookup.Outlived] for a key held but not the
+     * newest, or retired; [LaneKeyLookup.Unknown] for one not held yet; [LaneKeyLookup.NotJoined] with no session, or a
+     * sender not in it.
+     */
+    fun laneKey(
+        senderId: String,
+        kid: Int,
+    ): LaneKeyLookup =
+        synchronized(lock) {
+            val s = _state.value ?: return LaneKeyLookup.NotJoined
+            if (senderId !in s.members) return LaneKeyLookup.NotJoined
+            val held = keys[senderId].orEmpty()
+            val target = held.firstOrNull { it.key.kid == kid }
+            when {
+                target == null && retired[senderId]?.contains(kid) == true -> LaneKeyLookup.Outlived
+                target == null -> LaneKeyLookup.Unknown
+                held.any { it.stamp > target.stamp } -> LaneKeyLookup.Outlived
+                else -> LaneKeyLookup.Newest(s.groupId, s.id, target.key.k.copyOf())
+            }
+        }
+
+    /**
      * Whether a group frame's chunk ([b], [q] of the session tagged [tag]) from [senderId] under [kid], signed [sentAt] on
      * the speaker's clock, plays: the session it belongs to, or null. The sender must be a member of the joined session,
      * the key held and the chunk new under it: a burst older than the newest taken, or a chunk taken already, is a replay
@@ -786,7 +852,7 @@ class GroupCallManager(
         own = key
         entitled = roster
         rekeyDue = false
-        val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap())
+        val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap(), startedHere = false)
         publish(next)
         takeSeenKeys(next, next.members, now)
         log("group walkie: moved from ${s.id} to ${best.key} ($theirs in it against our $ours)")
@@ -961,17 +1027,20 @@ class GroupCallManager(
 
 /**
  * Bursts from a group session's several speakers put in one numbering, in the order each burst's first chunk came, so
- * one [TalkQueue] plays them one after another as they arrived. A speaker's bursts keep their own order: a burst whose
- * number is at or below one already numbered for that speaker is late, and dropped, unless the speaker has been quiet
- * for [restartMs] (a phone that left and joined again counts from 0). Remembers each speaker's latest [keep] bursts on
- * its own, so one member opening burst after burst forgets only its own and never another's playing one. Pure and not
- * thread-safe (`GroupCallManagerTest`).
+ * one [TalkQueue] plays them one after another as they arrived. A speaker's bursts are numbered under the talk key they
+ * came under (its kid): a phone that left and joined the session again mints a new key and counts its bursts from 0
+ * again, so its new bursts must never land on the numbers its earlier ones took (#378). Under one key a burst whose
+ * number is at or below one already numbered is late, and dropped, unless the speaker has been quiet for [restartMs];
+ * a late chunk of a burst under an older key still finds that burst's number. Remembers the latest [keep] bursts of each
+ * of a speaker's [kids] newest keys on their own, so one member opening burst after burst forgets only its own and never
+ * another's playing one. Pure and not thread-safe (`GroupCallManagerTest`).
  */
 class SpeakerBursts(
     private val keep: Int = KEEP,
     private val restartMs: Long = RESTART_MS,
+    private val kids: Int = KIDS,
 ) {
-    private class Speaker(
+    private class Run(
         var newest: Int,
         var lastAt: Long,
     ) {
@@ -980,31 +1049,41 @@ class SpeakerBursts(
     }
 
     private val speakers = HashMap<Int, String>()
-    private val bySpeaker = HashMap<String, Speaker>()
+
+    // Per speaker, its runs by kid, oldest key first.
+    private val bySpeaker = HashMap<String, LinkedHashMap<Int?, Run>>()
     private var next = 0
 
-    /** The local number of [speaker]'s burst [b], arriving at [at]; null when it is late. */
+    /** The local number of [speaker]'s burst [b] under its talk key [kid], arriving at [at]; null when it is late. */
     fun number(
         speaker: String,
         b: Int,
         at: Long,
+        kid: Int? = null,
     ): Int? {
-        val known = bySpeaker[speaker]
+        val runs = bySpeaker.getOrPut(speaker) { LinkedHashMap() }
+        val known = runs[kid]
         known?.numbers?.get(b)?.let { local ->
             known.lastAt = at
             return local
         }
         if (known != null && b <= known.newest && at - known.lastAt < restartMs) return null
         val local = next++
-        val s = known ?: Speaker(b, at).also { bySpeaker[speaker] = it }
-        s.newest = b
-        s.lastAt = at
-        s.numbers[b] = local
+        val run = known ?: Run(b, at).also { runs[kid] = it }
+        run.newest = b
+        run.lastAt = at
+        run.numbers[b] = local
         speakers[local] = speaker
-        while (s.numbers.size > keep) {
-            val oldest = s.numbers.entries.first()
-            s.numbers.remove(oldest.key)
+        while (run.numbers.size > keep) {
+            val oldest = run.numbers.entries.first()
+            run.numbers.remove(oldest.key)
             speakers.remove(oldest.value)
+        }
+        while (runs.size > kids) {
+            val oldest = runs.entries.first()
+            runs.remove(oldest.key)
+            oldest.value.numbers.values
+                .forEach { speakers.remove(it) }
         }
         return local
     }
@@ -1018,5 +1097,8 @@ class SpeakerBursts(
 
         // Past the queue's give-up on a burst whose last chunk never came (WalkiePolicy.END_MS), twice over.
         const val RESTART_MS = 2 * WalkiePolicy.END_MS
+
+        // A speaker's keys whose bursts are remembered: the two it may hold at once (KEYS_PER_MEMBER) and one more.
+        const val KIDS = 3
     }
 }

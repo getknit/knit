@@ -12,6 +12,9 @@ import app.getknit.knit.badge.BadgeKeys
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.GroupLaneController
+import app.getknit.knit.call.GroupLaneTicket
+import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.TurnTargets
 import app.getknit.knit.crash.ProcessExitReasons
 import app.getknit.knit.data.KnitDatabase
@@ -121,6 +124,7 @@ import app.getknit.knit.transfer.DirectHostGuard
 import app.getknit.knit.transfer.DirectHostJournal
 import app.getknit.knit.transfer.DirectWifi
 import app.getknit.knit.transfer.DirectWifiLease
+import app.getknit.knit.transfer.GroupCredentials
 import app.getknit.knit.transfer.TransferFiles
 import app.getknit.knit.transfer.TransferManager
 import app.getknit.knit.transfer.TransferModels
@@ -733,6 +737,24 @@ val meshModule =
                         }.getOrNull()
                     } else {
                         null
+                    }
+                },
+                // A lane invite's key (ADR 2026-12.fc65), the same late-bound, never-throwing way: the sender's newest key in
+                // the joined session; and the opened invite, to the lane's controller where the lane is wired.
+                groupLaneKey = { sender, kid ->
+                    if (GROUP_WALKIE_WIRED) {
+                        runCatching { getKoin().getOrNull<GroupCallManager>()?.laneKey(sender, kid) }.getOrNull() ?: LaneKeyLookup.NotJoined
+                    } else {
+                        LaneKeyLookup.NotJoined
+                    }
+                },
+                onGroupLaneInvite = { sender, groupId, sid, kid, invite ->
+                    if (GROUP_LANE_WIRED) {
+                        runCatching {
+                            val ticket =
+                                GroupLaneTicket(GroupCredentials(invite.s, invite.p), invite.o, invite.k.copyOf(), kid)
+                            getKoin().getOrNull<GroupLaneController>()?.onInvite(sender, groupId, sid, ticket)
+                        }.onFailure { Log.w("KnitCall", "group lane invite dropped: ${it.javaClass.simpleName}") }
                     }
                 },
                 onGroupCallTalk = { sender, kid, chunk, sentAt, frameBytes, viaRelay ->

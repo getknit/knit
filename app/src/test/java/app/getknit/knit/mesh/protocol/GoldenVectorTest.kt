@@ -3,6 +3,8 @@ package app.getknit.knit.mesh.protocol
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkWire
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.crypto.GroupLaneCrypto
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.MessageContentV2
@@ -975,6 +977,29 @@ class GoldenVectorTest {
                         plain = TalkWire.encode(TalkWire.tagOf(frameId(22)), TalkChunk(b = 3, q = 7, a = bytes(6, 25))),
                     ),
                 ),
+            // A group call's lane invite (ADR 2026-12.fc65; additive, Android only: iOS has no Wi-Fi Direct and drops the
+            // form as a beacon that does not open). Its plaintext, its seal under the here's talk key (session 22, frame
+            // id 28, sender 24, the group bound in the AAD) and that key's invite key; then one lane connection's two
+            // direction keys under secret 29 with nonces 30 (host) and 31 (member), and the member's HELLO transcript.
+            "groupLaneInvite" to WireCodec.encodePayload(laneInvite()),
+            "groupLaneInviteSeal" to
+                checkNotNull(
+                    GroupLaneSeal.seal(
+                        k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21),
+                        sid = frameId(22),
+                        groupId = "g-" + hex(bytes(12, 26)),
+                        frameId = frameId(28),
+                        senderId = nodeId(24),
+                        sentAt = GROUP_TALK_SENT_AT,
+                        kid = GROUP_TALK_KID,
+                        invite = laneInvite(),
+                    ),
+                ),
+            "groupLaneInviteKey" to GroupLaneSeal.inviteKey(bytes(GroupTalkKeyPayload.KEY_BYTES, 21), frameId(22)),
+            "groupLaneKeyH2m" to GroupLaneCrypto.keys(bytes(32, 29), bytes(16, 30), bytes(16, 31)).h2m,
+            "groupLaneKeyM2h" to GroupLaneCrypto.keys(bytes(32, 29), bytes(16, 30), bytes(16, 31)).m2h,
+            "groupLaneHello" to
+                GroupLaneCrypto.helloTranscript(frameId(22), GROUP_TALK_KID, nodeId(24), nodeId(32), bytes(16, 30), bytes(16, 31)),
             // A picture's ThumbHash (ADR 2026-11.sv25): one byte string under "th" in the named layout and a room post, label
             // 21 in the compact one, the largest hash an encoder writes (25 B, a sticker with alpha). Every fixture above
             // stays byte-identical: the field is absent unless set.
@@ -1006,6 +1031,8 @@ class GoldenVectorTest {
                     ),
                 ),
         )
+
+    private fun laneInvite(): GroupLaneInvite = GroupLaneInvite("DIRECT-kn-abcdefgh", "passphrase0123456789ABCD", 45_000, bytes(32, 27))
 
     private fun compact(content: MessageContent): ByteArray =
         checkNotNull(MessageContentV2.encodeOrNull(content)) {

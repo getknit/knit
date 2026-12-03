@@ -5,6 +5,7 @@ import android.content.Context
 import app.getknit.knit.call.CallMedia
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.CallWalkie
+import app.getknit.knit.call.GroupLaneMesh
 import app.getknit.knit.call.SpeechToText
 import app.getknit.knit.call.SttModel
 import app.getknit.knit.call.TonePlayer
@@ -127,6 +128,9 @@ class KoinGraphVerifyTest {
                 StateFlow::class,
                 // The walkie's seam over the same late-bound reads (§3.11).
                 CallWalkie::class,
+                // The group call lane's seam over MeshManager and the radio lease, written inline in its definition
+                // (CallWiring.groupLaneGraph, ADR 2026-12.fc65).
+                GroupLaneMesh::class,
                 // The caller's tones' player (C-3.13-14), a ToneGeneratorPlayer built in CallToneSync's definition.
                 TonePlayer::class,
                 // The walkie transcript's model (C-3.11-9): the store's default pins, the engine handed over as the seam it

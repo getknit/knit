@@ -33,6 +33,7 @@ import app.getknit.knit.call.DirectCallPath
 import app.getknit.knit.call.DirectMode
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallState
+import app.getknit.knit.call.GroupLaneController
 import app.getknit.knit.call.NoteStt
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.PassGate
@@ -3659,6 +3660,32 @@ class DebugBridgeReceiver :
             .put("joinedAt", s.joinedAt)
             .put("heard", JSONObject().apply { s.heard.forEach { (member, at) -> put(member, at) } })
             .put("speaking", speaking ?: JSONObject.NULL)
+            .put("lane", laneJson())
+
+    // The group call's lane (ADR 2026-12.fc65): role, stage, host, members, bridging and counters; never a secret.
+    private fun laneJson(): Any {
+        val c = getKoin().getOrNull<GroupLaneController>() ?: return JSONObject.NULL
+        val l = c.laneSnapshot() ?: return JSONObject().put("role", "none")
+        val route = c.route.value
+        return JSONObject()
+            .put("role", l.role.name.lowercase())
+            .put("stage", l.stage)
+            .put("host", l.hostId ?: JSONObject.NULL)
+            .put("members", JSONArray(l.members))
+            .put("up", route.up)
+            .put("bridging", route.bridging)
+            .put("onLane", JSONArray(route.onLane.sorted()))
+            .put("freq", l.frequencyMhz ?: JSONObject.NULL)
+            .put("rttMs", l.rttMs ?: JSONObject.NULL)
+            .put("forwarded", l.forwarded)
+            .put("refused", l.refused)
+            .put("turnedAway", l.turnedAway)
+            .put("dupes", l.dupes)
+            .put("metered", l.metered)
+            .put("outDropped", l.outDropped)
+            .put("redials", l.redials)
+            .put("error", l.error ?: JSONObject.NULL)
+    }
 
     /**
      * Drives the experimental voice calls (docs/VOICE_CALLS.md): `--es op` is `state` (the default: the call, its
@@ -3716,6 +3743,11 @@ class DebugBridgeReceiver :
      * leaves. In a session, `talk` and `vox` send to every member, and `state`'s `group` block names the session, the
      * call's own `callId`, its `members`, who is `inCall` (a live HERE), when each was last `heard`, and who is `speaking`
      * now; `groupOffers` lists the calls this phone could join, by group, with who is in each.
+     *
+     * The group's Wi-Fi Direct lane (ADR 2026-12.fc65, `GROUP_LANE_WIRED`): the `group` block's `lane` names this phone's
+     * role, stage, host, the lane's members, whether this phone bridges, the round trip and the host's counters (never a
+     * passphrase, a secret or a port). `lanedeaf --es peers <id prefixes>` drops radio copies of call frames from those
+     * link peers, as if out of range (empty clears); `laneoff --ez off true|false` keeps this phone off every lane.
      */
 
     @Suppress("CyclomaticComplexMethod", "ReturnCount", "LongMethod") // a flat dispatch over the ops
@@ -3775,6 +3807,26 @@ class DebugBridgeReceiver :
 
             "groupstart", "groupjoin" -> {
                 return groupJoin(intent, foreground)
+            }
+
+            "lanedeaf" -> {
+                val prefixes =
+                    intent
+                        .getStringExtra("peers")
+                        .orEmpty()
+                        .split(',')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toSet()
+                getKoin().get<MeshManager>().debugDeafTo(prefixes)
+                return reply("ok", "deaf to ${prefixes.sorted()}")
+            }
+
+            "laneoff" -> {
+                val lane = getKoin().getOrNull<GroupLaneController>() ?: return reply("error", "this build wires no group lane")
+                val off = intent.getBooleanExtra("off", true)
+                lane.setOff(off)
+                return reply("ok", if (off) "off every lane" else "lanes allowed")
             }
 
             "groupleave" -> {

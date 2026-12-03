@@ -480,9 +480,22 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     `metrics.dropsByReason` counts the group frames refused: `GROUP_WALKIE_STALE` (a stamp more than
     `GroupCallManager.FRESH_MS` from this phone's clock), `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
     `GROUP_CALL_MALFORMED` (beacons), `GROUP_TALK_UNOPENED` (chunks) and `ONE_HOP_UNVERIFIED` (a `gcall` or `gtalk`
-    delivered here but not relayed, its signature not verified against a pinned key). A phone in a session answers a 1:1 call busy. The oracle is logcat under
+    delivered here but not relayed, its signature not verified against a pinned key). A group call's lane invite (ADR
+    2026-12.fc65) counts `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` on a build that reads it, and nothing for an
+    invite it cannot open (not in the call, a kid not held, an older kid); a lab build from before the invite counts
+    `GROUP_CALL_UNOPENED` once per invite, so on a mixed bench that count rises with the host's invite cadence and is not
+    a beacon failure. A phone in a session answers a 1:1 call busy. The oracle is logcat under
     `KnitCall`: `walkie: heard burst <n> from <member>: …` per burst heard, `walkie: burst <b> of <ms>ms to <members> …`
     per burst sent, and `group walkie: moved from <a> to <b> …` per glare switch.
+  - **The group call's Wi-Fi Direct lane** (ADR 2026-12.fc65, `GROUP_LANE_WIRED`, debug builds by default): `state`'s
+    `group` block carries `lane`: this phone's `role` (`host`, `member` or `none`), `stage` (`raising`, `hosting`,
+    `joining`, `dialling`, `lane`, `failed`, `ended`), `host`, the lane's `members`, whether it is `up`, whether this
+    phone is `bridging`, the host's roster `onLane`, `freq`, `rttMs`, and the host's counters `forwarded`, `refused` (a
+    member's frame the host's check refused), `turnedAway` (a connection refused before or at its handshake), `dupes`, `metered` (refused by a connection's meter), `outDropped` and the
+    member's `redials`, with `error`. It never shows the passphrase, the lane secret or its port. `--es op lanedeaf
+    --es peers <id prefix,…>` drops radio copies of `gcall`/`gtalk` from those link peers as if out of range (empty
+    clears); `--es op laneoff --ez off true|false` keeps this phone off every lane, a stand-in for a phone that cannot
+    join. Lines under `KnitCall`: `member <id> in`, `connection <id> <why>`, `lane: <why>`.
   - **The Wi-Fi Direct leg** (§3.10, ADR 2026-10.kxnw): `state` adds `directMode` and `direct` (the radio's owner,
     each leg as `<id>:host|join:Starting|Up|Over`, and the group interface), and a `route` ending `/wifi-direct` is a
     pair on the group. `--es op direct --es mode prewarm|answer|off` sets when a call between neighbours raises its

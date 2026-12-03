@@ -3,6 +3,7 @@ package app.getknit.knit
 import app.getknit.knit.mesh.DropReason
 import app.getknit.knit.mesh.FakeLoopTransport
 import app.getknit.knit.mesh.FileMeta
+import app.getknit.knit.mesh.GroupLaneSource
 import app.getknit.knit.mesh.InboundFrame
 import app.getknit.knit.mesh.IngressBudget
 import app.getknit.knit.mesh.LinkSignalLane
@@ -37,6 +38,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -326,6 +328,85 @@ class MeshRouterTest {
             router.handleInbound(chat, chatEnv, fromNodeId = "b")
             advanceUntilIdle()
             assertEquals(1, transport.sent.size)
+        }
+
+    /**
+     * A member on its call's Wi-Fi Direct lane relays no call frame over the radios (ADR 2026-12.fc65): the lane carries
+     * them, and a bridge sends its own copy. Off the lane, the same frame is relayed one hop as before. A chat frame is
+     * never held back by it.
+     */
+    @Test
+    fun aMemberOnTheLaneRelaysNoCallFrameOverTheRadios() =
+        runTest {
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val transport = RecordingTransport(setOf("b", "c"))
+                val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
+                var onLane = true
+                router.laneMember = { onLane }
+                val (held, heldEnv) = frame("$type-lane", ttl = 1, hops = 0, type = type)
+                router.handleInbound(held, heldEnv, fromNodeId = "b", onLink = true)
+                advanceUntilIdle()
+                assertTrue("$type relayed while on the lane", transport.sent.isEmpty())
+                onLane = false
+                val (free, freeEnv) = frame("$type-off", ttl = 1, hops = 0, type = type)
+                router.handleInbound(free, freeEnv, fromNodeId = "b", onLink = true)
+                advanceUntilIdle()
+                assertEquals(1, transport.sent.size)
+            }
+            // A beacon addressed to one member keeps its hop on the lane: its addressee may be off it.
+            run {
+                val transport = RecordingTransport(setOf("b", "c"))
+                val router = MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, _, _, _, _ -> }
+                router.laneMember = { true }
+                val (addressed, addressedEnv) = frame("gcall-to-c", ttl = 1, hops = 0, type = FrameType.GROUP_CALL, recipientId = "c")
+                router.handleInbound(addressed, addressedEnv, fromNodeId = "b", onLink = true)
+                advanceUntilIdle()
+                assertEquals(1, transport.sent.size)
+            }
+            val transport = RecordingTransport(setOf("b", "c"))
+            val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+            router.laneMember = { true }
+            val (chat, chatEnv) = frame("chat-lane", ttl = 8, hops = 0)
+            router.handleInbound(chat, chatEnv, fromNodeId = "b")
+            advanceUntilIdle()
+            assertEquals(1, transport.sent.size)
+        }
+
+    /**
+     * A lane copy comes under the lane's source, never a link peer (ADR 2026-12.fc65): its hop spent, it is delivered once
+     * and never relayed, and the speaker's own radio copy after it is a duplicate, never delivered again.
+     */
+    @Test
+    fun aLaneCopyIsDeliveredUnderTheLanesSourceAndNeverRelayed() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "f"))
+            val delivered = mutableListOf<String>()
+            val router =
+                MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, from, _, _, _ ->
+                    delivered += from
+                }
+            val (lane, laneEnv) = frame("gtalk-lane", ttl = 0, hops = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(lane, laneEnv, fromNodeId = GroupLaneSource.of("host"))
+            advanceUntilIdle()
+            assertEquals(listOf(GroupLaneSource.of("host")), delivered)
+            assertTrue(transport.sent.isEmpty())
+            val (radio, radioEnv) = frame("gtalk-lane", ttl = 1, hops = 0, type = FrameType.GROUP_TALK)
+            router.handleInbound(radio, radioEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(1, delivered.size)
+        }
+
+    /** A bridge's copy goes to every radio neighbour as it is, its hop spent (ADR 2026-12.fc65). */
+    @Test
+    fun aBridgeCopyGoesToEveryNeighbourAsItIs() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "f"))
+            val router = MeshRouter(transport, this, jitter = { 0L }) { _, _, _, _, _, _ -> }
+            val (spent, _) = frame("gtalk-bridge", ttl = 1, hops = 1, type = FrameType.GROUP_TALK)
+            router.bridgeSend(spent)
+            val (sent, to) = transport.sent.single()
+            assertEquals(1, sent.hops)
+            assertNull(to)
         }
 
     /**

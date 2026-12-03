@@ -47,7 +47,12 @@ Each evolves independently; bump the right one:
   padded (a decoder without `p` must not read a key out of a leave). It gained `g` additively too (ADR 2026-11.ry36's
   amendment of 2026-11-27): absent on every group-sealed beacon, which keeps its bytes, and the group's id on the
   pairwise here, a `gcall` addressed to one member with no group in its envelope and a v2 DM seal. A build that predates
-  it drops an addressed `gcall` unread (its beacon gate wants a group and no recipient).
+  it drops an addressed `gcall` unread (its beacon gate wants a group and no recipient). A `gcall` naming its group may
+  carry a lane invite instead of a beacon (ADR 2026-12.fc65, experimental, Android only): a binary payload led by the
+  version byte `0x02` (`mesh/crypto/GroupLaneSeal`, the host's `GroupLaneInvite` sealed under its talk key), never the
+  CBOR map a beacon's `ChatContent` starts with. Additive: a build that predates it fails that decode and drops the frame
+  before any ratchet peek, counting `GROUP_CALL_UNOPENED` once per invite; iOS, which has no Wi-Fi Direct, must drop it
+  the same way and never read it as a beacon.
   (`meshpost` is **burned**: minted on an unpushed branch in September 2026 and withdrawn before it
   shipped — never reuse the string, since a lab build may still hold a frame of it.)
 - **`EncEnvelope.v`**: the E2E crypto scheme — `1` = static keys (AES-GCM + per-recipient HPKE wrap),

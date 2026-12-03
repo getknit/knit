@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.getknit.knit.TextLimits
 import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkWire
@@ -61,6 +62,7 @@ import app.getknit.knit.identity.NodeId
 import app.getknit.knit.identity.PeerLabels
 import app.getknit.knit.mesh.crypto.AesGcm
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.MeshcoreBindFixture
 import app.getknit.knit.mesh.crypto.MessageContent
@@ -96,6 +98,7 @@ import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
+import app.getknit.knit.mesh.protocol.GroupLaneInvite
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupRatchetHeader
 import app.getknit.knit.mesh.protocol.GroupSeed
@@ -413,6 +416,14 @@ class InboundPipelineTest {
         val heldTalkKeys = ConcurrentHashMap<Pair<String, Int>, SessionKey>()
         val talkKeyStamps = mutableListOf<Long>()
         val groupChunks = mutableListOf<Pair<String, ByteArray>>()
+
+        // The lane invite's seams (handleLaneInvite, ADR 2026-12.fc65): what the call layer answers for (sender, kid), every
+        // `Newest` key it handed (to see each zeroed), each invite taken as (sender, group, sid, kid, ssid), and each
+        // taken invite's object (to see its secret zeroed once the hook returned).
+        var laneKeyOf: (sender: String, kid: Int) -> LaneKeyLookup = { _, _ -> LaneKeyLookup.NotJoined }
+        val handedLaneKeys = mutableListOf<LaneKeyLookup.Newest>()
+        val laneInvites = mutableListOf<List<Any>>()
+        val laneInviteObjects = mutableListOf<GroupLaneInvite>()
 
         // Each committed rejoin the walkie was told of ([InboundPipeline]'s onGroupRejoin): (group, member, floored).
         val groupRejoins = mutableListOf<Triple<String, String, Boolean>>()
@@ -763,6 +774,25 @@ class InboundPipelineTest {
                     },
                     onGroupRejoin = { groupId, member, floored -> groupRejoins += Triple(groupId, member, floored) },
                     groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
+                    groupLaneKey = { sender, kid ->
+                        when (val found = laneKeyOf(sender, kid)) {
+                            is LaneKeyLookup.Newest -> {
+                                LaneKeyLookup.Newest(found.groupId, found.sid, found.k.copyOf()).also {
+                                    handedLaneKeys +=
+                                        it
+                                }
+                            }
+
+                            else -> {
+                                found
+                            }
+                        }
+                    },
+                    onGroupLaneInvite = { sender, groupId, sid, kid, invite ->
+                        laneInvites += listOf(sender, groupId, sid, kid, invite.s)
+                        laneInviteObjects += invite
+                        check(invite.k.any { it != 0.toByte() }) { "the secret must reach the hook whole" }
+                    },
                     onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
                     linksWired = linksWired,
                     onLinkSignal = { sender, signal, at, viaRadio ->
@@ -11991,6 +12021,219 @@ class InboundPipelineTest {
             rig.deliver(alice, chunkFrame(alice))
             assertTrue(rig.groupTalkKeyCalls.isEmpty() && rig.groupChunks.isEmpty())
             for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
+        }
+
+    // --- a group call's lane invite (ADR 2026-12.fc65) ---
+
+    private fun laneInvite(port: Int = 45_000) =
+        GroupLaneInvite("DIRECT-kn-abcdefgh", "passphrase0123456789ABCD", port, ByteArray(32) { (0x40 + it).toByte() })
+
+    /** One lane invite `gcall` from [from] naming [groupId], sealed under [k] ([kid]) of [sid] for [sealGroup]. */
+    @Suppress("LongParameterList") // one default per bound field, so each case moves one
+    private fun laneInviteFrame(
+        from: Party,
+        groupId: String,
+        kid: Int = KID,
+        sid: String = SESSION,
+        k: ByteArray = TALK_KEY,
+        sentAt: Long = 7L,
+        sealGroup: String = groupId,
+        invite: GroupLaneInvite = laneInvite(),
+    ): RelayEnvelope {
+        val id = FrameId.new()
+        val payload = checkNotNull(GroupLaneSeal.seal(k, sid, sealGroup, id, from.nodeId, sentAt, kid, invite))
+        return RelayEnvelope(
+            type = FrameType.GROUP_CALL,
+            id = id,
+            senderId = from.nodeId,
+            sentAt = sentAt,
+            group = GroupInfo(id = groupId, members = emptyList(), createdBy = from.nodeId),
+            payload = payload,
+        )
+    }
+
+    private fun Rig.joinedWith(
+        sender: Party,
+        groupId: String,
+    ) {
+        laneKeyOf =
+            { s, kid -> if (s == sender.nodeId && kid == KID) LaneKeyLookup.Newest(groupId, SESSION, TALK_KEY) else LaneKeyLookup.Unknown }
+    }
+
+    private fun Rig.groupDrops(): Map<DropReason, Long> =
+        DropReason.entries
+            .filter { it.name.startsWith("GROUP_") }
+            .associateWith { drops(it) }
+            .filterValues { it > 0 }
+
+    /**
+     * An invite under the sender's newest talk key, in a `gcall` naming the joined session's group, opens and reaches the
+     * call layer whole; the key handed for it and the invite's secret are zeroed once the hook returns. It never reaches
+     * the beacon path (no beacon handed on, nothing counted, no row): its first byte sends it to its own. A copy no newer
+     * than the last taken from the sender is not taken again; a newer one is.
+     */
+    @Test
+    fun anInviteUnderTheSendersNewestKeyReachesTheCallLayerAndIsZeroedAfter() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, _) = rig.walkieGroup(alice)
+            rig.joinedWith(alice, group.id)
+
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, KID, "DIRECT-kn-abcdefgh")), rig.laneInvites)
+            assertTrue(
+                "the invite's secret is zeroed after the hook",
+                rig.laneInviteObjects
+                    .single()
+                    .k
+                    .all { it == 0.toByte() },
+            )
+            assertTrue("the key handed for it is zeroed", rig.handedLaneKeys.all { k -> k.k.all { it == 0.toByte() } })
+            assertTrue(rig.groupBeacons.isEmpty())
+            assertTrue(rig.msgMap.values.none { it.conversationId == group.id })
+
+            // Another frame stamped the same, and an older one: a copy or a recording, not taken.
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = 7L))
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = 6L))
+            assertEquals(1, rig.laneInvites.size)
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = 8L))
+            assertEquals(2, rig.laneInvites.size)
+            assertEquals(emptyMap<DropReason, Long>(), rig.groupDrops())
+        }
+
+    /**
+     * An invite this phone cannot open is dropped on its own path, uncounted: joined to no session, under an older kid
+     * of the sender's after its newer one (`Outlived`), or under a kid not held yet (`Unknown`, held for the key). Never a
+     * beacon's `GROUP_CALL_UNOPENED` / `GROUP_TALK_UNOPENED` / `GROUP_CALL_MALFORMED`, never a group-ratchet drop.
+     */
+    @Test
+    fun anInviteThisPhoneCannotOpenIsDroppedUncountedOnItsOwnPath() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, _) = rig.walkieGroup(alice)
+
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            rig.laneKeyOf = { _, kid -> if (kid == KID - 1) LaneKeyLookup.Outlived else LaneKeyLookup.Unknown }
+            rig.deliver(alice, laneInviteFrame(alice, group.id, kid = KID - 1))
+            rig.deliver(alice, laneInviteFrame(alice, group.id, kid = 0x0bad))
+
+            assertTrue(rig.laneInvites.isEmpty())
+            assertTrue(rig.handedLaneKeys.isEmpty())
+            assertEquals(emptyMap<DropReason, Long>(), rig.groupDrops())
+        }
+
+    /**
+     * The key's session must be of the group the frame names, and the seal binds the group too: an invite sealed for
+     * another group and re-wrapped in this one's `gcall`, or a key whose session is another group's, does not open and is
+     * counted `GROUP_LANE_UNOPENED`. One that opens but does not validate is `GROUP_LANE_MALFORMED`, and so is a payload
+     * too short for the form. None reaches the call layer, and every key handed is zeroed.
+     */
+    @Test
+    fun anInviteForAnotherGroupOrBrokenIsCountedAsALaneDrop() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, _) = rig.walkieGroup(alice)
+            rig.joinedWith(alice, group.id)
+
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sealGroup = "g-another-group"))
+            rig.laneKeyOf = { _, _ -> LaneKeyLookup.Newest("g-another-group", SESSION, TALK_KEY) }
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            assertEquals(2L, rig.drops(DropReason.GROUP_LANE_UNOPENED))
+
+            rig.joinedWith(alice, group.id)
+            rig.deliver(alice, laneInviteFrame(alice, group.id, invite = laneInvite(port = 80)))
+            val short =
+                RelayEnvelope(
+                    type = FrameType.GROUP_CALL,
+                    id = FrameId.new(),
+                    senderId = alice.nodeId,
+                    sentAt = 7L,
+                    group = GroupInfo(id = group.id, members = emptyList(), createdBy = alice.nodeId),
+                    payload = byteArrayOf(GroupLaneSeal.VERSION.toByte(), 0, 0, 0x5e, 0xed.toByte()),
+                )
+            rig.deliver(alice, short)
+            assertEquals(2L, rig.drops(DropReason.GROUP_LANE_MALFORMED))
+
+            assertTrue(rig.laneInvites.isEmpty())
+            assertTrue(rig.handedLaneKeys.all { k -> k.k.all { it == 0.toByte() } })
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_UNOPENED))
+            assertEquals(0L, rig.drops(DropReason.GROUP_CALL_MALFORMED))
+        }
+
+    /**
+     * The beacon's own gate and freshness come first: an invite from a departed member, a blocked one, or stamped more
+     * than a minute from our clock never reaches the key lookup; and a build without the group walkie reads none.
+     */
+    @Test
+    fun anInvitePassesTheBeaconsGateAndFreshnessFirst() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, _) = rig.walkieGroup(alice)
+            var asked = 0
+            rig.laneKeyOf = { _, _ ->
+                asked++
+                LaneKeyLookup.Newest(group.id, SESSION, TALK_KEY)
+            }
+
+            val held = rig.groupMap.getValue(group.id)
+            rig.groupMap[group.id] =
+                held.copy(
+                    members = GroupMembersStore.encode(listOf(rig.self.nodeId)),
+                    departed = GroupMembersStore.encode(listOf(alice.nodeId)),
+                )
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            rig.groupMap[group.id] = held
+            rig.settings.block(alice.nodeId, null)
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = rig.nowMs + GroupCallManager.FRESH_MS + 1))
+            assertEquals(0, asked)
+            assertEquals(2L, rig.drops(DropReason.GROUP_CALL_REFUSED))
+            assertEquals(1L, rig.drops(DropReason.GROUP_WALKIE_STALE))
+            assertTrue(rig.laneInvites.isEmpty())
+
+            val off = Rig(backgroundScope, groupWalkie = false)
+            val bob = party()
+            val (bobGroup, _) = off.walkieGroup(bob)
+            off.joinedWith(bob, bobGroup.id)
+            off.deliver(bob, laneInviteFrame(bob, bobGroup.id))
+            assertTrue(off.laneInvites.isEmpty())
+            assertEquals(emptyMap<DropReason, Long>(), off.groupDrops())
+        }
+
+    /**
+     * An invite that arrives before the sender's key is held, and opens once a beacon gives the joined session that key:
+     * held, one per sender, and tried once more when the beacon's hook says it took a key. Tried once: the next beacon
+     * finds nothing held. A held invite under a kid the arriving key did not make the newest is dropped.
+     */
+    @Test
+    fun anInviteAheadOfItsKeyIsHeldAndOpensWhenTheKeyArrives() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            rig.laneKeyOf = { _, _ -> LaneKeyLookup.Unknown }
+
+            rig.deliver(alice, laneInviteFrame(alice, group.id))
+            assertTrue(rig.laneInvites.isEmpty())
+
+            rig.joinedWith(alice, group.id)
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, KID, "DIRECT-kn-abcdefgh")), rig.laneInvites)
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertEquals("tried once", 1, rig.laneInvites.size)
+
+            // Held under a kid that stays unknown after the key arrives: dropped, not held again.
+            rig.deliver(alice, laneInviteFrame(alice, group.id, kid = 0x0bad, sentAt = 9L))
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            rig.laneKeyOf = { _, _ -> LaneKeyLookup.Newest(group.id, SESSION, TALK_KEY) }
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertEquals(1, rig.laneInvites.size)
+            assertEquals(emptyMap<DropReason, Long>(), rig.groupDrops())
         }
 
     // --- the group walkie's pairwise HERE (ADR 2026-11.ry36's amendment of 2026-11-27) ---

@@ -7,6 +7,7 @@ import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.Badges
 import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
+import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkWire
 import app.getknit.knit.clampToUtf16
@@ -61,6 +62,8 @@ import app.getknit.knit.isValidReactionEmoji
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.crypto.AesGcm
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
+import app.getknit.knit.mesh.crypto.GroupLaneInbox
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.LinkSignals
 import app.getknit.knit.mesh.crypto.MeshcoreBind
@@ -101,6 +104,7 @@ import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupKeyPayload
+import app.getknit.knit.mesh.protocol.GroupLaneInvite
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.KeyReqContent
@@ -349,6 +353,29 @@ class InboundPipeline(
     // The talk key [senderId]'s `gtalk` chunks under `kid` open with and the joined session it is for ([handleGroupTalk]):
     // a copy, which the pipeline zeroes once used, or null when the call layer holds none (`GroupCallManager.talkKey`).
     private val groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
+    // The key a group call's lane invite from [senderId] under `kid` opens with ([handleLaneInvite], ADR 2026-12.fc65): the
+    // sender's newest key in the joined session, with that session's group, or why there is none
+    // (`GroupCallManager.laneKey`). A `Newest` key is a copy the pipeline zeroes once used. The default holds none.
+    private val groupLaneKey: (senderId: String, kid: Int) -> LaneKeyLookup = { _, _ -> LaneKeyLookup.NotJoined },
+    // A lane invite opened under the sender's newest talk key `kid` of joined session `sid` on `groupId`, validated, and
+    // newer than the last taken from that sender ([handleLaneInvite]). Its `k` is zeroed once the hook returns; the call
+    // layer copies what it keeps. Returns at once. The default takes nothing: the lane is wired later.
+    private val onGroupLaneInvite: suspend (
+        senderId: String,
+        groupId: String,
+        sid: String,
+        kid: Int,
+        invite: GroupLaneInvite,
+    ) -> Unit = { _, _, _, _, _ -> },
+    // A group call frame this phone took, after every check: a chunk opened and handed on, a beacon the call took, a lane
+    // invite opened (ADR 2026-12.fc65). With how it came: for the lane's uplink and bridges, which carry only such frames.
+    // Once per frame (the router's dedup is ahead of it). Returns at once. The default does nothing: the lane is wired later.
+    private val onGroupFrameTaken: suspend (
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+        fromNodeId: String,
+        onLink: Boolean,
+    ) -> Unit = { _, _, _, _ -> },
     // A group walkie chunk's plaintext ([handleGroupTalk]), opened under its speaker's talk key `kid`. The hop is the radio
     // link it came over, null off a long-range plane; kind is that link's transport. The call layer applies its session,
     // member and replay rules (`CallManager.onGroupTalk`) and returns at once.
@@ -404,6 +431,9 @@ class InboundPipeline(
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
     private val conversationFaces = ConversationFaces(groups, peers, blobs, commonsTitle)
+
+    // The lane invites taken and held per sender ([handleLaneInvite]); in memory, as the call session is.
+    private val laneInbox = GroupLaneInbox()
 
     /**
      * A pulled blob just landed (the [BlobExchange] `onObtained` hook): attribute it to whoever advertised
@@ -641,12 +671,12 @@ class InboundPipeline(
                 when {
                     !groupWalkieWired -> Unit
                     env.recipientId != null -> handlePairwiseBeacon(env, wire, plane)
-                    else -> handleGroupCall(env, wire)
+                    else -> if (handleGroupCall(env, wire)) onGroupFrameTaken(wire, env, fromNodeId, onLink)
                 }
             }
 
             FrameType.GROUP_TALK -> {
-                if (groupWalkieWired) handleGroupTalk(env, wire, hop, kind)
+                if (groupWalkieWired && handleGroupTalk(env, wire, hop, kind)) onGroupFrameTaken(wire, env, fromNodeId, onLink)
             }
 
             else -> {
@@ -731,19 +761,21 @@ class InboundPipeline(
      * the transaction (transaction outer, ratchet mutex inner) and delivers nothing. Every failure is a bare drop, counted
      * only for a group this phone holds.
      */
-    @Suppress("ReturnCount") // a ladder of refusals ahead of the one hand-off
+    @Suppress("ReturnCount", "CyclomaticComplexMethod") // a ladder of refusals ahead of the one hand-off, and the invite's branch
     private suspend fun handleGroupCall(
         env: RelayEnvelope,
         wire: WireEnvelope,
-    ) {
-        val groupId = beaconGroupOf(env, wire) ?: return
+    ): Boolean {
+        val groupId = beaconGroupOf(env, wire) ?: return false
         val now = clock()
-        if (!groupWalkieFresh(env, now)) return
+        if (!groupWalkieFresh(env, now)) return false
+        // A lane invite (ADR 2026-12.fc65) is its own form, told by its first byte before the beacon's decode.
+        if (GroupLaneSeal.claims(env.payload)) return handleLaneInvite(env, groupId)
         val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
         val header = enc?.g
         if (enc == null || header == null || enc.v != EncEnvelope.VERSION_RATCHET) {
             metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
-            return
+            return false
         }
         val aad = GroupTalkSeal.beaconAad(env.senderId, groupId)
         val peek = groupRatchet.peekOpen(groupId, env.senderId, header, enc.nonce, enc.ct, aad, now)
@@ -755,26 +787,29 @@ class InboundPipeline(
         if (plain == null || !plain.isSupported()) {
             metrics.onDropped(DropReason.GROUP_CALL_UNOPENED)
             Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: ${if (plain == null) peek else "unsupported content"}")
-            return
+            return false
         }
         val key = plain.gt
         if (plain.ctl != MessageContent.CTL_GROUP_TALK_KEY || key == null) {
             // Not the beacon's one content: the chain step commits, nothing is delivered and no row is written.
             db.withWriteTransaction { groupRatchet.commitOpen(groupId, env.senderId, header, enc.nonce, enc.ct, aad, now) {} }
-            return
+            return false
         }
-        try {
-            // One meaning per form: a group-sealed beacon names its group in the envelope, never inside the seal.
-            val beacon = beaconOf(key).takeIf { key.g == null }
-            if (beacon == null) {
-                metrics.onDropped(DropReason.GROUP_CALL_MALFORMED)
-                Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: malformed beacon (phase ${key.ph}, ${key.k.size} key bytes)")
-                return
+        val took =
+            try {
+                // One meaning per form: a group-sealed beacon names its group in the envelope, never inside the seal.
+                val beacon = beaconOf(key).takeIf { key.g == null }
+                if (beacon == null) {
+                    metrics.onDropped(DropReason.GROUP_CALL_MALFORMED)
+                    Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: malformed beacon (phase ${key.ph}, ${key.k.size} key bytes)")
+                    return false
+                }
+                onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
+            } finally {
+                key.k.fill(0)
             }
-            onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
-        } finally {
-            key.k.fill(0)
-        }
+        if (took) retryHeldLaneInvite(env.senderId, groupId)
+        return took
     }
 
     /**
@@ -855,7 +890,106 @@ class InboundPipeline(
                 return
             }
             if (!beaconSenderAdmitted(env.senderId, groupId, me)) return
-            onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
+            if (onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)) retryHeldLaneInvite(env.senderId, groupId)
+        } finally {
+            key.k.fill(0)
+        }
+    }
+
+    /**
+     * A group call's lane invite (experimental, ADR 2026-12.fc65): a `gcall` that names its group, whose payload is
+     * [GroupLaneSeal]'s form rather than a beacon's. Reached from [handleGroupCall] alone, once the beacon's own gate
+     * ([beaconGroupOf]: a group this phone holds and has not left, accepted, the signed sender a current, accepted,
+     * unblocked member and not us) and freshness ([groupWalkieFresh]) passed; never from the pairwise branch, and never
+     * near a ratchet, so nothing here is reset evidence, a key request or a row. Then:
+     *  - **The key** is the sender's newest talk key this phone holds for the session it joined ([groupLaneKey]), by the
+     *    clear kid. Joined to no session, or the kid an older one of the sender's: dropped uncounted (a member not in the
+     *    call hears every invite). A kid not held yet: held, one per sender, and tried again when that sender's key
+     *    arrives ([retryHeldLaneInvite]).
+     *  - **The open** ([openLaneInvite]): the key's session must be of the group the frame names, the invite newer than
+     *    the last taken from the sender in that session ([GroupLaneInbox]), the seal must open and the invite validate.
+     *
+     * Then [onGroupLaneInvite]. Its failures count [DropReason.GROUP_LANE_UNOPENED] and [DropReason.GROUP_LANE_MALFORMED],
+     * never a beacon's reasons, which an older build counts for every invite.
+     */
+    private suspend fun handleLaneInvite(
+        env: RelayEnvelope,
+        groupId: String,
+    ): Boolean {
+        val kid = GroupLaneSeal.header(env.payload)
+        if (kid == null) {
+            metrics.onDropped(DropReason.GROUP_LANE_MALFORMED)
+            return false
+        }
+        return when (val key = groupLaneKey(env.senderId, kid)) {
+            is LaneKeyLookup.Newest -> {
+                openLaneInvite(env.id, env.senderId, env.sentAt, groupId, kid, env.payload, key)
+            }
+
+            LaneKeyLookup.Unknown -> {
+                laneInbox.hold(env.senderId, GroupLaneInbox.Held(env.id, env.sentAt, groupId, kid, env.payload))
+                false
+            }
+
+            // Not in the call, or an invite under a key the sender has replaced: nothing to take, nothing to count.
+            LaneKeyLookup.Outlived, LaneKeyLookup.NotJoined -> {
+                false
+            }
+        }
+    }
+
+    /**
+     * The lane invite held from [senderId] ([handleLaneInvite]), tried once more now that a beacon gave the joined session
+     * one of its keys: only for the [groupId] that beacon passed the gate for, while its signed stamp is still within
+     * [GroupCallManager.FRESH_MS] of our clock, and only under the sender's newest key. Taken out either way: a held invite
+     * is tried once, and the next beacon round brings a fresh one.
+     */
+    private suspend fun retryHeldLaneInvite(
+        senderId: String,
+        groupId: String,
+    ) {
+        val held = laneInbox.release(senderId) ?: return
+        val now = clock()
+        if (held.groupId != groupId || held.sentAt !in now - GroupCallManager.FRESH_MS..now + GroupCallManager.FRESH_MS) return
+        val key = groupLaneKey(senderId, held.kid) as? LaneKeyLookup.Newest ?: return
+        openLaneInvite(held.frameId, senderId, held.sentAt, groupId, held.kid, held.payload, key)
+    }
+
+    // [handleLaneInvite]'s open under [key], the sender's newest; the key and the invite's secret are zeroed before it returns.
+    @Suppress("LongParameterList", "ReturnCount") // the frame's bound fields; a ladder of refusals ahead of the one hand-off
+    private suspend fun openLaneInvite(
+        frameId: String,
+        senderId: String,
+        sentAt: Long,
+        groupId: String,
+        kid: Int,
+        payload: ByteArray,
+        key: LaneKeyLookup.Newest,
+    ): Boolean {
+        try {
+            if (key.groupId != groupId) {
+                metrics.onDropped(DropReason.GROUP_LANE_UNOPENED)
+                return false
+            }
+            if (!laneInbox.admits(senderId, key.sid, sentAt)) return false
+            val invite = GroupLaneSeal.open(key.k, key.sid, groupId, frameId, senderId, sentAt, payload)
+            if (invite == null) {
+                metrics.onDropped(DropReason.GROUP_LANE_UNOPENED)
+                Log.w(TAG, "drop group lane invite ${frameId.take(ID_CHARS)}: did not open")
+                return false
+            }
+            try {
+                if (invite.validated() == null) {
+                    metrics.onDropped(DropReason.GROUP_LANE_MALFORMED)
+                    Log.w(TAG, "drop group lane invite ${frameId.take(ID_CHARS)}: malformed")
+                    return false
+                }
+                laneInbox.take(senderId, key.sid, sentAt)
+                onGroupLaneInvite(senderId, groupId, key.sid, kid, invite)
+                return true
+            } finally {
+                invite.k.fill(0)
+            }
         } finally {
             key.k.fill(0)
         }
@@ -986,16 +1120,16 @@ class InboundPipeline(
         wire: WireEnvelope,
         hop: String?,
         kind: TransportKind,
-    ) {
-        if (env.senderId == identity.nodeId() || wire.sig.isEmpty()) return
-        if (env.group != null || env.recipientId != null) return
-        if (env.senderId in settings.blockedNodeIds.first()) return
-        val header = GroupTalkSeal.header(env.payload) ?: return
-        val key = groupTalkKey(env.senderId, header.kid) ?: return
+    ): Boolean {
+        if (env.senderId == identity.nodeId() || wire.sig.isEmpty()) return false
+        if (env.group != null || env.recipientId != null) return false
+        if (env.senderId in settings.blockedNodeIds.first()) return false
+        val header = GroupTalkSeal.header(env.payload) ?: return false
+        val key = groupTalkKey(env.senderId, header.kid) ?: return false
         val opened =
             try {
                 // Counted only now that a key of ours names it: a relay that is not a member sees every chunk.
-                if (!groupWalkieFresh(env, clock())) return
+                if (!groupWalkieFresh(env, clock())) return false
                 GroupTalkSeal.open(key.k, key.sid, env.id, env.senderId, env.sentAt, env.payload)
             } finally {
                 key.k.fill(0)
@@ -1004,9 +1138,10 @@ class InboundPipeline(
         val chunk = opened?.let { o -> TalkWire.decode(o.plain)?.second?.takeIf { it.b == o.b && it.q == o.q } }
         if (opened == null || chunk == null) {
             metrics.onDropped(DropReason.GROUP_TALK_UNOPENED)
-            return
+            return false
         }
         onGroupCallTalk(env.senderId, opened.kid, opened.plain, env.sentAt, wire.signed.size, hop, kind)
+        return true
     }
 
     /**

@@ -2,6 +2,8 @@
 
 package app.getknit.knit.mesh.protocol
 
+import app.getknit.knit.transfer.GroupCredentials
+import app.getknit.knit.transfer.TransferManager
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -921,6 +923,48 @@ class GroupTalkKeyPayload(
 
         /** Gone from the session: the kid last beaconed and no key. Sent once, sealed at leave time. */
         const val PHASE_LEAVE = 1
+    }
+}
+
+/**
+ * The plaintext of a group call's lane invite (experimental, ADR 2026-12.fc65; additive): the Wi-Fi Direct group a call's
+ * host raised — its name [s] and passphrase [p] — the TCP port [o] its lane listens on, and the lane's [KEY_BYTES]-byte
+ * secret [k], from which each connection derives its own keys (`GroupLaneCrypto.keys`). Sealed only by
+ * `app.getknit.knit.mesh.crypto.GroupLaneSeal` under the host's talk key, inside a `gcall` that names its group; an
+ * older build reads that payload as a beacon that does not open and drops it before any ratchet peek.
+ *
+ * Every field is required, so an invite missing one fails to decode and costs only itself; [validated] checks what the
+ * types cannot. No frequency: the host picks its own channel (the design pass's R1). [k] is a required `@ByteString`
+ * (docs/WIRE_COMPAT.md rule 1 forbids a *defaulted* `ByteArray`, not a required one). A plain class (no data-class
+ * `equals` over a `ByteArray`), and never a secret in a log line: [toString] shows none of [p], [o] or [k], and the
+ * receiver zeroes [k] once its hook returns. iOS has no Wi-Fi Direct and never reads one.
+ */
+@Serializable
+class GroupLaneInvite(
+    @SerialName("s") val s: String,
+    @SerialName("p") val p: String,
+    @SerialName("o") val o: Int,
+    @SerialName("k") @ByteString val k: ByteArray,
+) {
+    /**
+     * This invite when every part is usable, else null: a group name of ours ([SSID_PREFIX]) the platform accepts with a
+     * WPA passphrase ([GroupCredentials.isValid]), a port in the transfer's own range ([TransferManager.PORT_MIN] to
+     * [TransferManager.PORT_MAX]), and a whole [KEY_BYTES]-byte secret.
+     */
+    fun validated(): GroupLaneInvite? {
+        val ours = s.startsWith(SSID_PREFIX) && GroupCredentials.isValid(s, p)
+        val port = o in TransferManager.PORT_MIN..TransferManager.PORT_MAX
+        return takeIf { ours && port && k.size == KEY_BYTES }
+    }
+
+    override fun toString(): String = "GroupLaneInvite(s=$s)"
+
+    companion object {
+        /** The lane secret's bytes. */
+        const val KEY_BYTES = 32
+
+        /** The name every group Knit hosts starts with (`GroupCredentials.random`). */
+        const val SSID_PREFIX = "DIRECT-kn-"
     }
 }
 

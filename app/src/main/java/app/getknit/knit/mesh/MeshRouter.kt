@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh
 
+import app.getknit.knit.BuildConfig
 import app.getknit.knit.mesh.protocol.DEFAULT_TTL
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
@@ -143,7 +144,7 @@ class MeshRouter(
      * 2026-11.p76f): a copy the dedup dropped says nothing about whether the frame under its id was ever opened, since the
      * copy that won may have been another sender's junk under the same cleartext id, or may still be decrypting.
      */
-    @Suppress("LongParameterList") // the frame and each fact about how it arrived
+    @Suppress("LongParameterList", "CyclomaticComplexMethod") // the frame and each fact about how it arrived
     suspend fun handleInbound(
         wire: WireEnvelope,
         envelope: RelayEnvelope,
@@ -160,6 +161,8 @@ class MeshRouter(
             metrics.onDropped(DropReason.NONCANONICAL_ID)
             return false
         }
+        // Debug builds only (a bridge trial): a call frame from a link peer this phone plays out of range of.
+        if (deafTo(envelope, fromNodeId)) return false
         // A direct link's signal comes by a spool's sig or its author's own sealed radio link, and by nothing else
         // (docs/DIRECT_LINKS.md L-2-8). A copy by any other way is dropped here, ahead of the reopen guard, the meter and the
         // mark: both lanes carry one seal under one id, so a stray that marked it would cost the honest copy behind it.
@@ -190,7 +193,8 @@ class MeshRouter(
             // cancelled the one radio hop a carrier behind us depended on. The same holds when the spool's
             // copy came first — see scheduleRelay's seed.
             metrics.onDeduped()
-            if (!ScopeSync.isSpoolSource(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, onLink)) {
+            // A lane copy (ADR 2026-12.fc65) says nothing about any radio neighbour of ours, as a spool's doesn't.
+            if (fromRadio(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, onLink)) {
                 countOverheard(envelope.id, fromNodeId, onLink)
             }
             return false
@@ -298,6 +302,44 @@ class MeshRouter(
         if (seen.guardFor(id) == null) synchronized(guardLocks) { guardLocks.remove(id) }
     }
 
+    /**
+     * Whether this phone is on a group call's Wi-Fi Direct lane now (ADR 2026-12.fc65): while it is, no call frame is
+     * relayed over the radios. Set once by the call's wiring; false with no group lane.
+     */
+    @Volatile
+    internal var laneMember: () -> Boolean = { false }
+
+    /**
+     * Debug builds only: a link peer whose radio copies of a group call frame are dropped as if out of range, for a
+     * bridge trial (`…debug.CALL --es op lanedeaf`). Never read in a release build.
+     */
+    @Volatile
+    internal var debugDeaf: ((RelayEnvelope, String) -> Boolean)? = null
+
+    /**
+     * A bridge's copy of a call frame (ADR 2026-12.fc65) to every radio neighbour, as it is: its hop already spent, so no
+     * build relays it further.
+     */
+    suspend fun bridgeSend(wire: WireEnvelope) {
+        transport.send(wire, null)
+        metrics.onRelayed()
+    }
+
+    // Whether a copy from [fromNodeId] came over a radio link: not a spool's pull and not a group call's lane.
+    private fun fromRadio(fromNodeId: String): Boolean = !ScopeSync.isSpoolSource(fromNodeId) && !GroupLaneSource.isLaneSource(fromNodeId)
+
+    // Debug builds only (a bridge trial): a call frame from a link peer this phone plays out of range of.
+    private fun deafTo(
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+    ): Boolean = BuildConfig.DEBUG && envelope.type in ONE_HOP_TYPES && debugDeaf?.invoke(envelope, fromNodeId) == true
+
+    /** Marks this phone's own frame [id] seen without sending it on any radio: the group call's lane carried it. */
+    fun markOwn(id: String) {
+        seen.add(id)
+        metrics.onOriginated()
+    }
+
     /** Sends a locally-originated frame ([id] = its dedup key) to the whole mesh, immediately. */
     suspend fun originate(
         wire: WireEnvelope,
@@ -378,6 +420,10 @@ class MeshRouter(
         // A group walkie's beacon and chunks go one relay hop at most, by type (the group mesh call's Phase 1): the ttl is
         // unsigned, so a relay that rewrote it to 8 would otherwise carry live audio across the whole mesh.
         val oneHop = envelope.type in ONE_HOP_TYPES
+        // A member on its call's Wi-Fi Direct lane relays no call frame over the radios (ADR 2026-12.fc65): the lane
+        // carries them, and a bridge sends its own hop-spent copy ([bridgeSend]). This covers the late relay too. A beacon
+        // addressed to one member keeps its one hop: its addressee may be off the lane and past the bridges.
+        if (oneHop && envelope.recipientId == null && laneMember()) return
         val effectiveTtl = minOf(wire.ttl, if (oneHop) ONE_HOP_TTL else DEFAULT_TTL)
         if (wire.hops >= effectiveTtl) return noteSpentOneHop(oneHop, wire, id, fromNodeId, onLink)
         // The router relays before the pipeline verifies anything else (#280), and these types are metered per link
@@ -418,7 +464,7 @@ class MeshRouter(
     ): MutableSet<String> =
         mutableSetOf<String>().apply {
             addAll(alsoHeard)
-            if (!ScopeSync.isSpoolSource(fromNodeId) && (onLink || !oneHop)) add(fromNodeId)
+            if (fromRadio(fromNodeId) && (onLink || !oneHop)) add(fromNodeId)
         }
 
     /**

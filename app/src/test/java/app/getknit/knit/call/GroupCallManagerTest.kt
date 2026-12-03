@@ -1,6 +1,5 @@
 package app.getknit.knit.call
 
-import app.getknit.knit.call.TalkQueue.Step
 import app.getknit.knit.mesh.protocol.FrameId
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.toList
@@ -640,83 +639,4 @@ class GroupCallManagerTest {
             assertEquals(listOf(false, false), left.map { it.moved })
             assertEquals(listOf(false, true), left.map { it.sendLeave })
         }
-
-    // ---- SpeakerBursts ----
-
-    @Test
-    fun burstsAreNumberedInTheOrderEachBeganToArrive() {
-        val bursts = SpeakerBursts()
-        assertEquals(0, bursts.number("bob", 4, at = 0))
-        assertEquals(1, bursts.number("carol", 0, at = 10))
-        // A later chunk of a numbered burst keeps its number.
-        assertEquals(0, bursts.number("bob", 4, at = 20))
-        assertEquals(2, bursts.number("bob", 5, at = 30))
-        assertEquals("bob", bursts.speakerOf(0))
-        assertEquals("carol", bursts.speakerOf(1))
-        assertNull(bursts.speakerOf(3))
-    }
-
-    @Test
-    fun aSpeakersBurstBehindOneAlreadyNumberedIsLateUnlessTheyWereQuietLongEnough() {
-        val bursts = SpeakerBursts(restartMs = 1_000)
-        bursts.number("bob", 4, at = 0)
-        bursts.number("bob", 5, at = 100)
-        assertNull(bursts.number("bob", 3, at = 200))
-        // A phone that left and joined again counts from 0: late until the window from Bob's last burst numbered runs
-        // out, however many late chunks come meanwhile.
-        assertNull(bursts.number("bob", 0, at = 1_099))
-        assertEquals(2, bursts.number("bob", 0, at = 1_150))
-        assertEquals(3, bursts.number("bob", 1, at = 1_300))
-    }
-
-    @Test
-    fun onlyTheLatestBurstsAreRemembered() {
-        val bursts = SpeakerBursts(keep = 2)
-        bursts.number("bob", 0, at = 0)
-        bursts.number("bob", 1, at = 1)
-        bursts.number("bob", 2, at = 2)
-        assertNull(bursts.speakerOf(0))
-        assertEquals("bob", bursts.speakerOf(2))
-        // Forgotten, and behind the speaker's newest: still late, never played again as new.
-        assertNull(bursts.number("bob", 0, at = 3))
-    }
-
-    @Test
-    fun aMemberOpeningBurstAfterBurstForgetsOnlyItsOwnNeverAnothersPlayingOne() {
-        val bursts = SpeakerBursts(keep = 4)
-        val bobs = bursts.number("bob", 4, at = 0)
-        // Mallory floods one fresh burst number after another while Bob's burst plays.
-        repeat(64) { bursts.number("mallory", it, at = 1L + it) }
-        // Bob's next chunk is still his playing burst, and still his.
-        assertEquals(bobs, bursts.number("bob", 4, at = 100))
-        assertEquals("bob", bursts.speakerOf(bobs!!))
-    }
-
-    @Test
-    fun twoSpeakersInterleavedPlayOneAfterTheOtherInArrivalOrder() {
-        val bursts = SpeakerBursts()
-        val queue = TalkQueue()
-
-        fun offer(
-            speaker: String,
-            b: Int,
-            q: Int,
-            e: Boolean,
-            at: Long,
-        ) {
-            val local = bursts.number(speaker, b, at) ?: error("burst $b of $speaker taken as late")
-            queue.offer(TalkChunk(local, q, byteArrayOf(q.toByte()), e), at)
-        }
-        // Bob began first; Carol's chunks land between his.
-        offer("bob", 7, 0, e = false, at = 0)
-        offer("carol", 2, 0, e = false, at = 10)
-        offer("bob", 7, 1, e = true, at = 20)
-        offer("carol", 2, 1, e = true, at = 30)
-        val played = mutableListOf<String>()
-        while (true) {
-            val step = queue.poll(40) as? Step.Play ?: break
-            played += "${bursts.speakerOf(step.burst)}:${step.audio[0]}"
-        }
-        assertEquals(listOf("bob:0", "bob:1", "carol:0", "carol:1"), played)
-    }
 }

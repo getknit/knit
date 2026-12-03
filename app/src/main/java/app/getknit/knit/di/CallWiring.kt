@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.compose.runtime.Composable
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.call.ActiveCalls
+import app.getknit.knit.call.CallAudioRoute
 import app.getknit.knit.call.CallCaptioner
 import app.getknit.knit.call.CallControl
 import app.getknit.knit.call.CallDirect
@@ -27,7 +28,13 @@ import app.getknit.knit.call.DirectCallPath
 import app.getknit.knit.call.GroupCallLog
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallUpkeep
+import app.getknit.knit.call.GroupLane
+import app.getknit.knit.call.GroupLaneController
+import app.getknit.knit.call.GroupLaneMesh
+import app.getknit.knit.call.GroupLaneSecurity
+import app.getknit.knit.call.GroupLaneTicket
 import app.getknit.knit.call.IceProbe
+import app.getknit.knit.call.LaneFitness
 import app.getknit.knit.call.OverridingTurnSource
 import app.getknit.knit.call.SystemCallSync
 import app.getknit.knit.call.SystemCalls
@@ -72,7 +79,10 @@ import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.indirectPeers
 import app.getknit.knit.mesh.power.AppVisibility
+import app.getknit.knit.mesh.power.PowerStateSource
+import app.getknit.knit.mesh.protocol.GroupLaneInvite
 import app.getknit.knit.mesh.protocol.Protocol
+import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.spool.spoolPresentPeers
 import app.getknit.knit.moderation.ModelLoadGuard
 import app.getknit.knit.moderation.modelGuardStamp
@@ -101,6 +111,7 @@ import app.getknit.knit.ui.call.stt.SttKeytermFeed
 import app.getknit.knit.ui.call.stt.SttModelStore
 import app.getknit.knit.ui.call.stt.WalkieClipFiles
 import app.getknit.knit.ui.callsettings.CallSettingsViewModel
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -186,6 +197,13 @@ val OWN_ICE_WIRED: Boolean = LIVE_CALLS_WIRED && BuildConfig.DEBUG
  * profile carries no `CAP_GROUP_WALKIE`, and the pipeline drops both frame types unread.
  */
 const val GROUP_WALKIE_WIRED: Boolean = WALKIE_WIRED && BuildConfig.GROUP_MESH_CALLS
+
+/**
+ * A group mesh call's audio over a Wi-Fi Direct group one member hosts, with Bluetooth bridges for the members off it (ADR
+ * 2026-12.fc65): debug-first (`BuildConfig.GROUP_LANE`) until its device trial passes. No capability bit of its own: the
+ * group walkie's covers it.
+ */
+const val GROUP_LANE_WIRED: Boolean = GROUP_WALKIE_WIRED && BuildConfig.GROUP_LANE
 
 /** The Calls screen's route and Settings row: which incoming calls it takes, then its live rows and speech section. */
 const val CALL_SETTINGS_WIRED: Boolean = CALLS_WIRED
@@ -307,12 +325,13 @@ private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
     if (GROUP_WALKIE_WIRED) {
         { groupId, sid ->
             val mesh = get<MeshManager>()
-            get<GroupCallManager>().beaconRound(
-                groupId,
-                sid,
-                sendHere = { key -> mesh.sendGroupTalkKey(groupId, sid, key) },
-                sendPairwise = { member, key, owed -> mesh.sendGroupTalkKeyTo(groupId, sid, member, key, owed) },
-            )
+            get<GroupCallManager>()
+                .beaconRound(
+                    groupId,
+                    sid,
+                    sendHere = { key -> mesh.sendGroupTalkKey(groupId, sid, key) },
+                    sendPairwise = { member, key, owed -> mesh.sendGroupTalkKeyTo(groupId, sid, member, key, owed) },
+                ).also { if (GROUP_LANE_WIRED) getOrNull<GroupLaneController>()?.onHereSent() }
         }
     } else {
         { _, _ -> false }
@@ -679,6 +698,7 @@ private fun Module.groupWalkieGraph() {
             log = { line -> Log.i(TAG, line) },
         )
     }
+    if (GROUP_LANE_WIRED) groupLaneGraph()
     // The heads-up for a group's call this phone is not in: notify, never ring.
     single {
         GroupCallNotices(androidContext(), get(), get(), get(), get(), { get() }, get(), get(), get<CoroutineScope>())
@@ -851,6 +871,13 @@ fun startCallsIfWired(koin: Koin) {
             runCatching { koin.get<GroupCallLog>().start() }.onFailure { Log.w(TAG, "group calls' cards not started", it) }
             runCatching { koin.get<GroupCallNotices>().start() }.onFailure { Log.w(TAG, "group call notices not started", it) }
         }
+        if (GROUP_LANE_WIRED) {
+            runCatching {
+                val lane = koin.get<GroupLaneController>()
+                lane.start(koin.get<GroupCallManager>().state)
+                koin.get<MeshManager>().groupLane = lane
+            }.onFailure { Log.w(TAG, "group call lane not started", it) }
+        }
         if (STT_WIRED) {
             runCatching { koin.get<SttModelStore>().start() }.onFailure { Log.w(TAG, "speech model not started", it) }
             runCatching { koin.get<SttKeytermFeed>().start() }.onFailure { Log.w(TAG, "speech key terms not started", it) }
@@ -871,3 +898,85 @@ private val SETTING_UP = setOf(CallPhase.Calling, CallPhase.Ringing, CallPhase.A
 
 /** How often the walkie's link looks again at whether a relay would cast to its peer. */
 private const val CAST_LOOK_MS = 3_000L
+
+// A group call's Wi-Fi Direct lane (ADR 2026-12.fc65): the controller, each raise or join a lane of its own under an owner
+// unique to it, through the shared radio lease (so Wi-Fi Aware pauses and the hosting guard sees it).
+private fun Module.groupLaneGraph() {
+    single {
+        val mesh = get<MeshManager>()
+        val calls = get<GroupCallManager>()
+        val lease = get<DirectWifiLease>()
+        val power = get<PowerStateSource>()
+        val system = get<SystemCallSync>()
+        val identity = get<Identity>()
+        val security =
+            object : GroupLaneSecurity {
+                override fun sign(transcript: ByteArray) = mesh.laneSign(transcript)
+
+                override suspend fun verify(
+                    signer: String,
+                    transcript: ByteArray,
+                    sig: ByteArray,
+                ) = mesh.laneVerify(signer, transcript, sig)
+            }
+        val probe = lease.leasedTo(LANE_PROBE)
+        GroupLaneController(
+            self = { identity.nodeId() },
+            laneOf = { owner, self, hooks ->
+                val handler = CoroutineExceptionHandler { _, e -> Log.w(TAG, "group lane: ${e.javaClass.simpleName}") }
+                GroupLane(
+                    lease.leasedTo(owner),
+                    self,
+                    security,
+                    hooks,
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO + handler),
+                    log = { line -> Log.i(TAG, line) },
+                )
+            },
+            mesh =
+                object : GroupLaneMesh {
+                    override fun canHost() = probe.hostRefusal() == null
+
+                    override fun canJoin() = probe.refusal() == null
+
+                    override suspend fun sendInvite(
+                        groupId: String,
+                        sid: String,
+                        ticket: GroupLaneTicket,
+                    ) {
+                        // Only under the key the lane's secret was minted for; a rotation in flight sends the next round's.
+                        val key = calls.ownKey()?.takeIf { own -> own.kid == ticket.kid } ?: return
+                        val c = ticket.credentials
+                        val invite = GroupLaneInvite(c.ssid, c.passphrase, ticket.port, ticket.secret.copyOf())
+                        try {
+                            mesh.sendLaneInvite(groupId, sid, key, invite)
+                        } finally {
+                            invite.k.fill(0)
+                        }
+                    }
+
+                    override suspend fun check(wire: WireEnvelope) = mesh.laneCheck(wire)
+
+                    override suspend fun deliver(
+                        wire: WireEnvelope,
+                        hostId: String,
+                    ) = mesh.laneDeliver(wire, hostId)
+                },
+            fitness = {
+                val p = power.state.value
+                LaneFitness(
+                    sco =
+                        system.routing.value
+                            ?.current
+                            ?.kind == CallAudioRoute.Kind.BLUETOOTH,
+                    charging = p.charging,
+                    batteryLow = p.batteryLow,
+                )
+            },
+            scope = get<CoroutineScope>(),
+        )
+    }
+}
+
+// The lease view a lane's "may I host or join now" is read through; it never takes the radio.
+private const val LANE_PROBE = "gcall-probe"

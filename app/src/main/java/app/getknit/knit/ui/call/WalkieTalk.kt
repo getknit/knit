@@ -161,7 +161,7 @@ internal data class TalkSession(
         numbering: SpeakerBursts?,
     ): TalkChunk? {
         if (numbering == null) return t.chunk
-        val local = numbering.number(t.speaker ?: peers.first(), t.chunk.b, t.at) ?: return null
+        val local = numbering.number(t.speaker ?: peers.first(), t.chunk.b, t.at, t.kid) ?: return null
         return TalkChunk(b = local, q = t.chunk.q, a = t.chunk.a, e = t.chunk.e)
     }
 

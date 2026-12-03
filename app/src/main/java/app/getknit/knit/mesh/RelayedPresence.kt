@@ -134,6 +134,7 @@ internal fun isRelayedRadioEvidence(
     kind != TransportKind.LoRa &&
         kind != TransportKind.DirectLink &&
         !ScopeSync.isSpoolSource(fromNodeId) &&
+        !GroupLaneSource.isLaneSource(fromNodeId) &&
         env.senderId != fromNodeId &&
         wire.sig.isNotEmpty() &&
         !FrameType.isUnsignedPointToPoint(env.type) &&

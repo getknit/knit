@@ -367,6 +367,25 @@ enum class DropReason {
     GROUP_CALL_MALFORMED,
 
     /**
+     * A group call's lane invite (a `gcall` whose payload is `GroupLaneSeal`'s form, ADR 2026-12.fc65) from a member this
+     * phone takes beacons from, under the sender's newest talk key this phone holds, that did not open: the key's session
+     * belongs to another group than the frame names, or the tag failed (another group, session, kid, frame, sender or
+     * stamp). An invite this phone cannot open at all — joined to no session, a kid it does not hold yet (held for the key)
+     * or an older kid of the sender's — and one no newer than the last taken from the sender are dropped uncounted: a
+     * member not in the call hears every invite. Never `GROUP_CALL_UNOPENED`, which an older build counts once per invite.
+     * Never reset-triggering and never a key request: no ratchet takes part.
+     */
+    GROUP_LANE_UNOPENED,
+
+    /**
+     * A group call's lane invite that opened under the sender's newest talk key, whose invite is not usable
+     * (`GroupLaneInvite.validated`: a group name not ours or one the platform refuses, a port outside the transfer's range,
+     * a secret not 32 bytes), or whose payload is too short to hold the form's header and a tag. Never handed on. Never
+     * reset-triggering: no ratchet takes part, and only the sender's own build is wrong.
+     */
+    GROUP_LANE_MALFORMED,
+
+    /**
      * A one-hop frame (`MeshRouter.ONE_HOP_TYPES`: a group walkie beacon or chunk) this phone would have relayed, refused
      * the relay because it is not signed by its sender under a key this phone has pinned (`InboundPipeline.verifiesOneHop`,
      * the security design pass of 2026-11-26), or because its signed `sentAt` is more than `GroupCallManager.FRESH_MS` from

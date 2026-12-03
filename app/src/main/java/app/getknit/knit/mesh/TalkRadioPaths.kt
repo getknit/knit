@@ -45,6 +45,8 @@ class TalkRadioPaths(
         sentAt: Long,
     ) {
         if (kind == TransportKind.LoRa || kind == TransportKind.DirectLink || ScopeSync.isSpoolSource(hopId)) return
+        // A copy off a group call's lane came over Wi-Fi Direct through its host, not a radio link (ADR 2026-12.fc65).
+        if (GroupLaneSource.isLaneSource(hopId)) return
         // One reading for the check and the stamp, so a frame judged fresh is never stamped by a later clock.
         val now = clock()
         if (now - sentAt > windowMs) return

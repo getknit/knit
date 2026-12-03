@@ -566,6 +566,31 @@ LoRa plane (2026-09.ggq4).
   `InboundPipelineTest.aDepartedMemberRejoinsByItsOwnFrameAndItsEarlySeedIsReplayed`,
   `GroupMembershipLabTest.aChatSealRacingALocalLeaveFloodsNoV1FrameAndLeavesNoKeyedChain`, `GroupTalkLabTest`.
 
+- **When touching a group call's lane invite or lane crypto — `mesh/crypto/GroupLaneSeal` / `GroupLaneCrypto` /
+  `GroupLaneInbox`, `GroupLaneInvite` (Wire.kt), `MeshManager.sendLaneInvite`, `InboundPipeline.handleLaneInvite` /
+  `retryHeldLaneInvite` / `openLaneInvite`, the `groupLaneKey` / `onGroupLaneInvite` hooks, `GroupCallManager.laneKey` /
+  `LaneKeyLookup`, or the `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` drops:** READ ADR 2026-12.fc65 (Proposed) and the
+  group walkie entry above. Experimental, Android only. **The invite** is a `gcall` naming its group whose payload is
+  `0x02 · kid · AES-GCM ct‖tag` under `HKDF(the host's talk key, salt = sid, "knit/gcall/v1/lane-invite")`, nonce the
+  frame id's first 12 random bytes, AAD `MessageCrypto.header(id, sender, sentAt, sid|groupId|kid-hex)`, so it never opens
+  in another group, session, frame, stamp, sender or under another kid; it costs no group-ratchet step. Every send is a
+  fresh frame id and `sentAt` (never verbatim); the signed frame is returned so the lane can carry the same id. `0x02` is
+  never a CBOR map, so an older build's beacon decode drops it unpeeked (`GROUP_CALL_UNOPENED` once per invite; iOS must
+  drop it too). **The receiver** branches on the byte inside `handleGroupCall` only, after `beaconGroupOf` and
+  `groupWalkieFresh` (never the pairwise branch, never a ratchet, so never reset evidence or a key request), and takes an
+  invite only under the sender's **newest** held kid of the joined session (`GroupCallManager.laneKey`), only when that
+  session's group is the frame's, only with a `sentAt` newer than the last taken from that sender in that session
+  (`GroupLaneInbox`), and only when `GroupLaneInvite.validated` passes (`DIRECT-kn-` + `GroupCredentials.isValid`, the
+  transfer port range, a 32-byte secret). A kid not held yet is held, one per sender, and tried once when a beacon gives
+  that sender's key (within `FRESH_MS`); not joined, an older kid and a stale-by-order copy go uncounted. The handed key
+  and the invite's `k` are zeroed after the hook; the passphrase is a `String` and cannot be. **The lane**
+  (`GroupLaneCrypto`): per-connection direction keys `HKDF(laneSecret, hostNonce‖memberNonce, "knit/gcall/v1/lane/h2m" |
+  "…/m2h")`, counter nonces and AAD the sid as `call/CallLane` (whose labels do not move), an opener that refuses
+  everything after its first failure, and HELLO / WELCOME transcripts (`knit/gcall/v1/lane-hello` / `-welcome`, every
+  field length-prefixed) signed by the identity key and verified against the pinned bundle whose `NodeId` is the
+  expected id. Regression: `GroupLaneSealTest`, `GroupLaneCryptoTest`, `GroupLaneInboxTest`, `GroupCallLaneKeyTest`,
+  `InboundPipelineTest`'s lane invite cases, `GoldenVectorTest`'s `groupLane*`.
+
 ## Adding an entry
 
 A new decision about this plane gets a bullet here — the symbols that trigger it, the ADR, and the invariant in a
