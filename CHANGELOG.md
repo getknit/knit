@@ -23,8 +23,8 @@ document:
 ### Added
 
 - A group can now hold a mesh call: members in range of you, or one phone away, hear each other's push-to-talk
-  messages without the Internet. The call is a card in the group chat to join from, and stays there as
-  history; members on an older version of Knit won't hear it.
+  messages without the Internet. Phones close together carry it over Wi-Fi, so voices arrive almost at once.
+  Join from the call's card in the group chat; members on an older version of Knit won't hear it.
 - Adding someone from their contact link or code now sends them a request to add you back. It shows in their
   Message requests once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other
   phones, and they tap Add instead of scanning your code.

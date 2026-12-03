@@ -285,11 +285,12 @@ val groupMeshCalls = (project.findProperty("groupMeshCalls") as? String)?.toBool
 val groupMeshCallsInDebug = (groupMeshCalls ?: true) && meshCallsInDebug
 val groupMeshCallsInRelease = (groupMeshCalls ?: true) && meshCallsInRelease
 // A group mesh call's audio over a Wi-Fi Direct group one member hosts, with Bluetooth bridges for the members off it
-// (ADR 2026-12.fc65). ON in debug only until its device trial passes, overridable with `-PgroupLane=true|false`, and
-// never on without group mesh calls. No library of its own; the defaults live in source for F-Droid's -P-free rebuild.
+// (ADR 2026-12.fc65). ON in every build since 2.14.0-alpha.0 (the ADR's 2026-12-03 amendment; debug-only before),
+// overridable with `-PgroupLane=true|false`, and never on without group mesh calls. No library of its own; the defaults
+// live in source for F-Droid's -P-free rebuild.
 val groupLane = (project.findProperty("groupLane") as? String)?.toBoolean()
 val groupLaneInDebug = (groupLane ?: true) && groupMeshCallsInDebug
-val groupLaneInRelease = (groupLane ?: false) && groupMeshCallsInRelease
+val groupLaneInRelease = (groupLane ?: true) && groupMeshCallsInRelease
 val sttInDebug = (stt ?: true) && callsInDebug
 val sttInRelease = (stt ?: true) && callsInRelease
 // Offline message translation (ADR 2026-10.t2h6): introduced at 2.11.0, so ON in every build type (the ADR's 2026-11-08
@@ -628,7 +629,7 @@ android {
             buildConfigField("boolean", "LIVE_CALLS", liveCallsInRelease.toString())
             buildConfigField("boolean", "MESH_CALLS", meshCallsInRelease.toString())
             // Group mesh calls are introduced at 2.14.0-alpha.0: on in a shipped artifact, off with mesh calls (the slim
-            // APK); see `groupMeshCalls` above.
+            // APK); see `groupMeshCalls` above. Their Wi-Fi Direct lane follows them since 2.14.0-alpha.0; see `groupLane`.
             buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInRelease.toString())
             buildConfigField("boolean", "GROUP_LANE", groupLaneInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())

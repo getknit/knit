@@ -487,7 +487,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     a beacon failure. A phone in a session answers a 1:1 call busy. The oracle is logcat under
     `KnitCall`: `walkie: heard burst <n> from <member>: …` per burst heard, `walkie: burst <b> of <ms>ms to <members> …`
     per burst sent, and `group walkie: moved from <a> to <b> …` per glare switch.
-  - **The group call's Wi-Fi Direct lane** (ADR 2026-12.fc65, `GROUP_LANE_WIRED`, debug builds by default): `state`'s
+  - **The group call's Wi-Fi Direct lane** (ADR 2026-12.fc65, `GROUP_LANE_WIRED`, every build since 2.14.0-alpha.0): `state`'s
     `group` block carries `lane`: this phone's `role` (`host`, `member` or `none`), `stage` (`raising`, `hosting`,
     `joining`, `dialling`, `lane`, `failed`, `ended`), `host`, the lane's `members`, whether it is `up`, whether this
     phone is `bridging`, the host's roster `onLane`, `freq`, `rttMs`, and the host's counters `forwarded`, `refused` (a

@@ -8,9 +8,9 @@ topics: [calls, wifi, groups, bluetooth]
 
 # ADR 2026-12.fc65 — a group mesh call rides a Wi-Fi Direct group one member hosts, and Bluetooth bridges the members off it
 
-Status: Accepted (2026-12-03). Built behind `BuildConfig.GROUP_LANE` (`GROUP_LANE_WIRED`): on in debug builds, off in
-release builds until its remaining trials pass (`-PgroupLane=true` turns it on). With it off no lane is raised or joined
-and an invite is opened but never acted on. `docs/VOICE_CALLS.md` C-3.15-16 to C-3.15-19 hold the rules as built; the
+Status: Accepted (2026-12-03); in every build since 2.14.0-alpha.0 (`BuildConfig.GROUP_LANE`, `GROUP_LANE_WIRED`, the
+amendment of 2026-12-03), with the multi-member device trial still owed before a stable release
+(`-PgroupLane=false` turns it off). With it off no lane is raised or joined and an invite is opened but never acted on. `docs/VOICE_CALLS.md` C-3.15-16 to C-3.15-19 hold the rules as built; the
 device trial of 2026-12-02/03 is `/media/walter/data/knit-trials/2026-12-02-group-lane/RESULTS.md`.
 
 **What was observed.** A group mesh call (ADR 2026-11.ry36) sends each walkie chunk as one signed `gtalk` frame,
@@ -214,3 +214,19 @@ Rejected:
   - a device trial with more than two members, a member walking out, the host leaving, battery while talking, and a
     mid-call headset switch.
 - **Behind a flag.** The build sits behind a debug-first flag until that trial passes.
+
+## Amendment 2026-12-03 — an alpha ships it
+
+**What was decided.** The maintainer turned the lane on in release builds for 2.14.0-alpha.0, ahead of the device
+trial this record set as its gate (more than two members, a member walking out, the host leaving, battery while
+talking, a mid-call headset switch), on the three-phone trial of 2026-12-02/03 and with #378 fixed. Group mesh calls
+reach alpha testers in the same build (ADR 2026-11.ry36's amendment of 2026-12-01), and the lane is what makes them
+usable on a Bluetooth headset. An alpha reaches testers who chose it, and the trial it skips stays owed before a stable
+release.
+
+**What changed.** `groupLaneInRelease` defaults to on, so `BuildConfig.GROUP_LANE` follows `GROUP_MESH_CALLS` in every
+build (off in the slim APK with it); `-PgroupLane=false` still turns it off. A release build therefore raises and joins
+lanes, sends and acts on lane invites, and bridges members off the group, as C-3.15-16 to C-3.15-19 say.
+
+**Still owed before a stable release.** The device trial above, and the guards listed under "What keeps it true" that
+the build has not yet landed.
