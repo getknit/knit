@@ -23,11 +23,12 @@ F-Droid's `Binaries:` + `AllowedAPKSigningKeys` flow instead of letting F-Droid 
 re-signs it with a per-install P-256 key, `ShareSigningKey`; a phone installed from that copy updates only from the
 phone that made it.)
 
-`AllowedAPKSigningKeys` pins the distribution certificate publicly in fdroiddata, so **rotating
-`knit-dist.jks` forces every off-Play user to uninstall and reinstall.** Treat it as permanent. ADR 2026-11.spw6
-(Proposed) found that this is F-Droid's limit, not Android's: a v2-only install rotates in place on API 28+ through a
-v3 lineage, but the F-Droid client never offers an update indexed under a new signer. Until that ADR is decided, the
-key stays put.
+`AllowedAPKSigningKeys` pins the distribution certificate publicly in fdroiddata. A v2-only install rotates in place on
+API 28+ through a v3 lineage, but the F-Droid client never offers an update indexed under a new signer. ADR
+2026-11.spw6 (Proposed, amended 2026-12-04) would rotate `knit-dist` to an offline P-384 key in two steps. Step 1 uses
+apksigner's default v3.1 rotation, which F-Droid indexes under the old key and which rotates API 33+ phones. Step 2
+moves every phone to a v3.0 lineage once F-Droid indexes lineages, or earlier on a break or a leak. **Until that ADR is
+decided, the key stays put:** releases are signed with `knit-dist.jks` alone.
 
 **Peer updates add a second reason the off-Play key matters** (ADR 2026-11.29m7). Two `knit-dist` phones in range can
 trade a newer build over Direct transfer and Knit installs it over itself (`update/`), which only works while both

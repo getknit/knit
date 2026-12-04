@@ -343,7 +343,7 @@ carries; never renumber an old one.
 | [2026-11.sc3w](decisions/2026-11-sc3w-adding-someone-sends-them-a-request-to-add-you-back.md) | Adding someone sends them a request to add you back | contacts, crypto |
 | [2026-11.sfms](decisions/2026-11-sfms-a-reset-the-replacement-floor-refuses-is-re-opened-when-the-floor-ends.md) | A reset the replacement floor refuses is re-opened when the floor ends | crypto, pfs, recovery |
 | [2026-11.sp7k](decisions/2026-11-sp7k-per-chat-mute-is-a-local-notification-gate.md) | Per-chat mute is a local notification gate | notifications, messages |
-| [2026-11.spw6](decisions/2026-11-spw6-knit-dist-is-readied-to-rotate-in-place-to-an-offline-p-384-key.md) | knit-dist is readied to rotate in place to an offline P-384 key | release, fdroid, security, signing, transfer |
+| [2026-11.spw6](decisions/2026-11-spw6-knit-dist-is-readied-to-rotate-in-place-to-an-offline-p-384-key.md) | knit-dist rotates in place to an offline P-384 key, API 33 and later first | release, fdroid, security, signing, transfer, post-quantum |
 | [2026-11.sv25](decisions/2026-11-sv25-a-picture-carries-its-thumbhash.md) | A picture carries its ThumbHash | attachments, wire, ui |
 | [2026-11.tesy](decisions/2026-11-tesy-a-custody-annex-keeps-quota-evicted-frames-outside-the-digest.md) | a custody annex keeps quota-evicted frames outside the digest | custody, convergence, store-and-forward, relay |
 | [2026-11.tj49](decisions/2026-11-tj49-a-declared-language-overrules-sure-words-when-only-it-can-be-translated.md) | a declared language overrules sure words when only it can be translated | ml, ui |
