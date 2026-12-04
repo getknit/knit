@@ -71,8 +71,10 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -99,6 +101,7 @@ import app.getknit.knit.ui.components.PeerNameText
 import app.getknit.knit.ui.components.SectionHeader
 import app.getknit.knit.ui.components.peerBadge
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.openUrl
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.scan.QrScanner
 import app.getknit.knit.ui.theme.knitColors
@@ -653,8 +656,11 @@ private fun PeerHeader(
         }
 
         if (state.status.isNotBlank()) {
+            // Only an https:// link is tappable (statusLinks); every other scheme stays words.
+            val context = LocalContext.current
+            val linkStyle = SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline)
             Text(
-                text = state.status,
+                text = annotateStatus(state.status, linkStyle) { url -> openUrl(context, url) },
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
             )

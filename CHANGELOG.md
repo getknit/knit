@@ -37,6 +37,8 @@ document:
 - Connect directly to contacts now works with Internet relays off. Two phones in Bluetooth range on the same
   Wi-Fi send each other photos and files over that Wi-Fi instead of Bluetooth, even when it has no Internet.
   The switch has moved to Settings › Connections, and both phones need this version.
+- A link in a contact's status on their profile now opens in your browser when you tap it. Only links that
+  start with https:// work this way; others stay plain text.
 
 ### Changed
 
