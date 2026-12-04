@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,6 +55,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -129,6 +132,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -1842,7 +1846,9 @@ internal fun ChatScreenContent(
                     }
 
                     else -> {
-                        Column {
+                        val topBar =
+                            TopAppBarDefaults.TopAppBarExpandedHeight + WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                        Column(Modifier.belowTopBar(topBar)) {
                             // The name every MeshCore post goes out under (ADR 2026-11.f4d3), standing above the field so a
                             // rename made outside Knit is in front of the user while they write, whatever the consent covered.
                             state.meshcoreBoardName?.takeIf { state.isMeshcoreRoom }?.let { name -> MeshcorePostingAs(name) }
@@ -5336,7 +5342,10 @@ private fun MessageInput(
 
     // Track the "@token" the cursor is inside to drive the autocomplete dropdown. snapshotFlow observes
     // the field reactively; the LaunchedEffect ties the collector to composition (cancels on dispose).
-    var activeQuery by remember { mutableStateOf<MentionQuery?>(null) }
+    // Read once at once, so a draft that opens with its cursor in an "@token" shows its suggestions on the first frame.
+    var activeQuery by remember {
+        mutableStateOf(state.selection.takeIf { it.collapsed }?.let { activeMentionQuery(state.text.toString(), it.end) })
+    }
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() to state.selection }
             .collect { (text, sel) ->
@@ -5410,174 +5419,179 @@ private fun MessageInput(
         modifier = Modifier.imePadding().navigationBarsPadding(),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            if (showSuggestions) {
-                // Sits above the input row (and so above the keyboard, since the whole Surface is
-                // imePadding-lifted). A plain Column grows upward; a DropdownMenu would open downward.
-                Surface(
-                    tonalElevation = 3.dp,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                ) {
-                    Column {
-                        if (everyoneRow != null) {
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .testTag("mention_everyone")
-                                        .clickable { activeQuery?.let { insertEveryone(it, everyoneRow) } }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Filled.Groups,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+            // Everything above the input row gives way and scrolls, never the field and its buttons: with the keyboard
+            // up on a short phone, the mention suggestions, a reply, an attachment and the hint lines outgrow the room
+            // the composer has under the top bar (belowTopBar).
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                if (showSuggestions) {
+                    // Sits above the input row (and so above the keyboard, since the whole Surface is
+                    // imePadding-lifted). A plain Column grows upward; a DropdownMenu would open downward.
+                    Surface(
+                        tonalElevation = 3.dp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    ) {
+                        Column {
+                            if (everyoneRow != null) {
+                                Row(
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .testTag("mention_everyone")
+                                            .clickable { activeQuery?.let { insertEveryone(it, everyoneRow) } }
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Filled.Groups,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column {
+                                        Text(
+                                            text = "@$EVERYONE_NAME",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.chat_mention_everyone_hint),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
-                                Spacer(Modifier.width(12.dp))
-                                Column {
-                                    Text(
-                                        text = "@$EVERYONE_NAME",
+                            }
+                            filtered.take(5).forEach { candidate ->
+                                Row(
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable { activeQuery?.let { insertMention(it, candidate) } }
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Avatar(
+                                        avatarHash = candidate.avatarHash,
+                                        name = candidate.displayName,
+                                        nodeId = candidate.nodeId,
+                                        size = 32.dp,
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    // The alias is always shown here — this is where the right Alice gets picked —
+                                    // muted like a discriminator; a collided label already carries its own.
+                                    val shown =
+                                        if (candidate.discriminator == null) {
+                                            PeerLabel.text(candidate.displayName, candidate.alias)
+                                        } else {
+                                            candidate.displayName
+                                        }
+                                    PeerNameText(
+                                        text = shown,
+                                        discriminator = candidate.discriminator ?: candidate.alias,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
-                                    Text(
-                                        text = stringResource(R.string.chat_mention_everyone_hint),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
                                 }
                             }
                         }
-                        filtered.take(5).forEach { candidate ->
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable { activeQuery?.let { insertMention(it, candidate) } }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Avatar(
-                                    avatarHash = candidate.avatarHash,
-                                    name = candidate.displayName,
-                                    nodeId = candidate.nodeId,
-                                    size = 32.dp,
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                // The alias is always shown here — this is where the right Alice gets picked —
-                                // muted like a discriminator; a collided label already carries its own.
-                                val shown =
-                                    if (candidate.discriminator == null) {
-                                        PeerLabel.text(candidate.displayName, candidate.alias)
-                                    } else {
-                                        candidate.displayName
-                                    }
-                                PeerNameText(
-                                    text = shown,
-                                    discriminator = candidate.discriminator ?: candidate.alias,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
+                    }
+                }
+                if (videoEncoding != null) {
+                    VideoEncodingTile(progress = videoEncoding, onCancel = onCancelVideo)
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (pendingAttachment != null) {
+                    if (VoiceAudio.isVoice(pendingAttachment.mime)) {
+                        // Audition before sending: the same play/waveform/duration row the bubble will draw, so
+                        // what the user hears here is visibly the thing that goes out.
+                        val live = voicePlayback?.takeIf { it.hash == pendingAttachment.hash }
+                        // The description travels on the staged attachment itself, so there is no second
+                        // piece of state to keep in step with it.
+                        val staged = pendingAttachment.voice
+                        val stagedBars = remember(staged) { VoiceAudio.decodePeaks(staged?.peaks) }
+                        val stagedTotal = staged?.durationMs ?: 0
+                        VoiceNotePreview(
+                            durationMs = staged?.durationMs,
+                            peaks = stagedBars,
+                            positionMs = live?.positionMs,
+                            playing = live?.playing == true,
+                            // Staged bytes are still plaintext in the blob table — sealing happens on send — so
+                            // there is no per-attachment key to hand the player yet.
+                            onToggle = { onVoicePlay(pendingAttachment.hash, null) },
+                            onSeek = { fraction ->
+                                if (stagedTotal > 0) onVoiceSeek(pendingAttachment.hash, (fraction * stagedTotal).toInt())
+                            },
+                            onClear = onClearAttachment,
+                        )
+                    } else {
+                        AttachmentPreview(
+                            attachment = pendingAttachment,
+                            relay = stagedAttachmentRelay,
+                            commons = relayIsCommons,
+                            onClear = onClearAttachment,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (stagedLocation != null) {
+                    StagedLocationTile(
+                        staged = stagedLocation,
+                        scope =
+                            stringResource(
+                                if (locationScopeIsRoom) R.string.chat_location_scope_room else R.string.chat_location_scope_chat,
+                            ),
+                        onClear = onClearLocation,
+                        onRefresh = onRefreshLocation,
+                        onTurnOn = onOpenLocationSettings,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (linkPreviewLoading && pendingAttachment == null) {
+                    LinkPreviewLoadingRow()
+                }
+                if (replyingTo != null) {
+                    ReplyPreview(replyTo = replyingTo, myNodeId = myNodeId, onCancel = onCancelReply)
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (loraBudget != null) {
+                    // Derived so the row recomposes only when the draft crosses the budget, not per keystroke.
+                    // The formatting rides the frame beside the body, so its bytes count too (named key: the larger).
+                    // A zero budget is a draft shape LoRa never carries (a room reply or attachment), empty or not.
+                    val overLora by remember(loraBudget) {
+                        derivedStateOf {
+                            loraBudget == 0 ||
+                                LoraSizeHint.utf8Length(state.text) + StyleSpans.wireCost(state.bodySpans(), StyleKey.NAMED) > loraBudget
                         }
                     }
-                }
-            }
-            if (videoEncoding != null) {
-                VideoEncodingTile(progress = videoEncoding, onCancel = onCancelVideo)
-                Spacer(Modifier.height(8.dp))
-            }
-            if (pendingAttachment != null) {
-                if (VoiceAudio.isVoice(pendingAttachment.mime)) {
-                    // Audition before sending: the same play/waveform/duration row the bubble will draw, so
-                    // what the user hears here is visibly the thing that goes out.
-                    val live = voicePlayback?.takeIf { it.hash == pendingAttachment.hash }
-                    // The description travels on the staged attachment itself, so there is no second
-                    // piece of state to keep in step with it.
-                    val staged = pendingAttachment.voice
-                    val stagedBars = remember(staged) { VoiceAudio.decodePeaks(staged?.peaks) }
-                    val stagedTotal = staged?.durationMs ?: 0
-                    VoiceNotePreview(
-                        durationMs = staged?.durationMs,
-                        peaks = stagedBars,
-                        positionMs = live?.positionMs,
-                        playing = live?.playing == true,
-                        // Staged bytes are still plaintext in the blob table — sealing happens on send — so
-                        // there is no per-attachment key to hand the player yet.
-                        onToggle = { onVoicePlay(pendingAttachment.hash, null) },
-                        onSeek = { fraction ->
-                            if (stagedTotal > 0) onVoiceSeek(pendingAttachment.hash, (fraction * stagedTotal).toInt())
-                        },
-                        onClear = onClearAttachment,
-                    )
-                } else {
-                    AttachmentPreview(
-                        attachment = pendingAttachment,
-                        relay = stagedAttachmentRelay,
-                        commons = relayIsCommons,
-                        onClear = onClearAttachment,
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-            if (stagedLocation != null) {
-                StagedLocationTile(
-                    staged = stagedLocation,
-                    scope =
-                        stringResource(
-                            if (locationScopeIsRoom) R.string.chat_location_scope_room else R.string.chat_location_scope_chat,
-                        ),
-                    onClear = onClearLocation,
-                    onRefresh = onRefreshLocation,
-                    onTurnOn = onOpenLocationSettings,
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-            if (linkPreviewLoading && pendingAttachment == null) {
-                LinkPreviewLoadingRow()
-            }
-            if (replyingTo != null) {
-                ReplyPreview(replyTo = replyingTo, myNodeId = myNodeId, onCancel = onCancelReply)
-                Spacer(Modifier.height(8.dp))
-            }
-            if (loraBudget != null) {
-                // Derived so the row recomposes only when the draft crosses the budget, not per keystroke.
-                // The formatting rides the frame beside the body, so its bytes count too (named key: the larger).
-                // A zero budget is a draft shape LoRa never carries (a room reply or attachment), empty or not.
-                val overLora by remember(loraBudget) {
-                    derivedStateOf {
-                        loraBudget == 0 ||
-                            LoraSizeHint.utf8Length(state.text) + StyleSpans.wireCost(state.bodySpans(), StyleKey.NAMED) > loraBudget
+                    if (overLora) {
+                        Text(
+                            text = stringResource(loraHint),
+                            style = MaterialTheme.typography.bodySmall,
+                            // Not an error: the message still goes, over the phone radios — only the board is out.
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier =
+                                Modifier
+                                    .padding(horizontal = 16.dp)
+                                    .testTag("chat_lora_size_hint")
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Spacer(Modifier.height(4.dp))
                     }
                 }
-                if (overLora) {
-                    Text(
-                        text = stringResource(loraHint),
-                        style = MaterialTheme.typography.bodySmall,
-                        // Not an error: the message still goes, over the phone radios — only the board is out.
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier =
-                            Modifier
-                                .padding(horizontal = 16.dp)
-                                .testTag("chat_lora_size_hint")
-                                .semantics { liveRegion = LiveRegionMode.Polite },
+                if (TRANSLATE_WIRED && draftTranslate != null && voiceRecording == null) {
+                    DraftTranslateLine(
+                        ui = draftTranslate,
+                        canSend = state.text.isNotBlank(),
+                        onTranslate = { from, to -> onTranslateDraft(from, to) },
+                        onUndo = onUndoDraftTranslation,
+                        onNotThisLanguage = onDraftNotThisLanguage,
                     )
-                    Spacer(Modifier.height(4.dp))
                 }
+                if (voiceRecording == null) aboveField?.invoke()
             }
-            if (TRANSLATE_WIRED && draftTranslate != null && voiceRecording == null) {
-                DraftTranslateLine(
-                    ui = draftTranslate,
-                    canSend = state.text.isNotBlank(),
-                    onTranslate = { from, to -> onTranslateDraft(from, to) },
-                    onUndo = onUndoDraftTranslation,
-                    onNotThisLanguage = onDraftNotThisLanguage,
-                )
-            }
-            if (voiceRecording == null) aboveField?.invoke()
             // The mic is offered when the composer is otherwise idle, and *kept* for as long as a recording
             // it started is running — until it locks, at which point the stop button takes over the trailing
             // slot and an inline mic beside a running bar would be a second, inert control.
@@ -7374,6 +7388,85 @@ fun ChatScreenRoomEmptyPreview() =
             onSaveAttachment = { _, _, _ -> },
         )
     }
+
+// The composer at its tallest with the keyboard up, for the layout audit (`WORST_CASE`): a group's mention suggestions
+// open with `@everyone`, a reply and a link preview loading, over the room a keyboard takes from a phone, drawn as a band
+// under it (a preview has no keyboard; the composer's `imePadding` would take that room on a phone).
+@Preview(showBackground = true)
+@Composable
+fun ChatScreenComposerCrowdedPreview() =
+    KnitPreview {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) {
+                ChatScreenContent(
+                    conversationId = "g-hiking",
+                    state =
+                        ChatUiState(
+                            rows = previewDmRows().take(2),
+                            myNodeId = "node-self",
+                            isRoom = false,
+                            isGroup = true,
+                            memberCount = 7,
+                            title = "Hiking Crew",
+                            avatarHash = null,
+                            mentionCandidates =
+                                listOf("Ada Lovelace", "Alan Turing", "Annie Easley", "Ada Yonath", "Alice Ball", "Anita Borg")
+                                    .mapIndexed { i, name -> MentionCandidate(nodeId = "node-$i", displayName = name, avatarHash = null) },
+                            everyoneMentions = List(6) { i -> Mention(nodeId = "node-$i", name = "member $i") },
+                        ),
+                    inputState = rememberTextFieldState("Who's bringing the map? @"),
+                    pendingAttachment = null,
+                    replyingTo =
+                        ReplyRef(
+                            messageId = "m3",
+                            authorId = "node-ada",
+                            author = "Ada Lovelace",
+                            snippet = "Great, bringing the map 🗺️ and the spare headlamp, see you at the north gate",
+                        ),
+                    linkPreviewLoading = true,
+                    now = PREVIEW_NOW,
+                    onBack = {},
+                    onOpenProfile = {},
+                    onOpenGroupDetails = {},
+                    onSend = {},
+                    onAttachClick = {},
+                    onClearAttachment = {},
+                    onReceiveImage = {},
+                    onTyping = {},
+                    onMentionAdded = {},
+                    onStartReply = {},
+                    onCancelReply = {},
+                    onReact = { _, _ -> },
+                    onDeleteMessage = {},
+                    onBlock = {},
+                    onUnblock = {},
+                    onCopy = {},
+                    onSaveAttachment = { _, _, _ -> },
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(PREVIEW_KEYBOARD).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+        }
+    }
+
+/**
+ * Holds the composer short of the top bar ([topBar] tall). The Scaffold hands its bottom bar the whole screen's height,
+ * so with the keyboard up a crowded composer would take all of it and draw over the chat's header; held under it, the
+ * composer's rows above the field give way and scroll instead (MessageInput).
+ */
+private fun Modifier.belowTopBar(topBar: Dp): Modifier =
+    layout { measurable, constraints ->
+        val cap =
+            if (constraints.hasBoundedHeight) {
+                (constraints.maxHeight - topBar.roundToPx()).coerceAtLeast(constraints.minHeight)
+            } else {
+                constraints.maxHeight
+            }
+        val placeable = measurable.measure(constraints.copy(maxHeight = cap))
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
+
+// About the height a phone's keyboard takes, with its suggestion strip.
+private val PREVIEW_KEYBOARD = 280.dp
 
 // A reply draft in flight: the quoted message banner above a prefilled input.
 @Preview(showBackground = true)

@@ -120,6 +120,9 @@ WORST_CASE = {
         "ChatListScreenBannersRadioPreview",
         "ChatListScreenBannersPausedPreview",
     ],
+    # The composer at its tallest over a keyboard's room: mention suggestions, a reply and a link preview loading over
+    # the field and Send, which keep their height while the rows above scroll, short of the top bar.
+    "ChatScreenContent": ["ChatScreenComposerCrowdedPreview"],
 }
 
 SAFE = {
@@ -161,13 +164,7 @@ SAFE = {
     "YourMeshScreenContent": "Scaffold body: one scrolling column, its controls inside",
 }
 
-OWED = {
-    # MessageInput (the Scaffold's bottomBar) stacks mention rows, the reply, attachment and link previews and the hint
-    # lines above the input row in a column that does not scroll: with the keyboard up on a small phone they can
-    # squeeze the field and its buttons, and no preview draws the keyboard. The notices above the thread are unweighted
-    # too, though the thread gives way first.
-    "ChatScreenContent": "a composer with every optional row, at a keyboard-up height",
-}
+OWED: dict[str, str] = {}
 
 WORST_CASE_SHOTS = [
     '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',

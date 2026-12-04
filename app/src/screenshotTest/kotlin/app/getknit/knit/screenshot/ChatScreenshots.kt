@@ -6,6 +6,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import app.getknit.knit.ui.chat.CallNoticePreview
 import app.getknit.knit.ui.chat.ChatDaySeparatorsPreview
 import app.getknit.knit.ui.chat.ChatFullscreenImageViewerPreview
+import app.getknit.knit.ui.chat.ChatScreenComposerCrowdedPreview
 import app.getknit.knit.ui.chat.ChatScreenDmPreview
 import app.getknit.knit.ui.chat.ChatScreenGroupTypingPreview
 import app.getknit.knit.ui.chat.ChatScreenReplyDraftPreview
@@ -229,6 +230,15 @@ fun ChatScreenGroupTyping() = ChatScreenGroupTypingPreview()
 @ScreenShots
 @Composable
 fun ChatScreenRoomEmpty() = ChatScreenRoomEmptyPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun ChatScreenComposerCrowded() = ChatScreenComposerCrowdedPreview()
 
 @PreviewTest
 @ScreenShots

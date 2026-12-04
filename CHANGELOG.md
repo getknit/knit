@@ -63,6 +63,9 @@ document:
   smaller instead.
 - Where a walkie-talkie call left its transcript too little room, the card shrank to a sliver with its buttons
   cut off. It now shows as one line, and a tap opens the whole card.
+- With the keyboard up on a short screen, a busy message box (mention suggestions, a reply, a link preview)
+  could squeeze the text field and Send to nothing and cover the chat's title. The rows above the field now
+  scroll.
 - The consent sheets for public posts, sharing your location and Internet relays, and the chat's mute choices,
   could squeeze their buttons out of reach on a short screen, at a large font or in a longer language. They
   now scroll.
