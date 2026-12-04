@@ -17,8 +17,9 @@ right to left (ar-XB) — both in
 `ScreenshotPreviews.kt`, which this script does not touch. The sample data stays in main, in one place.
 
 **The judgement calls live in the tables below**: which previews draw a screen (`SCREEN_CALLS`), which keep a
-main-side size the light/dark pair would drop (`CUSTOM`), which also render at a large font scale (`EXTRA`),
-and which a single-frame render cannot draw at all (`EXCLUDE`, each with its reason).
+main-side size the light/dark pair would drop (`CUSTOM`), which draw each screen at its longest (`WORST_CASE`;
+every screen is there, in `SAFE` with why nothing can squeeze its controls, or in `OWED`), which also render at a
+large font scale (`EXTRA`), and which a single-frame render cannot draw at all (`EXCLUDE`, each with its reason).
 
 **A preview must be public and deterministic.** A `private` one stops the script (make it public — the
 convention in `ui/preview/PreviewSupport.kt`). Time comes from `PREVIEW_NOW`, never the wall clock; the zone
@@ -82,22 +83,6 @@ CUSTOM = {
         '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
         '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
         '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
-    ],
-    # A walkie session on a short phone in a long language, where the controls must keep their height and the face
-    # gives way (a field report on 2.14.0-alpha.0: the buttons were squeezed to slivers).
-    "CallScreenWalkieCrowdedPreview": [
-        '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',
-        '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
-        '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
-        '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
-        '@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)',
-    ],
-    # A group session adds the participant strip under the face: the same check, with the group's notice.
-    "CallScreenWalkieGroupUnlinkedPreview": [
-        '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',
-        '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
-        '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
-        '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
         '@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)',
     ],
     # GitHub #62: a connected call's face, a wrapped name and a quality note crowd the caller's card on a phone of
@@ -108,6 +93,87 @@ CUSTOM = {
         '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=810dp", locale = RIGHT_TO_LEFT)',
     ],
 }
+
+# Every screen is in exactly one of the three tables below; a screen in none stops the script. A screen whose controls
+# sit under content that can grow (a name, a notice, a list of who is in a call) and does not scroll with it names, in
+# WORST_CASE, previews that draw that content at its longest: the preview layout audit composes each at 360x640, in
+# long text and at a large font, and fails a control the frame squeezed, so it can only catch what some preview draws.
+# Each also gets references at that size (WORST_CASE_SHOTS, or its CUSTOM entry, which must carry both small renders).
+# A screen whose controls nothing can squeeze goes in SAFE with why (its content scrolls with or above them in a
+# weighted slot, or they sit on an overlay). A screen known to need a worst case it does not have yet goes in OWED with
+# what is missing: a debt in plain sight, not a pass. The family is the screen function a preview calls
+# (`SCREEN_CALLS`), `CallScreen` for `PreviewCall`, and an onboarding page's own name. `.agents/rules/coding.md` has
+# the layout rule; `context/testing.md` the audit. A sheet or a dialog is not a screen here: the audit draws a sheet's
+# body as tall as its content and a dialog not at all, so neither can be squeezed in it.
+WORST_CASE = {
+    # The walkie's controls under a long name, the link notice and a two-line talk line; a group's participant strip;
+    # the caller's card against the answer buttons (GitHub #62).
+    "CallScreen": [
+        "CallScreenWalkieCrowdedPreview",
+        "CallScreenWalkieGroupUnlinkedPreview",
+        "CallScreenCallerContextPreview",
+    ],
+}
+
+SAFE = {
+    "AboutScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "AddContactScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "BackgroundRunningScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "CallSettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "ChatMediaScreenContent": "the tab row, then the grid or list last",
+    "ChatSettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "CommonsDetailsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "ContactsScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar; the empty state is short",
+    "CrashLogScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "DiagnosticsScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "DonateScreen": "Scaffold body: one scrolling column, its controls inside",
+    "EventConsoleScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "FieldLogScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "FullscreenImageViewer": "an overlay on the image; the name row is weighted and one line",
+    "GroupDetailsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "InternetRelayScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "LicenseTextScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "LicensesScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "LoraRadioScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "MessageDetailsScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "MessageRequestsScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "NamePage": "a scrolling column; the onboarding footer is fixed",
+    "OnboardingScreenContent": "the pager's pages scroll; its footer is a dot row and one button",
+    "PermissionsPage": "a scrolling column; the onboarding footer is fixed",
+    "PresetPage": "a scrolling column; the onboarding footer is fixed",
+    "ProfileDetailsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "ProfileScreenContent": "Scaffold body: one scrolling column, its controls inside; Save is in the top bar",
+    "RedactReviewScreenContent": "an overlay: the status at the top, the controls at the bottom",
+    "RelayDetailScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "SearchScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "SettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "ShareTargetScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
+    "StartingPointScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "StorageUnavailableScreen": "one scrolling column, its buttons inside",
+    "WelcomePage": "a scrolling column; the onboarding footer is fixed",
+    "YourMeshScreenContent": "Scaffold body: one scrolling column, its controls inside",
+}
+
+OWED = {
+    # MessageInput (the Scaffold's bottomBar) stacks mention rows, the reply, attachment and link previews and the hint
+    # lines above the input row in a column that does not scroll: with the keyboard up on a small phone they can
+    # squeeze the field and its buttons, and no preview draws the keyboard. The notices above the thread are unweighted
+    # too, though the thread gives way first.
+    "ChatScreenContent": "a composer with every optional row, at a keyboard-up height",
+    # Three pinned banners above the list: only all three at once in a long language overflow the body.
+    "ChatListScreenContent": "every banner at once, in long text",
+}
+
+WORST_CASE_SHOTS = [
+    '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',
+    '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
+    '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
+    '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
+    '@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)',
+]
+
+# Screen functions whose family reads better under another name.
+FAMILY_NAMES = {"PreviewCall": "CallScreen"}
 
 # Previews also rendered at a large font scale: (wrapper suffix, KDoc, scale).
 EXTRA = {
@@ -128,9 +194,44 @@ EXCLUDE = {
 PREVIEW = re.compile(r"@Preview[^\n]*\n(?:@[^\n]*\n)*(private )?fun (\w+)\(\)")
 
 
+def family_of(name, pkg, body):
+    """The screen a preview draws (see WORST_CASE), or None for a component."""
+    call = SCREEN_CALLS.search(body)
+    if call:
+        return FAMILY_NAMES.get(call.group(1), call.group(1))
+    page = re.match(r"(\w+?Page)", name)
+    return page.group(1) if pkg.endswith(".onboarding") and page else None
+
+
+def check_screens(families):
+    """Every screen family in one of WORST_CASE, SAFE and OWED, and each worst case a preview of its own family."""
+    tables = {"WORST_CASE": WORST_CASE.keys(), "SAFE": SAFE.keys(), "OWED": OWED.keys()}
+    seen = collections.Counter(f for keys in tables.values() for f in keys)
+    twice = sorted(f for f, c in seen.items() if c > 1)
+    if twice:
+        sys.exit(f"in more than one of WORST_CASE, SAFE and OWED: {', '.join(twice)}")
+    stale = sorted(seen.keys() - families.keys())
+    if stale:
+        sys.exit(f"WORST_CASE, SAFE or OWED names a screen no preview draws: {', '.join(stale)}")
+    unsorted = sorted(families.keys() - seen.keys())
+    if unsorted:
+        sys.exit(
+            f"screens in none of WORST_CASE, SAFE and OWED: {', '.join(unsorted)}. Put each in one (see the comment"
+            " above WORST_CASE): a screen with controls under content that grows and does not scroll needs a worst case."
+        )
+    for family, previews in WORST_CASE.items():
+        for n in previews:
+            if n not in families[family]:
+                sys.exit(f"WORST_CASE[{family!r}] names {n}, which is not a preview of that screen")
+            shots = " ".join(CUSTOM.get(n, WORST_CASE_SHOTS))
+            if 'name = "Small"' not in shots or 'name = "SmallLongText"' not in shots:
+                sys.exit(f"{n} is a worst case, so its CUSTOM entry must render Small and SmallLongText at 360x640")
+
+
 def collect():
     """{package: [(preview function, draws a screen, the JVM class it compiles into)]} in source order."""
     by_pkg = collections.OrderedDict()
+    families = {}
     for dirpath, _, files in sorted(os.walk(SRC)):
         for f in sorted(files):
             if not f.endswith(".kt"):
@@ -147,18 +248,23 @@ def collect():
                     continue
                 nxt = src.find("@Preview", m.end())
                 body = src[m.end() : m.end() + 400 if nxt < 0 else min(nxt, m.end() + 400)]
-                screen = bool(SCREEN_CALLS.search(body)) or (pkg.endswith(".onboarding") and "Page" in name)
+                family = family_of(name, pkg, body)
+                screen = family is not None
+                if screen:
+                    families.setdefault(family, []).append(name)
                 by_pkg.setdefault(pkg, []).append((name, screen, f"{pkg}.{Path(f).stem}Kt"))
     wrappers = [n.removesuffix("Preview") for v in by_pkg.values() for n, *_ in v]
     dupes = sorted(n for n, c in collections.Counter(wrappers).items() if c > 1)
     if dupes:
         sys.exit(f"two previews would share a wrapper name: {', '.join(dupes)}")
+    check_screens(families)
     return by_pkg
 
 
 def render(pkg, previews):
     imports = {"androidx.compose.runtime.Composable", "com.android.tools.screenshot.PreviewTest"}
-    if any(n in CUSTOM or n in EXTRA for n, *_ in previews):
+    worst = {n for ns in WORST_CASE.values() for n in ns}
+    if any(n in CUSTOM or n in EXTRA or n in worst for n, *_ in previews):
         imports |= {"android.content.res.Configuration", "androidx.compose.ui.tooling.preview.Preview"}
     imports |= {f"{pkg}.{n}" for n, *_ in previews}
     out = ["package app.getknit.knit.screenshot", ""]
@@ -167,7 +273,7 @@ def render(pkg, previews):
     for n, screen, _ in previews:
         w = n.removesuffix("Preview")
         out.append("@PreviewTest")
-        out += CUSTOM.get(n, ["@ScreenShots" if screen else "@ComponentShots"])
+        out += CUSTOM.get(n, WORST_CASE_SHOTS if n in worst else ["@ScreenShots" if screen else "@ComponentShots"])
         out += ["@Composable", f"fun {w}() = {n}()", ""]
         if n in EXTRA:
             suffix, doc, scale = EXTRA[n]

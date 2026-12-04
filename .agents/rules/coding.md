@@ -27,6 +27,17 @@ Invariants for all Kotlin/Compose/data code. (Mesh-specific invariants are in `r
   in a local `MutableStateFlow` in the ViewModel and persist to DataStore in the background — see
   `ProfileViewModel`.
 
+- **A screen that does not scroll measures its controls first.** A `Column` hands each unweighted child, in order,
+  whatever height the ones before it left, so content that grows (a long name, a notice, a translated line, a strip of
+  who is in a call) takes the height from the buttons under it, and nothing errors: the walkie call's buttons on
+  2.14.0-alpha.0 were squeezed to slivers this way. Put everything between a pinned header and the controls in one
+  weighted child (`Modifier.weight(1f)`), and let what is in it shrink by content (`FittedFace`, `FaceOverCard` in
+  `ui/call/CallActivity.kt`) or scroll; or let the whole screen scroll with its controls. An unweighted
+  `verticalScroll` or `LazyColumn` above a button row has the same flaw: it takes every pixel left. A `Scaffold`'s
+  `bottomBar` is measured before its body and is safe while it holds no growable content. The preview layout audit's
+  squeezed check catches the shape only where a preview draws the content at its longest, so a screen like this is
+  listed in `scripts/gen-screenshot-tests.py`'s `WORST_CASE` with previews that do (`context/testing.md`, "Compose
+  preview screenshot tests"). A composable added to a screen gets a preview of the screen with it in the same change.
 - **Text the user reads or hears is a string resource, never a literal.** detekt's `HardcodedUiText` fails one in
   `Text`, a `contentDescription` or a notification; a helper that words something returns a `@StringRes` id or takes
   a `Context`. Positional placeholders, `<plurals>` for counts, no sentence assembled in code.

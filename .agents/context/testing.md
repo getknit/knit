@@ -1547,14 +1547,25 @@ and compares it, pixel for pixel, with a PNG committed under `app/src/screenshot
   <wrappers>` to narrow it) composes every preview under Robolectric (`PreviewClippingTest`, run only under
   `-Pknit.previewLayout=<dir>`) on a 360×640 dp phone, the same in en-XA, and 411×891 at font scale 1.5, and lists
   each text or scrolling viewport cut off with no scroll to reach it, each text whose layout loses lines or width
-  with no ellipsis, and each pair of texts drawn over each other. A screen preview gets the variant's whole frame, a
+  with no ellipsis, each pair of texts drawn over each other, and each control **squeezed**: a node that takes a click,
+  a long click or a custom action and measures shorter in the frame than in a frame as wide and 2,000 dp tall, where
+  the same screen preview also composes (matched by label and order; one taller than 200 dp with room to spare is an
+  area that fills its slot, not a control, and one under a vertical scroller is skipped). The squeezed check is the walkie call's buttons on 2.14.0-alpha.0, which
+  a non-scrolling column gave whatever its content left (`rules/coding.md`); the text checks only saw it through the
+  labels, and an icon button squeezed the same way passed them. A screen preview gets the variant's whole frame, a
   component only its width (its screenshot is content-sized too); a dialog is its own window and goes unaudited. It
   was built for GitHub #62 (the caller card's last line squeezed to 18 of 60 px), which it flags on the pre-fix code.
   A text is judged by its lines where its box is wider than they are (a wrapped label fills its width, and a segmented
   button shifts that box 1 dp past its edge for the check). **It is a gate:** GitHub CI's `preview-layout` job fails
   on any finding, and on a preview left without a result (a test JVM that died). A preview it cannot judge goes in the
   script's `SKIP` with its reason; a skipped name that no longer exists fails the run. It only sees each preview's
-  sample data, so a screen whose previews use short names needs a worst-case preview to be checked at all.
+  sample data, so a screen whose previews use short names needs a worst-case preview to be checked at all: every
+  screen is in one of `gen-screenshot-tests.py`'s `WORST_CASE` (previews that draw its growable content at its
+  longest, each with Small and SmallLongText references at 360×640), `SAFE` (why nothing can squeeze its controls) or
+  `OWED` (a worst case it needs and lacks: the chat's composer with the keyboard up, the chat list's banners), and the
+  script stops on a screen in none. A sheet's body is drawn as tall as its content and a dialog not at all, so the
+  squeezed check cannot see either: a sheet or dialog with a button row under translated text scrolls the text itself. The walkie call's squeeze shipped because every walkie preview used a short name and no group
+  call screen had a preview at all; one would have failed this gate.
 - **Both preview harnesses size windows as a phone does** (`RequestedWindowSize`, in `PreviewClippingTest` and
   `PreviewStringsTest`). Robolectric otherwise gives a `wrap_content` window the whole display, so `ViewRootImpl`
   measures a dialog at two widths on every traversal, and a text field re-measured at each requests the next one: a

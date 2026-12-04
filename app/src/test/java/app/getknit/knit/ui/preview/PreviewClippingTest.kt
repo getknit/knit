@@ -26,6 +26,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import kotlinx.serialization.json.Json
@@ -52,12 +53,18 @@ import kotlin.math.abs
  * with `scripts/preview-layout-audit.py`, which collates what each case writes to `<dir>/layout/` and is GitHub CI's
  * `preview-layout` gate. Every preview
  * composes once per [Variant] inside a clipped frame of that size (a component, of that width), under
- * [LocalInspectionMode] as the screenshot render does, and the unmerged semantics tree is walked for three findings:
+ * [LocalInspectionMode] as the screenshot render does, and the unmerged semantics tree is walked for four findings:
  *
  * - **cut off**: a text's lines, or the box of a node with a description (or of a scroll container's viewport), show
  *   less than they measure, and no scroll container above can bring the rest into view;
  * - **overflows**: a text's layout overflows its box with no ellipsis (an editable field, which scrolls, is skipped);
- * - **overlaps**: two texts, neither inside the other, cover each other within the same scroll container.
+ * - **overlaps**: two texts, neither inside the other, cover each other within the same scroll container;
+ * - **squeezed**: a control (a node that takes a click, a long click or a custom action) is shorter in the frame than
+ *   in a frame as wide and [ROOMY_HEIGHT_DP] tall, the same preview composed beside it: the shape of the walkie call's
+ *   buttons on 2.14.0-alpha.0, which a non-scrolling column handed whatever height its content left. A control taller
+ *   than [CONTROL_MAX_DP] with room to spare is an area that fills its slot, not a control the frame squeezed, and a
+ *   control under a vertical scroll container is skipped: the scroll gives it its height in both. Only a screen gets
+ *   the second frame: a component is as tall as its content already.
  *
  * A preview only shows the states and sample data it draws, so a screen whose previews use short names misses what a
  * long one does; give it a worst-case preview. Text is measured by the platform (NATIVE graphics) with the fonts
@@ -106,7 +113,10 @@ class PreviewClippingTest(
                 compose.mainClock.autoAdvance = false
                 compose.setContent { Framed() }
                 repeat(SETTLE_FRAMES) { compose.mainClock.advanceTimeByFrame() }
-                audit(compose.onNodeWithTag(FRAME, useUnmergedTree = true).fetchSemanticsNode())
+                audit(
+                    compose.onNodeWithTag(FRAME, useUnmergedTree = true).fetchSemanticsNode(),
+                    if (screen) compose.onNodeWithTag(ROOMY, useUnmergedTree = true).fetchSemanticsNode() else null,
+                )
             }.getOrElse { listOf("did not render: ${it.javaClass.simpleName}: ${it.message?.lineSequence()?.first()}") }
         File(outputDir(), "layout").apply { mkdirs() }.resolve("$wrapper@$variant.txt").writeText(findings.joinToString("") { "$it\n" })
         assertTrue(findings.joinToString("\n", "$wrapper at $variant:\n"), findings.isEmpty())
@@ -149,8 +159,17 @@ class PreviewClippingTest(
                 } else {
                     Modifier.requiredWidth(variant.widthDp.dp) // as tall as it needs, up to the window: a list must be bounded
                 }
-            Box(size.clipToBounds().testTag(FRAME)) {
-                InvokePreview(owner, method)
+            Box {
+                // A screen also composes as wide and far taller, underneath: what each of its controls measures with room
+                // to spare, for the squeezed check. Its text wraps as the frame's does, since only the height differs.
+                if (screen) {
+                    Box(Modifier.requiredSize(variant.widthDp.dp, ROOMY_HEIGHT_DP.dp).clipToBounds().testTag(ROOMY)) {
+                        InvokePreview(owner, method)
+                    }
+                }
+                Box(size.clipToBounds().testTag(FRAME)) {
+                    InvokePreview(owner, method)
+                }
             }
         }
     }
@@ -231,6 +250,26 @@ class PreviewClippingTest(
                 (scrollers.y == null && shownHeight < full.height - TOLERANCE_PX)
         }
 
+        /**
+         * Each control in [framed] that measures shorter than its twin in [roomy], matched by its label (its own, or the
+         * first one under it) and its place among the controls that share that label.
+         */
+        fun squeezed(
+            framed: SemanticsNode,
+            roomy: SemanticsNode,
+        ) {
+            val spare = controls(roomy)
+            for ((key, shown) in controls(framed)) {
+                val twins = spare[key] ?: continue
+                shown.zip(twins).forEach { (here, there) ->
+                    val dp = here.layoutInfo.density.density
+                    if (there.size.height <= CONTROL_MAX_DP * dp && here.size.height < there.size.height - TOLERANCE_PX) {
+                        findings += "squeezed: \"${key.label}\" is ${here.size.dp(dp)} dp here, ${there.size.dp(dp)} dp with room to spare"
+                    }
+                }
+            }
+        }
+
         fun overlaps() {
             for (i in texts.indices) {
                 for (j in i + 1 until texts.size) overlap(texts[i], texts[j])
@@ -249,16 +288,33 @@ class PreviewClippingTest(
         }
     }
 
-    private fun audit(frame: SemanticsNode): List<String> =
+    private fun audit(
+        frame: SemanticsNode,
+        roomy: SemanticsNode?,
+    ): List<String> =
         Audit().run {
             walk(frame)
             overlaps()
+            if (roomy != null) squeezed(frame, roomy)
             findings
         }
+
+    /** A control's identity across the two frames: its role and its label. */
+    private data class ControlKey(
+        val role: String?,
+        val label: String,
+    )
 
     companion object {
         private const val PROPERTY = "knit.previewLayout"
         private const val FRAME = "preview-clipping-frame"
+        private const val ROOMY = "preview-clipping-roomy"
+
+        /** The roomy frame's height: far past any phone, and inside the test window's 2400 dp. */
+        private const val ROOMY_HEIGHT_DP = 2000
+
+        /** The tallest a control is with room to spare; past it, a node is an area that fills its slot (a list, a pane). */
+        private const val CONTROL_MAX_DP = 200
 
         /** A second of frames, so an enter animation that inspection mode does not settle has finished. */
         private const val SETTLE_FRAMES = 60
@@ -271,6 +327,35 @@ class PreviewClippingTest(
             File(requireNotNull(System.getProperty(PROPERTY)) { "run through scripts/preview-layout-audit.py, which sets $PROPERTY" })
 
         private fun Float.px() = Math.round(this)
+
+        private fun IntSize.dp(density: Float) = "${Math.round(width / density)}×${Math.round(height / density)}"
+
+        /**
+         * Every placed control under [root] with no vertical scroll container above it, grouped by [ControlKey] in the
+         * tree's order. A scroller gives what is in it unbounded height in both frames, so the frame cannot squeeze it,
+         * and a lazy list composes different items in each (more in the roomy one, from another first item where it
+         * scrolls itself), which order alone would pair wrongly.
+         */
+        private fun controls(root: SemanticsNode): Map<ControlKey, List<SemanticsNode>> {
+            val found = linkedMapOf<ControlKey, MutableList<SemanticsNode>>()
+
+            fun visit(node: SemanticsNode) {
+                val acts =
+                    SemanticsActions.OnClick in node.config ||
+                        SemanticsActions.OnLongClick in node.config ||
+                        SemanticsActions.CustomActions in node.config
+                if (acts && node.layoutInfo.isPlaced) {
+                    val key = ControlKey(node.config.getOrNull(SemanticsProperties.Role)?.toString(), labelUnder(node) ?: "a control")
+                    found.getOrPut(key) { mutableListOf() } += node
+                }
+                if (SemanticsProperties.VerticalScrollAxisRange !in node.config) node.children.forEach(::visit)
+            }
+            visit(root)
+            return found
+        }
+
+        /** A node's own label, else the first under it, depth first: a button's words are its child's. */
+        private fun labelUnder(node: SemanticsNode): String? = label(node) ?: node.children.firstNotNullOfOrNull(::labelUnder)
 
         private fun label(node: SemanticsNode): String? {
             val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString(" ") { it.text }
