@@ -74,6 +74,8 @@ document:
 - The consent sheets for public posts, sharing your location and Internet relays, and the chat's mute choices,
   could squeeze their buttons out of reach on a short screen, at a large font or in a longer language. They
   now scroll.
+- Another app could crash Knit by sharing to it, or opening it, with data Knit couldn't read. Knit now ignores
+  that data and opens as usual (#379).
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 

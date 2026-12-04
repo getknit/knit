@@ -1,7 +1,6 @@
 package app.getknit.knit
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -13,7 +12,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -69,31 +67,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Every extra this launch carries, read once under one catch before anything else asks for one (#379).
+        val request = LaunchRequest.read(intent)
         enableEdgeToEdge()
         disableContentCapture()
         followSecureScreens(settings.secureScreens)
         watchForUndrawnWindow()
         // A cold-start share: stage the payload before composition so KnitApp opens the picker.
-        handleShareIntent(intent)
+        handleShareIntent(request)
         // A cold-start notification tap: stage its deep-link route so KnitApp navigates to that thread.
-        handleRouteIntent(intent)
+        handleRouteIntent(request)
         // A cold-start contact link: stage it so KnitApp opens the Add-contact screen.
-        handleContactLinkIntent(intent)
+        handleContactLinkIntent(request)
         // A cold-start relay invite: stage it so KnitApp opens the Internet-relays screen.
-        handleRelayInviteIntent(intent)
+        handleRelayInviteIntent(request)
         // Debug builds honor a deep-link route extra so screenshots (demo builds) and automation agents
         // (any debug build, over the real mesh) can jump straight to a screen, e.g.
         // `adb shell am start -n app.getknit.knit/.MainActivity --es demo_route chat/nearby`. Gated to
-        // debug so release never reads it. (Demo builds still swap in DemoTransport via SEED_DEMO.)
-        val startRoute =
-            if (BuildConfig.SEED_DEMO || BuildConfig.DEBUG) {
-                intent?.getStringExtra(EXTRA_DEMO_ROUTE)
-            } else {
-                null
-            }
+        // debug so release never reads it (LaunchRequest.read). (Demo builds still swap in DemoTransport via SEED_DEMO.)
+        val startRoute = request.demoRoute
         // The trailer director's scene for this launch (`--es demo_scene call-out`); a no-op seam in every build but
         // the director's, which is the only one that reads the extra.
-        if (BuildConfig.DEMO_DIRECTOR) demoSceneRequested(intent?.getStringExtra(EXTRA_DEMO_SCENE))
+        if (BuildConfig.DEMO_DIRECTOR) demoSceneRequested(request.demoScene)
         storageGate.open()
         retryStorageOnResume()
         setContent {
@@ -234,40 +229,43 @@ class MainActivity : ComponentActivity() {
     // Share into an already-running instance (launchMode=singleTask). Re-stage into the inbox; KnitApp
     // observes it and routes to the share-target picker.
     override fun onNewIntent(intent: Intent) {
+        // Read before super hands the intent to the activity's new-intent listeners, and before setIntent makes it the
+        // one the framework and Navigation read later (#379).
+        val request = LaunchRequest.read(intent)
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShareIntent(intent)
+        handleShareIntent(request)
         // A notification tap on an already-running instance: stage the deep-link route; KnitApp navigates.
-        handleRouteIntent(intent)
-        handleContactLinkIntent(intent)
-        handleRelayInviteIntent(intent)
+        handleRouteIntent(request)
+        handleContactLinkIntent(request)
+        handleRelayInviteIntent(request)
     }
 
     /** Stage a contact link (a VIEW of a card link, or a SEND whose text carries one) into the [ContactCardInbox]. */
-    private fun handleContactLinkIntent(intent: Intent?) {
-        val link = contactLinkFrom(intent?.action, intent?.dataString, intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+    private fun handleContactLinkIntent(request: LaunchRequest) {
+        val link = contactLinkFrom(request.action, request.dataString, request.text)
         if (link != null) contactCardInbox.offer(link)
     }
 
     /** Stage a relay invite (a VIEW of an invite link, or a SEND whose text carries one) into the [RelayInviteInbox]. */
-    private fun handleRelayInviteIntent(intent: Intent?) {
-        val link = relayInviteFrom(intent?.action, intent?.dataString, intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+    private fun handleRelayInviteIntent(request: LaunchRequest) {
+        val link = relayInviteFrom(request.action, request.dataString, request.text)
         if (link != null) relayInviteInbox.offer(link)
     }
 
     /** Stage a notification deep-link route ([EXTRA_ROUTE], e.g. "chat/<id>") into the [RouteInbox]. */
-    private fun handleRouteIntent(intent: Intent?) {
-        intent?.getStringExtra(EXTRA_ROUTE)?.let { routeInbox.offer(it) }
+    private fun handleRouteIntent(request: LaunchRequest) {
+        request.route?.let { routeInbox.offer(it) }
     }
 
     /** Parse an ACTION_SEND intent into the [ShareInbox]. Other intents (incl. the launcher) are ignored. */
-    private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+    private fun handleShareIntent(request: LaunchRequest) {
+        if (request.action != Intent.ACTION_SEND) return
+        val text = request.text
         // A shared text that IS a contact link or a relay invite is an import, not a message draft — the
         // Android-idiomatic route for a link on 12+, where an unverified https link opens in the browser
         // rather than here.
-        if (contactLinkFrom(intent.action, null, text) != null || relayInviteFrom(intent.action, null, text) != null) return
+        if (contactLinkFrom(request.action, null, text) != null || relayInviteFrom(request.action, null, text) != null) return
         // EXTRA_STREAM is read-granted for any stream our filters accept, which since ADR 2026-09.qq2r is
         // any type at all. It is also whatever the sender wrote: a file:// path or a URI on our own provider
         // would be read with Knit's permissions, so it is carried here unread and the chat refuses one through
@@ -276,14 +274,14 @@ class MainActivity : ComponentActivity() {
         // thread, while a file is offered only in DMs and groups, so the two ride separate fields and the
         // chat screen says so when it cannot take one. A video rides the image field: like a picture it is re-encoded
         // and can go to any thread, the Nearby room included (ADR 2026-10.hmfe).
-        val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.toString()
-        val isImage = intent.type?.let { it.startsWith("image/") || it.startsWith("video/") } == true
+        val stream = request.stream
+        val isImage = request.type?.let { it.startsWith("image/") || it.startsWith("video/") } == true
         shareInbox.offer(
             SharedContent(
                 text = text,
                 imageUri = stream?.takeIf { isImage },
                 fileUri = stream?.takeIf { !isImage },
-                imageType = intent.type?.takeIf { isImage && stream != null },
+                imageType = request.type?.takeIf { isImage && stream != null },
             ),
         )
     }
@@ -291,8 +289,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** Deep-link route extra set by [app.getknit.knit.notifications.MessageNotifier] on a notification tap. */
         const val EXTRA_ROUTE = "app.getknit.knit.NOTIF_ROUTE"
-        private const val EXTRA_DEMO_ROUTE = "demo_route"
-        private const val EXTRA_DEMO_SCENE = "demo_scene"
 
         private const val TAG = "MainActivity"
 
