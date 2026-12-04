@@ -58,16 +58,20 @@ class StickerPackImportActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.decorView.filterTouchesWhenObscured = true
         val callerPackage = callingPackage
+        // The request is read once, before anything can finish this activity. An extra of a class Knit lacks throws as
+        // the bundle unparcels (API 29–32 do not defuse an app's bundles): a refusal, never a crash of the process the
+        // mesh runs in. Then the extras go: nothing here reads them again, and the framework's own `finish()` asks the
+        // intent for one (autofill's restore token), which on API 29–32 unparcels the whole bundle again, outside any
+        // catch. Measured on an API 29 emulator: kept, a refused request still took the process down at `finish()`.
+        val parsed =
+            runCatching { parse(intent, OutsideUris.of(this), ownedBy(this, callerPackage.orEmpty())) }
+                .getOrElse { StickerPackContract.Parsed.Refused(StickerPackContract.Refusal(Reason.BadRequest)) }
+        intent.replaceExtras(null as Bundle?)
         val caller = callerPackage?.let { callerOf(this, it) }
         if (caller == null) {
             finishWith(Outcome.refused(Reason.NoCaller), title = null)
             return
         }
-        // An extra of a class Knit lacks throws as the bundle unparcels (API 29–32 do not defuse an app's bundles): a
-        // refusal, never a crash of the process the mesh runs in.
-        val parsed =
-            runCatching { parse(intent, OutsideUris.of(this), ownedBy(this, caller.packageName)) }
-                .getOrElse { StickerPackContract.Parsed.Refused(StickerPackContract.Refusal(Reason.BadRequest)) }
         val request =
             when (parsed) {
                 is StickerPackContract.Parsed.Ok -> {

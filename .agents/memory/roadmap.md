@@ -188,8 +188,8 @@ doc). **Don't start a deferred item without explicit direction.**
 - **Sticker packs from other apps, and what comes after the import** (2026-12-02, ADR 2026-12.xhy9). The import
   is built, behind `-PstickerPacks` (on in debug, off in a shipped artifact); the Knit Kins ship from a separate,
   private gallery app.
-  - **On in a shipped artifact:** after the device trials the ADR names (a timed tap from a second app, a stalling
-    provider, a malformed bundle on API 29–32, a two-phone send), an ADR amendment and a `CHANGELOG.md` entry.
+  - **On in a shipped artifact:** the emulator trials passed on 2026-12-03 (the ADR lists them); still owed are a
+    send between two lab phones over the radios, an ADR amendment and a `CHANGELOG.md` entry.
   - **A "Find sticker packs" link in the Play bundle only** (`bundleRequested`), once the gallery is on Play. Never in
     the universal APK: F-Droid's `NonFreeAdd`.
   - **Paid packs** as Play in-app products in the gallery; ADR 2026-10.fm8z needs a line that sold packs are not

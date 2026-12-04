@@ -57,7 +57,10 @@ So the art lives in a separate, private gallery app, and Knit takes packs from a
   is the foreground app and could otherwise start the import just before a tap it has the person making anyway. The
   armed state is remembered under the focus, so the composition that sees focus go disarms Add, not a frame later. A pack
   Knit holds at the same or a later version answers `unchanged` with no dialog and no toast, since that title is the
-  caller's word alone. A bundle that throws as it unparcels is `bad_request`, never a crash of the mesh's process.
+  caller's word alone. A bundle that throws as it unparcels is `bad_request`, never a crash of the mesh's process: the
+  request is read once, first, and its extras dropped (`replaceExtras(null)`), because the framework's own `finish()`
+  asks the intent for autofill's restore token, which unparcels the whole bundle again outside any catch (measured
+  on API 29; API 30–32 read the same way in the framework source).
 - **A provider cannot hold the import up.** Each sticker is read detached and awaited for at most 10 s
   (`ContentStickerReader`, `READ_TIMEOUT_MS`), all of them for at most 60 s (`IMPORT_DEADLINE_MS`), and a read that
   fails or runs out is `unreadable` with its index, apart from `invalid_sticker` for bytes that are not a sticker. Back
@@ -112,10 +115,19 @@ The tests that keep this true: `StickerPackContractTest`, `StickerPackImporterTe
 door cases, `KnitDatabaseMigrationTest`'s 41→42, `ChatViewModelTest`'s and `ChatScreenContentTest`'s pack cases, and
 `KoinGraphVerifyTest` with `stickerPackModule`.
 
-Owed before the flag is on in a shipped artifact, each a device trial with a test app beside the gallery:
+The device trials ran on emulators on 2026-12-03, with a test caller beside Knit
+(`/media/walter/data/knit-trials/2026-12-03-sticker-import/RESULTS.md`):
 
-- a test app that starts the import just before a scripted tap at Add's coordinates: nothing is added;
-- a provider whose stream never ends: `unreadable` within the bounds, and Back works while adding;
-- on an API 29–32 emulator, a request whose extras hold a class Knit lacks: `bad_request`, and Knit's process survives;
-- a URI on another app's provider, granted: `bad_request`;
-- the gallery's Add on one phone, then `STICKER --es op packsend` to a second, read by `STATE`'s `attachmentSticker`.
+- a URI on another app's open provider: `bad_request` before any card, with no read logged by that provider;
+- a provider whose stream never ends: `unreadable` 10 s after the stalled open, and Back while adding answers
+  `declined` with nothing kept;
+- taps at Add from the moment the card takes focus: none lands until about 650 ms, past the 500 ms arming;
+- a key rotation through APK Signature Scheme v3 (K0 → K1): the rotated app updates and moves the pin, and an app
+  signed with K0 alone is then `signer_changed`;
+- on API 29, a request whose extras hold a class Knit lacks: `bad_request`, with Knit's process alive. Before the
+  extras were dropped, this crashed the process at `finish()`;
+- a build with `-PstickerPacks=false`: the action resolves to nothing;
+- a pack sticker sent between two emulators through a local relay: received as a sticker with the source file's
+  hash, and resent under the first send's identity.
+
+Owed before the flag is on in a shipped artifact: the same send between two lab phones over the radios.

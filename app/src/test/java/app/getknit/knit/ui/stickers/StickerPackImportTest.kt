@@ -40,6 +40,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import java.security.MessageDigest
@@ -145,6 +146,22 @@ class StickerPackImportTest {
         )
         assertFalse("an authority Android does not resolve", owns(Uri.parse("content://com.example.unknown/s/0")))
         assertFalse("another user's", owns(Uri.parse("content://10@com.example.packs/s/0")))
+    }
+
+    @Test
+    fun theRequestsExtrasAreGoneBeforeAnyPathCanFinishTheActivity() {
+        // The framework's own finish() asks the intent for an extra; on API 29–32 that unparcels a bundle the parse
+        // refused, outside any catch (the API 29 emulator trial, 2026-12-03). Robolectric names no caller: the first
+        // path that finishes.
+        val intent = request("content://com.example.packs/a").setClass(context, StickerPackImportActivity::class.java)
+
+        val activity = Robolectric.buildActivity(StickerPackImportActivity::class.java, intent).create().get()
+
+        assertNull(activity.intent.extras)
+        assertTrue(activity.isFinishing)
+        val result = shadowOf(activity).resultIntent
+        assertEquals("refused", result.getStringExtra(StickerPackContract.EXTRA_RESULT))
+        assertEquals("no_caller", result.getStringExtra(StickerPackContract.EXTRA_REASON))
     }
 
     @Test
