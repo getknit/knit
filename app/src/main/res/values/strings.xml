@@ -443,6 +443,11 @@
     <string name="call_walkie_link_spool">No radio link to %1$s. Going through your relay</string>
     <string name="call_walkie_link_direct_link">No radio link to %1$s. Going over a direct link</string>
     <string name="call_walkie_link_mesh">No radio link to %1$s. Going through other phones</string>
+    <!-- A group mesh call's notice: the best link any member of the group has, when it is not a radio link of this
+         phone's own. It speaks of the group's members, never of the group's title as one person. -->
+    <string name="call_walkie_group_link_none">No radio link to anyone in the group yet</string>
+    <string name="call_walkie_group_link_mesh">No radio link to anyone in the group. Going through other phones</string>
+    <string name="call_walkie_group_link_spool">No radio link to anyone in the group. Going through your relay</string>
     <string name="call_walkie_headset_note">Audio can break up on a Bluetooth headset. The speaker is clearer.</string>
     <string name="call_walkie_headset_speaker">Use speaker</string>
     <!-- While the talk button is held: minutes, then seconds, "Talking 0:07". -->

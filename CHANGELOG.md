@@ -58,6 +58,9 @@ document:
 - If a contact turned Connect directly to contacts off and on again, big photos and files you sent them nearby
   could keep going over Bluetooth, which is slow. Anything you send after they turn it back on uses the Wi-Fi
   you share again.
+- On a short screen, or with Knit in a language with longer words, a walkie-talkie call could squeeze its
+  buttons until they were hard to see or tap. The buttons now keep their size, and the picture above them gets
+  smaller instead.
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 

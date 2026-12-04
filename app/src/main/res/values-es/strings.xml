@@ -353,6 +353,9 @@
     <string name="call_walkie_link_spool">Sin enlace por radio con %1$s. Va por tu retransmisor</string>
     <string name="call_walkie_link_direct_link">Sin enlace por radio con %1$s. Va por enlace directo</string>
     <string name="call_walkie_link_mesh">Sin enlace por radio con %1$s. Va a través de otros teléfonos</string>
+    <string name="call_walkie_group_link_none">Aún sin enlace por radio con nadie del grupo</string>
+    <string name="call_walkie_group_link_mesh">Sin enlace por radio con nadie del grupo. Va a través de otros teléfonos</string>
+    <string name="call_walkie_group_link_spool">Sin enlace por radio con nadie del grupo. Va por tu retransmisor</string>
     <string name="call_walkie_headset_note">El audio puede cortarse con auriculares Bluetooth. Por el altavoz se oye mejor.</string>
     <string name="call_walkie_headset_speaker">Usar altavoz</string>
     <string name="call_talk_recording">Hablando %1$d:%2$02d</string>

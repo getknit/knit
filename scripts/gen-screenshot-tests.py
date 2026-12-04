@@ -83,6 +83,23 @@ CUSTOM = {
         '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
         '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
     ],
+    # A walkie session on a short phone in a long language, where the controls must keep their height and the face
+    # gives way (a field report on 2.14.0-alpha.0: the buttons were squeezed to slivers).
+    "CallScreenWalkieCrowdedPreview": [
+        '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',
+        '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
+        '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
+        '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
+        '@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)',
+    ],
+    # A group session adds the participant strip under the face: the same check, with the group's notice.
+    "CallScreenWalkieGroupUnlinkedPreview": [
+        '@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)',
+        '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)',
+        '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)',
+        '@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)',
+        '@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)',
+    ],
     # GitHub #62: a connected call's face, a wrapped name and a quality note crowd the caller's card on a phone of
     # this height, which is what picks the face's size.
     "CallScreenLongNameCallerPreview": [

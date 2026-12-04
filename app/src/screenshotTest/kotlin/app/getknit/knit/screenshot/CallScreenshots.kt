@@ -27,8 +27,12 @@ import app.getknit.knit.ui.call.CallScreenRelayDiagnosticsPreview
 import app.getknit.knit.ui.call.CallScreenRingingPreview
 import app.getknit.knit.ui.call.CallScreenStrangerPreview
 import app.getknit.knit.ui.call.CallScreenUnreachablePreview
+import app.getknit.knit.ui.call.CallScreenWalkieCrowdedPreview
 import app.getknit.knit.ui.call.CallScreenWalkieDiagnosticsPreview
 import app.getknit.knit.ui.call.CallScreenWalkieDirectLinkPreview
+import app.getknit.knit.ui.call.CallScreenWalkieGroupMeshPreview
+import app.getknit.knit.ui.call.CallScreenWalkieGroupPreview
+import app.getknit.knit.ui.call.CallScreenWalkieGroupUnlinkedPreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreePreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreeTalkingPreview
 import app.getknit.knit.ui.call.CallScreenWalkieHeadsetPreview
@@ -170,6 +174,34 @@ fun CallScreenWalkieMesh() = CallScreenWalkieMeshPreview()
 @ScreenShots
 @Composable
 fun CallScreenWalkieDirectLink() = CallScreenWalkieDirectLinkPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun CallScreenWalkieCrowded() = CallScreenWalkieCrowdedPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun CallScreenWalkieGroup() = CallScreenWalkieGroupPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun CallScreenWalkieGroupUnlinked() = CallScreenWalkieGroupUnlinkedPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun CallScreenWalkieGroupMesh() = CallScreenWalkieGroupMeshPreview()
 
 @PreviewTest
 @ScreenShots

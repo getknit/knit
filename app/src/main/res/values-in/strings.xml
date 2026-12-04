@@ -337,6 +337,9 @@
     <string name="call_walkie_link_spool">Tidak ada koneksi radio ke %1$s. Melalui relai Anda</string>
     <string name="call_walkie_link_direct_link">Tidak ada koneksi radio ke %1$s. Melalui tautan langsung</string>
     <string name="call_walkie_link_mesh">Tidak ada koneksi radio ke %1$s. Melalui ponsel lain</string>
+    <string name="call_walkie_group_link_none">Belum ada koneksi radio ke anggota grup</string>
+    <string name="call_walkie_group_link_mesh">Tidak ada koneksi radio ke anggota grup. Melalui ponsel lain</string>
+    <string name="call_walkie_group_link_spool">Tidak ada koneksi radio ke anggota grup. Melalui relai Anda</string>
     <string name="call_walkie_headset_note">Audio bisa putus-putus di headset Bluetooth. Suara speaker lebih jernih.</string>
     <string name="call_walkie_headset_speaker">Gunakan speaker</string>
     <string name="call_talk_recording">Berbicara %1$d:%2$02d</string>

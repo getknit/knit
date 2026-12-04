@@ -353,6 +353,9 @@
     <string name="call_walkie_link_spool">Sem conexão por rádio com %1$s. Indo pelo seu retransmissor</string>
     <string name="call_walkie_link_direct_link">Sem conexão por rádio com %1$s. Indo por link direto</string>
     <string name="call_walkie_link_mesh">Sem conexão por rádio com %1$s. Indo por outros celulares</string>
+    <string name="call_walkie_group_link_none">Ainda sem conexão por rádio com ninguém do grupo</string>
+    <string name="call_walkie_group_link_mesh">Sem conexão por rádio com ninguém do grupo. Indo por outros celulares</string>
+    <string name="call_walkie_group_link_spool">Sem conexão por rádio com ninguém do grupo. Indo pelo seu retransmissor</string>
     <string name="call_walkie_headset_note">O áudio pode falhar em um fone de ouvido Bluetooth. O alto-falante fica mais claro.</string>
     <string name="call_walkie_headset_speaker">Usar alto-falante</string>
     <string name="call_talk_recording">Falando %1$d:%2$02d</string>

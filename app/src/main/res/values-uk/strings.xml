@@ -361,6 +361,9 @@
     <string name="call_walkie_link_spool">%1$s: немає радіозв’язку. Передаємо через ваш ретранслятор</string>
     <string name="call_walkie_link_direct_link">%1$s: немає радіозв’язку. Передаємо через пряме з’єднання</string>
     <string name="call_walkie_link_mesh">%1$s: немає радіозв’язку. Передаємо через інші телефони</string>
+    <string name="call_walkie_group_link_none">Радіозв’язку з учасниками групи ще немає</string>
+    <string name="call_walkie_group_link_mesh">Немає радіозв’язку з учасниками групи. Передаємо через інші телефони</string>
+    <string name="call_walkie_group_link_spool">Немає радіозв’язку з учасниками групи. Передаємо через ваш ретранслятор</string>
     <string name="call_walkie_headset_note">У Bluetooth-гарнітурі звук може перериватися. Через гучномовець чути краще.</string>
     <string name="call_walkie_headset_speaker">Увімкнути гучномовець</string>
     <string name="call_talk_recording">Ви говорите %1$d:%2$02d</string>

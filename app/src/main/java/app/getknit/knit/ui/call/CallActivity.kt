@@ -86,6 +86,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -166,6 +167,7 @@ import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 /**
  * The one call screen (experimental, `CALLS_WIRED`): the peer's face and name, incoming Answer/Decline, then status, the
@@ -584,6 +586,9 @@ internal fun CallScreen(
             val view = route?.let { routeView(LocalContext.current, it, stats) }
             val note = callNote(state, name, quality, view, capture)
             val callerShown = phase != null && phase != CallPhase.Ended && !walkieUp
+            // The smallest face this call has needed on this screen: a face that shrank stays shrunk while the controls
+            // under it grow and shrink back (a burst's talk line on two lines, a link notice coming and going).
+            val faceFloor = remember(state?.id, maxHeight) { FaceFloor() }
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 Header(
                     stats = if (phase in MEDIA_UP) showStats else null,
@@ -600,44 +605,82 @@ internal fun CallScreen(
                         if (walkieUp) showTranscript = on else onCaptions(on)
                     },
                 )
-                // Who this is to you, and what was said last — the why of most calls — until the call ends.
-                val callerCard = caller?.takeIf { !card && callerShown }
-                if (callerCard != null) {
-                    FaceOverCard(
-                        face = { fit ->
-                            when (fit) {
-                                FaceFit.INLINE -> InlineFace(state, name, avatarHash, callerCard.status, view, note, clock)
-                                else -> StackedFace(state, name, avatarHash, callerCard.status, view, note, fit == FaceFit.COMPACT, clock)
+                // Everything between the header and the controls, weighted, so the column measures the controls first and
+                // they keep their whole height: on a short phone, or in a language that wraps their lines, the face gives
+                // way, never the buttons (a field report on 2.14.0-alpha.0 had them squeezed to slivers).
+                Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    // Who this is to you, and what was said last — the why of most calls — until the call ends.
+                    val callerCard = caller?.takeIf { !card && callerShown }
+                    val strip = participants?.takeIf { walkieUp }
+                    if (callerCard != null) {
+                        FaceOverCard(
+                            face = { fit ->
+                                when (fit) {
+                                    FaceFit.INLINE -> {
+                                        InlineFace(state, name, avatarHash, callerCard.status, view, note, clock)
+                                    }
+
+                                    else -> {
+                                        StackedFace(
+                                            state,
+                                            name,
+                                            avatarHash,
+                                            callerCard.status,
+                                            view,
+                                            note,
+                                            fit == FaceFit.COMPACT,
+                                            clock,
+                                        )
+                                    }
+                                }
+                            },
+                            card = { CallerCard(callerCard, name, locked, hideFlagged, clock, onOpenChat) },
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                        )
+                    } else if (!card) {
+                        // Nothing under the face but a group session's participants: the largest face that fits.
+                        FittedFace(faceFloor, Modifier.weight(1f).fillMaxWidth()) { fit ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                when (fit) {
+                                    FaceFit.INLINE -> InlineFace(state, name, avatarHash, caller?.status, view, note, clock)
+                                    else -> StackedFace(state, name, avatarHash, caller?.status, view, note, fit == FaceFit.COMPACT, clock)
+                                }
+                                if (strip != null) ParticipantStrip(strip, Modifier.padding(top = 8.dp))
                             }
-                        },
-                        card = { CallerCard(callerCard, name, locked, hideFlagged, clock, onOpenChat) },
-                        modifier = Modifier.weight(FACE_SPACER_WEIGHT + 1f).fillMaxWidth(),
-                    )
-                } else {
-                    if (inline) {
+                        }
+                    } else {
                         Spacer(Modifier.height(CompactFaceGap))
-                        InlineFace(state, name, avatarHash, caller?.status, view, note, clock)
-                    } else {
-                        if (card) Spacer(Modifier.height(CompactFaceGap)) else Spacer(Modifier.weight(FACE_SPACER_WEIGHT))
-                        StackedFace(state, name, avatarHash, caller?.status, view, note, compact = card, clock)
-                    }
-                    if (walkieUp && participants != null) ParticipantStrip(participants, Modifier.padding(top = 8.dp))
-                    if (transcribed != null) {
-                        // The transcript scrolls itself, to keep its newest line in view.
-                        Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
-                            WalkieTranscript(transcribed, name, onSttDownload, onSttCancel, Modifier.fillMaxSize(), onSttDismiss)
+                        if (inline) {
+                            InlineFace(state, name, avatarHash, caller?.status, view, note, clock)
+                        } else {
+                            StackedFace(state, name, avatarHash, caller?.status, view, note, compact = true, clock)
                         }
-                    } else if (captioned != null) {
-                        Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
-                            LiveCaptions(captioned, name, onSttDownload, onSttCancel, onOff = { onCaptions(false) }, Modifier.fillMaxSize())
+                        if (strip != null) ParticipantStrip(strip, Modifier.padding(top = 8.dp))
+                        if (transcribed != null) {
+                            // The transcript scrolls itself, to keep its newest line in view.
+                            Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
+                                WalkieTranscript(transcribed, name, onSttDownload, onSttCancel, Modifier.fillMaxSize(), onSttDismiss)
+                            }
+                        } else if (captioned != null) {
+                            Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
+                                LiveCaptions(
+                                    captioned,
+                                    name,
+                                    onSttDownload,
+                                    onSttCancel,
+                                    onOff = { onCaptions(false) },
+                                    Modifier.fillMaxSize(),
+                                )
+                            }
+                        } else if (diagnostics != null) {
+                            // The room between the face and the controls; a short screen scrolls the card rather than clip it.
+                            Box(
+                                Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                diagnostics(Modifier.verticalScroll(rememberScrollState()))
+                            }
                         }
-                    } else if (diagnostics != null) {
-                        // The room between the face and the controls; a short screen scrolls the card rather than clip it.
-                        Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding), contentAlignment = Alignment.Center) {
-                            diagnostics(Modifier.verticalScroll(rememberScrollState()))
-                        }
-                    } else {
-                        Spacer(Modifier.weight(1f))
                     }
                 }
                 if (walkieUp) {
@@ -674,7 +717,7 @@ internal fun CallScreen(
     }
 }
 
-/** The sizes [FaceOverCard] tries, largest first. */
+/** The sizes [FaceOverCard] and [FittedFace] try, largest first. */
 private enum class FaceFit { STACKED, COMPACT, INLINE }
 
 private object CardSlot
@@ -728,6 +771,58 @@ private fun FaceOverCard(
             shown.placeRelative(centred(width, shown.width), top)
             cardShown.placeRelative(centred(width, cardShown.width), top + shown.height + padding + centred(room, cardShown.height))
         }
+    }
+}
+
+/** The smallest [FaceFit] a call screen has drawn so far: [FittedFace] starts its search there. Read and written in measure. */
+private class FaceFloor {
+    var fit: FaceFit = FaceFit.STACKED
+}
+
+/**
+ * The face (and a group session's participants under it) at the largest size that fits the room the controls left:
+ * the stacked face, then the compact one, then the face beside the name, never larger than [floor] (the smallest this
+ * call has needed here, so a face doesn't grow and shrink with each burst's talk line). It sits where the screen's
+ * weighted spacers put it, the room left over split [FACE_SPACER_WEIGHT] above it to 1 below, rounded as a column
+ * rounds weights. Where not even the face beside the name fits, it scrolls in its room rather than clip or run under
+ * the controls.
+ */
+@Composable
+private fun FittedFace(
+    floor: FaceFloor,
+    modifier: Modifier = Modifier,
+    face: @Composable (FaceFit) -> Unit,
+) {
+    SubcomposeLayout(modifier.clipToBounds()) { constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val loose = Constraints(maxWidth = width)
+        var fit = FaceFit.INLINE
+        var chosen: Placeable? = null
+        for (candidate in FaceFit.entries.filter { it >= floor.fit }) {
+            // The last resort is held to the room and scrolls in it; the larger faces are measured whole, to see if they fit.
+            val measured =
+                if (candidate == FaceFit.INLINE) {
+                    subcompose(candidate) { Box(Modifier.verticalScroll(rememberScrollState())) { face(candidate) } }
+                        .single()
+                        .measure(Constraints(maxWidth = width, maxHeight = height))
+                } else {
+                    subcompose(candidate) { Box { face(candidate) } }.single().measure(loose)
+                }
+            if (measured.height <= height || candidate == FaceFit.INLINE) {
+                fit = candidate
+                chosen = measured
+                break
+            }
+        }
+        floor.fit = fit
+        val shown = checkNotNull(chosen)
+        val left = (height - shown.height).coerceAtLeast(0)
+        // Column's weight arithmetic for a spacer of FACE_SPACER_WEIGHT over the face and one of 1 under it.
+        val unit = left / (FACE_SPACER_WEIGHT + 1f)
+        val above = (unit * FACE_SPACER_WEIGHT).roundToInt()
+        val top = (above + (left - above - unit.roundToInt()).sign).coerceIn(0, left)
+        layout(width, height) { shown.placeRelative(centred(width, shown.width), top) }
     }
 }
 
@@ -1052,7 +1147,7 @@ private fun WalkieControls(
     TalkEndHaptic(talk)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (link != null && link != TalkLink.DIRECT) {
-            LinkNotice(link, name)
+            LinkNotice(link, name, group = state.group != null)
             Spacer(Modifier.height(12.dp))
         }
         // Dismissed for the rest of this session: a headset kept after the note is the user's choice (#362).
@@ -1145,14 +1240,19 @@ private fun TalkEndHaptic(talk: Talk) {
  * only a path through other phones, which works but is slower and less sure, or no radio path at all but a relay that
  * carries the bursts (§2.7), which works while both phones stay online, or the contact's direct link (ADR 2026-10.a5yj),
  * which works while both stay online and needs no relay — drawn with the chat's own face for a link (its delivery
- * glyph's two arrows), never the relay's cloud.
+ * glyph's two arrows), never the relay's cloud. A [group] session's notice speaks of the group's members, not of its
+ * title as if it were one person, and never of a direct link, which carries no group chunk (C-3.15-15).
  */
 @Composable
 private fun LinkNotice(
     link: TalkLink,
     name: String,
+    group: Boolean = false,
 ) {
-    val none = link == TalkLink.NONE
+    // A group session's best link is never a direct link (`groupLink` maps one to none or the relay); were one to come,
+    // it would carry nothing, so it reads as none.
+    val shown = if (group && link == TalkLink.DIRECT_LINK) TalkLink.NONE else link
+    val none = shown == TalkLink.NONE
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = if (none) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
@@ -1164,7 +1264,7 @@ private fun LinkNotice(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val icon =
-                when (link) {
+                when (shown) {
                     TalkLink.NONE -> Icons.Outlined.LinkOff
                     TalkLink.SPOOL -> Icons.Outlined.Cloud
                     TalkLink.DIRECT_LINK -> Icons.Outlined.SwapVert
@@ -1172,15 +1272,25 @@ private fun LinkNotice(
                 }
             Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
             Text(
-                stringResource(
-                    when (link) {
-                        TalkLink.NONE -> R.string.call_walkie_link_none
-                        TalkLink.SPOOL -> R.string.call_walkie_link_spool
-                        TalkLink.DIRECT_LINK -> R.string.call_walkie_link_direct_link
-                        else -> R.string.call_walkie_link_mesh
-                    },
-                    name,
-                ),
+                if (group) {
+                    stringResource(
+                        when (shown) {
+                            TalkLink.SPOOL -> R.string.call_walkie_group_link_spool
+                            TalkLink.MESH -> R.string.call_walkie_group_link_mesh
+                            else -> R.string.call_walkie_group_link_none
+                        },
+                    )
+                } else {
+                    stringResource(
+                        when (shown) {
+                            TalkLink.NONE -> R.string.call_walkie_link_none
+                            TalkLink.SPOOL -> R.string.call_walkie_link_spool
+                            TalkLink.DIRECT_LINK -> R.string.call_walkie_link_direct_link
+                            else -> R.string.call_walkie_link_mesh
+                        },
+                        name,
+                    )
+                },
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
@@ -1686,6 +1796,13 @@ private fun reasonOf(reason: Int?): Int? =
     }
 
 private const val PREVIEW_PEER = "hzwyqdbj74hu6gkurmcyxomaca"
+private const val PREVIEW_GROUP = "g-6f2c1d9e"
+private val PREVIEW_PARTICIPANTS =
+    listOf(
+        CallParticipant("ijeeg44piugnvpxwvrf7sfd3b4", "Ada", null, me = true),
+        CallParticipant("24sd5jd4cptmcs6ltzati2bbsq", "Grace", null, speaking = true),
+        CallParticipant("rs6wwtorsfhmrkentpwfcvltyy", "Linus", null),
+    )
 private val PREVIEW_EARPIECE = CallAudioRoute(CallAudioRoute.Kind.EARPIECE, "Earpiece", "earpiece")
 private val PREVIEW_SPEAKER = CallAudioRoute(CallAudioRoute.Kind.SPEAKER, "Speaker", "speaker")
 private val PREVIEW_BUDS = CallAudioRoute(CallAudioRoute.Kind.BLUETOOTH, "Pixel Buds Pro", "buds")
@@ -1718,12 +1835,16 @@ private fun PreviewCall(
     unreachable: Boolean = false,
     captions: CaptionsUi? = null,
     captionsOn: Boolean = captions != null,
+    // A group session (the group mesh call): the group's id in place of the peer's, its members, who is talking.
+    group: String? = null,
+    participants: List<CallParticipant>? = null,
+    speaking: String? = null,
 ) = KnitPreview {
     CallScreen(
         state =
             CallState(
                 id = "preview",
-                peerId = PREVIEW_PEER,
+                peerId = group ?: PREVIEW_PEER,
                 outgoing = outgoing,
                 phase = phase,
                 startedAt = PREVIEW_NOW - 90_000,
@@ -1733,6 +1854,7 @@ private fun PreviewCall(
                 walkie = walkie,
                 degraded = degraded,
                 unreachable = unreachable,
+                group = group,
             ),
         name = name,
         avatarHash = null,
@@ -1756,6 +1878,8 @@ private fun PreviewCall(
         transcript = transcript,
         captions = captions,
         captionsOn = captionsOn,
+        speaking = speaking,
+        participants = participants,
     )
 }
 
@@ -1987,6 +2111,61 @@ fun CallScreenWalkieMeshPreview() = PreviewCall(CallPhase.Connected, walkie = tr
 @Preview(name = "Walkie, over a direct link", widthDp = 411, heightDp = 891)
 @Composable
 fun CallScreenWalkieDirectLinkPreview() = PreviewCall(CallPhase.Connected, walkie = true, link = TalkLink.DIRECT_LINK)
+
+// A field report on 2.14.0-alpha.0 (a 360 dp phone, a long language): a long name, the link notice and a burst coming in wrap
+// to two and three lines each, and the controls must still keep their whole height; the face is what gives way.
+@Preview(name = "Walkie, long name, hearing, small", widthDp = 360, heightDp = 640)
+@Composable
+fun CallScreenWalkieCrowdedPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Maximiliano Fernández Castellanos",
+        walkie = true,
+        link = TalkLink.DIRECT_LINK,
+        talk = Talk.Hearing,
+    )
+
+// A group mesh call: the group's name over who is in it, one of them talking.
+@Preview(name = "Walkie, group", widthDp = 411, heightDp = 891)
+@Preview(name = "Walkie, group, dark", widthDp = 411, heightDp = 891, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+fun CallScreenWalkieGroupPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Trail crew",
+        walkie = true,
+        link = TalkLink.DIRECT,
+        talk = Talk.Hearing,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS,
+        speaking = "Grace",
+    )
+
+// A group mesh call with no member in radio range, on a small phone: the notice speaks of the group, not of its title.
+@Preview(name = "Walkie, group, not linked, small", widthDp = 360, heightDp = 640)
+@Composable
+fun CallScreenWalkieGroupUnlinkedPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Lucía & Maximiliano Fernández Castellanos",
+        walkie = true,
+        link = TalkLink.NONE,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS.take(1),
+    )
+
+// A group mesh call reaching its members through other phones.
+@Preview(name = "Walkie, group, through the mesh", widthDp = 411, heightDp = 891)
+@Composable
+fun CallScreenWalkieGroupMeshPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Trail crew",
+        walkie = true,
+        link = TalkLink.MESH,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS,
+    )
 
 @Preview(name = "Walkie, diagnostics", widthDp = 411, heightDp = 891)
 @Preview(name = "Walkie, diagnostics, small", widthDp = 360, heightDp = 640)
