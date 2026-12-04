@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.BottomSheetDefaults
@@ -211,8 +213,12 @@ internal fun InWindowAlertDialog(
                 Box(Modifier.semantics { heading() }) { title() }
             }
             Spacer(Modifier.height(16.dp))
-            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
-                ProvideTextStyle(MaterialTheme.typography.bodyMedium) { text() }
+            // The text gives way and scrolls, never the buttons: with the keyboard up the layer has only the room above
+            // it, and the mute picker's five choices outgrow that on a short phone.
+            Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+                    ProvideTextStyle(MaterialTheme.typography.bodyMedium) { text() }
+                }
             }
             Spacer(Modifier.height(24.dp))
             Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

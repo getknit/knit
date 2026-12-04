@@ -2826,8 +2826,15 @@ private fun PublicPostConsentBody(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
 ) {
+    // Scrolls, as the sheets below do: on a short screen, at a large font or in a long language its buttons would
+    // otherwise be squeezed under the text with no way to reach them.
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 32.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(R.string.chat_mesh_consent_title), style = MaterialTheme.typography.headlineSmall)
@@ -2945,8 +2952,14 @@ private fun LocationConsentBody(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
 ) {
+    // Scrolls, as the public-post sheet does: its buttons must stay reachable on a short screen or a long language.
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 32.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(R.string.chat_location_consent_title), style = MaterialTheme.typography.headlineSmall)

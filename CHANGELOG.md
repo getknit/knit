@@ -61,6 +61,9 @@ document:
 - On a short screen, or with Knit in a language with longer words, a walkie-talkie call could squeeze its
   buttons until they were hard to see or tap. The buttons now keep their size, and the picture above them gets
   smaller instead.
+- The consent sheets for public posts, sharing your location and Internet relays, and the chat's mute choices,
+  could squeeze their buttons out of reach on a short screen, at a large font or in a longer language. They
+  now scroll.
 
 ## [2.13.0](https://github.com/getknit/knit/releases/tag/v2.13.0) — 2026-11-28T01:27:39Z
 

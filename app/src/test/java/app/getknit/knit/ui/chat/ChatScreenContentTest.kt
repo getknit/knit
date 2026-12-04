@@ -1,7 +1,9 @@
 package app.getknit.knit.ui.chat
 
 import android.content.Context
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -18,6 +20,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextEquals
@@ -1253,6 +1256,24 @@ class ChatScreenContentTest {
     }
 
     @Test
+    fun theMuteDialogKeepsCancelWholeWhenTheKeyboardLeavesLittleRoom() {
+        // With the keyboard up, the in-window dialog has only the room above it: the choices scroll, and Cancel keeps the
+        // height a button needs rather than being squeezed under them.
+        compose.setContent {
+            Box(Modifier.requiredHeight(RoomAboveKeyboard)) {
+                content(input = "", state = ChatUiState(isRoom = false, myNodeId = "me"), canMute = true)()
+            }
+        }
+        compose.onNodeWithContentDescription("More options").performClick()
+        compose.onNodeWithTag("chat_mute").performClick()
+
+        val cancel = compose.onNodeWithText("Cancel").assertHeightIsAtLeast(ButtonMinHeight).getUnclippedBoundsInRoot()
+        assertTrue("Cancel inside the room above the keyboard, not pushed past it", cancel.bottom <= RoomAboveKeyboard)
+        compose.onNodeWithTag("mute_for_always").performScrollTo().performClick()
+        assertEquals(listOf(MuteFor.ALWAYS), mutePicks)
+    }
+
+    @Test
     fun aMutedChatsOverflowUnmutesInOneTap() {
         compose.setContent(
             content(input = "", state = ChatUiState(isRoom = true, myNodeId = "me"), canMute = true, mutedUntil = Long.MAX_VALUE),
@@ -1440,3 +1461,9 @@ class ChatScreenContentTest {
 
     private fun hasPaneTitle(title: String) = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)
 }
+
+// About the room a 640 dp phone leaves the chat with the keyboard up.
+private val RoomAboveKeyboard = 300.dp
+
+// Material's least button height (ButtonDefaults.MinHeight).
+private val ButtonMinHeight = 40.dp
