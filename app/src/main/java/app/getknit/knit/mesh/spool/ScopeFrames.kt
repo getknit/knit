@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.spool
 
 import app.getknit.knit.isValidReactionEmoji
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.isValidBlobHash
 import app.getknit.knit.mesh.protocol.ChatContent
@@ -374,10 +375,18 @@ object ScopeFrames {
     }
 
     /**
-     * The cast set (docs/VOICE_CALLS.md §2.7), the §4.4 analogue for the lane a spool never stores. Only a walkie's
-     * `talk` frame — a direct link's `link` signal rides sigs alone ([sigEligible], C-7.8-17) — only on a pair's own DM
-     * scope — never a pair scope, a group or the commons — and only between the scope's two members in the direction
-     * [inbound] names: peer to us on the way in, us to the peer on the way out.
+     * The cast set (docs/VOICE_CALLS.md §2.7, `docs/SPOOL_PROTOCOL.md` C-7.7-13), the §4.4 analogue for the lane a spool
+     * never stores. One of two forms, never on a pair scope or the commons:
+     *
+     * - a walkie's `talk` frame on a pair's own DM scope, naming no group, between the scope's two members in the
+     *   direction [inbound] names: peer to us on the way in, us to the peer on the way out (a direct link's `link`
+     *   signal rides sigs alone, [sigEligible], C-7.8-17);
+     * - where [groupCasts] holds (ADR 2026-12.f92p), a group mesh call's `gcall` or `gtalk` on its group's scope,
+     *   addressed to nobody — a `gcall` naming that scope's group, a `gtalk` naming none — from a founding-roster member
+     *   ([Scope.roster], §4.4's reason): another member on the way in, us on the way out. The pipeline then holds the
+     *   sender to the group's current roster (`InboundPipeline.handleGroupCall` / `handleGroupTalk`). The pairwise HERE
+     *   names a recipient and no group, so it never fits either form.
+     *
      * `isCustodial` is checked as well, belt and braces, so a later amendment that widens the set can never admit a
      * custodial type by accident and let it dodge custody and the digest.
      *
@@ -388,16 +397,40 @@ object ScopeFrames {
         selfId: String,
         scope: Scope,
         inbound: Boolean,
+        groupCasts: Boolean = false,
     ): Boolean {
-        val peerId = scope.peerId ?: return false
-        if (scope.pair || env.group != null) return false
-        if (env.type !in CAST_TYPES || FrameType.isCustodial(env.type)) return false
-        val from = if (inbound) peerId else selfId
-        val to = if (inbound) selfId else peerId
-        return env.senderId == from && env.recipientId == to
+        if (scope.pair || scope.commonsId != null || FrameType.isCustodial(env.type)) return false
+        val peerId = scope.peerId
+        val groupId = scope.groupId
+        return when {
+            peerId != null -> env.type in CAST_TYPES && env.group == null && dmTravels(env, selfId, peerId, inbound)
+            groupId != null && groupCasts -> groupCastTravels(env, selfId, scope, groupId, inbound)
+            else -> false
+        }
     }
 
     private val CAST_TYPES = setOf(FrameType.TALK)
+
+    /** The group mesh call's two frame types, the only ones a group's scope casts (ADR 2026-12.f92p). */
+    private val GROUP_CAST_TYPES = setOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)
+
+    // A group call's frame on its group's scope: a beacon naming that group or a chunk naming none, addressed to nobody,
+    // from a founding member — another member on the way in, us on the way out.
+    private fun groupCastTravels(
+        env: RelayEnvelope,
+        selfId: String,
+        scope: Scope,
+        groupId: String,
+        inbound: Boolean,
+    ): Boolean {
+        if (env.type !in GROUP_CAST_TYPES) return false
+        // Never a lane invite (ADR 2026-12.fc65): a phone out of range cannot join the group it names, and one a member
+        // re-cast ahead of the host's radio copy would mark its id seen, so the radio copy would be dropped as a duplicate
+        // (the security review of 2026-12-03).
+        if (env.type == FrameType.GROUP_CALL && GroupLaneSeal.claims(env.payload)) return false
+        val names = if (env.type == FrameType.GROUP_CALL) env.group?.id == groupId else env.group == null
+        return names && groupCueTravels(env, selfId, scope.roster, inbound)
+    }
 
     /** Seals one signed frame as a cast for [scope] (docs/VOICE_CALLS.md §2.7). */
     fun sealCast(
@@ -418,10 +451,11 @@ object ScopeFrames {
         scope: Scope,
         selfId: String,
         data: ByteArray,
+        groupCasts: Boolean = false,
     ): Opened? {
         val unsealed = runCatching { ScopeCrypto.openCast(scope.keys, scope.id, data) }.getOrNull() ?: return null
         val env = WireCodec.decodeEnvelope(unsealed.signed) ?: return null
-        if (!castEligible(env, selfId, scope, inbound = true)) return null
+        if (!castEligible(env, selfId, scope, inbound = true, groupCasts)) return null
         return Opened(WireEnvelope(ttl = 0, hops = 0, relay = false, sig = unsealed.sig, signed = unsealed.signed), env)
     }
 

@@ -46,6 +46,7 @@ import app.getknit.knit.data.settings.LoraBoard
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.crypto.GroupTalkSeal
 import app.getknit.knit.mesh.crypto.LinkSignals
 import app.getknit.knit.mesh.crypto.LoraDirectSeal
 import app.getknit.knit.mesh.crypto.MeshcoreBindFixture
@@ -57,6 +58,7 @@ import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.b64
+import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
@@ -712,6 +714,8 @@ class MeshManagerTest {
         /** A manager over this rig's stores — the same phone's next build when [extraCapabilities] differs. */
         fun build(
             extraCapabilities: Long = 0L,
+            groupCastsWired: Boolean = false,
+            hereTicketed: (() -> Boolean)? = null,
             ratchet: RatchetSessions =
                 RatchetSessions(
                     store = RatchetRepository(db.ratchetDao(), clock = { now }),
@@ -764,6 +768,8 @@ class MeshManagerTest {
                 extraCapabilities = extraCapabilities,
                 directContacts = directContacts,
                 meshcoreClaims = meshcoreClaims,
+                groupCastsWired = groupCastsWired,
+                hereTicketed = hereTicketed,
             )
 
         /**
@@ -5569,6 +5575,85 @@ class MeshManagerTest {
             assertFalse(rig.manager.sendGroupTalkKey("g-1", FrameId.new(), GroupCallManager.freshKey()))
             advanceUntilIdle()
             assertEquals("a left group drew a seed or a beacon", before, rig.sentFrames().size)
+        }
+
+    /**
+     * A HERE's cast flag (ADR 2026-12.f92p): where group casts are wired, every group-form HERE carries `c` as the ticket
+     * read when it was sealed, true or false; where they are not, and on a LEAVE, it is absent. The flag is not part of the
+     * seal's key: a ticket that lapses between two sends of one kid's HERE re-sends the first seal verbatim and spends no
+     * chain step, and only the next kid's HERE reads the ticket again.
+     */
+    @Test
+    fun aHereCarriesItsCastFlagOnlyWhereGroupCastsAreWiredAndATicketChangeNeverReseals() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            coEvery { rig.groups.find("g-1") } returns
+                GroupEntity(
+                    groupId = "g-1",
+                    name = "",
+                    members = GroupMembersStore.encode(listOf(rig.me.nodeId, rig.bob.nodeId)),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 1L,
+                )
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+            var ticketed = true
+            val wired = rig.build(groupCastsWired = true, hereTicketed = { ticketed })
+            // A member's side: our seeds adopted into a store of its own, each beacon opened on the peek.
+            val memberDb =
+                Room
+                    .inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), KnitDatabase::class.java)
+                    .allowMainThreadQueries()
+                    .build()
+            val member = GroupRatchetSessions(store = GroupRatchetRepository(memberDb.groupRatchetDao()))
+
+            suspend fun sent(send: suspend () -> Boolean): RelayEnvelope {
+                val before = rig.sentFrames().map { it.id }.toSet()
+                assertTrue(send())
+                advanceUntilIdle()
+                return rig.sentFrames().single { it.type == FrameType.GROUP_CALL && it.id !in before }
+            }
+
+            suspend fun opened(frame: RelayEnvelope): GroupTalkKeyPayload {
+                member.adoptSeeds("g-1", rig.me.nodeId, rig.groupRatchet.currentSeeds("g-1"), rig.now)
+                val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(frame.payload)?.enc)
+                val aad = GroupTalkSeal.beaconAad(rig.me.nodeId, "g-1")
+                val read = member.peekOpen("g-1", rig.me.nodeId, checkNotNull(enc.g), enc.nonce, enc.ct, aad, rig.now)
+                assertTrue("the member opens it: $read", read is GroupRatchetEngine.OpenOutcome.Opened)
+                return checkNotNull(MessageContent.decode((read as GroupRatchetEngine.OpenOutcome.Opened).plaintext)?.gt)
+            }
+
+            val sid = FrameId.new()
+            val key = GroupCallManager.freshKey()
+            val first = sent { wired.sendGroupTalkKey("g-1", sid, key) }
+            assertEquals(true, opened(first).c)
+            val chain = rig.groupRatchet.currentSeeds("g-1").map { it.epoch }
+
+            // The ticket lapses: the same kid's HERE goes again as the same seal, under a fresh envelope.
+            ticketed = false
+            val again = sent { wired.sendGroupTalkKey("g-1", sid, key) }
+            assertNotEquals(first.id, again.id)
+            assertArrayEquals("re-sent verbatim, never resealed for the ticket", first.payload, again.payload)
+            assertEquals(chain, rig.groupRatchet.currentSeeds("g-1").map { it.epoch })
+
+            // A LEAVE carries none; the next kid's HERE reads the ticket as it seals.
+            assertNull(opened(sent { wired.sendGroupCallLeave("g-1", sid, key.kid) }).c)
+            val next = GroupCallManager.freshKey()
+            val nextHere = opened(sent { wired.sendGroupTalkKey("g-1", sid, next) })
+            assertEquals(false, nextHere.c)
+            assertEquals(
+                "a supporter's HERE is as long as anyone's",
+                first.payload.size,
+                sent {
+                    wired.sendGroupTalkKey("g-1", sid, next)
+                }.payload.size,
+            )
+
+            // Without group casts wired, a HERE carries no flag whatever the ticket says: its bytes are the release ones.
+            val unwired = rig.build(hereTicketed = { true })
+            val plain = opened(sent { unwired.sendGroupTalkKey("g-1", FrameId.new(), GroupCallManager.freshKey()) })
+            assertNull(plain.c)
+            memberDb.close()
         }
 
     /**

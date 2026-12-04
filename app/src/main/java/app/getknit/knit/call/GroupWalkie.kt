@@ -176,7 +176,7 @@ enum class GroupJoin {
  * Pure, clocked by its caller ([tick] for time passing without a beacon) and thread-safe, so `GroupCallManagerTest` runs
  * it on the JVM.
  */
-@Suppress("TooManyFunctions") // one session's state machine: join, beacons, keys, floors, glare, roster, leave
+@Suppress("LargeClass", "TooManyFunctions") // one session's state machine: join, beacons, keys, floors, glare, roster, leave, casts
 class GroupCallManager(
     private val enabled: Boolean,
     private val busyElsewhere: () -> Boolean,
@@ -215,6 +215,10 @@ class GroupCallManager(
     // A member who left meanwhile and came back past the floor is never handed a key minted while they were out.
     private var entitled: Set<String> = emptySet()
 
+    // The roster the own key was minted for, whole: [entitled] smaller than it means someone has left the roster since,
+    // and the key may not be cast ([castKeySafe]).
+    private var keyRoster: Set<String> = emptySet()
+
     // The members owed this phone's HERE sealed to them alone ([PairwiseWindows]).
     private val pairwise = PairwiseWindows()
 
@@ -234,9 +238,9 @@ class GroupCallManager(
     }
 
     // What a member's newest beacon on a group said: its session, key, stamp (the member's clock) and when it came (ours),
-    // whether it was a LEAVE, how many beacons of [sid] the member sent in a row and since when (ours), and a HERE's key,
-    // for a join of [sid] to open its chunks at once rather than at the next beacon (wiped once the member is no longer
-    // live in it).
+    // whether it was a LEAVE, how many beacons of [sid] the member sent in a row and since when (ours), a HERE's key, for a
+    // join of [sid] to open its chunks at once rather than at the next beacon (wiped once the member is no longer live in
+    // it), and whether its HERE said it holds a spool cast ticket ([castUnlocked], ADR 2026-12.f92p; never on a LEAVE).
     private class Seen(
         val sid: String,
         val kid: Int,
@@ -246,6 +250,7 @@ class GroupCallManager(
         val count: Int,
         val since: Long,
         var key: TalkKey?,
+        val cast: Boolean = false,
     ) {
         fun live(now: Long): Boolean = !left && now - at <= OFFER_MS
 
@@ -344,6 +349,7 @@ class GroupCallManager(
             own = key
             this.roster = roster
             entitled = roster
+            keyRoster = roster
             rosterClock = null
             rekeyDue = false
             val s =
@@ -396,6 +402,33 @@ class GroupCallManager(
 
     /** This phone's talk key for the joined session, for its chunks and its beacon; null outside a session. */
     fun ownKey(): TalkKey? = synchronized(lock) { own }
+
+    /**
+     * Whether some other member in the joined session ([GroupCallState.inCall]) said, in its newest HERE of that session,
+     * that it holds a spool cast ticket (`GroupTalkKeyPayload.c`, ADR 2026-12.f92p): on a spool that gates casts by ticket,
+     * one live supporter there unlocks every caster (C-7.7-9). A HERE that is not the member's newest never sets it, its
+     * LEAVE or another session's HERE ends it, and so does dropping out of [GroupCallState.inCall] (its HERE gone quiet
+     * past [OFFER_MS], or the member no longer among [GroupCallState.members]). False outside a session. Cheap, for a read
+     * per chunk.
+     */
+    fun castUnlocked(): Boolean =
+        synchronized(lock) {
+            val s = _state.value ?: return false
+            val table = seen[s.groupId] ?: return false
+            val now = clock()
+            s.inCall.any { member -> table[member]?.let { it.cast && it.sid == s.id && it.live(now) } == true }
+        }
+
+    /**
+     * Whether this phone's own talk key may be cast into the group's scope (ADR 2026-12.f92p): false once someone in the
+     * roster the key was minted for has left the group's roster since, while the rekey that departure made due is held back
+     * by [REKEY_FLOOR_MS] or [REKEYS_PER_DAY]. A member who left still opens every cast into the scope until its re-mint
+     * lands, so nothing under a key they held may be cast; the radios still carry it, as ADR 2026-11.ry36 accepts. The next
+     * own key, minted for the roster then held (a rekey, a glare move, a new join), makes it true again. A roster that only
+     * grew (a new member, a rejoin) leaves it as it was: only a departure takes a member out of what the key was minted for.
+     * False outside a session. Cheap, for a read per chunk.
+     */
+    fun castKeySafe(): Boolean = synchronized(lock) { own != null && entitled.containsAll(keyRoster) }
 
     /**
      * [memberId] came back to [groupId] by their own signed frame, and the rejoin committed (`InboundPipeline.reconcileGroup`);
@@ -489,13 +522,19 @@ class GroupCallManager(
      * the member has since outlived, never its newest. A newer LEAVE naming another key than the member's newest HERE of
      * the session is an earlier join's, stamped after the member joined again: it retires that key and older ones, and
      * leaves the member in the session.
+     *
+     * [cast] is a HERE's sealed cast flag (ADR 2026-12.f92p): the member held a spool cast ticket as it sealed this key's
+     * HERE. Only a HERE taken as the member's newest records it, a LEAVE clears it, and a HERE under the same session and
+     * kid as the member's newest keeps a true one: that kid's group HERE is sealed once, so a false beside it is the
+     * pairwise copy of the same key, which carries no flag ([castUnlocked]).
      */
-    @Suppress("ReturnCount", "CyclomaticComplexMethod") // a ladder of refusals, then one rule per phase
+    @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // a ladder of refusals, then one rule per phase
     fun onBeacon(
         senderId: String,
         groupId: String,
         beacon: GroupBeacon,
         stamp: Long,
+        cast: Boolean = false,
     ): Boolean {
         if (!enabled || FrameId.toBytesOrNull(beacon.sid) == null) return false
         val k = beacon.k
@@ -520,8 +559,19 @@ class GroupCallManager(
                         val again = before != null && !before.left && before.sid == beacon.sid
                         val count = if (again) before.count + 1 else 1
                         val since = if (again) before.since else now
+                        val flagged = cast || (again && before.kid == beacon.kid && before.cast)
                         table[senderId] =
-                            Seen(beacon.sid, beacon.kid, stamp, now, left = false, count, since, key = TalkKey(beacon.kid, bytes.copyOf()))
+                            Seen(
+                                beacon.sid,
+                                beacon.kid,
+                                stamp,
+                                now,
+                                left = false,
+                                count,
+                                since,
+                                TalkKey(beacon.kid, bytes.copyOf()),
+                                flagged,
+                            )
                     }
                     // A HERE behind the member's LEAVE of the same session is a recording: it gives no key.
                     val leftSince = !newest && before.left && before.sid == beacon.sid
@@ -649,6 +699,19 @@ class GroupCallManager(
         synchronized(lock) {
             val s = _state.value ?: return null
             keys[senderId]?.firstOrNull { it.key.kid == kid }?.let { SessionKey(s.id, it.key.k.copyOf()) }
+        }
+
+    /**
+     * Whether a chunk from [senderId] cast into [groupId]'s scope could open here (ADR 2026-12.f92p): this phone is in a
+     * session of that group and holds a talk key of the sender's. A group's `gtalk` cast it could not is dropped before
+     * its signature is checked (`ScopeSync.groupTalkWanted`), so a member casting junk costs nobody a verify. Cheap.
+     */
+    fun hearsFrom(
+        groupId: String,
+        senderId: String,
+    ): Boolean =
+        synchronized(lock) {
+            _state.value?.groupId == groupId && keys[senderId]?.isNotEmpty() == true
         }
 
     /**
@@ -781,6 +844,7 @@ class GroupCallManager(
         val key = mintKey()
         own = key
         entitled = roster
+        keyRoster = roster
         pairwise.closeAll()
         log("group walkie: ${s.id}'s roster changed; a new key")
         return s.copy(kid = key.kid)
@@ -851,6 +915,7 @@ class GroupCallManager(
         val key = mintKey()
         own = key
         entitled = roster
+        keyRoster = roster
         rekeyDue = false
         val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap(), startedHere = false)
         publish(next)
@@ -940,6 +1005,7 @@ class GroupCallManager(
         own?.wipe()
         own = null
         entitled = emptySet()
+        keyRoster = emptySet()
         pairwise.closeAll()
         keys.values.forEach { held -> held.forEach { it.key.wipe() } }
         keys.clear()

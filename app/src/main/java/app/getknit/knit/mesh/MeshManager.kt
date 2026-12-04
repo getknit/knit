@@ -12,6 +12,7 @@ import app.getknit.knit.badge.hexOf
 import app.getknit.knit.badge.sha256
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.GroupBeacon
+import app.getknit.knit.call.GroupCastPolicy
 import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkKey
@@ -492,8 +493,21 @@ class MeshManager(
     // onCallTalk. [groupWalkieWired] gates both frame types before anything reads them. The defaults take nothing: every
     // test, and every build without the group walkie.
     groupWalkieWired: Boolean = false,
-    onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
-        { _, _, _, _ -> false },
+    // A HERE's cast flag (ADR 2026-12.f92p): whether the beacon came group-sealed with `c` true, a pairwise HERE's always
+    // false (`GroupCallManager.castUnlocked` reads it).
+    onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long, cast: Boolean) -> Boolean =
+        { _, _, _, _, _ -> false },
+    // Whether this build casts a group call's frames through a spool (`GROUP_CASTS_WIRED`, ADR 2026-12.f92p): where it does,
+    // every group-form HERE carries its cast flag `c`, true or false ([beaconPayload]); where it does not, none does, so a
+    // release HERE stays byte-identical. False by default, so every rig chooses.
+    private val groupCastsWired: Boolean = false,
+    // What a HERE's cast flag reads as it is sealed: null, as in the app, reads [castTicketed], this phone's own ticket on
+    // a connected spool; a rig with no spool hands its own, to move it between two seals.
+    private val hereTicketed: (() -> Boolean)? = null,
+    // Whether the call layer holds a talk key from this sender in a session of this group (groupId, senderId): a group's
+    // `gtalk` cast it does not is dropped before its signature is checked (ADR 2026-12.f92p, `ScopeSync.groupTalkWanted`).
+    // The default wants every chunk.
+    groupTalkWanted: (groupId: String, senderId: String) -> Boolean = { _, _ -> true },
     groupTalkKey: (senderId: String, kid: Int) -> SessionKey? = { _, _ -> null },
     // A group call's lane invite (ADR 2026-12.fc65): the key one opens with (`GroupCallManager.laneKey`, a copy) and the
     // opened, validated invite (its `k` zeroed once the hook returns), late-bound and bound to return at once like the
@@ -1039,6 +1053,12 @@ class MeshManager(
     // the walkie's send path reads it, and nothing else does. Not [relayedPresence], whose linger is for a reader.
     private val talkRadioPaths = TalkRadioPaths(clock = clock)
 
+    // A group call's own radio evidence (ADR 2026-12.f92p): which members' own call frames (`gcall`, `gtalk`) reached this
+    // phone over a radio link lately. Never a spool's frame a neighbour passed on, as [talkRadioPaths] can be: a call frame
+    // is never stored, so no spool feeds this, and a group session has no reports to catch a path that carries nothing.
+    // What a group frame is cast by ([groupCasts]).
+    private val callRadioPaths = TalkRadioPaths(clock = clock)
+
     /**
      * Every accepted frame, once, after `InboundPipeline.verifyInbound`: the indirect-reach tracker reads it, and so
      * does the name-clash fade's `lastSeenAt` (ADR 2026-10.k8ge), which only buffers here — the metrics tick writes
@@ -1055,6 +1075,9 @@ class MeshManager(
             !FrameType.isUnsignedPointToPoint(env.type)
         ) {
             talkRadioPaths.note(env.senderId, fromNodeId, kind, env.sentAt)
+            if (env.type == FrameType.GROUP_CALL || env.type == FrameType.GROUP_TALK) {
+                callRadioPaths.note(env.senderId, fromNodeId, kind, env.sentAt)
+            }
         }
         if (isHeardEvidence(wire, env) && env.senderId != identity.nodeId()) peers.noteSeen(env.senderId, heardAt(env, clock()))
     }
@@ -1444,6 +1467,8 @@ class MeshManager(
                 // A frame whose open failed for want of a seed or a reset's end is kept out of the stored set, so a restart
                 // re-pulls it: in the 24–48 h band the spool holds its only copy (ADR 2026-11.p76f).
                 openLater = pipeline::mayOpenLater,
+                groupCasts = groupCastsWired,
+                groupTalkWanted = groupTalkWanted,
             ).also { sync -> fieldLog?.sampler(SPOOL_FIELD_SAMPLER) { sync.status().map { it.fieldSample() } } }
         }
 
@@ -2262,6 +2287,7 @@ class MeshManager(
         // closed, it ignores a frame the cancelled session was still verifying.
         relayedPresence.stop()
         talkRadioPaths.clear()
+        callRadioPaths.clear()
     }
 
     /** The one place the router is built, so both constructions report their relays to the ledger alike. */
@@ -2278,6 +2304,7 @@ class MeshManager(
             onRelayed = { env, to -> ledger.onHandedOff(env, to.filterTo(HashSet(), ::radioLinked)) },
             verifyReopened = pipeline::signedBySender,
             verifyOneHop = pipeline::verifiesOneHop,
+            onRadioAfterCast = ::radioAfterCast,
             onDeliver = pipeline::onDeliver,
         ).also { it.onHandled = { frame -> onInboundHandled?.invoke(frame) } }
 
@@ -6957,20 +6984,23 @@ class MeshManager(
      * [TALK_KEY_RESEAL_FLOOR_MS], since a failed distribution can still have spent a step.
      *
      * The envelope's [GroupInfo] names the group with no members, so the cleartext roster never rides a beacon. Sent by
-     * [MeshRouter.originate] alone: no custody, no fast fan-out, no cast; a direct link refuses a frame addressed to
-     * nobody ([app.getknit.knit.mesh.inet.LinkPairFilter]) and LoRa carries no flood. When the group seal is out of
+     * [MeshRouter.originate]: no custody, no fast fan-out; a direct link refuses a frame addressed to nobody
+     * ([app.getknit.knit.mesh.inet.LinkPairFilter]) and LoRa carries no flood. Cast too into the group's scope where [cast]
+     * makes it due (ADR 2026-12.f92p, [groupCasts]), so a member online out of range gets the offer. When the group seal is out of
      * reach — eligibility is all-or-nothing, so one member without the ratchet silences the group — nothing is sent, never
-     * a v1 seal. False when nothing was sent: no such group, the seal out of reach, or no radio link.
+     * a v1 seal. False when nothing was sent: no such group, the seal out of reach, or no radio link or cast to take it.
      */
     suspend fun sendGroupTalkKey(
         groupId: String,
         sid: String,
         key: TalkKey,
+        cast: GroupCastPolicy.Ask? = null,
     ): Boolean {
         val group = heldGroupInfo(groupId) ?: return false
         val payload = beaconPayload(group, sid, key.kid, GroupTalkKeyPayload.PHASE_HERE, key.k) ?: return false
-        if (radioLinks().isEmpty()) return false
-        sendBeacon(groupId, payload)
+        val casts = groupCasts(GroupCastPolicy.Frame.HERE, groupId, cast, currentMembers(group))
+        if (radioLinks().isEmpty() && !casts) return false
+        sendBeacon(groupId, payload, casts, cast?.unlocked == true)
         return true
     }
 
@@ -7089,19 +7119,22 @@ class MeshManager(
      * at leave time, never in advance, and only while this phone still holds the group and has not left it: the call
      * layer's `left` flow sends it, and leaving the group sends it before `GroupRepository.leave` (a leave that commits
      * between this check and the seal finds the row left inside the seal's own lock, mints nothing and sends nothing,
-     * [sealGroupRatchet]). Nothing is sealed without a radio link, since the leave is sent once and a seal nobody hears
-     * only spends a chain step.
+     * [sealGroupRatchet]). Nothing is sealed without a radio link or a cast to carry it (ADR 2026-12.f92p), since the
+     * leave is sent once and a seal nobody hears only spends a chain step.
      * Members that miss it see this phone quiet within `GroupCallManager.OFFER_MS`. False when nothing was sent.
      */
     suspend fun sendGroupCallLeave(
         groupId: String,
         sid: String,
         kid: Int,
+        cast: GroupCastPolicy.Ask? = null,
     ): Boolean {
         val group = heldGroupInfo(groupId) ?: return false
-        if (radioLinks().isEmpty()) return false
+        // Decided before the seal: a LEAVE nothing would carry spends no chain step.
+        val casts = groupCasts(GroupCastPolicy.Frame.LEAVE, groupId, cast, currentMembers(group))
+        if (radioLinks().isEmpty() && !casts) return false
         val payload = beaconPayload(group, sid, kid, GroupTalkKeyPayload.PHASE_LEAVE, ByteArray(0)) ?: return false
-        sendBeacon(groupId, payload)
+        sendBeacon(groupId, payload, casts, cast?.unlocked == true)
         Log.i(TAG, "group call leave for ${group.id.take(GROUP_LOG_CHARS)} sent")
         return true
     }
@@ -7112,10 +7145,13 @@ class MeshManager(
         return group.takeIf { identity.nodeId() in it.members }
     }
 
-    // One signed one-hop beacon around [payload], to every radio neighbour.
+    // One signed one-hop beacon around [payload], to every radio neighbour, and cast into the group's scope when [cast]
+    // (ADR 2026-12.f92p; [unlocked]: a member of the call said it holds a cast ticket).
     private suspend fun sendBeacon(
         groupId: String,
         payload: ByteArray,
+        cast: Boolean = false,
+        unlocked: Boolean = false,
     ) {
         val me = identity.nodeId()
         val env =
@@ -7131,6 +7167,7 @@ class MeshManager(
         // Over the radios always, so who is in the session never depends on a lane's host, and down the lane too.
         router.originate(wire, env.id)
         laneSend(wire)
+        if (cast) castGroupFrame(groupId, unlocked, env, wire)
     }
 
     /**
@@ -7174,7 +7211,11 @@ class MeshManager(
     }
 
     // A beacon's payload for (group, [sid], [kid], [phase]): the cached seal, or a new one; [k] is the here's key (copied
-    // into the plaintext, which is zeroed) or empty for a leave.
+    // into the plaintext, which is zeroed) or empty for a leave. A HERE sealed where group casts are wired carries its cast
+    // flag `c` ([GroupTalkKeyPayload.c], ADR 2026-12.f92p), [castTicketed] read as it seals, true or false and never absent
+    // so a supporter's HERE is as long as anyone's; a LEAVE and a build without group casts carry none. The flag is not in
+    // the cache's key: a ticket that comes or lapses never reseals a HERE, which would cost a chain step and run receivers
+    // toward `MAX_ADOPTIONS_PER_DAY`, so the flag holds for the kid's life.
     private suspend fun beaconPayload(
         group: GroupInfo,
         sid: String,
@@ -7189,7 +7230,8 @@ class MeshManager(
             val now = clock()
             if (held != null && now - held.sealedAt < TALK_KEY_RESEAL_FLOOR_MS) return@withLock null
             val me = identity.nodeId()
-            val gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = phase)
+            val cast = if (groupCastsWired && phase == GroupTalkKeyPayload.PHASE_HERE) (hereTicketed ?: ::castTicketed)() else null
+            val gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = phase, c = cast)
             val sealed =
                 try {
                     val content = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt)
@@ -7213,22 +7255,27 @@ class MeshManager(
      * sealed under this phone's talk [key] into a signed [FrameType.GROUP_TALK] frame ([GroupTalkSeal]) addressed to
      * nobody, at ttl [GROUP_CALL_TTL]: one frame for the whole group, sent to every radio neighbour by
      * [MeshRouter.originate], relayed one hop by each and custodied by none. Its nonce is its own fresh id's randomness.
-     * Never cast, and never over a direct link or LoRa. The frame's size (its envelope's bytes), or null when there is no
-     * radio link to hand it to (nothing is sealed then) or [chunk] is not a walkie chunk.
+     * Never over a direct link or LoRa; cast too into the group's scope where [cast] makes it due (ADR 2026-12.f92p:
+     * group casts wired and a member in the call no radio reaches, [groupCasts]). The frame's size (its envelope's bytes),
+     * or null when there is no radio link, lane or cast to hand it to (nothing is sealed then) or [chunk] is not a walkie
+     * chunk.
      */
     suspend fun sendGroupTalk(
         sid: String,
         key: TalkKey,
         chunk: ByteArray,
+        cast: GroupCastPolicy.Ask? = null,
     ): Int? {
         val lane = groupLane?.takeIf { it.up }
-        if (radioLinks().isEmpty() && lane == null) return null
+        val casts = cast != null && groupCasts(GroupCastPolicy.Frame.CHUNK, cast.groupId, cast, beaconMembers = null)
+        if (radioLinks().isEmpty() && lane == null && !casts) return null
         val (_, numbered) = TalkWire.decode(chunk) ?: return null
         val me = identity.nodeId()
         val id = FrameId.new()
         val now = clock()
         val payload = GroupTalkSeal.seal(key.k, sid, id, me, now, key.kid, numbered.b, numbered.q, chunk) ?: return null
-        val wire = signedOneHop(RelayEnvelope(type = FrameType.GROUP_TALK, id = id, senderId = me, sentAt = now, payload = payload))
+        val env = RelayEnvelope(type = FrameType.GROUP_TALK, id = id, senderId = me, sentAt = now, payload = payload)
+        val wire = signedOneHop(env)
         when {
             lane == null -> router.originate(wire, id)
 
@@ -7238,6 +7285,7 @@ class MeshManager(
             else -> router.markOwn(id)
         }
         lane?.send(wire)
+        if (casts) castGroupFrame(cast.groupId, cast.unlocked, env, wire)
         return wire.signed.size
     }
 
@@ -7328,6 +7376,9 @@ class MeshManager(
         onLink: Boolean,
     ) {
         val lane = groupLane ?: return
+        // A spool's cast (ADR 2026-12.f92p) is no radio's and no lane's: never uplinked, bridged or answered with an
+        // invite. Its radio copy, if one comes, is taken here then ([radioAfterCast]).
+        if (ScopeSync.isSpoolSource(fromNodeId)) return
         val viaLane = GroupLaneSource.isLaneSource(fromNodeId)
         if (!viaLane && onLink && fromNodeId == env.senderId) lane.onHeardDirect(env.senderId)
         if (!viaLane && env.type == FrameType.GROUP_CALL) lane.onHereHeard(env.senderId)
@@ -7335,6 +7386,84 @@ class MeshManager(
         if (!viaLane) lane.send(wire)
         if (lane.bridging && radioLinks().isNotEmpty() && bridgeBudget.admit(BRIDGE)) router.bridgeSend(hopSpent(wire))
     }
+
+    // The radio copy of a group call frame a spool cast here first (ADR 2026-12.f92p), verified by the router: a first
+    // copy's work, which the cast did not do — the walkie's radio-path evidence and the lane's uplink. Without it two
+    // members two hops apart on the radios would each cast for the other for the whole call, and lane members with no
+    // Internet would lose a speaker off the lane whose cast reached the host first.
+    //
+    // The pipeline's verdict on the frame is the cast copy's, which may be a refusal (a member who left, still on the
+    // founding roster the cast set reads) or still running: the lane takes this copy only from a member of its session
+    // ([GroupLanePort.admits]), so a refused sender's frame is never uplinked or bridged, and nothing here waits on that
+    // delivery (the security and crypto reviews of 2026-12-03).
+    private suspend fun radioAfterCast(
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+        fromNodeId: String,
+        kind: TransportKind,
+        onLink: Boolean,
+    ) {
+        noteVerified(wire, env, fromNodeId, kind)
+        if (groupLane?.admits(env.senderId) == true) laneTaken(wire, env, fromNodeId, onLink)
+    }
+
+    // Whether [frame] of [group]'s is cast too (ADR 2026-12.f92p, [GroupCastPolicy]): group casts wired, a spool that
+    // would carry it, and some member it is for — a chunk's the call's ([GroupCastPolicy.Ask.inCall]), a beacon's the
+    // group's current members — with no radio path from here and not on the lane; never while this phone owes the group
+    // a re-mint of its scope, nor a chunk or a HERE under a key a leaver holds. A LEAVE may go with no [ask]: own ticket
+    // alone then.
+    //
+    // Lock-free checks first: with group casts off, no spool carrying the scope or nobody to cast for, a chunk costs no
+    // database read (the crypto review of 2026-12-03); the re-mint is read only for a frame that would otherwise go.
+    private suspend fun groupCasts(
+        frame: GroupCastPolicy.Frame,
+        groupId: String,
+        ask: GroupCastPolicy.Ask?,
+        beaconMembers: Collection<String>?,
+    ): Boolean {
+        if (!groupCastsWired || (ask == null && frame != GroupCastPolicy.Frame.LEAVE)) return false
+        val sync = scopeSync ?: return false
+        if (!sync.canCastGroup(groupId, ask?.unlocked == true)) return false
+        val forMembers = if (frame == GroupCastPolicy.Frame.CHUNK) ask?.inCall.orEmpty() else beaconMembers.orEmpty()
+        val onLane = groupLane?.takeIf { it.up }?.onLane.orEmpty()
+        val me = identity.nodeId()
+        val reachable = { member: String -> groupRadioPath(member) || member in onLane }
+        val keySafe = ask?.keySafe == true
+        // Without the re-mint first: nobody to cast for, or a key a leaver holds, ends it before the read.
+        if (!GroupCastPolicy.casts(frame, forMembers, me, reachable, keySafe, remintOwed = false, castable = true)) return false
+        return GroupCastPolicy.casts(frame, forMembers, me, reachable, keySafe, groupRemintOwed(groupId), castable = true)
+    }
+
+    // A group's current members, those who left it out: whom a beacon is for.
+    private fun currentMembers(group: GroupInfo): List<String> {
+        val departed = group.departed.orEmpty().toSet()
+        return group.members.filter { it !in departed }
+    }
+
+    // Whether this phone owes [groupId] a re-mint of its spool scope after a departure (`GroupRootState.remintDueAt`):
+    // until it lands the scope still opens for the member who left (ADR 2026-12.f92p).
+    private suspend fun groupRemintOwed(groupId: String): Boolean = (groupRoots.find(groupId)?.remintDueAt ?: 0L) > 0L
+
+    // Casts [wire]'s group call frame into [groupId]'s scope (ADR 2026-12.f92p): its own signature, so the cast is the
+    // radio copy's bytes and a receiver keeps whichever comes first.
+    private suspend fun castGroupFrame(
+        groupId: String,
+        unlocked: Boolean,
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ) {
+        scopeSync?.castGroup(groupId, unlocked, env, wire.sig, wire.signed)
+    }
+
+    /**
+     * Whether group [groupId]'s call frames would be cast now for a member no radio reaches (ADR 2026-12.f92p): what the
+     * call screen labels a member's way by. [unlocked] and [keySafe] are the call layer's ([GroupCastPolicy.Ask]).
+     */
+    suspend fun groupCastsNow(
+        groupId: String,
+        unlocked: Boolean,
+        keySafe: Boolean,
+    ): Boolean = groupCastsWired && keySafe && scopeSync?.canCastGroup(groupId, unlocked) == true && !groupRemintOwed(groupId)
 
     // A group walkie frame signed at ttl [GROUP_CALL_TTL]: its sender's neighbours relay it once (the router caps it there too).
     private fun signedOneHop(env: RelayEnvelope): WireEnvelope {
@@ -7367,6 +7496,16 @@ class MeshManager(
         peerId: String,
         links: Set<Peer>,
     ): Boolean = links.any { it.nodeId == peerId } || talkRadioPaths.pathTo(peerId, links.mapTo(HashSet()) { it.nodeId })
+
+    /**
+     * Whether group member [peerId] has a radio path for a group call frame now (ADR 2026-12.f92p): a radio neighbour, or
+     * its own call frame came through a radio link of ours within [TalkRadioPaths.WINDOW_MS] ([callRadioPaths]) — never a
+     * frame of its a neighbour passed on from a spool.
+     */
+    fun groupRadioPath(peerId: String): Boolean {
+        val links = radioLinks()
+        return links.any { it.nodeId == peerId } || callRadioPaths.pathTo(peerId, links.mapTo(HashSet()) { it.nodeId })
+    }
 
     /** Whether a walkie chunk to [peerId] has a radio path now ([radioPathTo]): what the call screen labels its way by. */
     fun talkRadioPath(peerId: String): Boolean = radioPathTo(peerId, radioLinks())

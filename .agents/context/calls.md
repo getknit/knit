@@ -156,7 +156,13 @@ lines.
   `sendLaneInvite`, `MeshRouter.laneMember` / `bridgeSend` / `markOwn` / `debugDeaf`, `InboundPipeline`'s
   `onGroupFrameTaken` / `onGroupLaneInvite`, `GroupCallState.startedHere`, `BuildConfig.GROUP_LANE` / `GROUP_LANE_WIRED`
   or `…debug.CALL --es op lanedeaf|laneoff`:** READ ADR 2026-12.fc65, C-3.15-16
-  to C-3.15-19, and `crypto.md`'s lane invite entry.
+  to C-3.15-19, and `crypto.md`'s lane invite entry. **Before touching group casts — `call/GroupCastPolicy`,
+  `GroupCallManager.castUnlocked` / `castKeySafe`, `GroupTalkKeyPayload.c`, `ScopeSync.canCastGroup` / `castGroup` /
+  `groupTalkWanted`, `ScopeFrames.castEligible`'s group arm, `MeshRouter.onRadioAfterCast` / `noteCastFirst` /
+  `castWalkieBudget`, the group sends' cast branches in `MeshManager` (`groupCasts`, `groupRadioPath`, `callRadioPaths`), `TalkLinks.groupCasts`, `groupMemberPath` /
+  `groupLink`, or `BuildConfig.GROUP_CASTS` / `GROUP_CASTS_WIRED`:** READ ADR 2026-12.f92p and C-3.15-20 — a member casts
+  only its own frames, a chunk only for a member in the session no radio reaches, never while a re-mint is owed or under
+  a key a leaver holds; a cast is relayed nowhere, and the radio copy behind a cast still does a first copy's work.
   `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and

@@ -795,6 +795,30 @@ class MessageContentTest {
     }
 
     @Test
+    fun aHeresCastFlagRoundTripsCostsTheSameEitherWayAndNothingWhenAbsent() {
+        // ADR 2026-12.f92p: `c` is written true or false on every group-form HERE of a build with group casts, so a
+        // supporter's HERE is exactly as long as anyone's; absent, as on every earlier build's HERE, it moves no byte.
+        fun here(c: Boolean?) =
+            GroupTalkKeyPayload(sid = "gw-abc", kid = 0x01020304, k = ByteArray(GroupTalkKeyPayload.KEY_BYTES) { 9 }, c = c)
+
+        fun bytes(gt: GroupTalkKeyPayload) = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = gt).encode()
+        for (c in listOf(true, false)) {
+            val decoded = MessageContent.decode(bytes(here(c)))!!.gt
+            assertEquals(here(c), decoded)
+            assertEquals(c, decoded?.c)
+        }
+        assertNull("absent decodes as absent, which a reader takes as false", MessageContent.decode(bytes(here(null)))!!.gt?.c)
+        assertEquals("a supporter's HERE is as long as anyone's", bytes(here(true)).size, bytes(here(false)).size)
+        // 3 bytes: the "c" key (2) and a CBOR simple value (1); nothing at all when absent.
+        assertEquals(3, bytes(here(true)).size - bytes(here(null)).size)
+        assertFalse(here(true) == here(false) || here(false) == here(null))
+        assertTrue(here(true).toString().contains("c=true"))
+        assertFalse(here(true).toString().contains("[9") || here(true).toString().contains("0909"))
+        // The compact layout still does not model it.
+        assertNull(MessageContentV2.encodeOrNull(MessageContent(body = "", ctl = MessageContent.CTL_GROUP_TALK_KEY, gt = here(true))))
+    }
+
+    @Test
     fun aJoinersChannelsCostAtMostTwelveBytesAndNothingWhenUnsaid() {
         // ADR 2026-11.8zm5: one packed uint beside the ACCEPT's or the RINGING's other fields.
         val every = DirectChannels.mask((2412..2472 step 5).toSet() + (5180..5320 step 20) + (5500..5720 step 20) + (5745..5885 step 20))

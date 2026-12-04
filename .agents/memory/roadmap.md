@@ -279,7 +279,12 @@ doc). **Don't start a deferred item without explicit direction.**
     types; a record line; transcripts naming their speaker. Still owed before a stable release: the field trial (a member
     reached only through a relay, Coded PHY at range, loss and delay against the Phase 1 targets, battery), a clock-skew
     trial and #355's packet sizes.
-  - **Phase 3:** group casts through a spool (C-7.7-13 forbids them now), more than one hop, aggregated loss reports,
+  - **Group casts** (ADR 2026-12.f92p, C-3.15-20, `BuildConfig.GROUP_CASTS`, debug-first): built 2026-12-03 on
+    `feat/group-casts`. A member casts its own frames into the group's scope for members no radio reaches. Owed: the
+    device trial (a member online but out of range, the all-in-range control, a ticketed relay, a two-hop chain, a lane
+    whose host takes the cast first). Still open: a bridge between the spool and the radios or the lane for members with
+    no Internet; the pairwise HERE as a cast on the pair's DM scope; direct links for group calls.
+  - **Phase 3:** more than one hop, aggregated loss reports,
     and a full-duplex live conference on a Wi-Fi Direct group among neighbours.
 
 - **Enforcing the mesh-lab chaos job** (`mesh-lab-chaos` in `.github/workflows/ci.yml`, 2026-09-24). The first

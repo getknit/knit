@@ -188,6 +188,10 @@ class GroupLaneController(
 
     @Volatile private var members: Set<String> = emptySet()
 
+    // The session's members as the call layer admits them (roster less departed, blocked and unaccepted), this phone too:
+    // whose radio copy behind a cast the lane may take ([admits], ADR 2026-12.f92p).
+    @Volatile private var sessionRoster: Set<String> = emptySet()
+
     @Volatile private var currentLane: GroupLaneHandle? = null
 
     // This phone's node id, read once as the loop starts.
@@ -258,6 +262,8 @@ class GroupLaneController(
     override val bridging: Boolean get() = routeNow.value.bridging
 
     override val onLane: Set<String> get() = routeNow.value.onLane
+
+    override fun admits(sender: String): Boolean = sender in sessionRoster
 
     private val hooks =
         object : GroupLaneHooks {
@@ -333,6 +339,7 @@ class GroupLaneController(
         val before = session
         session = s
         members = s?.let { it.inCall + selfId }.orEmpty()
+        sessionRoster = s?.let { it.members.toSet() + selfId }.orEmpty()
         if (s == null || before == null || s.id != before.id) {
             stopLane()
             joinFailures = 0

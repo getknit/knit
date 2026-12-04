@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.spool
 
+import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.CommonsPost
@@ -26,6 +27,7 @@ import org.junit.Test
  * security boundary of the plane — it is what stops a scope from becoming a general-purpose upload
  * channel — so it is tested as a full accept/reject matrix, in both directions.
  */
+@Suppress("LargeClass") // the whole frame-set matrix, one scope form after another, over one set of fixtures
 class ScopeFramesTest {
     private val alice = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
     private val bob = "bbbbbbbbbbbbbbbbbbbbbbbbbe"
@@ -663,5 +665,88 @@ class ScopeFramesTest {
             ),
         )
         assertNull(ScopeFrames.openCast(scope(), alice, ScopeFrames.seal(scope(), sig, inbound).blob))
+    }
+
+    // A group mesh call's frames on its group's scope (ADR 2026-12.f92p): a beacon naming the group, a chunk naming none.
+    private fun groupCall(
+        from: String,
+        type: String = FrameType.GROUP_TALK,
+        group: String? = if (type == FrameType.GROUP_CALL) groupId else null,
+        to: String? = null,
+    ) = RelayEnvelope(
+        type = type,
+        id = "gc1",
+        senderId = from,
+        recipientId = to,
+        group = group?.let { GroupInfo(id = it, members = emptyList(), createdBy = from) },
+        payload = ByteArray(24) { it.toByte() },
+    )
+
+    @Test
+    fun `the cast set takes a group call's beacon and chunk on its group's scope, in the direction named`() {
+        for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+            assertTrue(type, ScopeFrames.castEligible(groupCall(bob, type), alice, groupScope(), inbound = true, groupCasts = true))
+            assertTrue(type, ScopeFrames.castEligible(groupCall(alice, type), alice, groupScope(), inbound = false, groupCasts = true))
+            // Our own frame coming back, and one we never send as our own.
+            assertFalse(type, ScopeFrames.castEligible(groupCall(alice, type), alice, groupScope(), inbound = true, groupCasts = true))
+            assertFalse(type, ScopeFrames.castEligible(groupCall(bob, type), alice, groupScope(), inbound = false, groupCasts = true))
+        }
+    }
+
+    @Test
+    fun `the group arm refuses a stranger, another group, a recipient, a chunk naming a group and every other scope`() {
+        val cast = { env: RelayEnvelope, scope: Scope -> ScopeFrames.castEligible(env, alice, scope, inbound = true, groupCasts = true) }
+        assertFalse("not in the founding roster", cast(groupCall(mallory), groupScope()))
+        assertFalse(
+            "a beacon naming another group",
+            cast(groupCall(bob, FrameType.GROUP_CALL, group = "g-ffeeddccbbaa998877665544"), groupScope()),
+        )
+        assertFalse("a beacon naming no group", cast(groupCall(bob, FrameType.GROUP_CALL, group = null), groupScope()))
+        assertFalse("a chunk naming a group", cast(groupCall(bob, FrameType.GROUP_TALK, group = groupId), groupScope()))
+        assertFalse(
+            "a pairwise HERE: addressed, no group",
+            cast(groupCall(bob, FrameType.GROUP_CALL, group = null, to = alice), groupScope()),
+        )
+        assertFalse("a chunk addressed to us", cast(groupCall(bob, to = alice), groupScope()))
+        assertFalse("a walkie talk frame on a group scope", cast(talk(from = bob, to = alice), groupScope()))
+        assertFalse("a group chat is custodial", cast(dmFrame("c3", from = bob, to = alice).envelope, groupScope()))
+        assertFalse("on a DM scope", cast(groupCall(bob), scope()))
+        assertFalse("on a pair scope", cast(groupCall(bob), pairScope()))
+        assertFalse("on the commons", cast(groupCall(bob), commonsScope()))
+    }
+
+    @Test
+    fun `the group arm refuses a lane invite, whoever casts it`() {
+        // ADR 2026-12.f92p: a phone out of range cannot join the Wi-Fi Direct group an invite names, and a member's re-cast
+        // of the host's invite would mark its id seen ahead of the radio copy.
+        val invite =
+            groupCall(bob, FrameType.GROUP_CALL).let {
+                RelayEnvelope(
+                    type = it.type,
+                    id = it.id,
+                    senderId = it.senderId,
+                    group = it.group,
+                    payload = byteArrayOf(GroupLaneSeal.VERSION.toByte()) + ByteArray(40),
+                )
+            }
+        assertFalse(ScopeFrames.castEligible(invite, alice, groupScope(), inbound = true, groupCasts = true))
+        val outbound = RelayEnvelope(type = invite.type, id = invite.id, senderId = alice, group = invite.group, payload = invite.payload)
+        assertFalse(ScopeFrames.castEligible(outbound, alice, groupScope(), inbound = false, groupCasts = true))
+    }
+
+    @Test
+    fun `with group casts off the group arm takes nothing either way, and the DM arm is unchanged`() {
+        for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+            assertFalse(ScopeFrames.castEligible(groupCall(bob, type), alice, groupScope(), inbound = true))
+            assertFalse(ScopeFrames.castEligible(groupCall(alice, type), alice, groupScope(), inbound = false))
+        }
+        assertTrue(ScopeFrames.castEligible(talk(from = bob, to = alice), alice, scope(), inbound = true, groupCasts = true))
+        val sig = ByteArray(ScopeCrypto.SIG_BYTES) { 3 }
+        val sealed = ScopeFrames.sealCast(groupScope(), sig, WireCodec.encodeEnvelope(groupCall(bob)))
+        assertNull("off, a group cast opens to nothing", ScopeFrames.openCast(groupScope(), alice, sealed))
+        val opened = ScopeFrames.openCast(groupScope(), alice, sealed, groupCasts = true)!!
+        assertEquals(FrameType.GROUP_TALK, opened.env.type)
+        assertEquals(0, opened.wire.ttl)
+        assertFalse(opened.wire.relay)
     }
 }

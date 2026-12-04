@@ -506,7 +506,7 @@ LoRa plane (2026-09.ggq4).
   contacts trigger).
 
 - **When touching the group walkie's frames — `FrameType.GROUP_CALL` (`gcall`) / `GROUP_TALK` (`gtalk`),
-  `MessageContent.CTL_GROUP_TALK_KEY` / `gt` (`GroupTalkKeyPayload`, its `ph` / `PHASE_HERE` / `PHASE_LEAVE`), `mesh/crypto/GroupTalkSeal`,
+  `MessageContent.CTL_GROUP_TALK_KEY` / `gt` (`GroupTalkKeyPayload`, its `ph` / `PHASE_HERE` / `PHASE_LEAVE` / `c`), `mesh/crypto/GroupTalkSeal`,
   `MeshManager.sendGroupTalkKey` / `sendGroupCallLeave` / `beaconPayload` / `talkKeySeals` / `sendGroupTalk`, `InboundPipeline.handleGroupCall` /
   `beaconOf` / `beaconGroupOf` / `handleGroupTalk` / `groupWalkieFresh` / `groupWalkieWired` / `verifiesOneHop` / the `onGroupBeacon` hook,
   `MeshRouter.ONE_HOP_TYPES` / `verifyOneHop`, `GroupCallManager.FRESH_MS`, or the `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
@@ -554,9 +554,26 @@ LoRa plane (2026-09.ggq4).
   chunk is AES-256-GCM under `HKDF(k, sid, "knit/gtalk/v1/chunk")`, its nonce the frame id's
   first 12 random bytes, its AAD `header(id, sender, sentAt, sid)`, its clear `b`/`q` equal to the plaintext's; the
   call layer's replay floor (`GroupCallManager.admit`) owns replays. Both types are one relay hop by type in
-  `scheduleRelay`, never custodial, cast, fanned out, carried by a direct link or LoRa, and in `NO_KEY_REQUEST_TYPES`.
-  Never a key in a log line or a `toString`. Regression: `GroupTalkSealTest` (the pins), `MessageContentTest`'s talk-key
-  and phase cases, `GoldenVectorTest`'s `messageContentGroupTalkKey*` / `groupTalkChunk`, `InboundPipelineTest`'s beacon
+  `scheduleRelay`, never custodial, fanned out, carried by a direct link or LoRa, and in `NO_KEY_REQUEST_TYPES`; cast
+  through a spool only where group casts are on (ADR 2026-12.f92p, C-3.15-20): this phone's own group HERE, LEAVE and
+  chunks into the group's scope, never while a re-mint is owed (`GroupRootState.remintDueAt`) or, for a HERE or a chunk,
+  under a talk key minted for a roster someone has since left (`GroupCallManager.castKeySafe`), never a pairwise HERE or
+  a lane invite (one off a spool is dropped before any inbox state). A group-form HERE from a build with group casts
+  carries `c` (whether its sender held a cast ticket when it sealed), always written so it never changes the HERE's
+  length, and never part of the seal cache's key: a ticket never reseals.
+  Never a key in a log line or a `toString`. **The cast flag's plumbing:** `MeshManager`'s `groupCastsWired`
+  (`GROUP_CASTS_WIRED`) sets `c` in `beaconPayload` on a HERE alone, `castTicketed()` read at seal time; `c` is **not** in
+  `TalkKeySealKey` (a reseal is a chain step, toward `MAX_ADOPTIONS_PER_DAY`), so the flag holds for the kid's life; a
+  LEAVE, the pairwise HERE and a build without group casts carry none. `handleGroupCall` hands `onGroupBeacon` `c == true` on a HERE (absent reads false); a LEAVE and
+  every pairwise HERE hand false. `GroupCallManager` keeps it on the member's newest beacon row, sticky within one
+  (session, kid) since that kid's group HERE is sealed once and its pairwise copy says false; `castUnlocked()` reads it
+  for the joined session's live `inCall`. `castKeySafe()` is false while a member of the roster the own key was minted
+  for has left the roster since (the rekey held back by its floor or budget): a member who left opens every cast into
+  the group scope until the re-mint, so nothing under a key they held is cast. Regression: `GroupTalkSealTest` (the pins), `MessageContentTest`'s talk-key
+  and phase cases (`aHeresCastFlagRoundTripsCostsTheSameEitherWayAndNothingWhenAbsent`), `GoldenVectorTest`'s
+  `messageContentGroupTalkKeyHereCast` / `…CastTicketed`, `MeshManagerTest.aHereCarriesItsCastFlagOnlyWhereGroupCastsAreWiredAndATicketChangeNeverReseals`,
+  `InboundPipelineTest.aGroupHeresCastFlagReachesTheCallLayerAndAbsentReadsAsFalse` / `aPairwiseHereThatSetsACastFlagHandsFalse`,
+  `GroupCallManagerTest`'s cast cases, `GoldenVectorTest`'s `messageContentGroupTalkKey*` / `groupTalkChunk`, `InboundPipelineTest`'s beacon
   and chunk cases, `MeshRouterTest.aGroupWalkieFrameIsRelayedOneHopWhateverItsTtlSays` /
   `anUnverifiedGroupWalkieFrameIsDeliveredButNeverRelayed`,
   `MeshManagerTest.aMintAfterADepartureCommittedBetweenTheFindAndTheSealSkipsTheLeaver` /
@@ -569,7 +586,7 @@ LoRa plane (2026-09.ggq4).
 - **When touching a group call's lane invite or lane crypto — `mesh/crypto/GroupLaneSeal` / `GroupLaneCrypto` /
   `GroupLaneInbox`, `GroupLaneInvite` (Wire.kt), `MeshManager.sendLaneInvite`, `InboundPipeline.handleLaneInvite` /
   `retryHeldLaneInvite` / `openLaneInvite`, the `groupLaneKey` / `onGroupLaneInvite` hooks, `GroupCallManager.laneKey` /
-  `LaneKeyLookup`, or the `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` drops:** READ ADR 2026-12.fc65 (Proposed) and the
+  `LaneKeyLookup`, or the `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` / `GROUP_LANE_FROM_SPOOL` drops:** READ ADR 2026-12.fc65 (Proposed) and the
   group walkie entry above. Experimental, Android only. **The invite** is a `gcall` naming its group whose payload is
   `0x02 · kid · AES-GCM ct‖tag` under `HKDF(the host's talk key, salt = sid, "knit/gcall/v1/lane-invite")`, nonce the
   frame id's first 12 random bytes, AAD `MessageCrypto.header(id, sender, sentAt, sid|groupId|kid-hex)`, so it never opens
@@ -577,7 +594,10 @@ LoRa plane (2026-09.ggq4).
   fresh frame id and `sentAt` (never verbatim); the signed frame is returned so the lane can carry the same id. `0x02` is
   never a CBOR map, so an older build's beacon decode drops it unpeeked (`GROUP_CALL_UNOPENED` once per invite; iOS must
   drop it too). **The receiver** branches on the byte inside `handleGroupCall` only, after `beaconGroupOf` and
-  `groupWalkieFresh` (never the pairwise branch, never a ratchet, so never reset evidence or a key request), and takes an
+  `groupWalkieFresh` (never the pairwise branch, never a ratchet, so never reset evidence or a key request), drops one
+  that came off a spool (`DeliveryPlane.Internet`, a cast; `GROUP_LANE_FROM_SPOOL`, ADR 2026-12.f92p) before its kid is
+  read, held or tried and before the inbox records its stamp, since a phone out of radio range cannot join the group it
+  names and no build casts one, and takes an
   invite only under the sender's **newest** held kid of the joined session (`GroupCallManager.laneKey`), only when that
   session's group is the frame's, only with a `sentAt` newer than the last taken from that sender in that session
   (`GroupLaneInbox`), and only when `GroupLaneInvite.validated` passes (`DIRECT-kn-` + `GroupCredentials.isValid`, the
@@ -589,7 +609,7 @@ LoRa plane (2026-09.ggq4).
   everything after its first failure, and HELLO / WELCOME transcripts (`knit/gcall/v1/lane-hello` / `-welcome`, every
   field length-prefixed) signed by the identity key and verified against the pinned bundle whose `NodeId` is the
   expected id. Regression: `GroupLaneSealTest`, `GroupLaneCryptoTest`, `GroupLaneInboxTest`, `GroupCallLaneKeyTest`,
-  `InboundPipelineTest`'s lane invite cases, `GoldenVectorTest`'s `groupLane*`.
+  `InboundPipelineTest`'s lane invite cases (`aLaneInviteOffASpoolIsDroppedBeforeItsKidIsHeldOrItsStampRecorded`), `GoldenVectorTest`'s `groupLane*`.
 
 ## Adding an entry
 

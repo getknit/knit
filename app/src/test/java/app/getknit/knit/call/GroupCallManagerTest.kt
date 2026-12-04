@@ -15,6 +15,7 @@ import org.junit.Test
 
 /** The group walkie's session (ADR 2026-11.ry36): who is in it, what it takes, and its speakers' order. */
 @OptIn(ExperimentalCoroutinesApi::class) // UnconfinedTestDispatcher
+@Suppress("LargeClass") // one rule per test over the one session state machine; splitting would scatter its fixtures
 class GroupCallManagerTest {
     private var now = 1_000L
     private var busy = false
@@ -619,6 +620,108 @@ class GroupCallManagerTest {
         groups.tick()
         assertEquals(2 + GroupCallManager.REKEYS_PER_DAY, minted)
         assertEquals(minted, groups.state.value?.kid)
+    }
+
+    // ---- casts through a spool (ADR 2026-12.f92p) ----
+
+    @Test
+    fun aMembersNewestHereOfTheJoinedSessionUnlocksCastsAndItsLeaveOrSilenceEndsIt() {
+        val groups = manager()
+        assertFalse("no session", groups.castUnlocked())
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 90, cast = true)
+        groups.join(ids[0], "g1", listOf("bob", "carol"))
+        assertTrue("the HERE heard before the join counts once the member is in the session", groups.castUnlocked())
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 95)
+        assertFalse(groups.castUnlocked())
+
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 100, cast = false)
+        assertFalse(groups.castUnlocked())
+        groups.onBeacon("bob", "g1", here(ids[0], 7), stamp = 100, cast = true)
+        assertTrue(groups.castUnlocked())
+        // A recording older than the newest changes nothing either way.
+        groups.onBeacon("bob", "g1", here(ids[0], 7), stamp = 50, cast = false)
+        assertTrue(groups.castUnlocked())
+        // The same kid again without the flag (its pairwise copy) keeps it: that kid's group HERE said it once.
+        groups.onBeacon("bob", "g1", here(ids[0], 7), stamp = 150, cast = false)
+        assertTrue(groups.castUnlocked())
+        // A new key whose HERE says no ticket ends it.
+        groups.onBeacon("bob", "g1", here(ids[0], 8), stamp = 200, cast = false)
+        assertFalse(groups.castUnlocked())
+        groups.onBeacon("bob", "g1", here(ids[0], 9), stamp = 300, cast = true)
+        assertTrue(groups.castUnlocked())
+
+        // Gone quiet past OFFER_MS: no longer in the call, so no longer unlocking it.
+        now += GroupCallManager.OFFER_MS + 1
+        assertFalse(groups.castUnlocked())
+
+        // A flagged HERE for another session of the group unlocks nothing in ours.
+        groups.onBeacon("bob", "g1", here(ids[1], 10), stamp = 400, cast = true)
+        assertEquals(ids[0], groups.state.value?.id)
+        assertFalse(groups.castUnlocked())
+
+        // Back in ours, then out of the session's members (blocked): it no longer counts.
+        groups.onBeacon("bob", "g1", here(ids[0], 11), stamp = 500, cast = true)
+        assertTrue(groups.castUnlocked())
+        groups.setMembers(listOf("carol"), setOf("bob", "carol"))
+        assertFalse(groups.castUnlocked())
+        groups.leave()
+        assertFalse(groups.castUnlocked())
+    }
+
+    @Test
+    fun aKeyMintedForARosterSomeoneLeftIsNotCastUntilTheNextRekey() {
+        var minted = 0
+        val groups =
+            GroupCallManager(enabled = true, busyElsewhere = { false }, clock = { now }, mintKey = { key(++minted) })
+        assertFalse("no session, no key", groups.castKeySafe())
+        val both = setOf("bob", "carol")
+        groups.join("s1", "g1", listOf("bob", "carol"), roster = both)
+        assertTrue(groups.castKeySafe())
+        // A block alone takes nobody out of the roster.
+        groups.setMembers(listOf("bob"), both)
+        assertTrue(groups.castKeySafe())
+
+        // Carol leaves: the rekey comes at once, minted for the roster without her.
+        groups.setMembers(listOf("bob"), setOf("bob"))
+        assertEquals(2, groups.ownKey()?.kid)
+        assertTrue(groups.castKeySafe())
+        // She comes back inside the floor: the roster only grew, so the key she never held is still safe to cast.
+        now += 3_000
+        groups.setMembers(listOf("bob", "carol"), both)
+        assertEquals(2, groups.ownKey()?.kid)
+        assertTrue(groups.castKeySafe())
+        now += GroupCallManager.REKEY_FLOOR_MS
+        groups.tick()
+        assertEquals(3, groups.ownKey()?.kid)
+        assertTrue(groups.castKeySafe())
+
+        // Bob leaves with the day's rekeys spent: the rekey is held back, and Bob held this key, so it is not cast.
+        assertEquals(1 + GroupCallManager.REKEYS_PER_DAY, minted)
+        now += GroupCallManager.REKEY_FLOOR_MS
+        groups.setMembers(listOf("carol"), setOf("carol"))
+        assertEquals(3, groups.ownKey()?.kid)
+        assertFalse(groups.castKeySafe())
+        // He comes back meanwhile: still not, he left while this key was live.
+        groups.setMembers(listOf("bob", "carol"), both)
+        groups.tick()
+        assertFalse(groups.castKeySafe())
+        // A day on, the held-back rekey mints for the roster then held.
+        now += 24 * 3_600_000L
+        groups.tick()
+        assertEquals(4, groups.ownKey()?.kid)
+        assertTrue(groups.castKeySafe())
+
+        // Bob leaves again inside the floor of that rekey: held back by the floor alone, then minted past it.
+        now += 3_000
+        groups.setMembers(listOf("carol"), setOf("carol"))
+        assertEquals(4, groups.ownKey()?.kid)
+        assertFalse(groups.castKeySafe())
+        now += GroupCallManager.REKEY_FLOOR_MS
+        groups.tick()
+        assertEquals(5, groups.ownKey()?.kid)
+        assertTrue(groups.castKeySafe())
+        groups.leave()
+        assertFalse(groups.castKeySafe())
     }
 
     @Test

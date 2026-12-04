@@ -961,6 +961,32 @@ class GoldenVectorTest {
                             g = "g-" + hex(bytes(12, 26)),
                         ),
                 ).encode(),
+            // The flagged here (ADR 2026-12.f92p): a build with group casts writes `c` on every group-form here, false and
+            // true at one length, so a ticket holder's here is no longer than anyone's. Absent, the here above is unchanged.
+            "messageContentGroupTalkKeyHereCast" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_GROUP_TALK_KEY,
+                    gt =
+                        GroupTalkKeyPayload(
+                            sid = frameId(22),
+                            kid = GROUP_TALK_KID,
+                            k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21),
+                            c = false,
+                        ),
+                ).encode(),
+            "messageContentGroupTalkKeyHereCastTicketed" to
+                MessageContent(
+                    body = "",
+                    ctl = MessageContent.CTL_GROUP_TALK_KEY,
+                    gt =
+                        GroupTalkKeyPayload(
+                            sid = frameId(22),
+                            kid = GROUP_TALK_KID,
+                            k = bytes(GroupTalkKeyPayload.KEY_BYTES, 21),
+                            c = true,
+                        ),
+                ).encode(),
             // One `gtalk` chunk's payload (`GroupTalkSeal`): the here's talk key, its session and kid, frame id 23's nonce,
             // sender 24, a TalkWire chunk numbered b 3, q 7. AES-GCM under a fixed key and nonce is deterministic.
             "groupTalkChunk" to

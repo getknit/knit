@@ -343,9 +343,11 @@ class InboundPipeline(
     // holds, joined or not (ADR 2026-11.ry36), so the call layer makes an offer of one it is not in, takes a here's key for
     // the one it is in, and orders each member's beacons by the stamp (`GroupCallManager.onBeacon`, true when it gave the
     // joined session a key). A here's key is zeroed once the call returns; the call layer copies what it keeps. It returns
-    // at once, like the hooks above. The default takes nothing: every rig, and every build without the walkie.
-    private val onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long) -> Boolean =
-        { _, _, _, _ -> false },
+    // at once, like the hooks above. `cast` is a group-form HERE's sealed cast flag (`GroupTalkKeyPayload.c`, ADR
+    // 2026-12.f92p), absent read as false; a LEAVE and a pairwise HERE hand false. The default takes nothing: every rig,
+    // and every build without the walkie.
+    private val onGroupBeacon: suspend (senderId: String, groupId: String, beacon: GroupBeacon, stamp: Long, cast: Boolean) -> Boolean =
+        { _, _, _, _, _ -> false },
     // A member's own signed rejoin of a group committed ([reconcileGroup]), with whether it was inside the rejoin-rekey
     // floor: the group walkie's cue to hand them its HERE pairwise (`GroupCallManager.onRejoin`, ADR 2026-11.ry36's
     // amendment of 2026-11-27). Post-commit, and never for a third party's roster, which re-adds nobody. Returns at once.
@@ -671,7 +673,7 @@ class InboundPipeline(
                 when {
                     !groupWalkieWired -> Unit
                     env.recipientId != null -> handlePairwiseBeacon(env, wire, plane)
-                    else -> if (handleGroupCall(env, wire)) onGroupFrameTaken(wire, env, fromNodeId, onLink)
+                    else -> if (handleGroupCall(env, wire, plane)) onGroupFrameTaken(wire, env, fromNodeId, onLink)
                 }
             }
 
@@ -765,12 +767,13 @@ class InboundPipeline(
     private suspend fun handleGroupCall(
         env: RelayEnvelope,
         wire: WireEnvelope,
+        plane: DeliveryPlane,
     ): Boolean {
         val groupId = beaconGroupOf(env, wire) ?: return false
         val now = clock()
         if (!groupWalkieFresh(env, now)) return false
         // A lane invite (ADR 2026-12.fc65) is its own form, told by its first byte before the beacon's decode.
-        if (GroupLaneSeal.claims(env.payload)) return handleLaneInvite(env, groupId)
+        if (GroupLaneSeal.claims(env.payload)) return handleLaneInvite(env, groupId, plane)
         val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
         val header = enc?.g
         if (enc == null || header == null || enc.v != EncEnvelope.VERSION_RATCHET) {
@@ -804,7 +807,8 @@ class InboundPipeline(
                     Log.w(TAG, "drop group call ${env.id.take(ID_CHARS)}: malformed beacon (phase ${key.ph}, ${key.k.size} key bytes)")
                     return false
                 }
-                onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)
+                // A HERE's cast flag (ADR 2026-12.f92p): absent, as on every earlier build's HERE, reads as false.
+                onGroupBeacon(env.senderId, groupId, beacon, env.sentAt, beacon.phase == GroupBeacon.HERE && key.c == true)
             } finally {
                 key.k.fill(0)
             }
@@ -890,7 +894,8 @@ class InboundPipeline(
                 return
             }
             if (!beaconSenderAdmitted(env.senderId, groupId, me)) return
-            if (onGroupBeacon(env.senderId, groupId, beacon, env.sentAt)) retryHeldLaneInvite(env.senderId, groupId)
+            // Never a cast flag: the pairwise form carries none, and a copy that sets one is read as false.
+            if (onGroupBeacon(env.senderId, groupId, beacon, env.sentAt, false)) retryHeldLaneInvite(env.senderId, groupId)
         } finally {
             key.k.fill(0)
         }
@@ -911,11 +916,21 @@ class InboundPipeline(
      *
      * Then [onGroupLaneInvite]. Its failures count [DropReason.GROUP_LANE_UNOPENED] and [DropReason.GROUP_LANE_MALFORMED],
      * never a beacon's reasons, which an older build counts for every invite.
+     *
+     * First of all, an invite that came off a spool ([plane] [DeliveryPlane.Internet], a cast) is dropped, counted
+     * [DropReason.GROUP_LANE_FROM_SPOOL], before the kid is read, held or tried and before [GroupLaneInbox] records its
+     * stamp (ADR 2026-12.f92p): a phone the radios cannot reach cannot join the Wi-Fi Direct group it names, no sender
+     * casts one, and a cast copy taken first would spend the sender's `sentAt` in the inbox ahead of the radio copy.
      */
     private suspend fun handleLaneInvite(
         env: RelayEnvelope,
         groupId: String,
+        plane: DeliveryPlane,
     ): Boolean {
+        if (plane == DeliveryPlane.Internet) {
+            metrics.onDropped(DropReason.GROUP_LANE_FROM_SPOOL)
+            return false
+        }
         val kid = GroupLaneSeal.header(env.payload)
         if (kid == null) {
             metrics.onDropped(DropReason.GROUP_LANE_MALFORMED)

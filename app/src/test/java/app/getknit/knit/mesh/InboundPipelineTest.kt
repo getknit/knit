@@ -415,6 +415,9 @@ class InboundPipelineTest {
         var takesTalkKey: (sender: String, groupId: String, sid: String) -> Boolean = { _, _, _ -> true }
         val heldTalkKeys = ConcurrentHashMap<Pair<String, Int>, SessionKey>()
         val talkKeyStamps = mutableListOf<Long>()
+
+        // Each beacon's cast flag as the hook was handed it (ADR 2026-12.f92p), in the order of [groupBeacons].
+        val beaconCasts = mutableListOf<Boolean>()
         val groupChunks = mutableListOf<Pair<String, ByteArray>>()
 
         // The lane invite's seams (handleLaneInvite, ADR 2026-12.fc65): what the call layer answers for (sender, kid), every
@@ -759,8 +762,9 @@ class InboundPipelineTest {
                     onCallCtl = { sender, cl, at -> callSignals += Triple(sender, cl, at) },
                     onCallTalk = { sender, _, _, _, hop, kind -> talkHops += Triple(sender, hop, kind) },
                     groupWalkieWired = groupWalkie,
-                    onGroupBeacon = { sender, groupId, beacon, stamp ->
+                    onGroupBeacon = { sender, groupId, beacon, stamp, cast ->
                         groupBeacons += listOf(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
+                        beaconCasts += cast
                         talkKeyStamps += stamp
                         val k = beacon.k
                         if (beacon.phase == GroupBeacon.HERE && k != null) {
@@ -11581,10 +11585,11 @@ class InboundPipelineTest {
         sid: String = SESSION,
         k: ByteArray = TALK_KEY,
         ph: Int = GroupTalkKeyPayload.PHASE_HERE,
+        c: Boolean? = null,
     ) = MessageContent(
         body = "",
         ctl = MessageContent.CTL_GROUP_TALK_KEY,
-        gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = ph),
+        gt = GroupTalkKeyPayload(sid = sid, kid = kid, k = k.copyOf(), ph = ph, c = c),
     )
 
     /** One `gcall` envelope around [enc] from [from] on [groupId]: a fresh id and stamp each time, no members, no recipient. */
@@ -12236,6 +12241,66 @@ class InboundPipelineTest {
             assertEquals(emptyMap<DropReason, Long>(), rig.groupDrops())
         }
 
+    /**
+     * A lane invite that came off a spool (a cast, ADR 2026-12.f92p) is dropped and counted `GROUP_LANE_FROM_SPOOL` before
+     * anything reads its kid: the call layer is never asked for a key, nothing is held for one, and the inbox records no
+     * stamp, so the radio copy of an invite stamped the same is still taken. A phone out of range cannot join the Wi-Fi
+     * Direct group an invite names.
+     */
+    @Test
+    fun aLaneInviteOffASpoolIsDroppedBeforeItsKidIsHeldOrItsStampRecorded() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+            val spool = ScopeSync.SPOOL_SOURCE_PREFIX + "https://relay.example"
+            var asked = 0
+            rig.laneKeyOf = { _, _ ->
+                asked++
+                LaneKeyLookup.Unknown
+            }
+
+            // Under a kid the call layer does not hold yet: a radio copy would be held for the key; the spool's is not.
+            rig.deliver(alice, laneInviteFrame(alice, group.id), from = spool)
+            assertEquals(0, asked)
+            assertEquals(1L, rig.drops(DropReason.GROUP_LANE_FROM_SPOOL))
+            rig.joinedWith(alice, group.id)
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            assertTrue("nothing was held to retry", rig.laneInvites.isEmpty())
+
+            // Under the sender's newest key: still dropped, and its stamp leaves the inbox untouched.
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = 7L), from = spool)
+            assertTrue(rig.laneInvites.isEmpty())
+            assertTrue(rig.handedLaneKeys.isEmpty())
+            assertEquals(2L, rig.drops(DropReason.GROUP_LANE_FROM_SPOOL))
+            rig.deliver(alice, laneInviteFrame(alice, group.id, sentAt = 7L))
+            assertEquals("the radio copy stamped the same is taken", 1, rig.laneInvites.size)
+            assertEquals(0L, rig.drops(DropReason.GROUP_LANE_UNOPENED))
+            assertEquals(0L, rig.drops(DropReason.GROUP_LANE_MALFORMED))
+        }
+
+    /**
+     * A group-form HERE's cast flag (`GroupTalkKeyPayload.c`, ADR 2026-12.f92p) reaches the call layer as sealed: true as
+     * true, false as false, and absent — every earlier build's HERE — as false. A LEAVE hands false whatever it carries.
+     */
+    @Test
+    fun aGroupHeresCastFlagReachesTheCallLayerAndAbsentReadsAsFalse() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.walkieGroup(alice)
+
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent(c = true))))
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent(c = false))))
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(talkKeyContent())))
+            val leave = talkKeyContent(k = ByteArray(0), ph = GroupTalkKeyPayload.PHASE_LEAVE, c = true)
+            rig.deliver(alice, beacon(alice, group.id, author.sealBeacon(leave)))
+
+            assertEquals(4, rig.groupBeacons.size)
+            assertEquals(listOf(true, false, false, false), rig.beaconCasts)
+            for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
+        }
+
     // --- the group walkie's pairwise HERE (ADR 2026-11.ry36's amendment of 2026-11-27) ---
 
     /** A ratchet group with [alice], an accepted contact with whom both ends hold a confirmed session; its thread accepted. */
@@ -12251,10 +12316,11 @@ class InboundPipelineTest {
         sid: String = SESSION,
         k: ByteArray = TALK_KEY,
         ph: Int = GroupTalkKeyPayload.PHASE_HERE,
+        c: Boolean? = null,
     ) = MessageContent(
         body = "",
         ctl = MessageContent.CTL_GROUP_TALK_KEY,
-        gt = GroupTalkKeyPayload(sid = sid, kid = KID, k = k.copyOf(), ph = ph, g = g),
+        gt = GroupTalkKeyPayload(sid = sid, kid = KID, k = k.copyOf(), ph = ph, g = g, c = c),
     )
 
     private fun Rig.ratchetDrops(): Long = DropReason.entries.filter { it.name.startsWith("RATCHET_") }.sumOf { drops(it) }
@@ -12277,6 +12343,7 @@ class InboundPipelineTest {
             rig.deliver(alice, frame)
             assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, GroupBeacon.HERE, KID)), rig.groupBeacons)
             assertEquals(listOf(LINK_NOW - 5_000L), rig.talkKeyStamps)
+            assertEquals("a pairwise HERE hands no cast flag", listOf(false), rig.beaconCasts)
             assertArrayEquals(TALK_KEY, rig.heldTalkKeys.getValue(alice.nodeId to KID).k)
             for (reason in DropReason.entries.filter { it.name.startsWith("GROUP_") }) assertEquals("$reason", 0L, rig.drops(reason))
 
@@ -12286,6 +12353,22 @@ class InboundPipelineTest {
             assertEquals(0L, rig.ratchetDrops())
             assertTrue(rig.msgMap.values.none { it.conversationId == group.id || it.id == frame.id })
             assertEquals("nothing was sent: no ack, no reset", originated, rig.originated.size)
+        }
+
+    /**
+     * The pairwise HERE carries no cast flag (ADR 2026-12.f92p): one whose seal sets `c` anyway reaches the call layer as
+     * false, so only a group-form HERE can say a member holds a cast ticket.
+     */
+    @Test
+    fun aPairwiseHereThatSetsACastFlagHandsFalse() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val (group, author) = rig.pairwiseGroup(alice)
+
+            rig.deliver(alice, author.pairwiseBeacon(pairwiseHere(group.id, c = true), sentAt = LINK_NOW - 5_000L))
+            assertEquals(listOf(listOf(alice.nodeId, group.id, SESSION, GroupBeacon.HERE, KID)), rig.groupBeacons)
+            assertEquals(listOf(false), rig.beaconCasts)
         }
 
     /**

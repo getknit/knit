@@ -10,6 +10,7 @@ import app.getknit.knit.mesh.SPOOL_COVER_MS
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.RatchetInit
 import app.getknit.knit.mesh.protocol.RelayEnvelope
@@ -154,6 +155,9 @@ class ScopeSyncTest {
         openLater: (String) -> Boolean = { false },
         // Whether the router admits a delivered copy (`MeshRouter.handleInbound`'s answer); false is its dedup dropping it.
         admitted: (RelayEnvelope) -> Boolean = { true },
+        // A group mesh call's casts (ADR 2026-12.f92p), and whether the call layer wants a chunk (groupId, sender).
+        groupCasts: Boolean = false,
+        groupTalkWanted: (String, String) -> Boolean = { _, _ -> true },
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -203,6 +207,8 @@ class ScopeSyncTest {
                 uploads = uploads,
                 accountedLedger = accountedLedger,
                 openLater = openLater,
+                groupCasts = groupCasts,
+                groupTalkWanted = groupTalkWanted,
             )
         return Member(custody, sync, metrics, delivered, blobs, obtained, wires)
     }
@@ -4668,6 +4674,130 @@ class ScopeSyncTest {
             assertEquals(listOf("free"), payer.delivered.map { it.id })
             payer.sync.stop()
             friend.sync.stop()
+        }
+
+    // ---- group casts (ADR 2026-12.f92p): a group mesh call's frames on its group's scope ----
+
+    private val castGroupId = "g-00112233445566778899aabb"
+
+    private fun groupCallFrame(
+        id: String = fid("gt1"),
+        from: String = alice,
+        type: String = FrameType.GROUP_TALK,
+    ) = RelayEnvelope(
+        type = type,
+        id = id,
+        senderId = from,
+        sentAt = now,
+        group = if (type == FrameType.GROUP_CALL) GroupInfo(id = castGroupId, members = emptyList(), createdBy = from) else null,
+        payload = ByteArray(40) { it.toByte() },
+    )
+
+    private suspend fun Member.castGroupFrame(
+        env: RelayEnvelope = groupCallFrame(),
+        unlocked: Boolean = false,
+    ): Int = sync.castGroup(castGroupId, unlocked, env, castSig, WireCodec.encodeEnvelope(env))
+
+    @Test
+    fun `a group call's chunk and beacon are cast into the group's scope and reach every other member online`() =
+        runTest {
+            val spool = FakeSpool(cast = castBounds)
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val sender = member(spool, alice, bob, groups = listOf(group), groupCasts = true)
+            val bobSide = member(spool, bob, alice, groups = listOf(group), groupCasts = true)
+            val carolSide = member(spool, carol, alice, roots = { emptyList() }, groups = listOf(group), groupCasts = true)
+            listOf(sender, bobSide, carolSide).forEach { it.sync.start(backgroundScope) }
+            pump()
+
+            assertTrue(sender.sync.canCastGroup(castGroupId, unlocked = false))
+            assertFalse("a group this phone holds no scope of", sender.sync.canCastGroup("g-ffeeddccbbaa998877665544", unlocked = true))
+            assertEquals(1, sender.castGroupFrame())
+            assertEquals(1, sender.castGroupFrame(groupCallFrame(id = fid("gc1"), type = FrameType.GROUP_CALL)))
+            pump(1)
+
+            assertEquals(listOf(fid("gt1"), fid("gc1")), bobSide.delivered.map { it.id })
+            assertEquals(listOf(fid("gt1"), fid("gc1")), carolSide.delivered.map { it.id })
+            assertTrue("a cast goes to this phone alone", bobSide.wires.all { it.ttl == 0 && !it.relay })
+            assertEquals(setOf(hex(ScopeCrypto.groupScopeId(groupRoot, castGroupId, 1))), spool.casts.toSet())
+            assertTrue("nothing was pushed", spool.pushed.isEmpty())
+            assertFalse(bobSide.custody.has(fid("gt1")))
+            listOf(sender, bobSide, carolSide).forEach { it.sync.stop() }
+        }
+
+    @Test
+    fun `with group casts off nothing of a group call is cast, and one cast anyway opens to nothing`() =
+        runTest {
+            val spool = FakeSpool(cast = castBounds)
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val sender = member(spool, alice, bob, groups = listOf(group))
+            val castingAnyway = member(spool, carol, alice, roots = { emptyList() }, groups = listOf(group), groupCasts = true)
+            val bobSide = member(spool, bob, alice, groups = listOf(group))
+            listOf(sender, castingAnyway, bobSide).forEach { it.sync.start(backgroundScope) }
+            pump()
+
+            assertFalse(sender.sync.canCastGroup(castGroupId, unlocked = true))
+            assertEquals(0, sender.castGroupFrame())
+            assertEquals(1, castingAnyway.castGroupFrame(groupCallFrame(from = carol)))
+            pump(1)
+            assertTrue("an older or switched-off build drops a group cast unread", bobSide.delivered.isEmpty())
+            listOf(sender, castingAnyway, bobSide).forEach { it.sync.stop() }
+        }
+
+    @Test
+    fun `a chunk the call layer holds no key for is dropped before its signature, a beacon never`() =
+        runTest {
+            val spool = FakeSpool(cast = castBounds)
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val checked = mutableListOf<String>()
+            val sender = member(spool, alice, bob, groups = listOf(group), groupCasts = true)
+            val bobSide =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    groups = listOf(group),
+                    groupCasts = true,
+                    carryGate = { _, env -> checked.add(env.id) },
+                    groupTalkWanted = { gid, from -> gid == castGroupId && from == carol },
+                )
+            listOf(sender, bobSide).forEach { it.sync.start(backgroundScope) }
+            pump()
+
+            assertEquals(1, sender.castGroupFrame(groupCallFrame(id = fid("junk"))))
+            assertEquals(1, sender.castGroupFrame(groupCallFrame(id = fid("here"), type = FrameType.GROUP_CALL)))
+            pump(1)
+            assertEquals(listOf(fid("here")), checked)
+            assertEquals(listOf(fid("here")), bobSide.delivered.map { it.id })
+            listOf(sender, bobSide).forEach { it.sync.stop() }
+        }
+
+    @Test
+    fun `on an ent spool a free member casts into the group's scope once a member's HERE said it holds a ticket`() =
+        runTest {
+            val lab = FakeSpool(cast = castBounds, ent = true)
+            val labUrl = "ws://lab.example:9480/spool/v1"
+            val tickets = SpoolTickets(SpoolTicketsTest.MemoryJournal()) { now }
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val payer = member(lab, alice, bob, urls = listOf(labUrl), tickets = tickets, groups = listOf(group), groupCasts = true)
+            val free = member(lab, bob, alice, urls = listOf(labUrl), groups = listOf(group), groupCasts = true)
+            payer.sync.start(backgroundScope)
+            free.sync.start(backgroundScope)
+            pump()
+
+            assertFalse(free.sync.canCastGroup(castGroupId, unlocked = false))
+            assertTrue("a member said it holds one", free.sync.canCastGroup(castGroupId, unlocked = true))
+            assertTrue(
+                tickets.import(labUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_CAST).text) is SpoolTickets.Import.Held,
+            )
+            pump(2)
+            assertTrue(payer.sync.canCastGroup(castGroupId, unlocked = false))
+            assertEquals(1, free.castGroupFrame(groupCallFrame(id = fid("free"), from = bob), unlocked = true))
+            assertEquals(1, payer.castGroupFrame(groupCallFrame(id = fid("paid"))))
+            pump(1)
+            assertEquals(listOf(fid("free")), payer.delivered.map { it.id })
+            assertEquals(listOf(fid("paid")), free.delivered.map { it.id })
+            payer.sync.stop()
+            free.sync.stop()
         }
 
     // ---- sigs (§7.8): the signal lane typing rides, open to every phone ----

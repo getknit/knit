@@ -896,7 +896,15 @@ class PresenceKeyPayload(
  * and sealed on the DM ratchet under a confirmed session; its envelope names no group, so [g] names it inside the seal,
  * and one without [g] is dropped. [g] is absent on every group-sealed beacon, so those stay byte-identical (additive).
  * Named form only (`MessageContentV2` refuses it). A plain class equal by its bytes, like [PresenceKeyPayload], and never
- * a key in a log line: [toString] names the session, the kid, the phase and the group alone.
+ * a key in a log line: [toString] names the session, the kid, the phase, the group and the cast flag alone.
+ *
+ * [c] (ADR 2026-12.f92p, additive) says whether the sender held a spool cast ticket when it sealed this HERE, so a free
+ * member of its session may cast into the group's scope on a spool that gates casts by ticket (C-7.7-9, as
+ * `CallPayload.ct` does for the 1:1 walkie). A build with group casts wired writes it on every group-form HERE, true or
+ * false and never absent, so a supporter's HERE is exactly as long as anyone's on the unpadded radio; a build without
+ * them, a LEAVE and the pairwise HERE leave it absent (`encodeDefaults = false`), so those bytes, every earlier build's
+ * and every existing vector, do not move. A reader treats absent as false. It is sealed with the HERE, once per (group,
+ * sid, kid, phase), so it holds for the key's life: a ticket that lapses or arrives mid-call never reseals one.
  */
 @Serializable
 class GroupTalkKeyPayload(
@@ -905,14 +913,23 @@ class GroupTalkKeyPayload(
     @SerialName("k") @ByteString val k: ByteArray,
     @SerialName("p") val ph: Int = PHASE_HERE,
     @SerialName("g") val g: String? = null,
+    @SerialName("c") val c: Boolean? = null,
 ) {
     override fun equals(other: Any?): Boolean =
-        other is GroupTalkKeyPayload && sid == other.sid && kid == other.kid && k.contentEquals(other.k) && ph == other.ph && g == other.g
+        other is GroupTalkKeyPayload &&
+            sid == other.sid &&
+            kid == other.kid &&
+            k.contentEquals(other.k) &&
+            ph == other.ph &&
+            g == other.g &&
+            c == other.c
 
-    override fun hashCode(): Int = (((sid.hashCode() * 31 + kid) * 31 + k.contentHashCode()) * 31 + ph) * 31 + g.hashCode()
+    override fun hashCode(): Int =
+        ((((sid.hashCode() * 31 + kid) * 31 + k.contentHashCode()) * 31 + ph) * 31 + g.hashCode()) * 31 + c.hashCode()
 
     override fun toString(): String =
-        "GroupTalkKeyPayload(sid=$sid, kid=${Integer.toHexString(kid)}, ph=$ph${if (g != null) ", g=$g" else ""})"
+        "GroupTalkKeyPayload(sid=$sid, kid=${Integer.toHexString(kid)}, ph=$ph${if (g != null) ", g=$g" else ""}" +
+            "${if (c != null) ", c=$c" else ""})"
 
     companion object {
         /** A talk key's bytes (AES-256 input keying material). */

@@ -102,6 +102,7 @@ internal val BUILD_FLAGS: List<Pair<String, Boolean>> =
         "MESH_CALLS" to BuildConfig.MESH_CALLS,
         "GROUP_MESH_CALLS" to BuildConfig.GROUP_MESH_CALLS,
         "GROUP_LANE" to BuildConfig.GROUP_LANE,
+        "GROUP_CASTS" to BuildConfig.GROUP_CASTS,
         "STT" to BuildConfig.STT,
         "TRANSLATE" to BuildConfig.TRANSLATE,
         "FACE_REDACTION" to BuildConfig.FACE_REDACTION,

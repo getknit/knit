@@ -95,6 +95,14 @@ lines.
   joins the set. A sig is delivered `ttl = 0` like a cast and is never presence (ADR 2026-10.fw8g). The Typing
   indicators switch stops cues on every plane, and `handleTyping` shows none from a blocked sender or in a message
   request, whatever plane it came over.
+- **When touching the cast set or the cast lane — `ScopeFrames.castEligible` / `openCast` / `sealCast`,
+  `ScopeSync.cast` / `canCast` / `castGroup` / `canCastGroup` / `handleCast` / `groupTalkWanted`, `SpoolConnection.castOut` /
+  `canCast`, `SpoolCast`:** READ spec §7.7 (C-7.7-9 to C-7.7-15), `docs/VOICE_CALLS.md` §2.7 and the ADRs behind each
+  form: a 1:1 walkie's `talk` on the pair's DM scope (ADR 2026-10.79yb's amendment (6)), and, where group casts are on,
+  a group mesh call's own `gcall` / `gtalk` on the group's current scope (ADR 2026-12.f92p, C-3.15-20; `calls.md`'s
+  group casts entry). A cast is never stored, answered, custodied or presence, is delivered `ttl = 0` and relayed
+  nowhere, and nothing custodial ever joins the set; a group's `gtalk` the call layer holds no key for is dropped before
+  `canCarry`.
 - **When touching where a restored phone's DM scopes come from — `ScopeRegistry`'s `restored` seam,
   `RestoredDmRoots`, `DmScopeAnchors`, `dm_scope_anchors`:** READ ADR 2026-11.dgj2 and `docs/SPOOL_PROTOCOL.md` C-3.1-6
   (#324). A restore carries each DM scope's anchor (id and outer seal, never a root) because its resets replace no

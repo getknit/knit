@@ -48,6 +48,10 @@ class MeshRouter(
     // The group walkie's frames, metered per link apart from room posts (ADR 2026-11.ry36): a flood of one never spends
     // the other's tokens.
     private val walkieBudget: IngressBudget = IngressBudget.groupWalkie(),
+    // The same types cast through a spool (ADR 2026-12.f92p), metered per (spool, sender) in a meter of their own: a
+    // cast's signature is checked before the spool delivers it, so its sender is no claim, and spool keys never push a
+    // radio link's bucket out of [walkieBudget].
+    private val castWalkieBudget: IngressBudget = IngressBudget.groupWalkie(),
     // A send on someone else's behalf that actually went somewhere: the frame and the peers it was sent to —
     // the flood's relay fan-out, and [handOn]'s last hop to a point-to-point frame's addressee. The router
     // reports the fact and nothing else — whether it counts as this phone helping anyone is `ContributionLedger`'s
@@ -64,6 +68,17 @@ class MeshRouter(
     // relay's walkie budget at every phone downstream (the security design pass of 2026-11-26). Fails closed, so a rig
     // with no pipeline relays no one-hop frame. Before `onDeliver`, like `onRelayed`.
     private val verifyOneHop: suspend (wire: WireEnvelope, envelope: RelayEnvelope) -> Boolean = { _, _ -> false },
+    // A [ONE_HOP_TYPES] frame whose first copy here was a spool's cast (ADR 2026-12.f92p): the first copy of it to come
+    // off a radio and verify, handed over as a first copy would have been to what reads the radios' first copies alone —
+    // the walkie's radio-path evidence and the call's Wi-Fi Direct lane uplink. Its relay is this router's own
+    // ([relayLateOneHop]). Before `onDeliver`, like `onRelayed`.
+    private val onRadioAfterCast: suspend (
+        wire: WireEnvelope,
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+        kind: TransportKind,
+        onLink: Boolean,
+    ) -> Unit = { _, _, _, _, _ -> },
     // [onLink]: the frame came in on a link, so [fromNodeId] is that link's peer ([InboundFrame.onLink], ADR 2026-11.264w).
     // [proven]: that link proved it ([InboundFrame.proven]), which custody's carry ledger alone reads.
     private val onDeliver: suspend (
@@ -104,10 +119,28 @@ class MeshRouter(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SpentOneHop>?): Boolean = size > ONE_HOP_SPENT_MAX
         }
 
+    // [ONE_HOP_TYPES] ids a spool cast here first (ADR 2026-12.f92p), whose radio copy is owed the relay and a first copy's
+    // work ([noteCastFirst]): a memo of their own, the newest [ONE_HOP_CAST_MAX], so a member's casts never push a
+    // link-spent entry out of [spentOneHop] (the security review of 2026-12-03). Guarded by [pendingLock].
+    private val castFirstOneHop =
+        object : LinkedHashMap<String, SpentOneHop>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SpentOneHop>?): Boolean = size > ONE_HOP_CAST_MAX
+        }
+
+    // Under [pendingLock]: [id]'s late-relay entry, a link-spent one or a cast-first one.
+    private fun lateEntry(id: String): SpentOneHop? = spentOneHop[id] ?: castFirstOneHop[id]
+
+    // Under [pendingLock]: takes [id]'s late-relay entry out of whichever memo holds it.
+    private fun takeLateEntry(id: String): SpentOneHop? = spentOneHop.remove(id) ?: castFirstOneHop.remove(id)
+
     // One [spentOneHop] entry: the link peers heard sending the frame, and how many copies with a hop left failed to verify.
+    // [byCast]: its first copy was a spool's cast, so a radio copy is owed a first copy's work ([onRadioAfterCast]) until
+    // [radioTaken]; [failedVerifies] then counts every radio copy that failed, spent or not.
     private class SpentOneHop(
         val heard: MutableSet<String>,
         var failedVerifies: Int = 0,
+        val byCast: Boolean = false,
+        var radioTaken: Boolean = false,
     )
 
     /**
@@ -180,7 +213,7 @@ class MeshRouter(
         // (it is evidence of propagation, not a cost — see countOverheard), and a refused frame is never
         // marked seen, so the custody re-serve can bring it through later. The gap between the two lets the
         // same first-seen frame arriving over two links at once spend two tokens; harmless.
-        if (!seen.contains(envelope.id) && (refuses(budget, envelope, fromNodeId) || refuses(walkieBudget, envelope, fromNodeId))) {
+        if (!seen.contains(envelope.id) && (refuses(budget, envelope, fromNodeId) || refusesWalkie(envelope, fromNodeId))) {
             metrics.onDropped(DropReason.INGRESS_REFUSED)
             return false
         }
@@ -194,12 +227,16 @@ class MeshRouter(
             // copy came first — see scheduleRelay's seed.
             metrics.onDeduped()
             // A lane copy (ADR 2026-12.fc65) says nothing about any radio neighbour of ours, as a spool's doesn't.
-            if (fromRadio(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, onLink)) {
+            if (fromRadio(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, kind, onLink)) {
                 countOverheard(envelope.id, fromNodeId, onLink)
             }
             return false
         }
         metrics.onDelivered()
+        // A group call frame a spool cast here first (ADR 2026-12.f92p): its radio copy is owed the relay and a first copy's
+        // work ([relayLateOneHop]). Armed before the delivery, which decrypts and may take a while: a radio copy that came
+        // meanwhile found nothing armed and was lost to every member past this phone (the lab, 2026-12-03).
+        if (envelope.type in ONE_HOP_TYPES && ScopeSync.isSpoolSource(fromNodeId)) noteCastFirst(envelope.id)
         // Admitted means delivered to the end, whoever handed the frame in. The id is seen from here on, and
         // `onDeliver` custodies the frame before it dispatches, so a copy cut short now is one no peer re-serves and
         // no later copy gets past the dedup: our digest already folds it. The caller is not ours to trust with that:
@@ -386,6 +423,7 @@ class MeshRouter(
                 val snapshot = pending.values.mapNotNull { it.job }
                 pending.clear()
                 spentOneHop.clear()
+                castFirstOneHop.clear()
                 snapshot
             }
         jobs.forEach { it.cancel() }
@@ -412,8 +450,8 @@ class MeshRouter(
         // one contact, so a copy met anywhere is delivered or dropped here and never handed on, whatever its wrapper says.
         if (envelope.type == FrameType.LINK) return
         // Point-to-point control frames are never flooded; they propagate hop-by-hop, and [handOn] is the
-        // one hop this node can take on their behalf.
-        if (!wire.relay) return handOn(wire, envelope, fromNodeId)
+        // one hop this node can take on their behalf. A spool's cast is one too ([notFlooded]).
+        if (!wire.relay) return notFlooded(wire, envelope, fromNodeId)
         // [ttl] is attacker-controlled; cap it to the local default so a forged oversized value can't
         // keep a frame alive past the dedup window and flood the mesh. Every relayer caps independently,
         // so the hop count alone bounds propagation regardless of what ttl a peer claims.
@@ -530,6 +568,25 @@ class MeshRouter(
         pendingLock.withLock { spentOneHop[id] = SpentOneHop(mutableSetOf(fromNodeId)) }
     }
 
+    // A frame marked not for relay: a group call frame a spool cast here first (ADR 2026-12.f92p) goes no further itself
+    // (its radio copy was armed as it was admitted, [noteCastFirst]); any other takes its one [handOn] hop.
+    private suspend fun notFlooded(
+        wire: WireEnvelope,
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+    ) {
+        if (envelope.type in ONE_HOP_TYPES && ScopeSync.isSpoolSource(fromNodeId)) return
+        handOn(wire, envelope, fromNodeId)
+    }
+
+    // A one-hop frame whose first copy here was a spool's cast (ADR 2026-12.f92p): the spool is often faster than
+    // Bluetooth, and without this its radio copy, a duplicate, would neither be relayed nor do a first copy's work
+    // ([onRadioAfterCast]). The cast's signature was checked before it was delivered, and the walkie meter held its
+    // sender to a rate, so an entry here costs no claimed sender anything; it names no neighbour.
+    private suspend fun noteCastFirst(id: String) {
+        pendingLock.withLock { castFirstOneHop[id] = SpentOneHop(mutableSetOf(), byCast = true) }
+    }
+
     /**
      * A duplicate of a [ONE_HOP_TYPES] frame whose first copy here had already spent its hop ([spentOneHop]): this copy is
      * recorded against it, and when it has a hop left (the originator's own, come after a neighbour's relay of it) it is
@@ -548,28 +605,65 @@ class MeshRouter(
         wire: WireEnvelope,
         envelope: RelayEnvelope,
         fromNodeId: String,
+        kind: TransportKind,
         onLink: Boolean,
     ): Boolean {
         if (envelope.type !in ONE_HOP_TYPES) return false
         val id = envelope.id
-        if (wire.hops >= ONE_HOP_TTL) {
-            pendingLock.withLock {
-                val spent = spentOneHop[id]?.heard ?: return false
-                if (onLink && spent.size < ONE_HOP_SPENT_HEARD_MAX) spent += fromNodeId
-            }
-            return true
-        }
-        val fails = pendingLock.withLock { spentOneHop[id]?.failedVerifies } ?: return false
-        if (fails >= ONE_HOP_SPENT_FAILS_MAX) return true
-        if (!verifyOneHop(wire, envelope)) {
-            metrics.onDropped(DropReason.ONE_HOP_UNVERIFIED)
-            pendingLock.withLock { spentOneHop[id]?.let { it.failedVerifies++ } }
-            return true
-        }
+        // A cast came first (ADR 2026-12.f92p): the first radio copy that verifies, spent or not, does a first copy's work.
+        val castOwed = pendingLock.withLock { lateEntry(id)?.let { it.byCast && !it.radioTaken } } ?: return false
+        if (castOwed && !takeRadioAfterCast(wire, envelope, fromNodeId, kind, onLink)) return true
+        if (wire.hops >= ONE_HOP_TTL) return noteSpentHeard(id, fromNodeId, onLink)
+        val verified = castOwed || (verifiesLate(id, wire, envelope) ?: return false)
+        if (!verified) return true
         // Another verified copy may have taken the entry meanwhile: that one relays.
-        val heard = pendingLock.withLock { spentOneHop.remove(id)?.heard?.toSet() } ?: return true
+        val heard = pendingLock.withLock { takeLateEntry(id)?.heard?.toSet() } ?: return true
         scheduleRelay(wire, envelope, fromNodeId, alsoHeard = heard, onLink = onLink)
         return true
+    }
+
+    // A spent copy of [id]'s, its first copy here spent too: its sender is left out of the late relay when it came [onLink],
+    // within the set's cap. False when nothing waits on [id].
+    private suspend fun noteSpentHeard(
+        id: String,
+        fromNodeId: String,
+        onLink: Boolean,
+    ): Boolean {
+        pendingLock.withLock {
+            val spent = lateEntry(id)?.heard ?: return false
+            if (onLink && spent.size < ONE_HOP_SPENT_HEARD_MAX) spent += fromNodeId
+        }
+        return true
+    }
+
+    // A radio copy of a frame a spool cast here first (ADR 2026-12.f92p): once it verifies, the first such copy is handed
+    // to [onRadioAfterCast]. Whether this copy verified.
+    private suspend fun takeRadioAfterCast(
+        wire: WireEnvelope,
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+        kind: TransportKind,
+        onLink: Boolean,
+    ): Boolean {
+        if (verifiesLate(envelope.id, wire, envelope) != true) return false
+        val first = pendingLock.withLock { lateEntry(envelope.id)?.takeIf { !it.radioTaken }?.also { it.radioTaken = true } != null }
+        if (first) onRadioAfterCast(wire, envelope, fromNodeId, kind, onLink)
+        return true
+    }
+
+    // Whether a late copy of [id]'s verifies, a failure counted against its [spentOneHop] entry: false once the entry has
+    // refused [ONE_HOP_SPENT_FAILS_MAX] copies (it verifies no more), null when the entry is gone.
+    private suspend fun verifiesLate(
+        id: String,
+        wire: WireEnvelope,
+        envelope: RelayEnvelope,
+    ): Boolean? {
+        val fails = pendingLock.withLock { lateEntry(id)?.failedVerifies } ?: return null
+        if (fails >= ONE_HOP_SPENT_FAILS_MAX) return false
+        if (verifyOneHop(wire, envelope)) return true
+        metrics.onDropped(DropReason.ONE_HOP_UNVERIFIED)
+        pendingLock.withLock { lateEntry(id)?.let { it.failedVerifies++ } }
+        return false
     }
 
     /**
@@ -618,6 +712,18 @@ class MeshRouter(
         }
     }
 
+    // The walkie meter for [envelope] off [fromNodeId]: a spool's cast in its own meter, per (spool, sender) — the key is
+    // built from a spool source alone, never a radio's, whose sender off a link is a claim (#283) — else per link.
+    private fun refusesWalkie(
+        envelope: RelayEnvelope,
+        fromNodeId: String,
+    ): Boolean =
+        if (ScopeSync.isSpoolSource(fromNodeId)) {
+            refuses(castWalkieBudget, envelope, "$fromNodeId|${envelope.senderId}")
+        } else {
+            refuses(walkieBudget, envelope, fromNodeId)
+        }
+
     // Whether [meter] meters [envelope] and [link]'s bucket in it is empty.
     private fun refuses(
         meter: IngressBudget,
@@ -637,6 +743,9 @@ class MeshRouter(
 
         /** How many one-hop ids first met spent [spentOneHop] remembers: a burst's chunks and beacons, many times over. */
         const val ONE_HOP_SPENT_MAX = 256
+
+        /** How many cast-first ids [castFirstOneHop] remembers: several far members' bursts, many times over. */
+        const val ONE_HOP_CAST_MAX = 256
 
         /** How many link peers one [spentOneHop] entry leaves out of its late relay: more neighbours than a phone links. */
         const val ONE_HOP_SPENT_HEARD_MAX = 8

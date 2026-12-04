@@ -291,6 +291,13 @@ val groupMeshCallsInRelease = (groupMeshCalls ?: true) && meshCallsInRelease
 val groupLane = (project.findProperty("groupLane") as? String)?.toBoolean()
 val groupLaneInDebug = (groupLane ?: true) && groupMeshCallsInDebug
 val groupLaneInRelease = (groupLane ?: true) && groupMeshCallsInRelease
+// A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
+// 2026-12.f92p). Debug-first until its device trial passes: ON in debug, OFF in release, overridable with
+// `-PgroupCasts=true|false`, and never on without group mesh calls. No library of its own; the defaults live in source
+// for F-Droid's -P-free rebuild.
+val groupCasts = (project.findProperty("groupCasts") as? String)?.toBoolean()
+val groupCastsInDebug = (groupCasts ?: true) && groupMeshCallsInDebug
+val groupCastsInRelease = (groupCasts ?: false) && groupMeshCallsInRelease
 val sttInDebug = (stt ?: true) && callsInDebug
 val sttInRelease = (stt ?: true) && callsInRelease
 // Offline message translation (ADR 2026-10.t2h6): introduced at 2.11.0, so ON in every build type (the ADR's 2026-11-08
@@ -495,6 +502,7 @@ android {
         buildConfigField("boolean", "MESH_CALLS", meshCallsInDebug.toString())
         buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInDebug.toString())
         buildConfigField("boolean", "GROUP_LANE", groupLaneInDebug.toString())
+        buildConfigField("boolean", "GROUP_CASTS", groupCastsInDebug.toString())
         buildConfigField("boolean", "STT", sttInDebug.toString())
         // Translation is ON unless `-Ptranslate=false` or the slim preset; see `translate` above.
         buildConfigField("boolean", "TRANSLATE", translate.toString())
@@ -632,6 +640,8 @@ android {
             // APK); see `groupMeshCalls` above. Their Wi-Fi Direct lane follows them since 2.14.0-alpha.0; see `groupLane`.
             buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInRelease.toString())
             buildConfigField("boolean", "GROUP_LANE", groupLaneInRelease.toString())
+            // Group casts are debug-first (ADR 2026-12.f92p): off in a shipped artifact until their device trial passes.
+            buildConfigField("boolean", "GROUP_CASTS", groupCastsInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())
             // Translation is introduced at 2.11.0: on in a shipped artifact, off in the slim APK; see `translate` above.
             buildConfigField("boolean", "TRANSLATE", translate.toString())

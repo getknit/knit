@@ -386,6 +386,15 @@ enum class DropReason {
     GROUP_LANE_MALFORMED,
 
     /**
+     * A group call's lane invite that came off a spool (a cast, ADR 2026-12.f92p) from a member this phone takes beacons
+     * from, dropped before its kid is read, held or tried and before `GroupLaneInbox` records its stamp: a phone the
+     * radios cannot reach cannot join the Wi-Fi Direct group it names, and no build casts one (`MeshManager.sendLaneInvite`
+     * sends on the radios and the lane alone), so a count here is a member's crafted cast. Never reset-triggering: no
+     * ratchet takes part.
+     */
+    GROUP_LANE_FROM_SPOOL,
+
+    /**
      * A one-hop frame (`MeshRouter.ONE_HOP_TYPES`: a group walkie beacon or chunk) this phone would have relayed, refused
      * the relay because it is not signed by its sender under a key this phone has pinned (`InboundPipeline.verifiesOneHop`,
      * the security design pass of 2026-11-26), or because its signed `sentAt` is more than `GroupCallManager.FRESH_MS` from

@@ -44,8 +44,10 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -106,6 +108,20 @@ internal interface TalkLinks {
         peerTicketed: Boolean,
         castToo: Boolean = false,
     ): TalkPath
+
+    /**
+     * Whether this phone would cast group [groupId]'s call frames now, for a member no radio reaches (ADR 2026-12.f92p):
+     * group casts on, a connected spool carrying the group's scope, no re-mint owed and a talk key no leaver holds.
+     * False where group casts are not wired.
+     */
+    suspend fun groupCasts(groupId: String): Boolean = false
+
+    /**
+     * The way a group frame to [peerId] goes as [pathTo] names it, judged on the group call's own radio evidence (ADR
+     * 2026-12.f92p, `MeshManager.groupRadioPath`): a member none of whose call frames came over a radio lately has no
+     * radio way, whatever else of its a neighbour passed on from a spool.
+     */
+    fun groupPathTo(peerId: String): TalkPath = pathTo(peerId, peerTicketed = false)
 }
 
 /** The way a walkie chunk goes to the peer, as the diagnostics card names it. */
@@ -264,6 +280,11 @@ internal class WalkieTalk(
     @Volatile
     private var holding = false
 
+    // Whether this group session's frames are cast for the members no radio reaches (ADR 2026-12.f92p), as [linking]
+    // last looked; false in a 1:1 call.
+    @Volatile
+    private var groupCasting = false
+
     // The session's verdict on its radio path, from the peer's reports (C-3.11-10); null when the peer sends none.
     @Volatile
     private var route: TalkRoute? = null
@@ -410,8 +431,7 @@ internal class WalkieTalk(
     private suspend fun linking(group: GroupCallState) {
         val mesh = links ?: return
         holding = false
-        combine(group.members.map { m -> mesh.linkTo(m) { false } }) { links -> links.minBy { it.ordinal } }
-            .collect { _link.value = it }
+        groupLinks(mesh, group) { groupCasting = it }.collect { _link.value = it }
     }
 
     /** The session's numbers now, for the call screen's diagnostics card; read once a second while it shows. */
@@ -430,7 +450,13 @@ internal class WalkieTalk(
     private fun pathOf(call: TalkSession): TalkPath? {
         val mesh = links ?: return null
         if (call.group == null) return mesh.pathTo(call.peers.first(), peerTicketed(), castToo())
-        return groupPath(call.peers.map { mesh.pathTo(it, peerTicketed = false) })
+        val inCall =
+            groups
+                ?.state
+                ?.value
+                ?.inCall
+                .orEmpty()
+        return groupPath(call.peers.map { mesh.groupPathTo(it) }, groupCasting, call.peers.map { it in inCall })
     }
 
     // A way as the card and the log name it ("Wi-Fi Aware · direct · held"), with whether the call holds that link.
@@ -1009,21 +1035,87 @@ private const val GROUP_BEACON_MS = 20_000L
 // copies may not open yet (the crypto design pass of 2026-11-26).
 private const val GROUP_BEACON_AGAIN_MS = 4_000L
 
+// How often a group session looks again at whether its frames would be cast (ADR 2026-12.f92p), for its link label.
+private const val GROUP_CAST_LOOK_MS = 5_000L
+
 /**
  * A group session's way to its members (ADR 2026-11.ry36): the best of [paths], each a member's as a 1:1 chunk would go
- * ([TalkLinks.pathTo]), read as a group frame goes — over the radios alone and one relay hop, never cast and never over
- * a direct link — so a member reached only through a relay or a direct link counts as no link, and a fading Bluetooth
- * link as Bluetooth (no relay copy goes beside it). Pure (`GroupPathTest`).
+ * ([TalkLinks.pathTo]), read as a group frame goes ([groupMemberPath]) — over the radios, one relay hop, and through a
+ * relay as a cast where [casts] (ADR 2026-12.f92p), never over a direct link. [heard] says, member by member, whether
+ * that member is heard in the call. Pure (`GroupPathTest`).
  */
-internal fun groupPath(paths: List<TalkPath>): TalkPath =
+internal fun groupPath(
+    paths: List<TalkPath>,
+    casts: Boolean = false,
+    heard: List<Boolean> = emptyList(),
+): TalkPath =
     paths
-        .map {
-            when (it) {
-                TalkPath.WIFI_AWARE, TalkPath.BLUETOOTH_CODED, TalkPath.BLUETOOTH, TalkPath.FLOODED -> it
-                TalkPath.FADING -> TalkPath.BLUETOOTH
-                TalkPath.DIRECT_LINK, TalkPath.LOSSY, TalkPath.SPOOL, TalkPath.CAST_UNSEEN, TalkPath.NONE -> TalkPath.NONE
+        .mapIndexed { i, path -> groupMemberPath(path, casts, heard.getOrElse(i) { false }) }
+        .minByOrNull { it.ordinal } ?: TalkPath.NONE
+
+/**
+ * One member's way for a group frame, from [path], its way as a 1:1 chunk would go: a radio way as it is, a fading
+ * Bluetooth link as Bluetooth (a group chunk takes no report-driven relay copy beside it), and anything the radios do
+ * not reach — a direct link, a relay — through the relay as a cast where this phone [casts] the group's frames
+ * ([TalkPath.SPOOL] once the member is [heard] in the call, [TalkPath.CAST_UNSEEN] before), else no way at all.
+ */
+internal fun groupMemberPath(
+    path: TalkPath,
+    casts: Boolean,
+    heard: Boolean,
+): TalkPath =
+    when (path) {
+        TalkPath.WIFI_AWARE, TalkPath.BLUETOOTH_CODED, TalkPath.BLUETOOTH, TalkPath.FLOODED -> {
+            path
+        }
+
+        TalkPath.FADING -> {
+            TalkPath.BLUETOOTH
+        }
+
+        TalkPath.DIRECT_LINK, TalkPath.LOSSY, TalkPath.SPOOL, TalkPath.CAST_UNSEEN, TalkPath.NONE -> {
+            when {
+                !casts -> TalkPath.NONE
+                heard -> TalkPath.SPOOL
+                else -> TalkPath.CAST_UNSEEN
             }
-        }.minByOrNull { it.ordinal } ?: TalkPath.NONE
+        }
+    }
+
+/**
+ * A group session's link as it changes: the best one any member's frame would take ([groupLink]), and through the relay
+ * where the group's frames are cast (ADR 2026-12.f92p). Whether they are is looked at again on a clock, since a relay's
+ * hello, a re-mint and a rekey arrive on no flow this can watch, and each new answer goes to [casting] too.
+ */
+internal fun groupLinks(
+    mesh: TalkLinks,
+    group: GroupCallState,
+    casting: (Boolean) -> Unit,
+): Flow<TalkLink> {
+    val casts =
+        flow {
+            while (true) {
+                emit(mesh.groupCasts(group.groupId))
+                delay(GROUP_CAST_LOOK_MS)
+            }
+        }.distinctUntilChanged()
+            .onEach(casting)
+    return combine(group.members.map { m -> mesh.linkTo(m) { false } }) { it.toList() }
+        .combine(casts) { links, on -> links.map { groupLink(it, on) }.minByOrNull { it.ordinal } ?: TalkLink.NONE }
+}
+
+/**
+ * One member's [TalkLink] as a group frame goes: a radio link or a radio path as it is, and a direct link or a relay as
+ * the relay where this phone [casts] the group's frames (ADR 2026-12.f92p), else none.
+ */
+internal fun groupLink(
+    link: TalkLink,
+    casts: Boolean,
+): TalkLink =
+    when (link) {
+        TalkLink.DIRECT, TalkLink.MESH -> link
+        TalkLink.DIRECT_LINK, TalkLink.SPOOL, TalkLink.NONE -> if (casts) TalkLink.SPOOL else TalkLink.NONE
+    }
 
 /**
  * A group session's talk key, beaconed from the join until the session ends ([beacon], `MeshManager.sendGroupTalkKey`):

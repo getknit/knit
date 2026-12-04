@@ -481,7 +481,8 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     `GroupCallManager.FRESH_MS` from this phone's clock), `GROUP_CALL_REFUSED` / `GROUP_CALL_UNOPENED` /
     `GROUP_CALL_MALFORMED` (beacons), `GROUP_TALK_UNOPENED` (chunks) and `ONE_HOP_UNVERIFIED` (a `gcall` or `gtalk`
     delivered here but not relayed, its signature not verified against a pinned key). A group call's lane invite (ADR
-    2026-12.fc65) counts `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` on a build that reads it, and nothing for an
+    2026-12.fc65) counts `GROUP_LANE_UNOPENED` / `GROUP_LANE_MALFORMED` on a build that reads it, `GROUP_LANE_FROM_SPOOL`
+    for one that came off a spool (no build casts one, ADR 2026-12.f92p), and nothing for an
     invite it cannot open (not in the call, a kid not held, an older kid); a lab build from before the invite counts
     `GROUP_CALL_UNOPENED` once per invite, so on a mixed bench that count rises with the host's invite cadence and is not
     a beacon failure. A phone in a session answers a 1:1 call busy. The oracle is logcat under

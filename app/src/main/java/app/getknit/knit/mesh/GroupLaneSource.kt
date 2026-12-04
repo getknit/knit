@@ -43,4 +43,11 @@ interface GroupLanePort {
 
     /** [sender]'s beacon (or invite) reached this phone over a radio: a host answers one off its lane with its invite. */
     fun onHereHeard(sender: String)
+
+    /**
+     * Whether [sender] is a member of the session this lane serves (its roster less departed, blocked and unaccepted
+     * members): what a radio copy needs before the lane takes it when the pipeline's verdict on its frame is not in hand —
+     * its cast came first (ADR 2026-12.f92p). Fails closed.
+     */
+    fun admits(sender: String): Boolean = false
 }

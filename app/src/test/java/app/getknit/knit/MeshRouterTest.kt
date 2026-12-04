@@ -1603,4 +1603,189 @@ class MeshRouterTest {
         /** The signature byte the guarded cases' fake verifier refuses. */
         const val BAD_SIG: Byte = 9
     }
+
+    // ---- a group call's frames cast through a spool (ADR 2026-12.f92p) ----
+
+    private val spoolSource = "spool:ws://relay.example/spool/v1"
+
+    // More casts than either late-relay memo keeps (`ONE_HOP_SPENT_MAX`, `ONE_HOP_CAST_MAX`: 256 each).
+    private val castFlood = 300
+
+    // [wire] as a spool's cast delivers it: to this phone alone, flooded nowhere (`ScopeFrames.openCast`).
+    private fun asCast(wire: WireEnvelope) = WireEnvelope(ttl = 0, hops = 0, relay = false, sig = wire.sig, signed = wire.signed)
+
+    /**
+     * A cast often beats Bluetooth here, and then the radio copy is a duplicate: it must still be relayed one hop and
+     * handed over once, as a first copy, to what reads the radios' first copies (the walkie's radio path, the lane), or
+     * members two hops out lose the chunk and the cast never stops. Spent or not, the first radio copy that verifies is
+     * handed over; the first with its hop left is relayed; a copy off a spool never is.
+     */
+    @Test
+    fun aGroupWalkieFrameCastFirstLeavesItsRadioCopyTheRelayAndAFirstCopysWorkOnce() =
+        runTest {
+            for (type in listOf(FrameType.GROUP_CALL, FrameType.GROUP_TALK)) {
+                val transport = RecordingTransport(setOf("a", "x", "f"))
+                val handed = mutableListOf<Pair<String, Boolean>>()
+                val router =
+                    MeshRouter(
+                        transport,
+                        this,
+                        jitter = { 0L },
+                        verifyOneHop = { _, _ -> true },
+                        onRadioAfterCast = { _, _, from, _, onLink -> handed += from to onLink },
+                    ) { _, _, _, _, _, _ -> }
+
+                val (wire, env) = frame("$type-cast", ttl = 1, type = type)
+                router.handleInbound(asCast(wire), env, fromNodeId = spoolSource)
+                advanceUntilIdle()
+                assertTrue("$type: a cast copy goes nowhere", transport.sent.isEmpty())
+                router.handleInbound(wire, env, fromNodeId = "a", onLink = true)
+                advanceUntilIdle()
+                assertEquals(type, listOf("x", "f"), sentTo(transport, "$type-cast"))
+                assertEquals(type, listOf("a" to true), handed)
+                router.handleInbound(wire.relayed(), env, fromNodeId = "x", onLink = true)
+                advanceUntilIdle()
+                assertEquals("$type: handed over once", 1, handed.size)
+
+                // A neighbour's relay comes before the speaker's own: it is handed over, and the speaker's is relayed.
+                val (late, lateEnv) = frame("$type-cast-late", ttl = 1, type = type)
+                router.handleInbound(asCast(late), lateEnv, fromNodeId = spoolSource)
+                router.handleInbound(late.relayed(), lateEnv, fromNodeId = "x", onLink = true)
+                advanceUntilIdle()
+                assertEquals(type, "x" to true, handed.last())
+                assertTrue(type, sentTo(transport, "$type-cast-late").isEmpty())
+                router.handleInbound(late, lateEnv, fromNodeId = "a", onLink = true)
+                advanceUntilIdle()
+                assertEquals(type, listOf("f"), sentTo(transport, "$type-cast-late"))
+                assertEquals("$type: still handed over once", 2, handed.size)
+            }
+        }
+
+    /**
+     * The cast copy's delivery decrypts and may take a while; a radio copy that comes meanwhile must find the relay armed
+     * already (the lab, 2026-12-03: one chunk in twelve was lost to a member two hops out).
+     */
+    @Test
+    fun aRadioCopyThatComesWhileTheCastCopyIsStillBeingDeliveredIsRelayed() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val delivering = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            val router =
+                MeshRouter(transport, this, jitter = { 0L }, verifyOneHop = { _, _ -> true }) { _, _, from, _, _, _ ->
+                    if (from == spoolSource) {
+                        delivering.complete(Unit)
+                        released.await()
+                    }
+                }
+            val (wire, env) = frame("cast-slow", ttl = 1, type = FrameType.GROUP_TALK)
+            val cast = launch { router.handleInbound(asCast(wire), env, fromNodeId = spoolSource) }
+            delivering.await()
+            router.handleInbound(wire, env, fromNodeId = "a", onLink = true)
+            released.complete(Unit)
+            cast.join()
+            advanceUntilIdle()
+            assertEquals(listOf("x", "f"), sentTo(transport, "cast-slow"))
+        }
+
+    /** Casts fill a memo of their own: a far member's bursts never push out the late relay a neighbour's copy armed. */
+    @Test
+    fun castFirstFramesNeverPushALinkSpentLateRelayOut() =
+        runTest {
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val router =
+                MeshRouter(
+                    transport,
+                    this,
+                    jitter = { 0L },
+                    verifyOneHop = { _, _ -> true },
+                    // Room for the whole flood at the meter, so every cast reaches the memo.
+                    castWalkieBudget = IngressBudget(castFlood, castFlood, { 0L }) { IngressBudget.isGroupWalkie(it) },
+                ) { _, _, _, _, _, _ -> }
+            val (late, lateEnv) = frame("spent-first", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(late.relayed(), lateEnv, fromNodeId = "x", onLink = true)
+            repeat(castFlood) { i ->
+                val (cast, castEnv) = frame("cast-$i", ttl = 1, type = FrameType.GROUP_TALK)
+                router.handleInbound(asCast(cast), castEnv, fromNodeId = spoolSource)
+            }
+            router.handleInbound(late, lateEnv, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(listOf("f"), sentTo(transport, "spent-first"))
+        }
+
+    @Test
+    fun aRadioCopyBehindACastIsHandedOverAndRelayedOnlyOnceItVerifies() =
+        runTest {
+            val metrics = MeshMetrics()
+            val transport = RecordingTransport(setOf("a", "x", "f"))
+            val handed = mutableListOf<String>()
+            val forged = byteArrayOf(1)
+            val router =
+                MeshRouter(
+                    transport,
+                    this,
+                    metrics = metrics,
+                    jitter = { 0L },
+                    verifyOneHop = { wire, _ -> !wire.sig.contentEquals(forged) },
+                    onRadioAfterCast = { _, _, from, _, _ -> handed += from },
+                ) { _, _, _, _, _, _ -> }
+
+            val (wire, env) = frame("cast-forged", ttl = 1, type = FrameType.GROUP_TALK)
+            router.handleInbound(asCast(wire), env, fromNodeId = spoolSource)
+            router.handleInbound(WireEnvelope(ttl = 1, hops = 0, sig = forged, signed = wire.signed), env, fromNodeId = "x", onLink = true)
+            advanceUntilIdle()
+            assertTrue(handed.isEmpty())
+            assertTrue(transport.sent.isEmpty())
+            assertEquals(1L, metrics.frames().dropsByReason[DropReason.ONE_HOP_UNVERIFIED])
+            router.handleInbound(wire, env, fromNodeId = "a", onLink = true)
+            advanceUntilIdle()
+            assertEquals(listOf("a"), handed)
+            assertEquals(listOf("x", "f"), sentTo(transport, "cast-forged"))
+        }
+
+    /**
+     * A spool's casts are metered per (spool, sender) in a meter of their own: one member talking at the burst's limit
+     * never silences another on the same spool, and never spends a radio link's tokens.
+     */
+    @Test
+    fun aSpoolsGroupWalkieCastsAreMeteredPerSenderApartFromTheRadios() =
+        runTest {
+            val metrics = MeshMetrics()
+            val delivered = mutableListOf<String>()
+            val router =
+                MeshRouter(
+                    RecordingTransport(setOf("a")),
+                    this,
+                    metrics = metrics,
+                    jitter = { 0L },
+                    // A stopped clock, so no token comes back while the burst is spent.
+                    walkieBudget = IngressBudget.groupWalkie(clock = { 0L }),
+                    castWalkieBudget = IngressBudget.groupWalkie(clock = { 0L }),
+                ) { _, env, _, _, _, _ -> delivered += env.id }
+
+            fun cast(
+                label: String,
+                sender: String,
+            ): Pair<WireEnvelope, RelayEnvelope> {
+                val env =
+                    RelayEnvelope(
+                        type = FrameType.GROUP_TALK,
+                        id = frameIdOf(label),
+                        senderId = sender,
+                        sentAt = 0L,
+                        payload = ByteArray(0),
+                    )
+                return WireEnvelope(ttl = 0, hops = 0, relay = false, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(env)) to env
+            }
+            repeat(IngressBudget.GROUP_WALKIE_BURST + 1) { i ->
+                val (wire, env) = cast("talker-$i", "talker")
+                router.handleInbound(wire, env, fromNodeId = spoolSource)
+            }
+            assertEquals(IngressBudget.GROUP_WALKIE_BURST, delivered.size)
+            assertEquals(1L, metrics.frames().dropsByReason[DropReason.INGRESS_REFUSED])
+            val (other, otherEnv) = cast("other-0", "other")
+            assertTrue(router.handleInbound(other, otherEnv, fromNodeId = spoolSource))
+            val (radio, radioEnv) = frame("radio-0", ttl = 1, type = FrameType.GROUP_TALK)
+            assertTrue(router.handleInbound(radio, radioEnv, fromNodeId = "a", onLink = true))
+        }
 }

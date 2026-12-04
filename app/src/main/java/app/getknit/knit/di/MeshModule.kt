@@ -713,9 +713,14 @@ val meshModule =
                 // never-throwing way, to the group session and the call layer; nothing without it. Every beacon of a group
                 // this phone holds reaches the call layer, joined or not: one for a session it is not in is an offer.
                 groupWalkieWired = GROUP_WALKIE_WIRED,
-                onGroupBeacon = { sender, groupId, beacon, stamp ->
+                // ADR 2026-12.f92p: where group casts are wired, every group-form HERE carries its cast flag.
+                groupCastsWired = GROUP_CASTS_WIRED,
+                groupTalkWanted = { groupId, sender ->
+                    GROUP_CASTS_WIRED && getKoin().getOrNull<GroupCallManager>()?.hearsFrom(groupId, sender) == true
+                },
+                onGroupBeacon = { sender, groupId, beacon, stamp, cast ->
                     GROUP_WALKIE_WIRED &&
-                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onBeacon(sender, groupId, beacon, stamp) == true }
+                        runCatching { getKoin().getOrNull<GroupCallManager>()?.onBeacon(sender, groupId, beacon, stamp, cast) == true }
                             .onFailure { Log.w("KnitCall", "group call beacon dropped: ${it.javaClass.simpleName}") }
                             .getOrDefault(false)
                 },

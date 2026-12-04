@@ -385,3 +385,9 @@ still shows the best link any member's chunk would take (`WalkieTalk.linking`).
 
 Carrying a group's chunks over Wi-Fi Aware would take a broadcast that prefers it per member and a held link that
 outlasts its window. Both are still open.
+
+## Amendment 2026-12-03 — casts through a spool
+
+C-3.15-13's "a group session takes no casts" no longer holds where group casts are on: a member casts its own frames
+through the spool into the group's scope for the members no radio reaches. ADR 2026-12.f92p records it, with the rules
+that keep a member who left from hearing the call from anywhere (`docs/VOICE_CALLS.md` C-3.15-20).

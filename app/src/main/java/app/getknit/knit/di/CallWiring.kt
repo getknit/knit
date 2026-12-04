@@ -52,6 +52,7 @@ import app.getknit.knit.call.VoxSensitivity
 import app.getknit.knit.call.WalkieRoute
 import app.getknit.knit.call.WalkieTranscriber
 import app.getknit.knit.call.beaconRound
+import app.getknit.knit.call.castAsk
 import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
@@ -205,6 +206,13 @@ const val GROUP_WALKIE_WIRED: Boolean = WALKIE_WIRED && BuildConfig.GROUP_MESH_C
  */
 const val GROUP_LANE_WIRED: Boolean = GROUP_WALKIE_WIRED && BuildConfig.GROUP_LANE
 
+/**
+ * A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
+ * 2026-12.f92p): debug-first (`BuildConfig.GROUP_CASTS`) until its device trial passes. Off, nothing of a group call is
+ * cast and the cast set drops a group cast unread. No capability bit: an older build's cast set drops one too.
+ */
+const val GROUP_CASTS_WIRED: Boolean = GROUP_WALKIE_WIRED && BuildConfig.GROUP_CASTS
+
 /** The Calls screen's route and Settings row: which incoming calls it takes, then its live rows and speech section. */
 const val CALL_SETTINGS_WIRED: Boolean = CALLS_WIRED
 
@@ -306,7 +314,10 @@ private fun Scope.callManager(): CallManager {
 // The group walkie's group frame and key beacon (GROUP_WALKIE_WIRED), under this phone's talk key for the session.
 private fun Scope.groupSend(): suspend (String, ByteArray) -> Int? =
     if (GROUP_WALKIE_WIRED) {
-        { sid, chunk -> get<GroupCallManager>().ownKey()?.let { get<MeshManager>().sendGroupTalk(sid, it, chunk) } }
+        { sid, chunk ->
+            val calls = get<GroupCallManager>()
+            calls.ownKey()?.let { get<MeshManager>().sendGroupTalk(sid, it, chunk, calls.castAsk()) }
+        }
     } else {
         { _, _ -> null }
     }
@@ -314,7 +325,7 @@ private fun Scope.groupSend(): suspend (String, ByteArray) -> Int? =
 // A session's LEAVE beacon (`MeshManager.sendGroupCallLeave`), for the session left.
 private fun Scope.groupLeave(): suspend (String, String, Int) -> Boolean =
     if (GROUP_WALKIE_WIRED) {
-        { groupId, sid, kid -> get<MeshManager>().sendGroupCallLeave(groupId, sid, kid) }
+        { groupId, sid, kid -> get<MeshManager>().sendGroupCallLeave(groupId, sid, kid, get<GroupCallManager>().castAsk()) }
     } else {
         { _, _, _ -> false }
     }
@@ -325,11 +336,12 @@ private fun Scope.groupBeacon(): suspend (String, String) -> Boolean =
     if (GROUP_WALKIE_WIRED) {
         { groupId, sid ->
             val mesh = get<MeshManager>()
-            get<GroupCallManager>()
+            val calls = get<GroupCallManager>()
+            calls
                 .beaconRound(
                     groupId,
                     sid,
-                    sendHere = { key -> mesh.sendGroupTalkKey(groupId, sid, key) },
+                    sendHere = { key -> mesh.sendGroupTalkKey(groupId, sid, key, calls.castAsk()) },
                     sendPairwise = { member, key, owed -> mesh.sendGroupTalkKeyTo(groupId, sid, member, key, owed) },
                 ).also { if (GROUP_LANE_WIRED) getOrNull<GroupLaneController>()?.onHereSent() }
         }
@@ -849,6 +861,17 @@ private fun Scope.talkLinks(): TalkLinks =
                 transport.slowLinkTo(peerId) -> TalkPath.BLUETOOTH_CODED
                 else -> TalkPath.BLUETOOTH
             }
+        }
+
+        // ADR 2026-12.f92p: a member no call frame of which came over a radio lately has no radio way for a group frame.
+        override fun groupPathTo(peerId: String): TalkPath =
+            if (get<MeshManager>().groupRadioPath(peerId)) pathTo(peerId, peerTicketed = false) else TalkPath.NONE
+
+        // ADR 2026-12.f92p: what the group sends cast on, read for the call screen's label.
+        override suspend fun groupCasts(groupId: String): Boolean {
+            if (!GROUP_CASTS_WIRED) return false
+            val calls = getOrNull<GroupCallManager>() ?: return false
+            return get<MeshManager>().groupCastsNow(groupId, calls.castUnlocked(), calls.castKeySafe())
         }
     }
 

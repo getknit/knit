@@ -402,6 +402,13 @@ class ScopeSync(
     // its only second chance once custody refused it. Read right after [deliver] admitted the copy, so the answer is that
     // copy's own. The default says no.
     private val openLater: (String) -> Boolean = { false },
+    // Whether a group mesh call's frames ride the group's scope as casts (ADR 2026-12.f92p, `CallWiring.GROUP_CASTS_WIRED`):
+    // off, the cast set is the DM walkie's alone, both ways. The default is off, which is every test that does not ask.
+    private val groupCasts: Boolean = false,
+    // Whether the call layer holds a talk key from this sender in a session of this group (groupId, senderId): a `gtalk`
+    // cast it does not is dropped before its signature is checked, so a member casting junk chunks costs every online
+    // member an AEAD open and no more (ADR 2026-12.f92p, the security design pass). The default wants every chunk.
+    private val groupTalkWanted: (String, String) -> Boolean = { _, _ -> true },
 ) {
     private val workers = ConcurrentHashMap<String, Worker>()
     private val sealCache = SealCache(SEAL_CACHE_MAX)
@@ -775,6 +782,45 @@ class ScopeSync(
 
     /** The peer's current DM scope, the one a cast rides: never a retiring one, never the pair scope. */
     private fun castScope(peerId: String): Scope? = scopes.firstOrNull { it.peerId == peerId && !it.retiring && !it.pair }
+
+    /**
+     * Whether a group mesh call's frame of [groupId]'s could be cast now (ADR 2026-12.f92p): group casts are on, and
+     * some connected spool advertised `cast`, has answered the SUB of the group's current scope, and — where its HELLO
+     * gates casts — sees this phone holding a cast ticket there, or [unlocked]: a member of the call said in its HERE
+     * that it holds one (C-7.7-9). Lock-free and synchronous, like [canCast], so the call can ask before it seals.
+     */
+    fun canCastGroup(
+        groupId: String,
+        unlocked: Boolean,
+    ): Boolean {
+        if (!groupCasts) return false
+        val scope = groupCastScope(groupId) ?: return false
+        return workers.values.any { it.canCast(scope, unlocked) }
+    }
+
+    /**
+     * Casts one signed group call frame of [groupId]'s into the group's current scope through every connected spool
+     * that would carry it ([canCastGroup]), and returns how many took it. [cast]'s rules otherwise: sealed once, never
+     * under a round lock, never a request. Only this phone's own `gcall` or `gtalk`, addressed to nobody (the cast set's
+     * group arm, outward).
+     */
+    suspend fun castGroup(
+        groupId: String,
+        unlocked: Boolean,
+        env: RelayEnvelope,
+        sig: ByteArray,
+        signed: ByteArray,
+    ): Int {
+        if (!groupCasts) return 0
+        val scope = groupCastScope(groupId) ?: return 0
+        if (!ScopeFrames.castEligible(env, selfId(), scope, inbound = false, groupCasts = true)) return 0
+        val data = ScopeFrames.sealCast(scope, sig, signed)
+        return workers.values.count { it.castOut(scope, data, unlocked) }
+    }
+
+    /** The group's current scope, the one its call's casts ride: never a retiring one, a pair scope or a commons. */
+    private fun groupCastScope(groupId: String): Scope? =
+        scopes.firstOrNull { it.groupId == groupId && !it.retiring && !it.pair && it.commonsId == null }
 
     /**
      * Sends one signed frame of [conversationId]'s as a sig through every connected spool that would carry it (§7.8) and
@@ -3287,7 +3333,10 @@ class ScopeSync(
             val maxBytes = conn.cast?.maxBytes ?: return
             if (cast.data.size > maxBytes) return
             val scope = mine(scopes, conn).firstOrNull { it.idHex == hex(cast.scope) } ?: return
-            val opened = ScopeFrames.openCast(scope, selfId(), cast.data) ?: return
+            val opened = ScopeFrames.openCast(scope, selfId(), cast.data, groupCasts) ?: return
+            // A group call's chunk nobody here could open never costs a signature check (ADR 2026-12.f92p).
+            val group = scope.groupId
+            if (group != null && opened.env.type == FrameType.GROUP_TALK && !groupTalkWanted(group, opened.env.senderId)) return
             if (!canCarry(opened.wire, opened.env)) return
             deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
         }

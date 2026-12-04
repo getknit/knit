@@ -23,6 +23,7 @@ import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.TurnSource
 import app.getknit.knit.call.beaconRound
+import app.getknit.knit.call.castAsk
 import app.getknit.knit.clampToUtf16
 import app.getknit.knit.contacts.ContactCards
 import app.getknit.knit.contacts.ContactImporter
@@ -377,6 +378,10 @@ class MeshLab {
         // With [internet]: the home network the node joins ([lan]), shared with the nodes already on it. Null puts it
         // behind a NAT of its own.
         lan: LabInternet.Lan? = null,
+        // A group mesh call's frames cast through [spool] into the group's scope (ADR 2026-12.f92p), as
+        // `GROUP_CASTS_WIRED` builds the manager: every group-form HERE carries its cast flag, and the group sends cast for
+        // the members no radio reaches. False builds the node as before.
+        groupCasts: Boolean = false,
     ): LabNode {
         val started = System.nanoTime()
         require(air == null || meshcore == null) { "$name: one board kind a node" }
@@ -413,6 +418,7 @@ class MeshLab {
                 internet = internet?.let { labInternet().phone(it, lan) },
                 meshcoreAir = meshcore,
                 meshcoreFragIds = fragIds,
+                groupCasts = groupCasts,
             )
         nodes += node
         node.answerPeers = { nodes.mapNotNull { other -> other.nodeId.takeIf { it != node.nodeId } } }
@@ -1593,6 +1599,7 @@ class LabNode internal constructor(
     // The MeshCore air this node's board is on ([MeshLab.node]'s `meshcore`), and its plane's fragment-id source; null: none.
     private val meshcoreAir: FakeMeshcoreAir? = null,
     private val meshcoreFragIds: (() -> Int)? = null,
+    private val groupCasts: Boolean = false,
 ) {
     /** [delegate], or its chaos-lagged form when the lab runs under [chaos]. */
     private fun dispatcher(delegate: CoroutineDispatcher): CoroutineDispatcher = chaos?.dispatcher(delegate) ?: delegate
@@ -2473,8 +2480,10 @@ class LabNode internal constructor(
                 // group call layer (an offer, a here's key, a leave), the key a chunk opens with, and each opened chunk to the
                 // call layer.
                 groupWalkieWired = true,
-                onGroupBeacon = { sender, groupId, beacon, stamp ->
-                    val took = groupCalls.onBeacon(sender, groupId, beacon, stamp)
+                groupCastsWired = groupCasts,
+                groupTalkWanted = { groupId, sender -> groupCalls.hearsFrom(groupId, sender) },
+                onGroupBeacon = { sender, groupId, beacon, stamp, cast ->
+                    val took = groupCalls.onBeacon(sender, groupId, beacon, stamp, cast)
                     groupBeaconsHeard += HeardBeacon(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
                     took
                 },
@@ -2575,7 +2584,7 @@ class LabNode internal constructor(
                 try {
                     val sent =
                         left.sendLeave &&
-                            runCatching { manager.sendGroupCallLeave(left.groupId, left.sid, left.kid) }
+                            runCatching { manager.sendGroupCallLeave(left.groupId, left.sid, left.kid, calls.castAsk()) }
                                 .onFailure { if (it is CancellationException) throw it }
                                 .getOrDefault(false)
                     if (sent) groupLeavesSent += left
@@ -3379,7 +3388,7 @@ class LabNode internal constructor(
         return groupCalls.beaconRound(
             groupId,
             session.id,
-            sendHere = { key -> manager.sendGroupTalkKey(groupId, session.id, key) },
+            sendHere = { key -> manager.sendGroupTalkKey(groupId, session.id, key, groupCalls.castAsk()) },
             sendPairwise = { member, key, owed -> manager.sendGroupTalkKeyTo(groupId, session.id, member, key, owed) },
         )
     }
@@ -3390,7 +3399,7 @@ class LabNode internal constructor(
      */
     suspend fun leaveGroupWithCall(groupId: String): Boolean {
         val left = groupCalls.leaveGroup(groupId)
-        val sent = left != null && manager.sendGroupCallLeave(groupId, left.sid, left.kid)
+        val sent = left != null && manager.sendGroupCallLeave(groupId, left.sid, left.kid, groupCalls.castAsk())
         if (sent) groupLeavesSent += checkNotNull(left)
         leaveGroup(groupId)
         return sent
@@ -3412,7 +3421,7 @@ class LabNode internal constructor(
     suspend fun sendGroupTalk(chunk: ByteArray): Boolean {
         val session = groupCalls.state.value ?: return false
         val key = groupCalls.ownKey() ?: return false
-        return manager.sendGroupTalk(session.id, key, chunk) != null
+        return manager.sendGroupTalk(session.id, key, chunk, groupCalls.castAsk()) != null
     }
 
     /**

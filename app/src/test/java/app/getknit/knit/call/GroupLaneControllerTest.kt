@@ -161,6 +161,27 @@ class GroupLaneControllerTest {
             assertEquals(2, rig.mesh.invites.size)
         }
 
+    /**
+     * A radio copy behind a cast (ADR 2026-12.f92p) goes up the lane only from a member of the session as the call layer
+     * admits it, whatever the pipeline still has to say of its cast: never from someone not in the roster (a member who
+     * left, a stranger), and from nobody once the session ends.
+     */
+    @Test
+    fun theLaneAdmitsARadioCopyBehindACastOnlyFromAMemberOfTheSession() =
+        runTest {
+            val rig = Rig(this)
+            assertFalse("no session", rig.controller.admits("bob"))
+            rig.session(inCall = setOf(ME, "bob"))
+            runCurrent()
+            assertTrue(rig.controller.admits("bob"))
+            assertTrue("in the roster, not yet heard in the call", rig.controller.admits("carol"))
+            assertTrue(rig.controller.admits(ME))
+            assertFalse("not a member", rig.controller.admits("mallory"))
+            rig.calls.value = null
+            runCurrent()
+            assertFalse(rig.controller.admits("bob"))
+        }
+
     @Test
     fun aMemberHoldingAnothersKeyRaisesAGroupOnlyAfterWaitingForAnInvite() =
         runTest {
