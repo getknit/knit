@@ -279,10 +279,10 @@ doc). **Don't start a deferred item without explicit direction.**
     types; a record line; transcripts naming their speaker. Still owed before a stable release: the field trial (a member
     reached only through a relay, Coded PHY at range, loss and delay against the Phase 1 targets, battery), a clock-skew
     trial and #355's packet sizes.
-  - **Group casts** (ADR 2026-12.f92p, C-3.15-20, `BuildConfig.GROUP_CASTS`, debug-first): built 2026-12-03 on
-    `feat/group-casts`. A member casts its own frames into the group's scope for members no radio reaches. Owed: the
-    device trial (a member online but out of range, the all-in-range control, a ticketed relay, a two-hop chain, a lane
-    whose host takes the cast first). Still open: a bridge between the spool and the radios or the lane for members with
+  - **Group casts** (ADR 2026-12.f92p, C-3.15-20, `BuildConfig.GROUP_CASTS`): built 2026-12-03, in every build since
+    2.14.0-alpha.1 (the ADR's 2026-12-04 amendment). A member casts its own frames into the group's scope for members
+    no radio reaches. The three-phone trial of 2026-12-03 passed; owed before a stable release: its departure, two-hop
+    chain and lane-host-casts-first legs (a fourth phone), #380 and #381. Still open: a bridge between the spool and the radios or the lane for members with
     no Internet; the pairwise HERE as a cast on the pair's DM scope; direct links for group calls.
   - **Phase 3:** more than one hop, aggregated loss reports,
     and a full-duplex live conference on a Wi-Fi Direct group among neighbours.

@@ -8,8 +8,8 @@ topics: [calls, spool, wire, groups]
 
 # ADR 2026-12.f92p — a group mesh call crosses a spool as casts where a member has no radio path
 
-Status: Proposed (2026-12-03); behind `BuildConfig.GROUP_CASTS` (`-PgroupCasts=`), on in debug builds and off in
-release until a device trial passes
+Status: Accepted (2026-12-04); in every build since 2.14.0-alpha.1 (`BuildConfig.GROUP_CASTS`, the amendment of
+2026-12-04), with three legs of its device trial still owed before a stable release (`-PgroupCasts=false` turns it off)
 
 **What was observed.** A group mesh call (ADR 2026-11.ry36, `docs/VOICE_CALLS.md` §3.15) reaches only the members in
 radio range. Its `gcall` beacons and `gtalk` chunks go over the phone radios, one relay hop, and over the call's Wi-Fi
@@ -184,3 +184,20 @@ HERE as a cast on the pair's DM scope; direct links for group calls.
   cast first still lets an island relay reach a member two hops out; two members on the radios but two hops apart stop
   casting once each hears the other; a lane host that takes a cast first still uplinks the radio copy; a member who
   left gets no cast while the re-mint is owed; and a cast is never handed on to the radios.
+
+## Amendment 2026-12-04 — an alpha ships it
+
+**What was decided.** The maintainer turned group casts on in release builds for 2.14.0-alpha.1, on the three-phone
+trial of 2026-12-03 (`/media/walter/data/knit-trials/2026-12-03-group-casts/RESULTS.md`): a member off the radios
+heard the call and was heard through the relay with no chunk skipped, a call with every member in range cast nothing,
+and an offer reached two members through the relay alone within 4 s. The legs that need a fourth phone were not run.
+An alpha reaches testers who chose it, and those legs stay owed before a stable release.
+
+**What changed.** `groupCastsInRelease` defaults to on, so `BuildConfig.GROUP_CASTS` follows `GROUP_MESH_CALLS` in
+every build (off in the slim APK with it); `-PgroupCasts=false` still turns it off. A release build casts a member's
+own `gtalk`, HERE and LEAVE into the group's scope as C-3.15-20 says, and takes the group casts it receives.
+
+**Still owed before a stable release.** The trial's three unrun legs: a departure, then no cast until the re-mint; a
+cast first at the relay while a radio relay reaches an offline member; a lane host taking the cast first. And the two
+follow-ups the trial filed: #380, a call started by a member without a ticket is never offered to a remote ticket
+holder on a gated relay; #381, a cast a member's ticket unlocks goes out on every relay the phone is on.
