@@ -591,10 +591,10 @@ in `WIRE_COMPAT.md` then and take it off this list.
 **What.** The enforcement half of ADR 2026-11.d97g (Proposed). Its Phase 1 ships post-quantum confidentiality
 additively, before any break:
 
-- PQXDH as DM scheme v4: an ML-KEM-768 prekey mixed into the X3DH root.
+- PQXDH as DM scheme v4: an ML-KEM-1024 prekey mixed into the X3DH root.
 - A post-quantum pair secret for the LoRa compact DM.
 - An X-Wing link key share.
-- An ML-DSA-65 identity key that the classical identity endorses and peers pin.
+- An ML-DSA-87 identity key (or SLH-DSA, still open) that the classical identity endorses and peers pin.
 
 This item is what only a break can do with it:
 
