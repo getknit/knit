@@ -102,6 +102,7 @@ import app.getknit.knit.di.LIVE_CALLS_WIRED
 import app.getknit.knit.di.WALKIE_WIRED
 import app.getknit.knit.di.demoGoRequested
 import app.getknit.knit.di.loraPlane
+import app.getknit.knit.di.setDemoNearby
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.displayNameFor
 import app.getknit.knit.mesh.FastPathDrop
@@ -3561,8 +3562,17 @@ class DebugBridgeReceiver :
      * - `hangup`: the peer hangs up.
      * - `answer --el ms <n>`: how long a peer this phone rings waits before it answers; negative leaves it ringing.
      * - `captions --ez on true|false`: a live call's CC button, remembered from call to call.
+     * - `group --es group <id|name> [--es members <id,id>]`: the group's other members (or those named) join its call
+     *   ([DemoCalls.groupJoin]): the screen's, once `…debug.CALL --es op groupstart` has it in one, else a call of their
+     *   own that the screen is offered (the heads-up, the thread's card). It accepts them first, since a call plays only
+     *   accepted members: run it before the screen joins. Replies the members in it.
+     * - `groupsay --es peer <id> --es line <name>`: that member says a bundled line as a burst into the screen's group
+     *   call: the strip rings them and the talk line names them. In the background, as `say`.
+     * - `groupleave --es group <id|name> --es peer <id>`: that member leaves the group's call.
+     * - `nearby --es peer <id> --ez on true|false`: puts a peer in the demo's radio range or takes it out, for a walkie's
+     *   link notice (a group's reads its members'). Replies the nodes in range.
      */
-    @Suppress("ReturnCount") // a flat dispatch over the ops
+    @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // a flat dispatch over the ops
     private suspend fun handleDemoCall(
         context: Context,
         intent: Intent,
@@ -3609,8 +3619,63 @@ class DebugBridgeReceiver :
                 return reply("ok", "captions ${intent.getBooleanExtra("on", true)}")
             }
 
+            "group" -> {
+                if (!GROUP_WALKIE_WIRED) return reply("error", "this build wires no group walkie")
+                val asked = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
+                val group = groupNamed(asked).getOrElse { return reply("error", it.message.orEmpty()) }
+                val me = getKoin().get<Identity>().nodeId()
+                val departed = GroupMembersStore.decode(group.departed).toSet()
+                val others = GroupMembersStore.decode(group.members).filter { it != me && it !in departed }
+                val named =
+                    intent
+                        .getStringExtra("members")
+                        ?.split(',')
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                val unknown = named.orEmpty().filterNot { it in others }
+                if (unknown.isNotEmpty()) return reply("error", "not other members of ${group.groupId}: $unknown")
+                val joining = named ?: others
+                // A group call plays and sends only to members this phone has accepted (ADR 2026-11.ry36), and sharing a
+                // group is not that: the demo accepts the members it brings in, as a user who has talked with them has.
+                // Run it before the screen joins, which takes the members accepted then.
+                val settings = getKoin().get<SettingsStore>()
+                val accepted = settings.acceptedConversations.first()
+                joining.filterNot { it in accepted }.forEach { settings.accept(it) }
+                val count = DemoCalls.groupJoin(group.groupId, joining)
+                return reply("ok", "$count in the call").put("groupId", group.groupId).put("members", JSONArray(joining))
+            }
+
+            "groupsay" -> {
+                val peer = intent.getStringExtra("peer") ?: return reply("error", "missing 'peer' extra")
+                val line = intent.getStringExtra("line") ?: return reply("error", "missing 'line' extra")
+                // Seconds of audio, as `say`: on the app scope, and this replies at once.
+                scope.launch {
+                    if (!DemoCalls.groupSay(
+                            peer,
+                            line,
+                        )
+                    ) {
+                        Log.w(TAG, "groupsay: $peer is not in this phone's group call, or no line '$line'")
+                    }
+                }
+                return reply("ok", "$peer says '$line'")
+            }
+
+            "groupleave" -> {
+                val peer = intent.getStringExtra("peer") ?: return reply("error", "missing 'peer' extra")
+                val asked = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
+                val group = groupNamed(asked).getOrElse { return reply("error", it.message.orEmpty()) }
+                return reply(if (DemoCalls.groupLeave(group.groupId, peer)) "ok" else "error", "$peer left")
+            }
+
+            "nearby" -> {
+                val peer = intent.getStringExtra("peer") ?: return reply("error", "missing 'peer' extra")
+                val inRange = setDemoNearby(peer, intent.getBooleanExtra("on", true))
+                return reply("ok", "${inRange.size} in range").put("nearby", JSONArray(inRange.toList()))
+            }
+
             else -> {
-                return reply("error", "op must be ring|say|talk|mic|hangup|answer|captions").put(
+                return reply("error", "op must be ring|say|talk|mic|hangup|answer|captions|group|groupsay|groupleave|nearby").put(
                     "call",
                     calls.state.value
                         ?.phase
@@ -3627,12 +3692,7 @@ class DebugBridgeReceiver :
     ): JSONObject {
         if (!GROUP_WALKIE_WIRED) return reply("error", "this build wires no group walkie")
         val asked = intent.getStringExtra("group") ?: return reply("error", "missing 'group' extra")
-        // By its id, or by the name it was given (a renamed group's shared name), which must name one group this phone is in.
-        val repository = getKoin().get<GroupRepository>()
-        val joinable = repository.observeGroups().first().filterNot { it.left }
-        val named = joinable.filter { it.name.equals(asked, ignoreCase = true) }
-        if (named.size > 1) return reply("error", "'$asked' names ${named.size} groups: ${named.joinToString(",") { it.groupId }}")
-        val group = joinable.firstOrNull { it.groupId == asked } ?: named.singleOrNull() ?: return reply("error", "no group $asked")
+        val group = groupNamed(asked).getOrElse { return reply("error", it.message.orEmpty()) }
         val groupId = group.groupId
         // The group's call as its chat's Mesh call button joins it (the offered session, or a new one), unless `--es
         // session` names one; the call screen opens as a call's, and it starts the microphone's service once RECORD_AUDIO
@@ -3645,6 +3705,27 @@ class DebugBridgeReceiver :
             .put("groupId", groupId)
             .put("members", JSONArray(joined.members))
             .put("screen", joined.joined && foreground)
+    }
+
+    /**
+     * The group [asked] names: by its id, or by the name it was given (a renamed group's shared name), which must name one
+     * group this phone is in. A failure's message says why not.
+     */
+    private suspend fun groupNamed(asked: String): Result<GroupEntity> {
+        val joinable =
+            getKoin()
+                .get<GroupRepository>()
+                .observeGroups()
+                .first()
+                .filterNot { it.left }
+        val named = joinable.filter { it.name.equals(asked, ignoreCase = true) }
+        if (named.size > 1) {
+            return Result.failure(
+                IllegalArgumentException("'$asked' names ${named.size} groups: ${named.joinToString(",") { it.groupId }}"),
+            )
+        }
+        val group = joinable.firstOrNull { it.groupId == asked } ?: named.singleOrNull()
+        return group?.let { Result.success(it) } ?: Result.failure(IllegalArgumentException("no group $asked"))
     }
 
     private fun groupCallJson(

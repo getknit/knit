@@ -46,13 +46,27 @@ fun demoTransportOrNull(): MeshTransport? =
         }
 
         BuildConfig.SEED_DEMO -> {
-            DemoTransport(MutableStateFlow(DemoTransport.peersOf(DemoSeeder.ONLINE_NODE_IDS)))
+            // The same shared set, so `…debug.DEMOCALL --es op nearby` can take a peer out of radio range and back.
+            demoRoster.value = DemoTransport.peersOf(DemoSeeder.ONLINE_NODE_IDS)
+            DemoTransport(demoRoster)
         }
 
         else -> {
             null
         }
     }
+
+/**
+ * Puts [nodeId] in the demo's radio range or takes it out ([on]): the transport's neighbours, which the "connected"
+ * header, the online dots and a walkie's link notice all read. Returns the nodes in range after.
+ */
+fun setDemoNearby(
+    nodeId: String,
+    on: Boolean,
+): Set<String> {
+    demoRoster.value = if (on) demoRoster.value + Peer(nodeId) else demoRoster.value.filterNot { it.nodeId == nodeId }.toSet()
+    return demoRoster.value.mapTo(sortedSetOf()) { it.nodeId }
+}
 
 // The static seeder runs ONLY when the director is off, so plain `-PseedDemo` is unchanged and the director
 // never fights a pre-filled room — it seeds its own live baseline (see DemoDirector).

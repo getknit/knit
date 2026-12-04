@@ -739,8 +739,15 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   connected call says `demo/voice/<theme>/<name>.pcm` — into a live call's captions or as a walkie burst; in the
   background), `talk --es line <name>` (this phone's walkie burst says it), `mic --es line <name>` (the next burst a
   finger holds says it), `hangup` (the peer hangs up), `answer --el ms <n>` (how long a rung peer waits before it
-  answers; negative lets it ring) and `captions --ez on true|false` (a live call's CC button). Errors in a non-demo
-  build.
+  answers; negative lets it ring) and `captions --ez on true|false` (a live call's CC button). A group call's members
+  are scripted too (`DemoCalls.groupJoin`): `group --es group <id|name> [--es members <id,id>]` accepts the group's
+  other members (a call plays only accepted members, ADR 2026-11.ry36) and has them beacon a HERE into its call, the
+  screen's once `CALL --es op groupstart` has it in one, else their own, which the screen is offered; run it before
+  the screen joins. `groupsay --es peer <id> --es line <name>` is that member's burst (the strip rings them, the talk
+  line names them), `groupleave --es group <g> --es peer <id>` its LEAVE, and `nearby --es peer <id> --ez on
+  true|false` puts a peer in the demo's radio range or out of it, for a walkie's link notice. The beacons and chunks go
+  to `GroupCallManager.onBeacon` and `CallManager.onGroupTalk` opened, as the mesh hands real ones over: nothing is
+  sealed or sent. The call oracle is `CALL`'s `group` (`inCall`, `speaking`). Errors in a non-demo build.
 - `…debug.PAUSE --ei minutes 15|60` / `…debug.RESUME` — the notification's Pause / Resume by their store
   write alone (`SettingsStore.meshPausedUntil`, which `MeshService` follows), so it is the chat list banner's
   path and works with the service down (its next start comes up paused). `…debug.STATE` reports

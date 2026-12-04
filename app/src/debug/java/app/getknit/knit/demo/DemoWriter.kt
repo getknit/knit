@@ -28,6 +28,7 @@ import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.video.VideoFrames
 import app.getknit.knit.di.CALLS_WIRED
+import app.getknit.knit.di.GROUP_WALKIE_WIRED
 import app.getknit.knit.di.LIVE_CALLS_WIRED
 import app.getknit.knit.di.STT_WIRED
 import app.getknit.knit.di.WALKIE_WIRED
@@ -601,9 +602,12 @@ class DemoWriter(
         const val DEMO_VIDEO_MIME = "video/mp4"
         const val DEMO_VIDEO_NAME = "video.mp4"
 
-        // The call kinds a seeded peer advertises: those this build takes, and none where it takes no calls.
+        // The call kinds a seeded peer advertises: those this build takes, and none where it takes no calls. A group's
+        // Mesh call is offered only when every other member carries the ratchet and one runs group calls (`groupCallable`,
+        // C-3.15-2), as every current build does, so a build with group calls gives its seeded peers both.
         val DEMO_CALL_CAPS =
-            (if (LIVE_CALLS_WIRED) Protocol.CAP_CALL else 0L) or (if (WALKIE_WIRED) Protocol.CAP_WALKIE else 0L)
+            (if (LIVE_CALLS_WIRED) Protocol.CAP_CALL else 0L) or (if (WALKIE_WIRED) Protocol.CAP_WALKIE else 0L) or
+                (if (GROUP_WALKIE_WIRED) Protocol.CAP_GROUP_WALKIE or Protocol.CAP_RATCHET else 0L)
 
         // A seeded voice note's synthetic ADTS stream: mono 22.05 kHz AAC-LC, the recorder's own format, so
         // VoiceAudio reads the same duration off it that it would off a real recording.

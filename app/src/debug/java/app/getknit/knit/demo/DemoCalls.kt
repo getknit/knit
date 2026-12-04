@@ -14,6 +14,8 @@ import app.getknit.knit.call.CallSession
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.CallState
 import app.getknit.knit.call.CallWalkie
+import app.getknit.knit.call.GroupBeacon
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.MediaEvent
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkChunker
@@ -24,6 +26,7 @@ import app.getknit.knit.call.TurnSource
 import app.getknit.knit.call.WalkiePolicy
 import app.getknit.knit.data.settings.TranscriptStore
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.ui.call.TalkRecorder
 import app.getknit.knit.ui.call.WalkieTalk
 import kotlinx.coroutines.CoroutineScope
@@ -40,10 +43,13 @@ import org.koin.core.Koin
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 
 /**
  * The call plane's demo stand-in, for the screenshot build and the trailer director (`-PseedDemo` / `-PdemoDirector`,
@@ -73,6 +79,9 @@ object DemoCalls {
 
     /** One hop of the loopback "air": long enough that Calling, Ringing and Connecting each show for a beat. */
     const val HOP_MS = 220L
+
+    /** How often a group call's scripted member beacons its HERE: inside the 60 s a HERE counts for, as a phone's 20 s is. */
+    private const val GROUP_BEACON_MS = 15_000L
 
     /** From the SDP exchange to ICE "connected". */
     private const val ICE_MS = 650L
@@ -214,6 +223,103 @@ object DemoCalls {
         graph.getOrNull<TranscriptStore>()?.setLiveCaptions(on)
     }
 
+    /**
+     * Members [memberIds] of group [groupId] join its call, as phones in it would: each beacons a HERE with a talk key of
+     * its own, at once and every [GROUP_BEACON_MS], into the screen's session when the screen is in this group's call,
+     * else into one of their own, which the screen is offered (its heads-up, the thread's card, Join). A member joined
+     * already stays. The beacon goes straight to [GroupCallManager.onBeacon], opened, as the mesh hands a real one over
+     * once its seal and signature check out: nothing is sealed, signed or sent. Returns how many are in.
+     */
+    fun groupJoin(
+        groupId: String,
+        memberIds: List<String>,
+    ): Int {
+        val calls = graph.getOrNull<GroupCallManager>() ?: return 0
+        memberIds.forEach { id ->
+            val member = members.getOrPut(groupId to id) { GroupMember(id, groupId) }
+            if (member.beacons?.isActive == true) return@forEach
+            member.beacons =
+                scope.launch {
+                    // Again at once whenever the screen joins, leaves or moves, so the members follow it within a hop.
+                    launch { calls.state.distinctUntilChangedBy { it?.id }.collect { member.poke.trySend(Unit) } }
+                    while (true) {
+                        calls.onBeacon(
+                            id,
+                            groupId,
+                            GroupBeacon(sessionOf(groupId), GroupBeacon.HERE, member.kid, member.key.copyOf()),
+                            stamp(),
+                        )
+                        withTimeoutOrNull(GROUP_BEACON_MS) { member.poke.receive() }
+                    }
+                }
+        }
+        return members.keys.count { it.first == groupId }
+    }
+
+    /**
+     * Member [memberId] of the screen's group call says [line] as one burst: chunked as a phone chunks it and handed to
+     * [CallManager.onGroupTalk] under the member's key, as the mesh hands over a `gtalk` it opened, so the screen plays it,
+     * rings the member in the strip and names them in the talk line and the transcript. False when the screen is not in
+     * that member's group call, the member has not joined it, or there is no such line.
+     */
+    suspend fun groupSay(
+        memberId: String,
+        line: String,
+    ): Boolean {
+        val call = graph.getOrNull<GroupCallManager>()?.state?.value ?: return false
+        val member = members[call.groupId to memberId]?.takeIf { it.beacons?.isActive == true } ?: return false
+        val pcm = voice(line) ?: return false
+        speak(pcm, call.tag, member.bursts++, who = "member $memberId") { bytes ->
+            screen.onGroupTalk(memberId, member.kid, bytes, sentAt = System.currentTimeMillis(), frameBytes = bytes.size + SEAL_BYTES)
+        }
+        return true
+    }
+
+    /** Member [memberId] of group [groupId] leaves its call: one LEAVE under its key, and no more beacons. */
+    fun groupLeave(
+        groupId: String,
+        memberId: String,
+    ): Boolean {
+        val member = members.remove(groupId to memberId) ?: return false
+        member.beacons?.cancel()
+        graph.getOrNull<GroupCallManager>()?.onBeacon(
+            memberId,
+            groupId,
+            GroupBeacon(sessionOf(groupId), GroupBeacon.LEAVE, member.kid, null),
+            stamp(),
+        )
+        return true
+    }
+
+    // The session a group's members beacon into: the screen's when it is in this group's call, else their own.
+    private fun sessionOf(groupId: String): String =
+        graph
+            .getOrNull<GroupCallManager>()
+            ?.state
+            ?.value
+            ?.takeIf { it.groupId == groupId }
+            ?.id
+            ?: ownSessions.getOrPut(groupId) { FrameId.new() }
+
+    // A beacon's stamp, on the member's own clock: always newer than the last, as a member's next beacon is.
+    private fun stamp(): Long = maxOf(System.currentTimeMillis(), lastStamp.get() + 1).also(lastStamp::set)
+
+    private val members = ConcurrentHashMap<Pair<String, String>, GroupMember>()
+    private val ownSessions = ConcurrentHashMap<String, String>()
+    private val lastStamp = AtomicLong()
+
+    /** One scripted member of a group call: its talk key for this demo's life, its next burst, its beacon loop. */
+    private class GroupMember(
+        val id: String,
+        val groupId: String,
+    ) {
+        val kid = Random.nextInt(1, Int.MAX_VALUE)
+        val key = ByteArray(GroupCallManager.KEY_BYTES).also(SecureRandom()::nextBytes)
+        var bursts = 0
+        var beacons: Job? = null
+        val poke = Channel<Unit>(Channel.CONFLATED)
+    }
+
     /** Waits until the screen's call reaches [phase] (or [timeoutMs] runs out); the state it reached, or null. */
     suspend fun await(
         phase: CallPhase,
@@ -287,33 +393,45 @@ object DemoCalls {
             pcm: File,
             call: CallState,
         ) {
-            val tag = TalkWire.tagOf(call.id)
-            val b = bursts++
-            val recorder = TalkRecorder(scope).also { it.nextFrom = pcm }
-            val take = recorder.start(headset = false)
-            if (take == null) {
-                Log.w(TAG, "peer $id: the encoder would not open")
-                return
+            speak(pcm, TalkWire.tagOf(call.id), bursts++, who = "peer $id") { bytes ->
+                screen.onTalk(id, bytes, sentAt = System.currentTimeMillis(), frameBytes = bytes.size + SEAL_BYTES)
             }
-            val sender =
-                scope.launch {
-                    val chunker = TalkChunker()
-                    var q = 0
-
-                    suspend fun out(
-                        audio: ByteArray,
-                        end: Boolean,
-                    ) {
-                        val bytes = TalkWire.encode(tag, TalkChunk(b = b, q = q++, a = audio, e = end))
-                        screen.onTalk(id, bytes, sentAt = System.currentTimeMillis(), frameBytes = bytes.size + SEAL_BYTES)
-                    }
-                    for (packet in take.packets) chunker.add(packet)?.let { out(it, end = false) }
-                    out(chunker.flush(), end = true)
-                }
-            delay(pcm.length() / PCM_BYTES_PER_MS + 300)
-            recorder.stop(take)
-            sender.join()
         }
+    }
+
+    /**
+     * [pcm] as burst [b] under tag [tag], as a phone speaks it: encoded by a [TalkRecorder] reading the file in place of
+     * a microphone, chunked as `WalkieTalk` chunks it, each chunk handed to [send] as it is ready, the whole paced as it
+     * would be spoken.
+     */
+    private suspend fun speak(
+        pcm: File,
+        tag: Int,
+        b: Int,
+        who: String,
+        send: suspend (ByteArray) -> Unit,
+    ) {
+        val recorder = TalkRecorder(scope).also { it.nextFrom = pcm }
+        val take = recorder.start(headset = false)
+        if (take == null) {
+            Log.w(TAG, "$who: the encoder would not open")
+            return
+        }
+        val sender =
+            scope.launch {
+                val chunker = TalkChunker()
+                var q = 0
+
+                suspend fun out(
+                    audio: ByteArray,
+                    end: Boolean,
+                ) = send(TalkWire.encode(tag, TalkChunk(b = b, q = q++, a = audio, e = end)))
+                for (packet in take.packets) chunker.add(packet)?.let { out(it, end = false) }
+                out(chunker.flush(), end = true)
+            }
+        delay(pcm.length() / PCM_BYTES_PER_MS + 300)
+        recorder.stop(take)
+        sender.join()
     }
 
     /** A peer runs the walkie and takes every kind of call. */
