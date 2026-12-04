@@ -61,6 +61,8 @@ document:
 - On a short screen, or with Knit in a language with longer words, a walkie-talkie call could squeeze its
   buttons until they were hard to see or tap. The buttons now keep their size, and the picture above them gets
   smaller instead.
+- Where a walkie-talkie call left its transcript too little room, the card shrank to a sliver with its buttons
+  cut off. It now shows as one line, and a tap opens the whole card.
 - The consent sheets for public posts, sharing your location and Internet relays, and the chat's mute choices,
   could squeeze their buttons out of reach on a short screen, at a large font or in a longer language. They
   now scroll.

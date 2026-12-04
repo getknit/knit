@@ -46,10 +46,12 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.outlined.BluetoothAudio
+import androidx.compose.material.icons.outlined.ClosedCaption
 import androidx.compose.material.icons.outlined.ClosedCaptionDisabled
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Hub
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.outlined.SignalCellularAlt2Bar
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.WifiCalling3
 import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FilterChip
@@ -70,9 +73,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -479,6 +485,11 @@ private val CardSlotPadding = 16.dp
 private fun callBackKind(calls: CallManager): CallKind = if (calls.liveEnabled) CallKind.LIVE else CallKind.WALKIE
 
 private val StackedMinHeight = 760.dp
+
+// The least room the transcript card says something in: its title, a line or two and the offer's buttons. Under it the
+// card is one line that opens it in a sheet (TranscriptOneLine), and the sheet holds it at most this tall.
+private val TranscriptMinHeight = 140.dp
+private val TranscriptSheetMaxHeight = 480.dp
 private val RingReach = 40.dp
 private val ActionSize = 72.dp
 private val TalkSize = 120.dp
@@ -564,6 +575,8 @@ internal fun CallScreen(
     var showStats by rememberSaveable { mutableStateOf(statsShown) }
     // A walkie's transcript is the CC button's for this call alone: shown until it is tapped off.
     var showTranscript by rememberSaveable { mutableStateOf(true) }
+    // The transcript's sheet, opened from its one line where the screen leaves the card no room (TranscriptOneLine).
+    var transcriptOpen by rememberSaveable { mutableStateOf(false) }
     val walkieUp = state?.walkie == true && phase == CallPhase.Connected
     // A walkie session's card in place of the media's: it has no media to read.
     val diagnostics: (@Composable (Modifier) -> Unit)? =
@@ -649,19 +662,42 @@ internal fun CallScreen(
                             }
                         }
                     } else {
-                        Spacer(Modifier.height(CompactFaceGap))
-                        if (inline) {
-                            InlineFace(state, name, avatarHash, caller?.status, view, note, clock)
-                        } else {
-                            StackedFace(state, name, avatarHash, caller?.status, view, note, compact = true, clock)
-                        }
-                        if (strip != null) ParticipantStrip(strip, Modifier.padding(top = 8.dp))
-                        if (transcribed != null) {
-                            // The transcript scrolls itself, to keep its newest line in view.
-                            Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
-                                WalkieTranscript(transcribed, name, onSttDownload, onSttCancel, Modifier.fillMaxSize(), onSttDismiss)
+                        // The smaller face over a card ([beside]: the face beside the name), and a group's strip under it.
+                        val top: @Composable (Boolean) -> Unit = { beside ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Spacer(Modifier.height(CompactFaceGap))
+                                if (beside) {
+                                    InlineFace(state, name, avatarHash, caller?.status, view, note, clock)
+                                } else {
+                                    StackedFace(state, name, avatarHash, caller?.status, view, note, compact = true, clock)
+                                }
+                                if (strip != null) ParticipantStrip(strip, Modifier.padding(top = 8.dp))
                             }
-                        } else if (captioned != null) {
+                        }
+                        if (transcribed != null) {
+                            // The transcript scrolls itself, to keep its newest line in view. Where the screen leaves it
+                            // less room than a card needs to say anything (a group's strip and a link notice on a short
+                            // phone, in a long language), it is one line that opens the card in a sheet, not a sliver.
+                            OverTranscript(
+                                top = top,
+                                besideOnly = inline,
+                                card = {
+                                    WalkieTranscript(
+                                        transcribed,
+                                        name,
+                                        onSttDownload,
+                                        onSttCancel,
+                                        Modifier.fillMaxSize(),
+                                        onSttDismiss,
+                                    )
+                                },
+                                line = { TranscriptOneLine(transcribed, onOpen = { transcriptOpen = true }) },
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                            )
+                        } else {
+                            top(inline)
+                        }
+                        if (transcribed == null && captioned != null) {
                             Box(Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding)) {
                                 LiveCaptions(
                                     captioned,
@@ -672,7 +708,7 @@ internal fun CallScreen(
                                     Modifier.fillMaxSize(),
                                 )
                             }
-                        } else if (diagnostics != null) {
+                        } else if (transcribed == null && diagnostics != null) {
                             // The room between the face and the controls; a short screen scrolls the card rather than clip it.
                             Box(
                                 Modifier.weight(1f).fillMaxWidth().padding(vertical = CardSlotPadding),
@@ -714,6 +750,67 @@ internal fun CallScreen(
                 }
             }
         }
+    }
+    // The whole card, from its one line; it closes with the transcript (the CC button, a dismissed offer, the call's end).
+    if (transcriptOpen && transcribed != null) {
+        TranscriptSheet(onClose = { transcriptOpen = false }) {
+            WalkieTranscript(transcribed, name, onSttDownload, onSttCancel, Modifier.heightIn(max = TranscriptSheetMaxHeight), onSttDismiss)
+        }
+    }
+    LaunchedEffect(transcribed == null) { if (transcribed == null) transcriptOpen = false }
+}
+
+/**
+ * The walkie's transcript in one line, where the call screen leaves its card less than [TranscriptMinHeight]: the
+ * card's title and the newest words heard, a tap from the whole card in a sheet. Before the speech model is on the
+ * phone there are no words, and the line says what the card would offer.
+ */
+@Composable
+private fun TranscriptOneLine(
+    ui: TranscriptUi,
+    onOpen: () -> Unit,
+) {
+    val newest =
+        ui.lines.lastOrNull { it.words.isNotBlank() || it.state is TranscriptLine.State.Text }?.let { line ->
+            (line.state as? TranscriptLine.State.Text)?.text ?: line.words
+        }
+    val title = stringResource(R.string.call_transcript_title)
+    Surface(
+        onClick = onOpen,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("call_transcript_line"),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(Icons.Outlined.ClosedCaption, contentDescription = null, modifier = Modifier.size(20.dp))
+            Text(
+                newest ?: if (ui.model == SttModelState.Ready) title else stringResource(R.string.call_transcript_offer),
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(Icons.Filled.KeyboardArrowUp, contentDescription = title)
+        }
+    }
+}
+
+/** A sheet over the call screen for a card its slot has no room for; Back, a tap above it or a drag closes it. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TranscriptSheet(
+    onClose: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
+        Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) { content() }
     }
 }
 
@@ -823,6 +920,55 @@ private fun FittedFace(
         val above = (unit * FACE_SPACER_WEIGHT).roundToInt()
         val top = (above + (left - above - unit.roundToInt()).sign).coerceIn(0, left)
         layout(width, height) { shown.placeRelative(centred(width, shown.width), top) }
+    }
+}
+
+private object TopSlot
+
+private object LineSlot
+
+/**
+ * The face (and a group's strip, [top]) over the transcript's [card], the card in the room left under it, which it
+ * fills: under the compact face if that leaves the card [TranscriptMinHeight], else under the face beside the name
+ * ([besideOnly]: only that one). Where neither does, the card has nothing it can say there, so its one [line] goes under
+ * the face beside the name instead, kept in view while the face and strip above it scroll on a phone too short even
+ * for that.
+ */
+@Composable
+private fun OverTranscript(
+    top: @Composable (beside: Boolean) -> Unit,
+    besideOnly: Boolean,
+    card: @Composable () -> Unit,
+    line: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SubcomposeLayout(modifier) { constraints ->
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val padding = CardSlotPadding.roundToPx()
+        for (beside in if (besideOnly) listOf(true) else listOf(false, true)) {
+            val above = subcompose(TopSlot to beside) { top(beside) }.single().measure(Constraints(maxWidth = width))
+            val room = height - above.height - 2 * padding
+            if (room >= TranscriptMinHeight.roundToPx()) {
+                val shown =
+                    subcompose(
+                        CardSlot,
+                    ) { card() }.single().measure(Constraints(maxWidth = width, minHeight = room, maxHeight = room))
+                return@SubcomposeLayout layout(width, height) {
+                    above.placeRelative(centred(width, above.width), 0)
+                    shown.placeRelative(centred(width, shown.width), above.height + padding)
+                }
+            }
+        }
+        val tight =
+            subcompose(LineSlot) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { top(true) }
+                    Spacer(Modifier.height(CardSlotPadding))
+                    line()
+                }
+            }.single().measure(Constraints(maxWidth = width, maxHeight = height))
+        layout(width, height) { tight.placeRelative(centred(width, tight.width), 0) }
     }
 }
 
@@ -2152,6 +2298,27 @@ fun CallScreenWalkieGroupUnlinkedPreview() =
         link = TalkLink.NONE,
         group = PREVIEW_GROUP,
         participants = PREVIEW_PARTICIPANTS.take(1),
+    )
+
+// A group mesh call with the transcript's offer up, no member in radio range, on a small phone: the strip, the notice
+// and the controls leave the card no room, so it is one line that opens it in a sheet.
+@Preview(name = "Walkie, group, transcript, small", widthDp = 360, heightDp = 640)
+@Composable
+fun CallScreenWalkieGroupTranscriptPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Trail crew",
+        walkie = true,
+        link = TalkLink.NONE,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS,
+        transcript =
+            TranscriptUi(
+                lines = listOf(TranscriptLine(0, PREVIEW_NOW - 12_000, TranscriptLine.State.NoModel)),
+                model = SttModelState.Absent,
+                modelBytes = PREVIEW_MODEL_BYTES,
+                metered = false,
+            ),
     )
 
 // A group mesh call reaching its members through other phones.

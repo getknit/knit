@@ -1,14 +1,18 @@
 package app.getknit.knit.ui.call
 
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallState
@@ -45,10 +49,13 @@ class WalkieTranscriptScreenTest {
     private fun render(
         transcript: TranscriptUi,
         walkie: Boolean = true,
+        // A screen shorter than the window, for the card that gets no room.
+        height: Dp? = null,
     ) {
         compose.setContent {
             KnitTheme {
                 CallScreen(
+                    modifier = height?.let { Modifier.requiredHeight(it) } ?: Modifier,
                     state =
                         CallState(
                             id = "c1",
@@ -125,6 +132,18 @@ class WalkieTranscriptScreenTest {
         compose.onNodeWithText("44 MB", substring = true).assertIsDisplayed()
         // The bursts heard so far wait for the model: the offer says why they have no text.
         compose.onNodeWithText("Not transcribed", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Download").performClick()
+        assertEquals(1, downloads)
+    }
+
+    @Test
+    fun whereTheScreenLeavesTheCardNoRoomItIsOneLineThatOpensIt() {
+        // The face and the controls leave the card under its least height: one line, not a sliver, and the whole card,
+        // offer and all, a tap away in a sheet.
+        render(ui(model = SttModelState.Absent), height = ShortScreen)
+        compose.onNodeWithContentDescription("Hide walkie diagnostics").performClick()
+        compose.onNodeWithText("Download").assertDoesNotExist()
+        compose.onNodeWithTag("call_transcript_line").assertIsDisplayed().performClick()
         compose.onNodeWithText("Download").performClick()
         assertEquals(1, downloads)
     }
@@ -212,3 +231,7 @@ class WalkieTranscriptScreenTest {
         compose.onNodeWithText("never shown").assertDoesNotExist()
     }
 }
+
+// Shorter than the card's least room under the face and the walkie's controls: a phone with a long notice, a group's
+// strip or a large font comes to the same.
+private val ShortScreen = 480.dp

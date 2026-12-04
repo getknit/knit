@@ -107,10 +107,11 @@ CUSTOM = {
 # body as tall as its content and a dialog not at all, so neither can be squeezed in it.
 WORST_CASE = {
     # The walkie's controls under a long name, the link notice and a two-line talk line; a group's participant strip;
-    # the caller's card against the answer buttons (GitHub #62).
+    # the transcript's card where they leave it no room; the caller's card against the answer buttons (GitHub #62).
     "CallScreen": [
         "CallScreenWalkieCrowdedPreview",
         "CallScreenWalkieGroupUnlinkedPreview",
+        "CallScreenWalkieGroupTranscriptPreview",
         "CallScreenCallerContextPreview",
     ],
 }

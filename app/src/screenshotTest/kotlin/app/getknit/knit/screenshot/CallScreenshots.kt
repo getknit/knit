@@ -32,6 +32,7 @@ import app.getknit.knit.ui.call.CallScreenWalkieDiagnosticsPreview
 import app.getknit.knit.ui.call.CallScreenWalkieDirectLinkPreview
 import app.getknit.knit.ui.call.CallScreenWalkieGroupMeshPreview
 import app.getknit.knit.ui.call.CallScreenWalkieGroupPreview
+import app.getknit.knit.ui.call.CallScreenWalkieGroupTranscriptPreview
 import app.getknit.knit.ui.call.CallScreenWalkieGroupUnlinkedPreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreePreview
 import app.getknit.knit.ui.call.CallScreenWalkieHandsFreeTalkingPreview
@@ -198,6 +199,15 @@ fun CallScreenWalkieGroup() = CallScreenWalkieGroupPreview()
 @Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
 @Composable
 fun CallScreenWalkieGroupUnlinked() = CallScreenWalkieGroupUnlinkedPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun CallScreenWalkieGroupTranscript() = CallScreenWalkieGroupTranscriptPreview()
 
 @PreviewTest
 @ScreenShots
