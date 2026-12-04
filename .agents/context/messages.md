@@ -226,6 +226,14 @@ lines.
   amendment — Knit's own field log and crash reports reach a chat as in-process bytes from Diagnostics' Send to a
   chat, never as a URI; `ownFile` is the one `SharedContent` field no intent fills, and the bytes meet a picked
   file's refusals and ingest. A file-only share lists only DMs and groups.
+- **Before touching `LaunchRequest`, or reading anything off `MainActivity`'s intent (a new extra, a new handler, a
+  library given the activity's intent):** READ GitLab #379. The activity is exported, so its extras are any app's,
+  and one of a class Knit lacks throws on reading (every value at the first read on API 29–32; on 33+ a read that
+  deserializes it, such as the stream's `Uri`) in the process the mesh runs in. `LaunchRequest.read` is the one read, at the top of `onCreate` and of
+  `onNewIntent`. It reads only the keys Knit uses, never the whole bundle. A throw is a plain launch, with the extras
+  dropped from the intent, because `Activity.finish()` and Navigation read the intent later outside any catch. A new
+  extra goes into `LaunchRequest`, never a `get*Extra` in the activity. Tests: `LaunchRequestTest`,
+  `UnreadableExtrasInstrumentedTest` (a real unreadable bundle through `system_server`).
 - **When touching `data/ImageStrip` or `AttachmentStore.passThrough`:** READ ADR 2026-10.unqn — a picture already
   bounded, upright and no sharper than the q85 re-encode goes out as its own bytes with the metadata stripped, so the
   "no GPS leaves the phone" invariant rests on the strip's allow-list: anything it does not fully understand answers
