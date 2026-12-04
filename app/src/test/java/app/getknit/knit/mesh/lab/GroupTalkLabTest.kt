@@ -1459,6 +1459,9 @@ class GroupTalkLabTest {
         lab.awaitAcquainted(alice, bob, carol, mallory)
         trade(carol, mallory, carriers = emptyList())
         val groupId = alice.createGroup(bob, carol, mallory)
+        // Mallory has accepted the group (ADR 2026-12.ajfq): quiet toward Alice, she would tick her in the clear, point to
+        // point, and she links to Carol alone, so the tick would have no carrier. That cost is OneSidedAddLabTest's.
+        mallory.accept(groupId)
         assertTrue(alice.sendGroup(groupId, "the call starts"))
         val everyone = pod.members + mallory
         lab.assertConverged(everyone, atLeast = 1) { groupId }

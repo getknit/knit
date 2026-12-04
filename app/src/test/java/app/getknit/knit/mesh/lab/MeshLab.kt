@@ -3615,6 +3615,37 @@ class LabNode internal constructor(
     }
 
     /**
+     * Seals [content] to [to] on this node's own DM ratchet, as a v2 ctl DM, and floods it signed: a ctl a modified client
+     * sends where no build would (a stale `CTL_GROUP_KEY_ACK`, a `CTL_GROUP_KEY_REQ` past its requester's floor). The seal
+     * steps this node's chain like any other. Returns the frame's id, so a scenario can let it alone through a held pipe;
+     * null when it cannot seal.
+     */
+    suspend fun floodSealedCtl(
+        to: LabNode,
+        content: MessageContent,
+    ): String? {
+        val pin = peer(to) ?: return null
+        val bundle = pin.pubKey?.let { PublicKeyBundle.decode(it) } ?: return null
+        val prekey =
+            pin.prekeyId?.let { id -> pin.prekeyPub?.let { RatchetEngine.PeerPrekey(id = id, pub = b64d(it)) } }
+        val id = FrameId.new()
+        val at = now()
+        val aad = MessageCrypto.header(id, nodeId, at, to.nodeId)
+        val sealed = ratchetSessions.sealDm(to.nodeId, bundle.dhPublicKey(), prekey, content.encode(), aad, at) ?: return null
+        floodSigned(
+            RelayEnvelope(
+                type = FrameType.CHAT,
+                id = id,
+                senderId = nodeId,
+                sentAt = at,
+                recipientId = to.nodeId,
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+            ),
+        )
+        return id
+    }
+
+    /**
      * Sends [envs] to [to] back to back, each signed by this node and none flooded (`relay = false`):
      * `LabTransport.sendBurst`, for a scenario that needs many frames waiting at one node.
      */

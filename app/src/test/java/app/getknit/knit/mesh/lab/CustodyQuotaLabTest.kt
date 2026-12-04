@@ -112,6 +112,9 @@ class CustodyQuotaLabTest {
             lab.linkAll(alice to bob, bob to carol)
             lab.awaitAcquainted(alice, bob, carol)
             val groupId = alice.createGroup(bob, carol)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward a poster ticks it in the clear, point
+            // to point, so a tick across a hop has no carrier. That cost is OneSidedAddLabTest's; this walk is about something else.
+            listOf(bob, carol).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "founded"))
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
 

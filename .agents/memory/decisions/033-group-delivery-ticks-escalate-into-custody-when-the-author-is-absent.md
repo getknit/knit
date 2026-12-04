@@ -10,6 +10,8 @@ topics: [custody, groups, receipts]
 
 Status: Accepted (2026-08-22)
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** a tick toward an author this phone is quiet toward never escalates. Its flush finds the seal refused, so it falls back to the per-id cleartext entries, and those never escalate (below).
+
 The sealed group tick was the last delivery fact with no delay tolerance beyond process memory: the
 *message* converges via custody, but its `CTL_RECEIPT` tick was `relay = false` and sent by AckSync
 straight over `transport.send`/`fastSend` — never through `originateSigned`, so never flooded

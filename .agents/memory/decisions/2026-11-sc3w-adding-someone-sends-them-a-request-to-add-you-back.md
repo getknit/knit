@@ -10,6 +10,8 @@ topics: [contacts, crypto]
 
 Status: Accepted (2026-11-29). Phase 1 of 2, paired with knit-ios (Android leads). Amends ADR 042 and ADR 032.
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** "the answer waits for the user" now also holds for three seals B's phone made by itself under the responder row A's intro built. While B is quiet toward A (a responder row B has never sealed on, and A not accepted by this gate's acceptance half), a delivery tick for A's room or group post goes as the cleartext receipt, and an ack of A's seed and a group key request to A wait. The DM ✓✓ and B's own resets still answer (below).
+
 **What was observed.** When A imported B's contact link, B's phone showed nothing until A wrote. Over the radio it
 also answered A's intro by itself: `IntroSync.onPeerFrameOpened` sealed B's profile back to any sender whose frame
 still carried an X3DH init. So A's profile line turned Connected though B had done nothing. A's DM scope then existed
@@ -121,7 +123,8 @@ must not do is speak. The held answer and the narrowed export are what keep A fr
   X3DH work of opening it (knit-ios #28).
 - **#290's DM half stays.** A stranger's DM is acked with a sealed ✓✓ through `sealAnswer`, a send on the session, so the
   session exports from then on, and the fan-out seals our profile to it. Closing that needs an ack that isn't a seal, or
-  a fan-out gate of its own, out of this change.
+  a fan-out gate of its own, out of this change. ADR 2026-12.ajfq closed the same leak for the seals B's phone makes by itself (room and group ticks,
+  seed acks, key requests and seed DMs); the DM ✓✓ stays open.
 - **One recovery path still answers an unaccepted sender.** A session reset this phone seals by itself is not gated by
   acceptance, and it confirms the sender like an answer would. Open on both platforms, tracked privately.
 - **A co-member's init that opens before the group is accepted waits for their next frame.** The accept watcher reads DM

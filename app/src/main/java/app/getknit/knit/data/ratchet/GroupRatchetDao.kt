@@ -80,6 +80,16 @@ interface GroupRatchetDao {
 
     // --- inbound per-sender chains ---
 
+    /** The epoch of [senderId]'s newest mint in [groupId]: greatest `(mintedAt, epoch)`, never the highest epoch number. */
+    @Query(
+        "SELECT epoch FROM group_recv_chains WHERE groupId = :groupId AND senderId = :senderId " +
+            "ORDER BY mintedAt DESC, epoch DESC LIMIT 1",
+    )
+    suspend fun newestMintEpoch(
+        groupId: String,
+        senderId: String,
+    ): Int?
+
     @Query(
         "SELECT * FROM group_recv_chains WHERE groupId = :groupId AND senderId = :senderId AND epoch = :epoch " +
             "ORDER BY mintedAt DESC",

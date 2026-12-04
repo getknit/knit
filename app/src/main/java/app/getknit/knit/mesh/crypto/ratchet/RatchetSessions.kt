@@ -473,6 +473,17 @@ class RatchetSessions(
          * so a compact-first DM never draws a cleartext receipt that purges its signed copy from every carrier.
          */
         data object CannotSeal : AnswerSeal
+
+        /**
+         * A tick with a gate ([sealCtl]'s `acceptedPeer`) toward a peer we are **quiet** toward: we hold its session as
+         * responder and have never sealed on it ([neverSealed]), and the user has not accepted it (ADR 2026-12.ajfq, #377).
+         * Nothing is persisted and the ratchet does not step, so the row stays never-sealed and the peer's init stays
+         * unanswered, as the intro answer gate holds it (ADR 2026-11.sc3w). A seal here would confirm the peer and end
+         * [neverSealed], which opens that gate's sealed-before clause with no act of the user's. The caller sends what it
+         * would have sent in the clear where one exists (a delivery tick's cleartext receipt) or nothing at all (a seed
+         * ack, a key request): never a decline that holds it.
+         */
+        data object Quiet : AnswerSeal
     }
 
     /**
@@ -525,7 +536,18 @@ class RatchetSessions(
         rideOwnFirstContact: Boolean,
     ): Boolean = existing.weAreInitiator && !existing.confirmed && (!rideOwnFirstContact || existing.lastResetSentAt > 0L)
 
-    /** [sealAnswer] when [answer], else [sealDm] read as an [AnswerSeal]: the one call a ctl sender that may be either makes. */
+    /**
+     * [sealAnswer] when [answer], else [sealDm] read as an [AnswerSeal]: the one call a ctl sender that may be either makes.
+     *
+     * [acceptedPeer] gates a seal that is not an answer on our standing toward the peer (ADR 2026-12.ajfq, #377): a delivery
+     * tick for the peer's room, group or commons post, an ack of its group seed, a group key request. Each of those sealed
+     * under a responder row we have never sealed on would confirm the peer's intro and end [neverSealed] on our own, so
+     * toward a peer the gate does not accept, while the row is never-sealed, the seal is refused as [AnswerSeal.Quiet].
+     * The gate is the acceptance half of the intro answer gate (`AcceptanceSnapshot.acceptsPeer`), read outside the lock
+     * and only when such a row exists. Null — every other caller — seals exactly as [sealDm] does. Never with [answer]: an
+     * answer already seals only under a session the peer holds, and the DM ✓✓ stays sc3w's accepted cost.
+     */
+    @Suppress("LongParameterList") // the seal's inputs, its scheme, and the two ways a ctl may be held back
     suspend fun sealCtl(
         answer: Boolean,
         peerId: String,
@@ -536,13 +558,70 @@ class RatchetSessions(
         now: Long,
         scheme: Int,
         rideOwnFirstContact: Boolean = false,
-    ): AnswerSeal =
-        if (answer) {
-            sealAnswer(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, rideOwnFirstContact)
-        } else {
-            sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.let { AnswerSeal.Sealed(it.envelope, it.rootTag) }
-                ?: AnswerSeal.CannotSeal
+        acceptedPeer: (suspend () -> Boolean)? = null,
+    ): AnswerSeal {
+        require(acceptedPeer == null || !answer) { "an answer is never gated on acceptance" }
+        return when {
+            answer -> {
+                sealAnswer(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, rideOwnFirstContact)
+            }
+
+            acceptedPeer != null -> {
+                sealUnlessQuiet(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, acceptedPeer)
+            }
+
+            else -> {
+                sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.let { AnswerSeal.Sealed(it.envelope, it.rootTag) }
+                    ?: AnswerSeal.CannotSeal
+            }
         }
+    }
+
+    /**
+     * [sealCtl] with its gate. Quietness is decided under the lock from the row the seal would use; acceptance is read
+     * outside it ([exportsQuiet]'s precedent: a DataStore read cannot join the transaction, and nothing that may re-take
+     * [mutex] runs under it), only once a never-sealed row was seen, and the lock is then taken once more. A row that
+     * stopped being never-sealed in between seals; one that vanished seals as [sealDm] does from nothing (an X3DH init: a
+     * tick with no session is unchanged). A stale acceptance read costs one frame at most: a tick sent in the clear that
+     * could have sealed, or one first seal the user had just allowed. `sendEpoch` only rises, so it never goes the other
+     * way.
+     */
+    @Suppress("LongParameterList") // as [sealCtl]
+    private suspend fun sealUnlessQuiet(
+        peerId: String,
+        peerIkPub: ByteArray,
+        peerSpk: RatchetEngine.PeerPrekey?,
+        plaintext: ByteArray,
+        aad: ByteArray,
+        now: Long,
+        scheme: Int,
+        acceptedPeer: suspend () -> Boolean,
+    ): AnswerSeal {
+        // One pass under the lock with acceptance as known so far ([accepted] null: not read yet). Null back: a
+        // never-sealed row with acceptance unknown, so read it outside the lock and pass once more.
+        suspend fun pass(accepted: Boolean?): AnswerSeal? {
+            var before: ScopeView? = null
+            var after: ScopeView? = null
+            val outcome: AnswerSeal? =
+                locked {
+                    val existing = store.session(peerId)
+                    if (existing != null && neverSealed(existing) && accepted != true) {
+                        return@locked if (accepted == false) AnswerSeal.Quiet else null
+                    }
+                    val sealed =
+                        sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)
+                            ?: return@locked AnswerSeal.CannotSeal
+                    // From this pass's row, the one the seal committed over.
+                    before = scopeView(existing)
+                    after = scopeView(sealed.session)
+                    AnswerSeal.Sealed(sealed.tagged.envelope, sealed.tagged.rootTag)
+                }
+            // As [sealDmTagged]: a responder's first ever seal ends [neverSealed], the one way a seal moves the view.
+            if (outcome is AnswerSeal.Sealed) reportSealChange(peerId, before, after)
+            return outcome
+        }
+        return pass(accepted = null) ?: checkNotNull(pass(accepted = acceptedPeer())) { "a pass with acceptance known decides" }
+    }
 
     /** What [sealUnderLock] committed: the caller's [TaggedSeal] and the session row as it now stands, for the view compare. */
     private class Committed(

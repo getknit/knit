@@ -85,6 +85,10 @@ class CustodyLabTest {
 
             lab.unlink(bob, carol)
             val groupId = alice.createGroup(bob, carol)
+            // The members have accepted the group: a member quiet toward Alice ticks her in the clear, point to point
+            // (ADR 2026-12.ajfq), and Carol never links to her, so her tick would have no carrier. That cost is
+            // OneSidedAddLabTest's; this walk is about the frames a carrier serves.
+            listOf(bob, carol).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "founded while carol was out"))
             lab.assertConverged(listOf(alice, bob), atLeast = 1) { groupId }
             lab.unlink(alice, bob)
@@ -199,8 +203,9 @@ class CustodyLabTest {
     /**
      * An accepted cost of #301, pinned so it stays a lost ✓✓ and never a false one. Bob knows Alice from a contact card
      * alone (his pin of her carries no `CAP_RATCHET`) when her group's seed reaches him, and his ack of the seed confirms
-     * her session. Her next DM is sealed inside that session, and the receipt Bob sends for it before her profile reaches
-     * him does not tick it. The group's posts and ticks still converge.
+     * her session — sent because he has accepted the group (ADR 2026-12.ajfq: a quiet member holds it). Her next DM is
+     * sealed inside that session, and the receipt Bob sends for it before her profile reaches him does not tick it. The
+     * group's posts and ticks still converge.
      *
      * Bob's way to Alice is held until his seed ack is parked on it, so the scenario shows that ack is the one sealed DM
      * of his that reaches her before her session confirms: unconfirmed while it waits, confirmed with her outbox showing
@@ -217,6 +222,9 @@ class CustodyLabTest {
             bob.answerWithCleartextReceipts(alice)
 
             val groupId = alice.createGroup(bob)
+            // Bob has accepted the group before its seed lands: a member quiet toward Alice holds the ack (ADR
+            // 2026-12.ajfq), so since then a seed-ack-confirmed session arises only once the member accepts.
+            bob.accept(groupId)
             bob.transport.hold(alice.transport)
             assertTrue(alice.sendGroup(groupId, "founded"))
             lab.await(1) { if (bob.decrypted(groupId).any { (_, body) -> body == "founded" }) 1 else 0 }

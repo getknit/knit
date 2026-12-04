@@ -26,7 +26,9 @@ to send.
 a link imported or a code scanned, and every re-send of it — is marked `ProfilePayload.contactRequest`. The
 peer answers an init only once the sender's DM counts as accepted there (accepted, verified or written to)
 and the sender isn't blocked. A marked intro from a sender it hasn't accepted raises "added you" in Message
-Requests (Add / Block / Dismiss), and Add sends the answer at once. So within radio reach — directly or
+Requests (Add / Block / Dismiss), and Add sends the answer at once. Nothing the peer's phone sends by itself answers
+in its place: its tick for the adder's Nearby or group post goes in the clear, and its group seed acks, key requests
+and seed DMs to the adder wait (ADR 2026-12.ajfq). So within radio reach — directly or
 through other phones and custody — a one-sided add reaches the other person as a request, and the adder's
 line stays at "waiting for them to add you back" until they do. At a distance the peer is not subscribed to
 the pair scope until it imports the adder's card, which is why the adder is told to send their link too: the
@@ -88,6 +90,9 @@ the first time, nothing stored before the tap.
   a restore left none. An init that opens before the sender's profile has pinned its prekey (a spool listing
   is unordered, so a pulled intro can overtake it) is owed the same way, and answered when that profile pins.
   A stranger's ordinary DM still confirms its sender's session through our sealed ✓✓, which is never held.
+  Nothing else we send by ourselves does while that session is quiet (ours as responder, never sealed on, the sender
+  not accepted): a tick for their Nearby or group post goes as the cleartext receipt, and our seed acks, key requests
+  and seed DMs to them wait until we add them or accept a group they are in (ADR 2026-12.ajfq).
 - **Mark what the user asked for.** Every copy of an intro registered because the user added the peer
   carries `contactRequest = true`; an answer, the sealed fan-out and a commons member's intro never do.
 - **Grace.** After our own session confirms, the pair scope stays subscribed and pushed into for 48 h so

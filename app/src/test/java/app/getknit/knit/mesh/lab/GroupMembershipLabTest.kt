@@ -459,6 +459,9 @@ class GroupMembershipLabTest {
             lab.linkAll(alice to carol, carol to bob)
             lab.awaitAcquainted(alice, bob, carol)
             val groupId = alice.createGroup(bob, carol)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward the author ticks it in the clear,
+            // point to point, and Bob never links to Alice; that cost is OneSidedAddLabTest's, and this walk is about something else.
+            listOf(bob, carol).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "founded"))
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
             val seedsBefore = carol.metrics.groups().groupSeedsSent
@@ -508,6 +511,9 @@ class GroupMembershipLabTest {
             lab.awaitAcquainted(alice, bob, carol)
             // Bob founds it, so Alice has minted nothing before the hold and both her seeds go through it.
             val groupId = bob.createGroup(alice, carol)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward the author ticks it in the clear,
+            // point to point, and Carol never links to Bob; that cost is OneSidedAddLabTest's, and this walk is about something else.
+            listOf(alice, carol).forEach { it.accept(groupId) }
             assertTrue(bob.sendGroup(groupId, "founded"))
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
             val seedsBefore = alice.metrics.groups().groupSeedsSent

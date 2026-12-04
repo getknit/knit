@@ -11,6 +11,8 @@ topics: [crypto, wire, receipts]
 Status: Accepted (2026-08-15; same unreleased v2 train as 016/017 — no new `EncEnvelope.v`, no new
 capability bit (`CAP_RATCHET` covers it, the 017 precedent), no DB change)
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** one exception to "never downgraded to cleartext". A broadcast, group or commons tick toward an author this phone is quiet toward (a responder row it has never sealed on, and the author not accepted) goes as the cleartext receipt, because sealing it would answer the author's add. The form then tells an on-path observer that the two hold no answered session.
+
 The last cleartext flooded metadata goes dark: a reaction (which leaked reactor + emoji + target
 mesh-wide, to non-members included) and a DM delivery receipt (which leaked the delivery event and
 the recipient's activity timing) now ride as `MessageContent.ctl` control frames inside ordinary

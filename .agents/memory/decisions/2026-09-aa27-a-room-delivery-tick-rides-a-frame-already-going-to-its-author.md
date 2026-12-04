@@ -10,6 +10,8 @@ topics: [receipts, mesh, lora]
 
 Status: Accepted (2026-09-05)
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** a room tick toward a quiet author still waits in the ride hold, and still rides a frame already sealed to that author, such as a DM ✓✓. One that rides nothing goes as the cleartext receipt at the deadline or over a link, never as a standalone seal.
+
 ## What was observed
 
 A Nearby-room post from the Pixel 9, received by three phones in the far pocket, ticked ✓✓ from one of them

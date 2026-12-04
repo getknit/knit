@@ -54,6 +54,15 @@ internal class MemoryGroupRatchetStore : GroupRatchetStore {
     ): List<GroupRatchetEngine.RecvChain> =
         recv.values.filter { it.groupId == groupId && it.senderId == senderId && it.epoch == epoch }.sortedByDescending { it.mintedAt }
 
+    override suspend fun newestMintEpoch(
+        groupId: String,
+        senderId: String,
+    ): Int? =
+        recv.values
+            .filter { it.groupId == groupId && it.senderId == senderId }
+            .maxWithOrNull(compareBy({ it.mintedAt }, { it.epoch }))
+            ?.epoch
+
     /** Every receive chain for [groupId], by sender, epoch and mint. */
     fun allRecvChains(groupId: String): List<GroupRatchetEngine.RecvChain> =
         recv.values.filter { it.groupId == groupId }.sortedWith(compareBy({ it.senderId }, { it.epoch }, { it.mintedAt }))

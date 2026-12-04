@@ -12,6 +12,11 @@ Status: Accepted (2026-08-14; folded into the unreleased v2 bump — DB v2, `Enc
 form (`g` header, split on addressing), `CAP_RATCHET` covering both forms — released version numbers
 are append-only, unreleased ones are still editable)
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** a member quiet toward a seed's sender (a responder row it has never sealed on, and the sender not accepted) adopts the seed but sends that sender no `CTL_GROUP_KEY_ACK` and no key request until it accepts the group or the sender. Meanwhile the outbox's proactive re-sends carry the seed. Every seed DM that member would send by itself to that sender (root-only gossip, a root correction, a reset's
+forced flush) is held the same way, its bookkeeping untouched, and goes once the member stops being quiet. The sender's re-sends of a seed a member hasn't acked back off per member, doubling
+from the 15-minute floor to 8 hours and back to 15 on an ack of that seed's epoch or later, the member's key request, a new epoch, a new pairwise root or
+the member's reset.
+
 Each member mints a random per-group epoch seed driving a forward-only chain
 (`GroupRatchetCrypto.deriveEpoch` binds groupId + senderId + epoch); the seed travels pairwise as a
 `MessageContent.ctl = CTL_GROUP_KEY` DM sealed under the v2 ratchet — never v1, which would void the

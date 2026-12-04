@@ -126,7 +126,13 @@ silently finds its chain index consumed.
 
 The **outbox** (`group_key_sends`, one row per (group, member)) tracks `sentEpoch/sentAt/ackedAt`.
 Receivers acknowledge adoption with `ctl = CTL_GROUP_KEY_ACK` (`gk` carrying the groupId + epoch),
-which stamps `ackedAt` and stops re-sends. Re-send triggers: an inbound key-request (§7), the
+which stamps `ackedAt` and stops re-sends. A receiver **quiet toward the sender** (a DM session it holds as the
+responder and has never sealed on, the sender not accepted: neither its DM nor a group it is in) adopts the seed but
+sends no ack, and sends that sender none of the seed DMs it would send by itself either (re-sends, root gossip, a root
+correction, a reset's forced flush; a distribution the user's own post, reaction or walkie key starts still goes).
+They go once it stops being quiet, and accepting the group acks the newest seed held from each member at once; the
+sender's re-sends carry the seed meanwhile (ADR 2026-12.ajfq).
+Re-send triggers: an inbound key-request (§7), the
 member's profile/prekey arriving (`flushPendingGroupKeysFor`, the `flushPendingFor` analogue), a
 group member appearing as a neighbor with an unacked outbox row (the partition-merge accelerator),
 and a DM session reset/replacement with that member (ctl frames are never persisted, so
@@ -140,6 +146,12 @@ under a root the member has since left is one it can never open, and it used to 
 same — so a restored member whose reset landed just after our post (sealed under the wiped session) had the
 reset's forced flush refused, and sat at `GROUP_RATCHET_NO_KEY` for a quarter hour. A root moves only
 through the ratchet's rate-limited paths, and a bare reset marker under an unchanged root stays floored.
+The floor **backs off** for a seed the member hasn't acked (ADR 2026-12.ajfq): each re-send of it doubles that
+member's floor (15, 30, 60, 120, 240 min, then 8 h). The member's ack of the stamped seed's epoch or a later one (never a
+stale ack), its key request for the group, a new epoch of our chain, a new pairwise root or the member's reset drops it
+back to 15 min. A first send of a new seed goes at once; root-only gossip goes once per root
+version and never backs off. The sender can't tell a member who hasn't accepted the group (and so holds its ack) from
+a slow one, and without the back-off every such member cost the sender's custody quota up to 96 seed copies a day.
 
 **The receive side has a matching local half** (found by the first on-device smoke): a group frame
 that arrives *before* its seed is dropped locally but still custodied by the receiver as a carrier —
@@ -312,7 +324,9 @@ leave-rekey as instantaneous revocation.
 Receiver side: ≥3 distinct undecryptable group-frame ids per `(group, sender)` (`NO_KEY`/`AEAD_FAIL`),
 each with `sentAt` within 48 h (a replayed ancient frame can't burn the budget), rate-limited to one
 request per (group, sender) per hour → send `ctl = CTL_GROUP_KEY_REQ` to that sender as a v2 DM
-(same guards as the DM reset heuristic: pinned profile, capability, prekey).
+(same guards as the DM reset heuristic: pinned profile, capability, prekey). Not toward a sender the receiver is
+quiet toward (§6.1, ADR 2026-12.ajfq): the request is held without stamping the hourly limit, so the first
+undecryptable frame after the receiver stops being quiet may ask.
 
 Sender side: verify the requester is a current roster member of a non-left group, apply a 15-minute
 per-(group, member) floor, then re-seal the **current + draining previous** seeds in one ctl DM.

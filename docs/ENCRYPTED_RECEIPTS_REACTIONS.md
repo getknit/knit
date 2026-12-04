@@ -149,12 +149,14 @@ the purge left zero), bounded by the existing quotas (1000 global / 200 per send
 | Broadcast room | author capable, absent | the bare id waits in `AckSync`'s **ride hold** ≤ `RIDE_HOLD_MS` (60 s) for a frame already sealed toward the author — an outbound DM's inline acks, the coalesced DM tick, the instant DM receipt, an escalated group tick (ADR 2026-09.aa27 / y5f3); riders on a LoRa-bound frame capped at `MAX_LORA_TICK_ACKS` in all | — |
 | Broadcast room | …and nothing rode | at the deadline, sealed **once** and routed: author seen on a connected spool within `SPOOL_COVER_MS` → **signed** `relay = false` tick pushed straight into the pair's scope(s) (`ScopeSync.pushDirect`, no custody row here); else author on a fast plane → the sealed tick `fastSend` (LoRa TARGETED, one packet; retried as one owed entry on the backoff, dropped on a link); else still held (ADR 2026-09.y5f3) | — |
 | Broadcast room | author incapable | cleartext tick (`ackBlockedRoomChat` unchanged, ADR 010) | cleartext reaction |
+| Group message or broadcast room delivered | author we are **quiet toward**: a session we hold as the responder and have never sealed on, the author not accepted (neither its DM nor a group of ours it is in; never a commons poster, accepted on first sighting) | the cleartext tick, whatever route it would have taken (live, link flush, ride deadline, escalation, spool): a fresh id per attempt, point to point, per-id entries on the backoff. Never sealed there, since that first seal would answer the author's add (ADR 2026-12.ajfq) | as its row above |
 
 The sealed tick's two deliberate constraints: **seal-once-resend-verbatim** (sealing consumes a DM
 chain key; per-retry re-sealing at the 15-min heartbeat would burn epochs and starve real DMs out of
 the receiver's ≤200/epoch skipped-key budget — a duplicate is router-deduped inside the SeenSet
 window and a benign `RATCHET_DUPLICATE` beyond), and **no cleartext downgrade when it doesn't fit**
-(form must not become an on-path observable of link state). A sealed tick outgrows a *single* ~255 B
+(form must not become an on-path observable of link state). The one deliberate downgrade is the quiet row above: there
+the form does tell an observer that the two hold no answered session, the cost ADR 2026-12.ajfq accepts. A sealed tick outgrows a *single* ~255 B
 coordination-plane message; toward a `CAP_FAST_COMPACT` author the Wi-Fi Aware transport now carries
 it as ≤ 2 compact fragments (`mesh/link/FastFrameCodec` — still best-effort, the owed-entry retry
 loop stays the reliability mechanism), while toward a legacy author `fastSend` still no-ops and the

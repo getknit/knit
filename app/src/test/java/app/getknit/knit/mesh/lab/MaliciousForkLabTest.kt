@@ -7,12 +7,14 @@ import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.toGroupInfo
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CarrierPullPolicy
 import app.getknit.knit.mesh.DropReason
 import app.getknit.knit.mesh.Peer
 import app.getknit.knit.mesh.ResetReseal
 import app.getknit.knit.mesh.SeenSet
+import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.link.LinkFraming
 import app.getknit.knit.mesh.link.LinkHandshake
 import app.getknit.knit.mesh.protocol.BlobReqContent
@@ -21,6 +23,7 @@ import app.getknit.knit.mesh.protocol.DEFAULT_TTL
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
+import app.getknit.knit.mesh.protocol.GroupKeyPayload
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.ReactionContent
@@ -35,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -979,6 +983,9 @@ class MaliciousForkLabTest : StrandedLabBase() {
             lab.linkAll(alice to bob, bob to carol, mallory to bob)
             lab.awaitAcquainted(alice, bob, carol, mallory)
             val groupId = alice.createGroup(bob, carol)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward a poster ticks it in the clear, point
+            // to point, so a tick across a hop has no carrier. That cost is OneSidedAddLabTest's; this walk is about something else.
+            listOf(bob, carol).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "founded"))
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1, carriers = listOf(mallory)) { groupId }
 
@@ -1511,6 +1518,140 @@ class MaliciousForkLabTest : StrandedLabBase() {
             cols.getOrNull(3) == id && to.nodeId.startsWith(cols[1])
         }
 
+    /**
+     * The seed floor against a member fork that spams key requests (ADR 2026-12.ajfq, contract revisions 4-5, review
+     * rounds 1-2). Alice founds a group with Mallory, a fork that sends a `CTL_GROUP_KEY_REQ` every five minutes, past any
+     * requester's own hour-long floor, and Quinn, who never accepts the group, so he is quiet toward Alice and holds his
+     * acks. The key request drops the floor back to 15 min but never under it, so Mallory draws at most one seed copy a
+     * quarter hour; Quinn's copies back off 15, 30, 60 min. Alice's custody stays hers: a DM of hers still reaches Quinn
+     * with the fork as its carrier. The clock moves in five-minute jumps and Alice's real-time re-offer is pushed out of
+     * the run, so each step is the scenario's own re-offer and every gap is read off the outbox's send stamps.
+     */
+    @Test
+    fun aForkThatSpamsKeyRequestsDrawsOneSeedAQuarterHour() =
+        runBlocking {
+            val alice = lab.node("alice", LabLimits(reofferIntervalMs = DAY_MS), board = false).apply { setDisplayName("Alice") }
+            val mallory = lab.node("mallory", board = false).apply { setDisplayName("Mallory") }
+            val quinn = lab.node("quinn", board = false).apply { setDisplayName("Quinn") }
+            lab.linkAll(alice to mallory, alice to quinn)
+            lab.awaitAcquainted(alice, mallory, quinn)
+            val groupId = alice.createGroup(mallory, quinn)
+            assertTrue(alice.sendGroup(groupId, "founded"))
+            lab.await(2) { listOf(mallory, quinn).count { it.metrics.groups().groupSeedsAdopted >= 1 } }
+            // Only the mint's own fan-out has gone, one seed to each: the first stamp each gap list starts from is its.
+            assertEquals(2L, alice.metrics.groups().groupSeedsSent)
+
+            val outbox = GroupRatchetRepository(alice.db.groupRatchetDao())
+            val sentAt = mapOf(mallory to mutableListOf<Long>(), quinn to mutableListOf<Long>())
+
+            suspend fun record() {
+                for ((member, stamps) in sentAt) {
+                    val at = outbox.keySend(groupId, member.nodeId)?.sentAt ?: continue
+                    if (stamps.lastOrNull() != at) stamps += at
+                }
+            }
+            record()
+            repeat(FORK_STEPS) {
+                lab.clock.advance(FORK_STEP_MS)
+                assertNotNull(
+                    mallory.floodSealedCtl(
+                        alice,
+                        MessageContent(body = "", ctl = MessageContent.CTL_GROUP_KEY_REQ, gk = GroupKeyPayload(groupId)),
+                    ),
+                )
+                alice.transport.awaitInboundDrained()
+                alice.reoffer()
+                record()
+            }
+
+            // The first gap is the mint's own unfloored fan-out and the first flush behind it (contract revision 5, out of
+            // scope); every later one is the floor's.
+            val forkGaps = sentAt.getValue(mallory).zipWithNext { a, b -> b - a }.drop(1)
+            assertTrue("the fork drew copies: ${sentAt.getValue(mallory)}", forkGaps.isNotEmpty())
+            assertTrue("the fork drew a copy inside 15 min: $forkGaps", forkGaps.all { it >= 15 * MINUTE_MS })
+            assertBacksOff("quinn", sentAt.getValue(quinn))
+            assertTrue("quinn held every copy's ack", quinn.metrics.groups().groupSeedAcksHeld >= 3)
+
+            assertTrue(alice.sendDm(quinn, "still carried"))
+            val dm = alice.ownMessageId(alice.dmWith(quinn), "still carried")
+            // The fork floods its forged ctls without custodying them itself (`floodSealedCtl`), so custody parity is read
+            // across the honest pair, and the fork's custody is asked for Alice's DM alone.
+            lab.assertConverged(listOf(alice, quinn), atLeast = 1, custodyAcross = listOf(alice, quinn)) {
+                it.dmWith(if (it === alice) quinn else alice)
+            }
+            lab.await(1) { if (dm in mallory.custodyIds()) 1 else 0 }
+        }
+
+    /**
+     * A stale ack moves nothing (ADR 2026-12.ajfq, contract revision 5, review round 2). Mallory, a member fork, sends Alice
+     * only a `CTL_GROUP_KEY_ACK` naming epoch 0 every five minutes and nothing else; her honest acks of Alice's seed are
+     * held on the pipe (the forged ack is itself a seal, so she is no longer quiet and her pipeline would ack), and only
+     * the forged frames are let through. Alice's outbox never counts the seed acked, and her copies to Mallory back off
+     * 15, 30, 60 min exactly as to a quiet member: an ack below the stamped seed's epoch never drops the floor back.
+     */
+    @Test
+    fun aForkThatAcksOnlyStaleEpochsStillBacksOffItsSeedCopies() =
+        runBlocking {
+            val alice = lab.node("alice", LabLimits(reofferIntervalMs = DAY_MS), board = false).apply { setDisplayName("Alice") }
+            val mallory = lab.node("mallory", board = false).apply { setDisplayName("Mallory") }
+            lab.linkAll(alice to mallory)
+            lab.awaitAcquainted(alice, mallory)
+            val groupId = alice.createGroup(mallory)
+            assertTrue(alice.sendGroup(groupId, "founded"))
+            lab.await(1) {
+                mallory.metrics
+                    .groups()
+                    .groupSeedsAdopted
+                    .toInt()
+            }
+            assertEquals(1L, alice.metrics.groups().groupSeedsSent)
+
+            // Everything of Mallory's to Alice parks, her honest acks among them; only the forged frames go through.
+            mallory.transport.hold(alice.transport)
+            val outbox = GroupRatchetRepository(alice.db.groupRatchetDao())
+            val stamps = mutableListOf<Long>()
+
+            suspend fun record() {
+                val at = outbox.keySend(groupId, mallory.nodeId)?.sentAt ?: return
+                if (stamps.lastOrNull() != at) stamps += at
+            }
+            record()
+            repeat(FORK_STEPS) {
+                lab.clock.advance(FORK_STEP_MS)
+                val stale = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_KEY_ACK, gk = GroupKeyPayload(groupId, ackEpoch = 0))
+                val forged = checkNotNull(mallory.floodSealedCtl(alice, stale))
+                lab.await(1) { mallory.transport.held(alice.transport).count { frame -> frame.idIs(forged) } }
+                mallory.transport.releaseWhere(alice.transport) { frame -> frame.idIs(forged) }
+                alice.transport.awaitInboundDrained()
+                alice.reoffer()
+                record()
+            }
+
+            assertEquals("a stale ack counted the seed acked", 0, outbox.keySend(groupId, mallory.nodeId)?.ackedEpoch)
+            assertBacksOff("the stale-acking fork", stamps)
+
+            mallory.transport.release(alice.transport)
+            assertTrue(alice.sendDm(mallory, "after the stale acks"))
+            lab.assertConverged(listOf(alice, mallory), atLeast = 1, custodyAcross = listOf(alice)) {
+                it.dmWith(if (it === alice) mallory else alice)
+            }
+        }
+
+    /** [stamps], a member's seed send stamps from the fan-out on: past the fan-out's gap, each within a step of 15, 30, 60. */
+    private fun assertBacksOff(
+        who: String,
+        stamps: List<Long>,
+    ) {
+        val gaps = stamps.zipWithNext { a, b -> b - a }.drop(1)
+        val curve = listOf(15, 30, 60).map { it * MINUTE_MS }
+        assertTrue("$who's copies did not back off: $gaps", gaps.size >= curve.size)
+        curve.zip(gaps).forEach { (wait, gap) ->
+            assertTrue("$who's copies did not back off: $gaps", gap >= wait && gap < wait + FORK_STEP_MS)
+        }
+    }
+
+    private fun WireEnvelope.idIs(id: String): Boolean = WireCodec.decodeEnvelope(signed)?.id == id
+
     private companion object {
         // #282's budget case: four pictures of 4 KiB fill a 10 KiB budget on the third.
         const val MINUTE_MS = 60_000L
@@ -1538,5 +1679,9 @@ class MaliciousForkLabTest : StrandedLabBase() {
         // #347: Bob's reopen guard table (`LabLimits.reopenedMax`), and a flood past it, so the flood must evict to fit.
         const val GUARD_TABLE = 32
         const val FLOOD_REOPENS = 40
+
+        // The seed back-off case: five-minute steps for 150 min, past the quiet member's 15 + 30 + 60.
+        const val FORK_STEP_MS = 5 * MINUTE_MS
+        const val FORK_STEPS = 30
     }
 }

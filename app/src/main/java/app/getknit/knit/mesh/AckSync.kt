@@ -59,6 +59,12 @@ import java.util.concurrent.ConcurrentHashMap
  *   tick to cleartext would make the form an on-path observable of link state. The cleartext form is
  *   rebuilt per attempt (fresh id, so the author's SeenSet never dedups a retry); toward such an author
  *   `fastSend` no-ops for the sealed form and the entry just stays owed until a live link exists.
+ * - **Quiet author** (ADR 2026-12.ajfq, #377) — a capable author we hold only as a responder we have never sealed
+ *   on, whom the user has not accepted: [sealTick] answers null (and the flush hooks fail) because a sealed tick
+ *   there would confirm the author's add and answer it with no act of the user's, so the tick takes this cleartext
+ *   form, point to point. [canSeal] does not know it, so a ride or a batch toward a quiet author still parks and comes
+ *   back as one cleartext entry per id at its flush. The cost, accepted: an observer sees that tick in the clear
+ *   where ours to others are sealed, and a group tick toward that author loses its escalation and spool routes.
  *
  * [MessageRepository.markReceived] is idempotent, so a duplicate tick (multiple recipients, a retry after
  * one already landed, or a custody re-serve of an escalated batch) is harmless — one surviving receipt is

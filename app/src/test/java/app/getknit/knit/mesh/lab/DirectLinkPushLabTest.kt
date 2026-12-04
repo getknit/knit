@@ -59,6 +59,9 @@ class DirectLinkPushLabTest {
             lab.linkAll(alice to carol, alice to dave, bob to dave)
             lab.awaitAcquainted(alice, bob, carol, dave)
             val group = alice.createGroup(bob, dave)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward a poster ticks it in the clear, point
+            // to point, so a tick across a hop has no carrier. That cost is OneSidedAddLabTest's; this walk is about something else.
+            listOf(bob, dave).forEach { it.accept(group) }
             assertTrue(alice.sendGroup(group, "founded"))
             lab.assertConverged(listOf(alice, bob, dave), atLeast = 1) { group }
 

@@ -1402,7 +1402,8 @@ class InboundPipeline(
      * Its honest misses, each a ✓✓ or a reaction lost and never a false one: the peer's own seal failing under the session
      * (an X25519 refusal, or a new epoch due with no base); a session of ours confirmed by a seed ack (`ackGroupSeed`)
      * from a peer that knows us from a contact card alone, which seals without reading `CAP_RATCHET` and answers our later
-     * DMs in the cleartext form; and pin lag, a peer that drops `CAP_RATCHET` whose cleartext answer lands before its new
+     * DMs in the cleartext form — since ADR 2026-12.ajfq only once that member has accepted us or the group, as a quiet
+     * member's ack is held; and pin lag, a peer that drops `CAP_RATCHET` whose cleartext answer lands before its new
      * profile. A first contact made from a contact card is no miss: our first DMs to it carry our init, so their bit is
      * false and its cleartext receipt still ticks them.
      */
@@ -3491,9 +3492,19 @@ class InboundPipeline(
      * Acknowledges an adopted seed distribution back to its sender (`CTL_GROUP_KEY_ACK` as an ordinary
      * v2 ctl DM) so their outbox stops re-sending. Post-commit and best-effort: a lost ack just means a
      * redundant, idempotent re-distribution later. The session that carried the distribution exists by
-     * construction, so `sealDm` needs no prekey here.
+     * construction, so the seal needs no prekey here.
+     *
+     * Held toward a sender we are quiet toward (ADR 2026-12.ajfq, #377): a responder row we never sealed on, whose
+     * sender the user has not accepted, nor any active group it is in ([AcceptanceSnapshot.acceptsPeer]). An ack sealed
+     * there would confirm the sender's intro and answer it with no act of the user's. Nothing is queued: the adoption
+     * and the custody replay have already run, and the sender's outbox re-sends the unacked seed, whose re-adoption is
+     * idempotent and answers with the epoch to ack — so the first copy that lands once we accept the group or the
+     * sender, or have sealed to them, is acked. The cost, accepted: the sender re-sends the seed until then, at its
+     * flush cadence (link-up, the re-offer pass), behind its back-off. When the user accepts the group itself,
+     * `MeshManager.ackSeedsOnGroupAccept` calls this at once for each member's newest adopted seed (contract revision 6):
+     * `internal` for that one caller, so there is one builder of the ack.
      */
-    private suspend fun ackGroupSeed(
+    internal suspend fun ackGroupSeed(
         senderId: String,
         groupId: String?,
         epoch: Int,
@@ -3514,7 +3525,35 @@ class InboundPipeline(
                 ctl = MessageContent.CTL_GROUP_KEY_ACK,
                 gk = GroupKeyPayload(groupId = groupId, ackEpoch = epoch),
             ).encode()
-        val sealed = ratchet.sealDm(senderId, bundle.dhPublicKey(), peerSpk = null, plaintext = plaintext, aad = aad, now = now) ?: return
+        val sealed =
+            when (
+                val outcome =
+                    ratchet.sealCtl(
+                        answer = false,
+                        peerId = senderId,
+                        peerIkPub = bundle.dhPublicKey(),
+                        peerSpk = null,
+                        plaintext = plaintext,
+                        aad = aad,
+                        now = now,
+                        scheme = EncEnvelope.VERSION_RATCHET,
+                        acceptedPeer = { acceptance(me).acceptsPeer(senderId) { groups.active() } },
+                    )
+            ) {
+                is RatchetSessions.AnswerSeal.Sealed -> {
+                    outcome.env
+                }
+
+                RatchetSessions.AnswerSeal.Quiet -> {
+                    metrics.onGroupSeedAckHeld()
+                    return
+                }
+
+                // Declined never comes back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                    return
+                }
+            }
         originate(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -3668,6 +3707,11 @@ class InboundPipeline(
      * frames within the age window, ≥1 h since the last request to them for this group). An ordinary
      * v2 ctl DM (`CTL_GROUP_KEY_REQ`) — custodied by every relay, reaches an offline sender — answered
      * by the responder's re-seal of their current seeds. Never triggers an epoch advance.
+     *
+     * Held toward a sender we are quiet toward (ADR 2026-12.ajfq, #377), as [ackGroupSeed] is: nothing is sent, logged or
+     * marked, so the request budget is not spent ([GroupRatchetSessions.noteUndecryptable] only reads it) and the first
+     * undecryptable frame after we accept the group or the sender, or seal to them, may still ask. The cost, accepted:
+     * a seed we missed keeps that sender's frames unreadable here until then, or until their seed re-send lands.
      */
     private suspend fun maybeRequestGroupKey(
         env: RelayEnvelope,
@@ -3691,7 +3735,36 @@ class InboundPipeline(
         val id = FrameId.new()
         val aad = MessageCrypto.header(id, me, now, env.senderId)
         val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_KEY_REQ, gk = GroupKeyPayload(groupId)).encode()
-        val sealed = ratchet.sealDm(env.senderId, bundle.dhPublicKey(), prekey, plaintext, aad, now) ?: return
+        val sealed =
+            when (
+                val outcome =
+                    ratchet.sealCtl(
+                        answer = false,
+                        peerId = env.senderId,
+                        peerIkPub = bundle.dhPublicKey(),
+                        peerSpk = prekey,
+                        plaintext = plaintext,
+                        aad = aad,
+                        now = now,
+                        scheme = EncEnvelope.VERSION_RATCHET,
+                        acceptedPeer = { acceptance(me).acceptsPeer(env.senderId) { groups.active() } },
+                    )
+            ) {
+                is RatchetSessions.AnswerSeal.Sealed -> {
+                    outcome.env
+                }
+
+                // Before the log, the count and the mark: a held request spends nothing of the budget.
+                RatchetSessions.AnswerSeal.Quiet -> {
+                    metrics.onGroupKeyRequestHeld()
+                    return
+                }
+
+                // Declined never comes back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                    return
+                }
+            }
         Log.w(TAG, "requesting group key for $groupId from ${env.senderId}")
         metrics.onGroupKeyRequested()
         groupRatchet.markKeyRequested(groupId, env.senderId, now)
@@ -5781,7 +5854,9 @@ class InboundPipeline(
                     return ReceiptSeal.DECLINED
                 }
 
-                RatchetSessions.AnswerSeal.CannotSeal -> {
+                // Quiet never comes back here: a DM ✓✓ passes no acceptance gate and stays sc3w's accepted cost (ADR
+                // 2026-12.ajfq). Grouped with CannotSeal only so the `when` stays exhaustive.
+                RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet -> {
                     ackSync.giveBackRiding(env.senderId, riding)
                     metrics.onReceiptSealedFallback()
                     return ReceiptSeal.CANNOT_SEAL

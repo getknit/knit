@@ -144,6 +144,9 @@ class GroupFirstMessageLabTest {
             lab.awaitAcquainted(alice, bob, carol)
 
             val groupId = alice.createGroup(bob, carol)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward the author ticks it in the clear,
+            // point to point, and Carol never links to Alice; that cost is OneSidedAddLabTest's, and this walk is about something else.
+            listOf(bob, carol).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "all three"))
 
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }

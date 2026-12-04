@@ -51,6 +51,11 @@ class GroupRatchetRepository(
         epoch: Int,
     ): List<GroupRatchetEngine.RecvChain> = dao.recvChains(groupId, senderId, epoch).map { it.toChain() }
 
+    override suspend fun newestMintEpoch(
+        groupId: String,
+        senderId: String,
+    ): Int? = dao.newestMintEpoch(groupId, senderId)
+
     override suspend fun skippedKeys(
         groupId: String,
         senderId: String,

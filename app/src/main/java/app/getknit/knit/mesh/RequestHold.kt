@@ -2,6 +2,8 @@ package app.getknit.knit.mesh
 
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
+import app.getknit.knit.data.group.GroupEntity
+import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
@@ -169,6 +171,20 @@ class AcceptanceSnapshot(
     /** The conversations among [conversationIds] this snapshot accepts, each judged once. */
     suspend fun acceptedAmong(conversationIds: Collection<String>): Set<String> =
         conversationIds.toSet().filterTo(HashSet()) { isAccepted(it) }
+
+    /**
+     * Whether the user has accepted [peerId] the way the intro answer gate's acceptance half judges it (ADR 2026-11.sc3w,
+     * `MeshManager`'s `mayAnswer`): the peer's DM is accepted ([isAccepted]: accepted, commons accepts included, verified
+     * or written to), or the peer is a member of an active group ([activeGroups], `GroupRepository.active`) this snapshot
+     * accepts. The quiet test of a tick, a seed ack and a key request reads it (ADR 2026-12.ajfq, #377), and it must stay
+     * equal to the gate's half: one that accepted where the gate refuses would seal, and a seal opens the gate's
+     * sealed-before clause. No block clause, on purpose: none of these reads moves with a block, so blocking a peer never
+     * turns a seal toward them into a clear frame or back.
+     */
+    suspend fun acceptsPeer(
+        peerId: String,
+        activeGroups: suspend () -> Collection<GroupEntity>,
+    ): Boolean = isAccepted(peerId) || activeGroups().any { peerId in GroupMembersStore.decode(it.members) && isAccepted(it.groupId) }
 
     companion object {
         /** A snapshot for [me] over the settings, the peers and the messages, read as it is asked. */

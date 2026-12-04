@@ -98,6 +98,16 @@ class GroupRatchetSessions(
             true
         }
 
+    /**
+     * The epoch of [senderId]'s newest adopted mint in [groupId] ([GroupRatchetStore.newestMintEpoch]: greatest
+     * `(mintedAt, epoch)`, never the highest number), or null with none: the epoch an ack names when the user accepts the
+     * group (ADR 2026-12.ajfq, contract revisions 6 and 8). A plain read, like [keySend].
+     */
+    suspend fun newestAdoptedEpoch(
+        groupId: String,
+        senderId: String,
+    ): Int? = store.newestMintEpoch(groupId, senderId)
+
     /** What one `CTL_GROUP_KEY` distribution amounted to: the highest epoch worth acknowledging
      *  (null ⇒ nothing to ack) and how many chains were freshly derived (0 for a pure re-serve). */
     class AdoptResult(

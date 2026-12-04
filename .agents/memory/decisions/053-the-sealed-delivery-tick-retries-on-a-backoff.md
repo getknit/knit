@@ -8,6 +8,8 @@ topics: [crypto, custody, receipts]
 
 # ADR 053 — The sealed delivery tick retries on a backoff, because its retry cadence outran the dedup window
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** a tick toward a quiet author is owed as a cleartext entry, rebuilt with a fresh id per attempt on the same backoff, never as cached sealed bytes.
+
 A Pixel 9 left running for a few days logged **332 `RATCHET_DUPLICATE` drops**. Nothing was wrong with the
 crypto — that reason means a v2 DM landed on a chain index below `epoch.next` (`RatchetEngine.open`), which is
 *proof we already decrypted that frame*, which is exactly why ADR 024 took it back out of

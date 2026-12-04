@@ -5384,6 +5384,447 @@ class MeshManagerTest {
             assertEquals(0, rig.manager.ackSync.ridingFor(rig.bob.nodeId))
         }
 
+    // --- quiet ticks (ADR 2026-12.ajfq, #377) ---
+
+    /**
+     * Bob's opening DM makes this phone a responder that has never sealed ([LinkPair.confirm]); [setup] then sets what the
+     * user has accepted or blocked, and a room tick owed to Bob rides to him when his link comes up. Returns the frame
+     * type that went to Bob — `chat` when it sealed, `receipt` when it went as the cleartext receipt.
+     */
+    private suspend fun TestScope.roomTickOverTheLink(
+        pair: LinkPair,
+        setup: suspend () -> Unit = {},
+    ): String? {
+        pair.pinBob()
+        pair.confirm()
+        setup()
+        val bob = Peer(pair.bob)
+        pair.manager.ackSync.giveBackRiding(pair.bob, listOf("room-1"))
+        pair.rig.transport.nearby.value = setOf(bob)
+        pair.manager.ackSync.onNeighborAdded(bob)
+        advanceUntilIdle()
+        val wire =
+            pair.rig.transport.sent
+                .single { (_, to) -> to == bob }
+                .first
+        return WireCodec.decodeEnvelope(wire.signed)?.type
+    }
+
+    private suspend fun LinkPair.sendEpoch(): Int = checkNotNull(ratchet.sessionFor(bob)).sendEpoch
+
+    /**
+     * The issue's case: a room tick to a quiet author — a responder row never sealed on, the author not accepted — goes
+     * as the cleartext receipt, so the author's intro is neither answered nor confirmed: nothing on the row moves.
+     */
+    @Test
+    fun aRoomTickToAQuietUnacceptedAuthorGoesAsTheCleartextReceiptAndSealsNothing() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            assertEquals(FrameType.RECEIPT, roomTickOverTheLink(pair))
+            assertEquals("nothing sealed on the row", 0, pair.sendEpoch())
+            assertEquals(
+                1L,
+                pair.rig.metrics
+                    .receipts()
+                    .receiptsQuiet,
+            )
+            assertEquals(
+                "not a failed seal",
+                0L,
+                pair.rig.metrics
+                    .receipts()
+                    .receiptsSealedFallback,
+            )
+            assertEquals(0, pair.manager.ackSync.ridingFor(pair.bob))
+            pair.close()
+        }
+
+    /** The author's DM accepted: the answer gate would answer, so the tick seals as before. */
+    @Test
+    fun aRoomTickToAnAcceptedAuthorSeals() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val type =
+                roomTickOverTheLink(pair) {
+                    coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(pair.bob))
+                }
+            assertEquals(FrameType.CHAT, type)
+            assertTrue(pair.sendEpoch() > 0)
+            assertEquals(
+                0L,
+                pair.rig.metrics
+                    .receipts()
+                    .receiptsQuiet,
+            )
+            pair.close()
+        }
+
+    /** A co-member of an active group the user accepted counts (the gate's group clause); a request group does not. */
+    @Test
+    fun aRoomTickToACoMemberOfAnAcceptedGroupSealsAndOfARequestGroupGoesClear() =
+        runTest(UnconfinedTestDispatcher()) {
+            fun shared(
+                pair: LinkPair,
+                groupId: String,
+            ) = GroupEntity(
+                groupId = groupId,
+                name = "G",
+                members = GroupMembersStore.encode(listOf(pair.me, pair.bob)),
+                createdBy = pair.bob,
+                createdAt = 0L,
+            )
+
+            val accepted = LinkPair(Rig(backgroundScope))
+            val sealed =
+                roomTickOverTheLink(accepted) {
+                    coEvery { accepted.rig.groups.active() } returns listOf(shared(accepted, "g-accepted"))
+                    coEvery { accepted.rig.settings.acceptedConversations } returns MutableStateFlow(setOf("g-accepted"))
+                }
+            assertEquals(FrameType.CHAT, sealed)
+            accepted.close()
+
+            val request = LinkPair(Rig(backgroundScope))
+            val clear =
+                roomTickOverTheLink(request) {
+                    coEvery { request.rig.groups.active() } returns listOf(shared(request, "g-request"))
+                }
+            assertEquals(FrameType.RECEIPT, clear)
+            assertEquals(0, request.sendEpoch())
+            request.close()
+        }
+
+    /**
+     * A block plays no part (ADR 010): a blocked author never accepted gets the clear tick any quiet author gets, and an
+     * accepted author then blocked still gets a sealed one, so blocking never shows in how a tick goes.
+     */
+    @Test
+    fun aBlockNeverChangesWhetherATickSeals() =
+        runTest(UnconfinedTestDispatcher()) {
+            val never = LinkPair(Rig(backgroundScope))
+            val clear =
+                roomTickOverTheLink(never) {
+                    coEvery { never.rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(never.bob))
+                }
+            assertEquals(FrameType.RECEIPT, clear)
+            never.close()
+
+            val then = LinkPair(Rig(backgroundScope))
+            val sealed =
+                roomTickOverTheLink(then) {
+                    coEvery { then.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(then.bob))
+                    coEvery { then.rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(then.bob))
+                }
+            assertEquals(FrameType.CHAT, sealed)
+            then.close()
+        }
+
+    // --- ack on accept (ADR 2026-12.ajfq, contract revision 6) ---
+
+    /** A group of this phone and Bob, held, with Bob's seeds for [epochs] adopted: what a quiet member holds unacked. */
+    private suspend fun LinkPair.groupWithBobsSeeds(vararg epochs: Int): String {
+        val gid = Conversations.groupIdFor(listOf(me, bob))
+        val row =
+            GroupEntity(groupId = gid, name = "G", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = bob, createdAt = 0L)
+        coEvery { rig.groups.find(gid) } returns row
+        coEvery { rig.groups.active() } returns listOf(row)
+        for (e in epochs) rig.groupRatchet.adoptSeeds(gid, bob, listOf(GroupSeed(e, ByteArray(32) { e.toByte() }, e.toLong())), rig.now)
+        return gid
+    }
+
+    /** Every v2 ctl DM this phone sealed to Bob, as Bob opens them (a v3 frame, our own DM, reads as nothing here). */
+    private suspend fun LinkPair.ctlsToBob(): List<MessageContent> =
+        rig.sentChatFrames().filter { it.recipientId == bob }.mapNotNull { env ->
+            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(env.payload)?.enc)
+            if (enc.v != EncEnvelope.VERSION_RATCHET) return@mapNotNull null
+            val aad = MessageCrypto.header(env.id, me, env.sentAt, bob)
+            val opened = bobSide.peekOpen(bob, me, myIk.pub, checkNotNull(enc.r), enc.nonce, enc.ct, aad, rig.now)
+            (opened as? RatchetEngine.OpenOutcome.Opened)?.let { runCatching { MessageContent.decode(it.plaintext) }.getOrNull() }
+        }
+
+    /** The epochs of every `CTL_GROUP_KEY_ACK` this phone sealed to Bob, as Bob opens them. */
+    private suspend fun LinkPair.acksToBob(): List<Int?> =
+        ctlsToBob().filter { it.ctl == MessageContent.CTL_GROUP_KEY_ACK }.map { it.gk?.ackEpoch }
+
+    /** How many `CTL_GROUP_KEY` seed DMs this phone sealed to Bob. */
+    private suspend fun LinkPair.seedsToBob(): Int = ctlsToBob().count { it.ctl == MessageContent.CTL_GROUP_KEY }
+
+    /** Mints this phone's own chain in [gid] (a seal of ours there), so a seed is owed to Bob that the outbox lacks. */
+    private suspend fun LinkPair.mintOurSeed(gid: String) {
+        val sealed = rig.groupRatchet.sealGroup(gid, me, "ours".toByteArray(), ByteArray(0), rig.now) { listOf(me, bob) }
+        assertNotNull((sealed as GroupRatchetSessions.GroupSeal.Sealed).minted)
+    }
+
+    /**
+     * Accepting a group acks, once, each member's newest adopted seed, through the quiet gate: still a request, it is held
+     * (counted, nothing sealed); accepted, one ack names the newest epoch, and a second pass sends the same epoch again,
+     * which is a no-op at the sender.
+     */
+    @Test
+    fun acceptingAGroupAcksEachMembersNewestAdoptedSeedThroughTheGate() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(1, 3, 2)
+
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me)
+            assertEquals("held while a request", emptyList<Int?>(), pair.acksToBob())
+            assertEquals(0, pair.sendEpoch())
+            assertTrue(
+                pair.rig.metrics
+                    .groups()
+                    .groupSeedAcksHeld >= 1,
+            )
+
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me)
+            assertEquals("one ack, the newest epoch", listOf<Int?>(3), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * Contract revision 8: the ack names the newest MINT, greatest `(mintedAt, epoch)`, never the highest epoch number. Bob
+     * wiped and re-minted from epoch 1 while his old era's epochs 5 and 6 still drain here: acking 6 would mark epochs he
+     * re-mints later as acked, and he would never send them.
+     */
+    @Test
+    fun acceptingAGroupAcksAReMintedSendersNewMintNotItsDrainingHigherEpoch() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds()
+            for ((epoch, mintedAt) in listOf(5 to 100L, 6 to 200L, 1 to 300L)) {
+                pair.rig.groupRatchet.adoptSeeds(
+                    gid,
+                    pair.bob,
+                    listOf(GroupSeed(epoch, ByteArray(32) { epoch.toByte() }, mintedAt)),
+                    pair.rig.now,
+                )
+            }
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me)
+            assertEquals("the new mint's epoch", listOf<Int?>(1), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * Contract revision 7: after the accept's ack, what this phone held toward the member while quiet goes at once: here its
+     * own seed, which the quiet gate held when the group was still a request.
+     */
+    @Test
+    fun acceptingAGroupFlushesTheSeedHeldTowardTheMember() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(1)
+            pair.mintOurSeed(gid)
+
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me)
+            assertEquals("held while a request", 0, pair.seedsToBob())
+            assertTrue(
+                pair.rig.metrics
+                    .groups()
+                    .groupSeedSendsHeld >= 1,
+            )
+
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me)
+            assertEquals(listOf<Int?>(1), pair.acksToBob())
+            assertEquals("our seed went with it", 1, pair.seedsToBob())
+            pair.close()
+        }
+
+    /**
+     * Contract revision 7: accepting the member's DM flushes the seed held toward them, and acks nothing — a blocked member
+     * too (review round 1): seeds go to a blocked member (ADR 010), so a block must not move their timing.
+     */
+    private suspend fun TestScope.aDmAcceptFlushesTheHeldSeed(blocked: Boolean) {
+        val pair = LinkPair(Rig(backgroundScope))
+        pair.pinBob()
+        pair.confirm()
+        val gid = pair.groupWithBobsSeeds(1)
+        pair.mintOurSeed(gid)
+        val accepted = MutableStateFlow(emptySet<String>())
+        pair.rig.stubProfileState(MutableStateFlow(0L))
+        coEvery { pair.rig.groups.observeGroups() } returns flowOf(emptyList())
+        coEvery { pair.rig.settings.acceptedConversations } returns accepted
+        if (blocked) coEvery { pair.rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(pair.bob))
+        pair.manager.start()
+        // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
+        pair.rig.await(1) {
+            pair.rig.metrics
+                .keys()
+                .acceptancePasses
+                .toInt()
+        }
+
+        accepted.value = setOf(pair.bob)
+        // The accept's whole pass, flush and the group-ack step after it, before the negative read below.
+        pair.rig.await(2) {
+            pair.rig.metrics
+                .keys()
+                .acceptancePasses
+                .toInt()
+        }
+        assertTrue("the held seed went", pair.seedsToBob() >= 1)
+        assertEquals("a DM accept acks nothing", emptyList<Int?>(), pair.acksToBob())
+        pair.manager.stop()
+        pair.close()
+    }
+
+    @Test
+    fun acceptingAMembersDmFlushesTheHeldSeedAndAcksNothing() =
+        runTest(UnconfinedTestDispatcher()) {
+            aDmAcceptFlushesTheHeldSeed(blocked = false)
+        }
+
+    @Test
+    fun acceptingABlockedMembersDmFlushesTheHeldSeedAllTheSame() =
+        runTest(UnconfinedTestDispatcher()) {
+            aDmAcceptFlushesTheHeldSeed(blocked = true)
+        }
+
+    /**
+     * Review round 1: one flush toward a member reads acceptance once for all its groups, however many hold a seed for
+     * them: two groups held toward a quiet Bob cost one acceptance snapshot (one read of the accepted set and of the
+     * verified ids), and both sends are held.
+     */
+    @Test
+    fun oneFlushReadsAcceptanceOnceForAllItsGroups() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val g1 = Conversations.groupIdFor(listOf(pair.me, pair.bob, "carol-node"))
+            val g2 = Conversations.groupIdFor(listOf(pair.me, pair.bob, "dave-node"))
+            val rows =
+                listOf(g1 to "carol-node", g2 to "dave-node").map { (gid, third) ->
+                    GroupEntity(gid, "G", GroupMembersStore.encode(listOf(pair.me, pair.bob, third)), pair.bob, 0L)
+                }
+            coEvery { pair.rig.groups.active() } returns rows
+            rows.forEach { row ->
+                coEvery { pair.rig.groups.find(row.groupId) } returns row
+                val sealed =
+                    pair.rig.groupRatchet.sealGroup(
+                        row.groupId,
+                        pair.me,
+                        "ours".toByteArray(),
+                        ByteArray(0),
+                        pair.rig.now,
+                    ) { listOf(pair.bob) }
+                assertNotNull((sealed as GroupRatchetSessions.GroupSeal.Sealed).minted)
+            }
+
+            pair.manager.flushPendingGroupKeysFor(pair.bob)
+            assertEquals(
+                "both held",
+                2L,
+                pair.rig.metrics
+                    .groups()
+                    .groupSeedSendsHeld,
+            )
+            coVerify(exactly = 1) { pair.rig.peers.verifiedNodeIds() }
+            assertEquals(0, pair.seedsToBob())
+            pair.close()
+        }
+
+    /** Contract revision 7: the first DM the user writes to someone whose request stands flushes the seed held toward them. */
+    @Test
+    fun theFirstDmToARequesterFlushesTheHeldSeed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(1)
+            pair.mintOurSeed(gid)
+            pair.rig.contactRequests.record(pair.bob, ByteArray(32) { 9 }, pair.rig.now)
+
+            assertTrue(pair.manager.sendChat("hi bob", recipientId = pair.bob))
+            advanceUntilIdle()
+            assertEquals(1, pair.seedsToBob())
+            assertEquals(emptyList<Int?>(), pair.acksToBob())
+            pair.close()
+        }
+
+    /** The trigger is a group newly in the accepted set: never a DM accept, never an unchanged set. */
+    @Test
+    fun onlyAGroupNewlyAcceptedTriggersTheAcks() {
+        val g = Conversations.groupIdFor(listOf("me", "bob"))
+        assertEquals(setOf(g), newlyAcceptedGroups(setOf("carol"), setOf("carol", g)))
+        assertEquals("a DM accept", emptySet<String>(), newlyAcceptedGroups(emptySet(), setOf("bob")))
+        assertEquals("already accepted", emptySet<String>(), newlyAcceptedGroups(setOf(g), setOf(g, "bob")))
+    }
+
+    /**
+     * The acceptance watcher acks on a later pass, never on its first snapshot: a group already accepted when the mesh
+     * starts draws nothing (its next re-send is acked), and one accepted while it runs is acked at once.
+     */
+    @Test
+    fun theAcceptanceWatchersFirstSnapshotAcksNothingAndALaterGroupAcceptAcks() =
+        runTest(UnconfinedTestDispatcher()) {
+            suspend fun started(accepted: MutableStateFlow<Set<String>>): Pair<LinkPair, String> {
+                val pair = LinkPair(Rig(backgroundScope))
+                pair.pinBob()
+                pair.confirm()
+                val gid = pair.groupWithBobsSeeds(2)
+                accepted.value = accepted.value.map { if (it == "GROUP") gid else it }.toSet()
+                pair.rig.stubProfileState(MutableStateFlow(0L))
+                coEvery { pair.rig.groups.observeGroups() } returns flowOf(emptyList())
+                coEvery { pair.rig.settings.acceptedConversations } returns accepted
+                pair.manager.start()
+                // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
+                pair.rig.await(1) {
+                    pair.rig.metrics
+                        .keys()
+                        .acceptancePasses
+                        .toInt()
+                }
+                return pair to gid
+            }
+
+            val atStart = MutableStateFlow(setOf("GROUP"))
+            val (first, _) = started(atStart)
+            assertEquals("the first snapshot acks nothing", emptyList<Int?>(), first.acksToBob())
+            first.manager.stop()
+            first.close()
+
+            val later = MutableStateFlow(emptySet<String>())
+            val (pair, gid) = started(later)
+            later.value = setOf(gid)
+            pair.rig.await(1) { runBlocking { pair.acksToBob().size } }
+            assertEquals(listOf<Int?>(2), pair.acksToBob())
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /** Under a session this phone started, nothing is quiet: the tick seals with no acceptance read, unaccepted or not. */
+    @Test
+    fun aRoomTickUnderASessionWeStartedSeals() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val pair = LinkPair(rig)
+            pair.pinBob()
+            // Our own first DM to Bob: we initiate, so the row is ours as initiator.
+            assertTrue(pair.manager.sendChat("hi", recipientId = pair.bob))
+            advanceUntilIdle()
+            assertTrue(checkNotNull(pair.ratchet.sessionFor(pair.bob)).weAreInitiator)
+            rig.transport.sent.clear()
+            val bob = Peer(pair.bob)
+            pair.manager.ackSync.giveBackRiding(pair.bob, listOf("room-1"))
+            rig.transport.nearby.value = setOf(bob)
+            pair.manager.ackSync.onNeighborAdded(bob)
+            advanceUntilIdle()
+            val wire =
+                rig.transport.sent
+                    .single { (_, to) -> to == bob }
+                    .first
+            assertEquals(FrameType.CHAT, WireCodec.decodeEnvelope(wire.signed)?.type)
+            assertEquals(0L, rig.metrics.receipts().receiptsQuiet)
+            pair.close()
+        }
+
     @Test
     fun aGroupPostWhoseSeedCannotSealToALowOrderPrekeyFallsBackToV1() =
         runTest(UnconfinedTestDispatcher()) {
@@ -5925,7 +6366,8 @@ class MeshManagerTest {
             val rig = Rig(backgroundScope)
             rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
             val group = GroupInfo(id = "g-1", members = listOf(rig.me.nodeId, rig.bob.nodeId), createdBy = rig.me.nodeId)
-            coEvery { rig.groups.groupsWith(rig.bob.nodeId) } returns
+            // The flush reads the active groups once and picks the member's own (ADR 2026-12.ajfq, review round 1).
+            coEvery { rig.groups.active() } returns
                 listOf(
                     GroupEntity(
                         groupId = "g-1",
@@ -5964,7 +6406,8 @@ class MeshManagerTest {
             val rig = Rig(backgroundScope)
             rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
             val group = GroupInfo(id = "g-1", members = listOf(rig.me.nodeId, rig.bob.nodeId), createdBy = rig.me.nodeId)
-            coEvery { rig.groups.groupsWith(rig.bob.nodeId) } returns
+            // The flush reads the active groups once and picks the member's own (ADR 2026-12.ajfq, review round 1).
+            coEvery { rig.groups.active() } returns
                 listOf(
                     GroupEntity(
                         groupId = "g-1",

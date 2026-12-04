@@ -96,6 +96,9 @@ class TopologyLabTest {
             }
 
             val groupId = alice.createGroup(carol, erin)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward a poster ticks it in the clear, point
+            // to point, so a tick across a hop has no carrier. That cost is OneSidedAddLabTest's; this walk is about something else.
+            listOf(carol, erin).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "the odd ones"))
             assertTrue(lab.tryAwait(1) { erin.decrypted(groupId).size })
             assertTrue(erin.sendGroup(groupId, "heard at the far end"))
@@ -113,6 +116,9 @@ class TopologyLabTest {
             lab.linkAll(alice to bob, bob to carol, carol to dave, dave to alice)
             lab.awaitAcquainted(alice, bob, carol, dave)
             val groupId = alice.createGroup(bob, carol, dave)
+            // The members have accepted the group (ADR 2026-12.ajfq): a member quiet toward a poster ticks it in the clear, point
+            // to point, so a tick across a hop has no carrier. That cost is OneSidedAddLabTest's; this walk is about something else.
+            listOf(bob, carol, dave).forEach { it.accept(groupId) }
             assertTrue(alice.sendGroup(groupId, "whole ring"))
             lab.assertConverged(listOf(alice, bob, carol, dave), atLeast = 1) { groupId }
 

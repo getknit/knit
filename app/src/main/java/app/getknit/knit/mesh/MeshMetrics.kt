@@ -704,6 +704,7 @@ class MeshMetrics {
     private val introsSent = AtomicLong()
     private val introsAnswered = AtomicLong()
     private val introAnswersHeld = AtomicLong()
+    private val acceptancePasses = AtomicLong()
     private val contactRequestsRaised = AtomicLong()
     private val ratchetSwappedBack = AtomicLong()
     private val presenceKeysSent = AtomicLong()
@@ -748,6 +749,7 @@ class MeshMetrics {
     private val dmSealedV1Fallback = AtomicLong()
     private val receiptsSealed = AtomicLong()
     private val receiptsSealedFallback = AtomicLong()
+    private val receiptsQuiet = AtomicLong()
     private val receiptsReAckSkipped = AtomicLong()
     private val dmReceiptsByPath: Map<DmReceiptPath, AtomicLong> = DmReceiptPath.entries.associateWith { AtomicLong() }
     private val reSealsByCause: Map<DmReSealCause, AtomicLong> = DmReSealCause.entries.associateWith { AtomicLong() }
@@ -780,6 +782,9 @@ class MeshMetrics {
     private val groupSeedsHeld = AtomicLong()
     private val groupSeedsReplayed = AtomicLong()
     private val groupKeyRequestsSent = AtomicLong()
+    private val groupSeedAcksHeld = AtomicLong()
+    private val groupKeyRequestsHeld = AtomicLong()
+    private val groupSeedSendsHeld = AtomicLong()
     private val groupTalkKeysPairwise = AtomicLong()
     private val groupRootsMinted = AtomicLong()
     private val groupRootsAdopted = AtomicLong()
@@ -1013,6 +1018,14 @@ class MeshMetrics {
      */
     fun onIntroAnswerHeld() {
         introAnswersHeld.incrementAndGet()
+    }
+
+    /**
+     * One pass of the contact-acceptance watcher (`MeshManager.onAcceptanceMoved`) ran to its end, the first snapshot's
+     * included: what a scenario awaits before it moves acceptance, so its write is a later pass and not the first.
+     */
+    fun onAcceptancePass() {
+        acceptancePasses.incrementAndGet()
     }
 
     /** A marked intro raised a request to add its sender back, or replaced one under an older init (ADR 2026-11.sc3w). */
@@ -1331,6 +1344,15 @@ class MeshMetrics {
         receiptsSealedFallback.incrementAndGet()
     }
 
+    /**
+     * A delivery tick sent as the cleartext receipt because we are quiet toward its author (ADR 2026-12.ajfq, #377): a
+     * responder row we never sealed on, toward an author the user has not accepted. Not a failed seal, so never in
+     * [onReceiptSealedFallback]. Per seal attempt: an owed tick, a flushed batch and a spool push each count once.
+     */
+    fun onReceiptQuiet() {
+        receiptsQuiet.incrementAndGet()
+    }
+
     /** A batched group tick originated into custody (one frame, however many acks it carries). */
     fun onReceiptCustodied() {
         receiptsCustodied.incrementAndGet()
@@ -1515,6 +1537,32 @@ class MeshMetrics {
      */
     fun onGroupKeyRequested() {
         groupKeyRequestsSent.incrementAndGet()
+    }
+
+    /**
+     * A `CTL_GROUP_KEY_ACK` not sent because we are quiet toward the seed's sender (ADR 2026-12.ajfq, #377). Per arrival:
+     * every re-send of the seed by the sender's outbox and every custody re-serve of it counts again, so the count says
+     * how often the ack was held, not how many seeds.
+     */
+    fun onGroupSeedAckHeld() {
+        groupSeedAcksHeld.incrementAndGet()
+    }
+
+    /**
+     * A `CTL_GROUP_KEY_REQ` not sent because we are quiet toward the frame's sender (ADR 2026-12.ajfq, #377). Per
+     * arrival: once the undecryptable count is due, every further undecryptable frame from that sender counts, re-serves
+     * included, since a held request spends nothing of the request budget.
+     */
+    fun onGroupKeyRequestHeld() {
+        groupKeyRequestsHeld.incrementAndGet()
+    }
+
+    /**
+     * A seed DM (a chain seed or a root-only gossip) not sent because we are quiet toward the member (ADR 2026-12.ajfq,
+     * contract revision 2). Per attempt: every flush, re-offer and gossip pass that reaches the member counts again.
+     */
+    fun onGroupSeedSendHeld() {
+        groupSeedSendsHeld.incrementAndGet()
     }
 
     /** We minted a group's shared spool root — version 1, or a departure re-mint (SPOOL_PROTOCOL §3.2). */
@@ -2412,6 +2460,7 @@ class MeshMetrics {
             introsSent = introsSent.get(),
             introsAnswered = introsAnswered.get(),
             introAnswersHeld = introAnswersHeld.get(),
+            acceptancePasses = acceptancePasses.get(),
             contactRequestsRaised = contactRequestsRaised.get(),
             ratchetSwappedBack = ratchetSwappedBack.get(),
             presenceKeysSent = presenceKeysSent.get(),
@@ -2453,6 +2502,7 @@ class MeshMetrics {
             receiptsResent = receiptsResent.get(),
             receiptsSealed = receiptsSealed.get(),
             receiptsSealedFallback = receiptsSealedFallback.get(),
+            receiptsQuiet = receiptsQuiet.get(),
             receiptsReAckSkipped = receiptsReAckSkipped.get(),
             receiptsDmSealedBy = dmReceiptsByPath.mapValues { it.value.get() }.filterValues { it > 0 },
             receiptsReSealedBy = reSealsByCause.mapValues { it.value.get() }.filterValues { it > 0 },
@@ -2486,6 +2536,9 @@ class MeshMetrics {
             groupSeedsHeld = groupSeedsHeld.get(),
             groupSeedsReplayed = groupSeedsReplayed.get(),
             groupKeyRequestsSent = groupKeyRequestsSent.get(),
+            groupSeedAcksHeld = groupSeedAcksHeld.get(),
+            groupKeyRequestsHeld = groupKeyRequestsHeld.get(),
+            groupSeedSendsHeld = groupSeedSendsHeld.get(),
             groupRootsMinted = groupRootsMinted.get(),
             groupRootsAdopted = groupRootsAdopted.get(),
             groupCustodyRefused = groupCustodyRefused.get(),
@@ -2763,6 +2816,8 @@ class MeshMetrics {
             val introsAnswered: Long = 0,
             // ADR 2026-11.sc3w: inits held unanswered for want of acceptance, and requests to add someone back raised.
             val introAnswersHeld: Long = 0,
+            // The acceptance watcher's passes, the first snapshot's included (ADR 2026-12.ajfq): a test's ordering signal.
+            val acceptancePasses: Long = 0,
             val contactRequestsRaised: Long = 0,
             // ADR 2026-10.4mjm: a race loser moved back onto its own init, which the peer had answered.
             val ratchetSwappedBack: Long = 0,
@@ -2814,6 +2869,8 @@ class MeshMetrics {
             val receiptsResent: Long = 0,
             val receiptsSealed: Long = 0,
             val receiptsSealedFallback: Long = 0,
+            // ADR 2026-12.ajfq: a tick sent in the clear toward a quiet author, not a failed seal.
+            val receiptsQuiet: Long = 0,
             val receiptsReAckSkipped: Long = 0,
             // Signed DM ✓✓ frames sealed, by path, and DM ids re-sealed, by the re-ack rule's branch that let them through
             // (measurement only, the custody-pressure sweep's question).
@@ -2850,6 +2907,10 @@ class MeshMetrics {
             val groupSeedsHeld: Long = 0,
             val groupSeedsReplayed: Long = 0,
             val groupKeyRequestsSent: Long = 0,
+            // ADR 2026-12.ajfq: a seed ack, a key request or a seed DM held toward a quiet member, per arrival or attempt.
+            val groupSeedAcksHeld: Long = 0,
+            val groupKeyRequestsHeld: Long = 0,
+            val groupSeedSendsHeld: Long = 0,
             val groupRootsMinted: Long = 0,
             val groupRootsAdopted: Long = 0,
             // ADR 2026-10.7mqm: a group frame custody would not carry (a roster that does not derive, a non-member).

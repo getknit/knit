@@ -10,6 +10,8 @@ topics: [receipts, mesh, lora, spool]
 
 Status: Accepted (2026-09-13). Amends ADR 2026-09.aa27 (the ride hold now flushes on a timer).
 
+**Amended by ADR 2026-12.ajfq (2026-12-04):** at the deadline, a hold toward an author this phone is quiet toward seals nothing. Its ids go as per-id cleartext entries, point to point, so neither the spool push nor the sealed fast-plane tick carries them.
+
 ## What was observed
 
 A field day, 2026-09-13: the Pixel 9 out of BLE/NAN range with a board and cell data, the Pixel 7 in the

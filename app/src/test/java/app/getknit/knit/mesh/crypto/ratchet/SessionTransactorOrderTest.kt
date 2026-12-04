@@ -87,6 +87,11 @@ class SessionTransactorOrderTest {
             epoch: Int,
         ): List<GroupRatchetEngine.RecvChain> = emptyList()
 
+        override suspend fun newestMintEpoch(
+            groupId: String,
+            senderId: String,
+        ): Int? = null
+
         override suspend fun skippedKeys(
             groupId: String,
             senderId: String,

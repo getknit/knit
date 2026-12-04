@@ -32,8 +32,9 @@ import org.koin.core.context.GlobalContext
  *   each way, with its ✓✓.
  *
  * It must run before any class that DMs: a DM accepts, and nothing may have accepted either side here. Neither side
- * sends anything to the other before B's Add (no DM, no room post: B's ✓✓ for A's post would be a seal on the session,
- * and so an answer), so the two meet on the waits below alone, each bounded by its own timeout.
+ * sends anything to the other before B's Add (no DM: B's ✓✓ for A's DM is a seal on the session, and so an answer; a
+ * room post's tick no longer seals toward an author B is quiet toward, ADR 2026-12.ajfq, but this class keeps to the
+ * add alone), so the two meet on the waits below alone, each bounded by its own timeout.
  */
 @RunWith(AndroidJUnit4::class)
 class BlePairFirstContactTest : BlePairTest() {

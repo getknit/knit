@@ -523,6 +523,9 @@ internal class GroupWorld(
                         )
                     }
                 }
+                // The ack a receiver that is not quiet toward the sender sends (ADR 2026-12.ajfq, quiet-ticks §3): a fresh,
+                // never-sealed responder that has accepted neither the sender nor the group holds it, so the pipeline
+                // replay accepts the group first. The model leaves it unconditional, and the file's bytes do not move.
                 put("groupKeyAckBack", ackEpoch)
                 put("custodyReplay", ackEpoch != null)
                 gk.gr?.let { gr ->

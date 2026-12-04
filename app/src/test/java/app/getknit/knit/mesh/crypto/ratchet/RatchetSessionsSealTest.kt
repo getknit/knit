@@ -136,6 +136,84 @@ class RatchetSessionsSealTest {
         }
 
     /**
+     * `sealCtl`'s acceptance gate (ADR 2026-12.ajfq, #377): a tick, a seed ack or a key request toward a peer we are
+     * quiet toward — a responder row we have never sealed on, the peer not accepted — is [RatchetSessions.AnswerSeal.Quiet],
+     * which persists nothing and steps nothing. Acceptance is asked only when such a row exists: never with no session
+     * (that seals an init as today), never once we have sealed on the row. Accepted, it seals as `sealDm` would.
+     */
+    @Test
+    fun aGatedCtlTowardAQuietPeerSealsNothingAndAsksOnlyOnANeverSealedRow() =
+        runTest {
+            val (a, b) = pair()
+            var asked = 0
+            var accepted = false
+
+            suspend fun gated() =
+                a.sessions.sealCtl(
+                    answer = false,
+                    peerId = b.nodeId,
+                    peerIkPub = b.ik.pub,
+                    peerSpk = a.prekey(1),
+                    plaintext = "tick".toByteArray(),
+                    aad = AAD,
+                    now = T,
+                    scheme = EncEnvelope.VERSION_RATCHET,
+                ) {
+                    asked++
+                    accepted
+                }
+
+            // Bob initiates: Alice holds his init as a responder that has never sealed.
+            assertTrue(a.open(checkNotNull(b.seal("hello", T)), T) is OpenOutcome.Opened)
+            val held = checkNotNull(a.store.session(b.nodeId))
+            assertTrue(RatchetSessions.neverSealed(held))
+            assertSame(RatchetSessions.AnswerSeal.Quiet, gated())
+            assertSame("again: still quiet", RatchetSessions.AnswerSeal.Quiet, gated())
+            assertEquals("asked once per seal, outside the lock", 2, asked)
+            val after = checkNotNull(a.store.session(b.nodeId))
+            assertEquals("nothing persisted", 0, after.sendEpoch)
+            assertEquals(held.sendCount, after.sendCount)
+            assertTrue(after.root.contentEquals(held.root))
+            assertTrue(RatchetSessions.neverSealed(after))
+
+            // Accepted: it seals, ending the never-sealed row, and Bob opens it.
+            accepted = true
+            val sealed = gated() as RatchetSessions.AnswerSeal.Sealed
+            assertEquals(3, asked)
+            assertTrue(b.open(sealed.env, T) is OpenOutcome.Opened)
+            assertTrue(checkNotNull(a.store.session(b.nodeId)).sendEpoch > 0)
+
+            // Sealed before: the gate is not read again, whatever it would say.
+            accepted = false
+            assertTrue(gated() is RatchetSessions.AnswerSeal.Sealed)
+            assertEquals("a row we have sealed on reads no acceptance", 3, asked)
+        }
+
+    /** With no session the gate is never read and the ctl starts a session as `sealDm` does (contract §7). */
+    @Test
+    fun aGatedCtlWithNoSessionSealsAnInitWithoutAskingAcceptance() =
+        runTest {
+            val (a, b) = pair()
+            var asked = 0
+            val sealed =
+                a.sessions.sealCtl(false, b.nodeId, b.ik.pub, a.prekey(1), "tick".toByteArray(), AAD, T, EncEnvelope.VERSION_RATCHET) {
+                    asked++
+                    false
+                } as RatchetSessions.AnswerSeal.Sealed
+            assertNotNull("a fresh init", sealed.env.r?.init)
+            assertEquals(0, asked)
+            assertTrue(b.open(sealed.env, T) is OpenOutcome.Opened)
+        }
+
+    /** An answer is never gated: the DM ✓✓ keeps sc3w's rule, so asking for both is a programming error. */
+    @Test(expected = IllegalArgumentException::class)
+    fun anAnswerTakesNoAcceptanceGate() =
+        runTest {
+            val (a, b) = pair()
+            a.sessions.sealCtl(true, b.nodeId, b.ik.pub, a.prekey(1), "ack".toByteArray(), AAD, T, EncEnvelope.VERSION_RATCHET) { true }
+        }
+
+    /**
      * No session and no prekey to start one is still a decline, never `CannotSeal`: every caller has checked the peer
      * reads the ratchet, and a cleartext receipt in its place would purge a compact-first DM's signed copy everywhere.
      */

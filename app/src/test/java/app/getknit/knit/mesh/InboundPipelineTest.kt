@@ -661,6 +661,8 @@ class InboundPipelineTest {
                 }
             }
             coEvery { groups.find(any()) } answers { groupMap[firstArg()] }
+            // The quiet test's group clause (ADR 2026-12.ajfq) reads the active groups, as `GroupRepository.active` does.
+            coEvery { groups.active() } answers { groupMap.values.filter { row -> !row.left } }
             coEvery { groups.upsert(any()) } answers { groupMap[firstArg<GroupEntity>().groupId] = firstArg() }
             coEvery { groups.awaitingPhoto(any()) } answers {
                 val hash = firstArg<String>()
@@ -13631,6 +13633,10 @@ class InboundPipelineTest {
         if (case["holdsAtStart"]?.jsonArray.orEmpty().any { it.jsonPrimitive.content == receiver }) {
             rig.seedGroup(groupId, members = founders, createdBy = parties.getValue("alice").nodeId)
         }
+        // The receiver has accepted the group (pinned now or from a seed later): the file's `groupKeyAckBack` assumes a
+        // receiver that is not quiet toward the seed's sender (ADR 2026-12.ajfq, quiet-ticks §3). A fresh, never-sealed,
+        // unaccepted responder holds its ack; InboundPipelineTest's quiet cases cover that, and the bytes stay as they are.
+        if (groupId.isNotEmpty()) rig.settings.accepted.value = setOf(groupId)
         val stepsByIndex = case.getValue("steps").jsonArray.map { it.jsonObject }
         val plan =
             case
@@ -13928,6 +13934,15 @@ class InboundPipelineTest {
             coEvery { rig.ratchet.sealDmTagged(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
                 sealed += Triple(arg<String>(0), arg<ByteArray>(3), arg<Int>(6))
                 draws?.onSeal()
+                callOriginal()
+            }
+            // A gated ctl (a tick, a seed ack, a key request: ADR 2026-12.ajfq) seals without passing sealDmTagged. The
+            // receiver has accepted the group, so each one seals.
+            coEvery { rig.ratchet.sealCtl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+                if (arg<Any?>(9) != null) {
+                    sealed += Triple(arg<String>(1), arg<ByteArray>(4), arg<Int>(7))
+                    draws?.onSeal()
+                }
                 callOriginal()
             }
         }
@@ -14478,6 +14493,8 @@ class InboundPipelineTest {
             val alice = party()
             rig.pin(alice)
             val group = rig.seedRatchetGroup(alice)
+            // Accepted, so the ack below is not held as a quiet member's would be (ADR 2026-12.ajfq; the quiet cases follow).
+            rig.settings.accepted.value = setOf(group.id)
             val author = GroupRatchetAuthor(alice, group.id)
 
             rig.deliver(
@@ -14496,6 +14513,82 @@ class InboundPipelineTest {
             coVerify(exactly = 0) { rig.notifier.notify(any(), any(), any(), any(), any()) }
             // …and an adoption ack rode back to the sender as an ordinary v2 ctl DM.
             assertTrue(rig.originated.any { it.type == FrameType.CHAT && it.recipientId == alice.nodeId })
+        }
+
+    // --- a quiet member's seed ack and key request wait (ADR 2026-12.ajfq, #377) ---
+
+    /**
+     * A seed from a co-member whose intro made us a responder that has never sealed, in a group that is still a request:
+     * adopted, its custody replayed, and no ack — an ack sealed there would confirm the sender and answer its intro. The
+     * outbox re-sends the seed, and the first copy after the user accepts the group is acked.
+     */
+    @Test
+    fun aSeedFromAQuietCoMemberIsAdoptedUnackedUntilTheGroupIsAccepted() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            val seed = GroupRatchetAuthor(alice, group.id).seed()
+            val from = V2Author(alice, rig)
+
+            fun acksToAlice() = rig.originated.count { it.type == FrameType.CHAT && it.recipientId == alice.nodeId }
+            rig.deliver(
+                alice,
+                from.dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+
+            assertEquals("adopted", 1, rig.groupRatchetStore.recvChains(group.id, alice.nodeId, 1).size)
+            assertEquals("no ack while quiet", 0, acksToAlice())
+            assertTrue(rig.metrics.groups().groupSeedAcksHeld >= 1)
+            assertEquals("nothing sealed on the row", 0, checkNotNull(rig.ratchet.sessionFor(alice.nodeId)).sendEpoch)
+
+            // A re-send while still a request: held again.
+            rig.deliver(
+                alice,
+                from.dm("seed2", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+            assertEquals(0, acksToAlice())
+
+            // The user accepts the group: the gate opens by its group clause, and the next re-send is acked.
+            rig.settings.accepted.value = setOf(group.id)
+            rig.deliver(
+                alice,
+                from.dm("seed3", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+            assertEquals("acked once accepted", 1, acksToAlice())
+            assertTrue(checkNotNull(rig.ratchet.sessionFor(alice.nodeId)).sendEpoch > 0)
+        }
+
+    /**
+     * A key request toward a quiet sender is held without spending the request budget: nothing is sent, logged or marked,
+     * so once the group is accepted the next undecryptable frame asks at once rather than an hour on.
+     */
+    @Test
+    fun aKeyRequestTowardAQuietSenderIsHeldWithoutSpendingTheBudget() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(alice)
+            val author = GroupRatchetAuthor(alice, group.id)
+            // Alice's intro: a ctl nothing answers, so this phone holds her session as a responder that has never sealed.
+            rig.deliver(alice, V2Author(alice, rig).dm("intro", "", ctl = MessageContent.CTL_RECEIPT, ack = "nothing-of-ours"))
+            assertTrue(RatchetSessions.neverSealed(checkNotNull(rig.ratchet.sessionFor(alice.nodeId))))
+
+            fun chatFramesToAlice() = rig.originated.count { it.type == FrameType.CHAT && it.recipientId == alice.nodeId }
+            val fresh = System.currentTimeMillis() // the pipeline age-gates on the real clock
+            (1..4).forEach { rig.deliver(alice, author.groupFrame(group, id = "nk$it", body = "x", sentAt = fresh)) }
+            assertEquals("held while quiet", 0, chatFramesToAlice())
+            assertEquals(0L, rig.metrics.groups().groupKeyRequestsSent)
+            assertTrue(rig.metrics.groups().groupKeyRequestsHeld >= 1)
+            assertEquals(0, checkNotNull(rig.ratchet.sessionFor(alice.nodeId)).sendEpoch)
+
+            // Accepted: the very next undecryptable frame asks, the budget unspent.
+            rig.settings.accepted.value = setOf(group.id)
+            rig.deliver(alice, author.groupFrame(group, id = "nk5", body = "x", sentAt = fresh))
+            assertEquals(1, chatFramesToAlice())
+            assertEquals(1L, rig.metrics.groups().groupKeyRequestsSent)
         }
 
     @Test
@@ -17232,6 +17325,8 @@ class InboundPipelineTest {
             val alice = party()
             rig.pin(alice)
             val group = rig.unknownRatchetGroup(alice)
+            // Accepted, so its ack and key request go: a quiet member holds them (ADR 2026-12.ajfq), not this test's subject.
+            rig.settings.accepted.value = setOf(group.id)
             val author = GroupRatchetAuthor(alice, group.id)
 
             rig.deliver(
@@ -17783,6 +17878,8 @@ class InboundPipelineTest {
             val alice = party()
             rig.pin(alice)
             val group = rig.unknownRatchetGroup(alice).copy(name = "Team")
+            // Accepted, so its ack and key request go: a quiet member holds them (ADR 2026-12.ajfq), not this test's subject.
+            rig.settings.accepted.value = setOf(group.id)
             val author = GroupRatchetAuthor(alice, group.id)
 
             rig.deliver(alice, rig.rosterSeed(author, group, "seed-roster", sentAt = 7L))
@@ -18379,6 +18476,8 @@ class InboundPipelineTest {
             val alice = party()
             rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
             val group = rig.seedRatchetGroup(alice)
+            // Accepted, so its ack and key request go: a quiet member holds them (ADR 2026-12.ajfq), not this test's subject.
+            rig.settings.accepted.value = setOf(group.id)
             val author = GroupRatchetAuthor(alice, group.id)
             rig.deliver(
                 alice,
@@ -18418,6 +18517,8 @@ class InboundPipelineTest {
             val alice = party()
             rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
             val group = rig.seedRatchetGroup(alice)
+            // Accepted, so its ack and key request go: a quiet member holds them (ADR 2026-12.ajfq), not this test's subject.
+            rig.settings.accepted.value = setOf(group.id)
             val author = GroupRatchetAuthor(alice, group.id)
             rig.deliver(
                 alice,

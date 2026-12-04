@@ -2434,6 +2434,7 @@ class MeshManager(
                     val before = last
                     last = now
                     runRound({ Log.w(TAG, "contact acceptance pass failed: ${it.message}") }) { onAcceptanceMoved(before, now) }
+                    metrics.onAcceptancePass()
                 }
         }
     }
@@ -2477,6 +2478,51 @@ class MeshManager(
             introSync.onAccepted(peer, mayRegister = peer in requesters)
         }
         for (peer in newlyAdded + removed) ratchet.exportPolicyChanged(peer)
+        flushHeldSeedsTo(added - before.added(me))
+        ackSeedsOnGroupsAccepted(newlyAcceptedGroups(before.accepted, now.accepted), me)
+    }
+
+    /**
+     * The seed DMs we held toward [peers] while quiet go now, on their DM's accept (ADR 2026-12.ajfq, revision 7): blocked
+     * or not, since seeds go to a blocked member (ADR 010) and a block must not move their timing (review round 1). Only
+     * groups shared with each, floored, and only what is owed: a commons sighting's thirty peers mostly share none. Never
+     * an ack. The intro answer keeps sc3w's block exclusion; this does not touch it.
+     */
+    private suspend fun flushHeldSeedsTo(peers: Set<String>) {
+        for (peer in peers) flushPendingGroupKeysFor(peer)
+    }
+
+    /**
+     * Acks, once, the newest seed this phone holds from each member of each group in [groupIds], which the user has just
+     * accepted (ADR 2026-12.ajfq, contract revision 6). While the group was a request we were quiet toward its members, so
+     * their seeds were adopted and their acks held ([InboundPipeline.ackGroupSeed]); left to the members' re-sends, the ack
+     * would wait behind each sender's back-off, up to 8 h. Through the same builder and gate as every ack, which the
+     * accept now opens (a member blocked or not: the gate has no block clause). Nothing records which acks were held: a member whose ack
+     * already went gets the same epoch again, which its outbox takes as a no-op and which moves no floor. Run from the
+     * acceptance watcher's later passes only, never its first snapshot: an accept made while the mesh was stopped is
+     * acked by the next re-send instead. After each member's ack, the seed DMs we held toward them while quiet are flushed
+     * ([flushPendingGroupKeysFor], revision 7): floored as ever, and they send only what is owed.
+     */
+    private suspend fun ackSeedsOnGroupsAccepted(
+        groupIds: Set<String>,
+        me: String,
+    ) {
+        for (groupId in groupIds) ackSeedsOnGroupAccept(groupId, me)
+    }
+
+    /** [ackSeedsOnGroupsAccepted] for one group. `internal` for `MeshManagerTest`. */
+    internal suspend fun ackSeedsOnGroupAccept(
+        groupId: String,
+        me: String,
+    ) {
+        val group = groups.find(groupId)?.takeIf { !it.left } ?: return
+        val departed = GroupMembersStore.decode(group.departed).toSet()
+        val now = clock()
+        GroupMembersStore.decode(group.members).filter { it != me && it !in departed }.forEach { member ->
+            groupRatchet.newestAdoptedEpoch(groupId, member)?.let { epoch -> pipeline.ackGroupSeed(member, groupId, epoch, me, now) }
+            // What we held toward them while quiet (our seed, the root gossip) goes now, not at the next trigger (revision 7).
+            flushPendingGroupKeysFor(member)
+        }
     }
 
     /**
@@ -2494,6 +2540,8 @@ class MeshManager(
         settings.contactRequests.clear(listOf(recipientId))
         introSync.onAccepted(recipientId, mayRegister = true)
         ratchet.exportPolicyChanged(recipientId)
+        // As an accept does: the seed DMs held toward them while quiet go now (ADR 2026-12.ajfq, revision 7).
+        flushPendingGroupKeysFor(recipientId)
     }
 
     override suspend fun importContact(peerId: String) {
@@ -3328,7 +3376,8 @@ class MeshManager(
      * static-wrapped seed would void the epoch's forward secrecy, so a member whose session can't seal
      * fails the whole distribution (the caller falls back to v1 for the message). Includes blocked
      * members — blocking is local presentation (ADR 010) and must stay invisible. Never called while
-     * holding the shared ratchet lock ([RatchetSessions.sealDm] takes it per member).
+     * holding the shared ratchet lock ([RatchetSessions.sealDm] takes it per member). Not gated on quietness ([sendSeedDm],
+     * ADR 2026-12.ajfq): a fresh seed rides a seal the user started.
      */
     private suspend fun distributeGroupSeed(
         groupId: String,
@@ -3337,7 +3386,11 @@ class MeshManager(
         me: String,
     ): Boolean {
         val payload = groupKeyPayload(groupId, listOf(seed))
-        return members.all { memberId -> sendSeedDm(groupId, memberId, payload, seed.epoch, me) }
+        // The first send of a fresh seed goes at once, outside the floor (contract revision 5 leaves it unstamped), and
+        // outside the quiet gate: it rides the user's own send, whose message row (the group's "written to" acceptance)
+        // is stored only after this seal, so the gate would hold the seed of the user's own first post and leave it
+        // unreadable to every member until a flush. Every later re-send of it is gated.
+        return members.all { memberId -> sendSeedDm(groupId, memberId, payload, seed.epoch, me, gated = false) }
     }
 
     /**
@@ -3347,6 +3400,16 @@ class MeshManager(
      * a group frame has no seed to distribute. The outbox stamp is skipped there rather than recording a
      * bogus epoch 0, which would read as "we distributed something" and suppress the real first
      * distribution's re-send triggers.
+     *
+     * **Held toward a member we are quiet toward** (ADR 2026-12.ajfq, contract revision 2 of #377): a responder row we
+     * never sealed on, whose member the user has not accepted, nor any active group it is in. A seed or root sealed there
+     * would confirm the member's intro and answer it with no act of the user's — the commonest case is the root we just
+     * adopted from that member's own seed, echoed back by the flush or the gossip. A held send leaves everything as if
+     * nothing went: no outbox stamp, no [lastRootGossipVersion], no `groupSeedsSent`, nothing originated, and the seed floor
+     * stamp the caller's [seedSendFloorOpen] wrote ([floor]) is put back as it was, since the floor and its back-off
+     * count sends and the member saw none. So the same send goes on the first flush, re-offer or gossip once we stop being
+     * quiet, not 15 min later. Counted per attempt (`groupSeedSendsHeld`). It answers **true**, so no caller reads a held
+     * seed as a reason to fall back to v1 (only [distributeGroupSeed] reads false that way, and it is never gated).
      */
     private suspend fun sendSeedDm(
         groupId: String,
@@ -3354,13 +3417,56 @@ class MeshManager(
         payload: MessageContent,
         epoch: Int?,
         me: String,
+        floor: SeedFloorHold? = null,
+        // False for the first send of our own fresh seed ([distributeGroupSeed]): the user's own post, reaction or talk key
+        // minted it, a seal the user starts (quiet-ticks §4), so it is never held.
+        gated: Boolean = true,
+        // The gate to read instead of a fresh one: a flush's pass shares one answer across its groups.
+        acceptedPeer: (suspend () -> Boolean)? = null,
     ): Boolean {
         val peer = peers.find(memberId)
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()
         val aad = MessageCrypto.header(id, me, now, memberId)
-        val sealed = ratchet.sealDm(memberId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), payload.encode(), aad, now) ?: return false
+        val sealed =
+            when (
+                val outcome =
+                    ratchet.sealCtl(
+                        answer = false,
+                        peerId = memberId,
+                        peerIkPub = bundle.dhPublicKey(),
+                        peerSpk = ratchetPrekeyOf(peer),
+                        plaintext = payload.encode(),
+                        aad = aad,
+                        now = now,
+                        scheme = EncEnvelope.VERSION_RATCHET,
+                        acceptedPeer = if (gated) acceptedPeer ?: acceptedPeerGate(memberId) else null,
+                    )
+            ) {
+                is RatchetSessions.AnswerSeal.Sealed -> {
+                    outcome.env
+                }
+
+                RatchetSessions.AnswerSeal.Quiet -> {
+                    metrics.onGroupSeedSendHeld()
+                    floor?.let {
+                        if (it.previous ==
+                            null
+                        ) {
+                            lastSeedSendAt.remove(it.key, it.written)
+                        } else {
+                            lastSeedSendAt.replace(it.key, it.written, it.previous)
+                        }
+                    }
+                    return true
+                }
+
+                // Declined never comes back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                    return false
+                }
+            }
         if (epoch != null) {
             groupRatchet.markKeySent(groupId, memberId, epoch, now)
             metrics.onGroupSeedSent()
@@ -3382,12 +3488,16 @@ class MeshManager(
     // (groupId, memberId) -> last seed (re-)send toward them, bounding every proactive plane (profile
     // arrival, neighbor join, session reset) and the key-request responder to one send per floor window
     // per pairwise root (see [seedSendFloorOpen]).
-    private val lastSeedSendAt = ConcurrentHashMap<Pair<String, String>, SeedSend>()
+    private val lastSeedSendAt = ConcurrentHashMap<Pair<String, String>, SeedSendFloor.Stamp>()
 
-    /** When a seed last went to a member, and a fingerprint of the pairwise root it went under (null: none yet). */
-    private class SeedSend(
-        val at: Long,
-        val root: Int?,
+    /**
+     * A stamp [seedSendFloorOpen] wrote for one send, with the one it replaced: a send held toward a quiet member puts
+     * [previous] back ([sendSeedDm]), so the floor and its back-off count only sends the member could see.
+     */
+    private class SeedFloorHold(
+        val key: Pair<String, String>,
+        val previous: SeedSendFloor.Stamp?,
+        val written: SeedSendFloor.Stamp,
     )
 
     // (groupId, memberId) -> the group-root version we last gossiped to them. The root has no ack (unlike
@@ -3416,7 +3526,14 @@ class MeshManager(
         force: Boolean = false,
     ) {
         val me = identity.nodeId()
-        groups.groupsWith(memberId).forEach { group ->
+        // One read of the active groups and at most one of acceptance for the whole pass (ADR 2026-12.ajfq, review round 1):
+        // the quiet gate of every group's send below shares the answer, read outside the ratchet lock the first time a
+        // never-sealed row asks. A stale answer holds at most one send that could have gone; quietness itself is still
+        // decided under each seal's lock from the row it uses.
+        val active = groups.active()
+        var accepted: Boolean? = null
+        val gate: suspend () -> Boolean = { accepted ?: acceptance().acceptsPeer(memberId) { active }.also { accepted = it } }
+        active.filter { memberId in GroupMembersStore.decode(it.members) }.forEach { group ->
             val chain = groupRatchet.currentSeeds(group.groupId).firstOrNull()
             val outbox = groupRatchet.keySend(group.groupId, memberId)
             val seedDue = chain != null && (force || outbox == null || outbox.ackedEpoch < chain.epoch)
@@ -3429,9 +3546,10 @@ class MeshManager(
             val heldVersion = groupRoots.find(group.groupId)?.takeIf { it.root != null }?.version
             val rootDue = heldVersion != null && lastRootGossipVersion[group.groupId to memberId] != heldVersion
             if (!seedDue && !rootDue) return@forEach
-            if (!seedSendFloorOpen(group.groupId, memberId)) return@forEach
             val seeds = if (seedDue) listOf(chain) else emptyList()
-            sendSeedDm(group.groupId, memberId, groupKeyPayload(group.groupId, seeds), seeds.firstOrNull()?.epoch, me)
+            val epoch = seeds.firstOrNull()?.epoch
+            val floor = seedSendFloorOpen(group.groupId, memberId, epoch, reset = force) ?: return@forEach
+            sendSeedDm(group.groupId, memberId, groupKeyPayload(group.groupId, seeds), epoch, me, floor, acceptedPeer = gate)
         }
     }
 
@@ -3449,8 +3567,11 @@ class MeshManager(
         if (group.left || requesterId !in GroupMembersStore.decode(group.members)) return
         val seeds = groupRatchet.currentSeeds(groupId)
         if (seeds.isEmpty()) return
-        if (!seedSendFloorOpen(groupId, requesterId)) return
-        sendSeedDm(groupId, requesterId, groupKeyPayload(groupId, seeds), seeds.first().epoch, identity.nodeId())
+        // Its committed request drops the back-off: the answer waits 15 min at most, whatever the floor had grown to (ADR
+        // 2026-12.ajfq, contract revision 5). A request is sealed only once the member is not quiet toward us, so it wants
+        // the seed, and its asks are floored at an hour on its side.
+        val floor = seedSendFloorOpen(groupId, requesterId, seeds.first().epoch, reset = true) ?: return
+        sendSeedDm(groupId, requesterId, groupKeyPayload(groupId, seeds), seeds.first().epoch, identity.nodeId(), floor)
     }
 
     // ---- the spool plane's shared group root (docs/SPOOL_PROTOCOL.md §3.2) ----
@@ -3546,9 +3667,10 @@ class MeshManager(
         val me = identity.nodeId()
         val seeds = groupRatchet.currentSeeds(groupId)
         val payload = groupKeyPayload(groupId, seeds)
+        val epoch = seeds.firstOrNull()?.epoch
         GroupMembersStore.decode(group.members).filter { it != me && it != skip }.forEach { memberId ->
-            if (seedSendFloorOpen(groupId, memberId)) {
-                sendSeedDm(groupId, memberId, payload, seeds.firstOrNull()?.epoch, me)
+            seedSendFloorOpen(groupId, memberId, epoch)?.let { floor ->
+                sendSeedDm(groupId, memberId, payload, epoch, me, floor)
             }
         }
     }
@@ -3610,9 +3732,10 @@ class MeshManager(
         // ours" means "behind ours".
         if (theirs != null && theirs.version == held.version && theirs.minter == held.minter) return
         if (groups.find(gk.groupId)?.left != false) return
-        if (!seedSendFloorOpen(gk.groupId, senderId)) return
         val seeds = groupRatchet.currentSeeds(gk.groupId)
-        sendSeedDm(gk.groupId, senderId, groupKeyPayload(gk.groupId, seeds), seeds.firstOrNull()?.epoch, identity.nodeId())
+        val epoch = seeds.firstOrNull()?.epoch
+        val floor = seedSendFloorOpen(gk.groupId, senderId, epoch) ?: return
+        sendSeedDm(gk.groupId, senderId, groupKeyPayload(gk.groupId, seeds), epoch, identity.nodeId(), floor)
     }
 
     /**
@@ -3723,6 +3846,13 @@ class MeshManager(
         synchronized(echoGates) { echoGates[hash] = gate to now }
         return gate
     }
+
+    /**
+     * The acceptance gate of a seal we would make on our own toward [peerId] — a delivery tick, a seed DM (ADR
+     * 2026-12.ajfq, #377): the intro answer gate's acceptance half ([AcceptanceSnapshot.acceptsPeer]) over one fresh
+     * snapshot, read by [RatchetSessions.sealCtl] outside its lock and only when the row is a never-sealed responder's.
+     */
+    private fun acceptedPeerGate(peerId: String): suspend () -> Boolean = { acceptance().acceptsPeer(peerId) { groups.active() } }
 
     /** A fresh [AcceptanceSnapshot] for this node. */
     private suspend fun acceptance(): AcceptanceSnapshot = AcceptanceSnapshot.of(settings, peers, messages, identity.nodeId())
@@ -3940,18 +4070,28 @@ class MeshManager(
      * restore wiped, and the forced flush the reset asks for then met the floor that send had stamped. A root
      * changes only through the ratchet's own rate-limited paths, so this adds at most one send per change; a
      * bare reset marker under an unchanged root stays floored, which keeps the reset from being an amplifier.
+     *
+     * Re-sends of a seed the member has not acked back off ([SeedSendFloor], ADR 2026-12.ajfq, contract revision 4): 15,
+     * 30, 60 … up to 480 min between them, back to 15 on its ack of that seed, its committed key request, a new epoch, a
+     * new root or its reset. A root-only send never counts. Returns the stamp written, with the one it replaced, or null
+     * while the floor holds.
      */
     private suspend fun seedSendFloorOpen(
         groupId: String,
         memberId: String,
-    ): Boolean {
+        // The epoch of our chain the send carries (null: root-only), and whether the floor drops back first: the member's
+        // reset (its forced flush) or its committed key request.
+        epoch: Int?,
+        reset: Boolean = false,
+    ): SeedFloorHold? {
         val key = groupId to memberId
         val now = clock()
         val root = ratchet.sessionFor(memberId)?.root?.contentHashCode()
         val last = lastSeedSendAt[key]
-        if (last != null && last.root == root && now - last.at < SEED_RESEND_FLOOR_MS) return false
-        lastSeedSendAt[key] = SeedSend(now, root)
-        return true
+        val acked = epoch?.let { groupRatchet.keySend(groupId, memberId)?.ackedEpoch }
+        val next = SeedSendFloor.next(last, now, root, epoch, acked, reset) ?: return null
+        lastSeedSendAt[key] = next
+        return SeedFloorHold(key, last, next)
     }
 
     /** The peer's pinned, already-verified ratchet prekey (base64-decoded), or null when absent/garbled. */
@@ -3970,6 +4110,14 @@ class MeshManager(
      * broadcast/group message is still ticked (ADR 010 — blocking is local presentation and must stay
      * invisible; the seed distribution takes the same posture). Sealing consumes a chain key, so
      * AckSync seals each owed tick/batch once and never re-seals it.
+     *
+     * Null too toward an author we are **quiet** toward (ADR 2026-12.ajfq, #377): we hold their session as responder,
+     * have never sealed on it, and have not accepted them (`AcceptanceSnapshot.acceptsPeer`). A sealed tick there
+     * would confirm their intro and answer it with no act of the user's, so the tick goes as the cleartext receipt
+     * instead. The cost, accepted: an observer sees that tick in the clear where ours to others are sealed, and a group
+     * tick toward that author loses its escalation and spool routes and reaches them only point to point. A commons
+     * poster is never quiet here: its first sighting accepts it (`acceptFromCommons`).
+     * Acceptance has no block clause either, so a block still never shows.
      */
     private suspend fun sealDeliveryTickEnvelope(
         authorId: String,
@@ -3980,7 +4128,10 @@ class MeshManager(
     /**
      * [sealDeliveryTickEnvelope]'s body. With [answer] — a ✓✓ for DMs a compact LoRa copy delivered (ADR 2026-10.x9fa) —
      * it seals only under a session the author holds ([RatchetSessions.sealAnswer]) and says so when it declines, so the
-     * caller sends the board's compact ticks alone rather than a fresh init or a cleartext receipt.
+     * caller sends the board's compact ticks alone rather than a fresh init or a cleartext receipt. Without it — a delivery
+     * tick — it is gated on [AcceptanceSnapshot.acceptsPeer]: toward a quiet author ([RatchetSessions.AnswerSeal.Quiet],
+     * counted as `receiptsQuiet`) it is [TickSeal.CannotSeal], so every caller takes its existing cleartext route and
+     * nothing in the session moves (ADR 2026-12.ajfq, #377).
      */
     private suspend fun sealTick(
         authorId: String,
@@ -4023,6 +4174,7 @@ class MeshManager(
                             aad,
                             now,
                             scheme,
+                            acceptedPeer = if (answer) null else acceptedPeerGate(authorId),
                         )
                 ) {
                     is RatchetSessions.AnswerSeal.Sealed -> {
@@ -4031,13 +4183,8 @@ class MeshManager(
                         outcome
                     }
 
-                    RatchetSessions.AnswerSeal.Declined -> {
-                        return TickSeal.Declined
-                    }
-
-                    RatchetSessions.AnswerSeal.CannotSeal -> {
-                        metrics.onReceiptSealedFallback()
-                        return TickSeal.CannotSeal
+                    else -> {
+                        return unsealedTick(outcome)
                     }
                 }
             kept = true
@@ -4055,6 +4202,26 @@ class MeshManager(
             if (!kept) readSync.giveBack(riders)
         }
     }
+
+    /** [sealTick]'s answer when nothing sealed, counted. */
+    private fun unsealedTick(outcome: RatchetSessions.AnswerSeal): TickSeal =
+        when (outcome) {
+            RatchetSessions.AnswerSeal.Declined -> {
+                TickSeal.Declined
+            }
+
+            // Quiet toward the author (ADR 2026-12.ajfq): nothing sealed or answered, and no seal failed. CannotSeal takes
+            // every caller's cleartext receipt; Declined would hold the tick.
+            RatchetSessions.AnswerSeal.Quiet -> {
+                metrics.onReceiptQuiet()
+                TickSeal.CannotSeal
+            }
+
+            else -> {
+                metrics.onReceiptSealedFallback()
+                TickSeal.CannotSeal
+            }
+        }
 
     /**
      * Whether [authorId] is on a live data path [ReadSync] may count as linked: a neighbour whose id this phone holds as
@@ -4736,7 +4903,8 @@ class MeshManager(
                     return true
                 }
 
-                RatchetSessions.AnswerSeal.CannotSeal -> {
+                // Quiet only comes from a gated [RatchetSessions.sealCtl], never from sealAnswer: exhaustive only.
+                RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet -> {
                     return false
                 }
             }
@@ -9088,7 +9256,7 @@ class MeshManager(
         private const val BROADCAST_NODE = 0xFFFF_FFFFL
 
         /** Per-(group, member) floor on proactive/responder seed re-sends (docs/GROUP_FORWARD_SECRECY.md #10). */
-        const val SEED_RESEND_FLOOR_MS = 15 * 60_000L
+        const val SEED_RESEND_FLOOR_MS = SeedSendFloor.BASE_MS
 
         /** Relays a walkie chunk to a peer that is not a neighbour may take: reach of four hops, not the mesh's whole. */
         const val TALK_TTL = 3
@@ -9139,6 +9307,15 @@ internal object ResetReseal {
      */
     const val SECOND_PASS_MS = SeenSet.DEFAULT_TTL_MS + 60_000L
 }
+
+/**
+ * The groups in [now] that [before] did not accept: `MeshManager.ackSeedsOnGroupAccept`'s trigger (ADR 2026-12.ajfq, contract
+ * revision 6). A DM accept is never one; the acceptance watcher's first snapshot has no `before` and is never asked.
+ */
+internal fun newlyAcceptedGroups(
+    before: Set<String>,
+    now: Set<String>,
+): Set<String> = (now - before).filterTo(HashSet()) { Conversations.kindFor(it) == ConversationKind.GROUP }
 
 /** A sealed profile version recorded for a peer, and when the copy it holds was sealed, on our wall clock. */
 private class SealedRecord(

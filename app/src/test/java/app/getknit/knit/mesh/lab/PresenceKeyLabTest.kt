@@ -68,7 +68,9 @@ class PresenceKeyLabTest {
             assertTrue(erin.sendDm(alice, "hello from the commons"))
             lab.await(2) { alice.decrypted(alice.dmWith(carol)).size + alice.decrypted(alice.dmWith(erin)).size }
             val group = alice.createGroup(bob, dave)
-            // A group post: Dave's live-link tick for it answers the seed's init, so his session with Alice confirms.
+            // Dave has accepted the group, so his live-link tick for a group post answers the seed's init and his session
+            // with Alice confirms (a member quiet toward her would tick in the clear and confirm nothing, ADR 2026-12.ajfq).
+            dave.accept(group)
             assertTrue(alice.sendGroup(group, "hi both"))
             lab.await(3) { listOf(carol, dave, erin).count { alice.session(it)?.confirmed == true } }
 

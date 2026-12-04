@@ -60,6 +60,18 @@ interface GroupRatchetStore {
         epoch: Int,
     ): List<GroupRatchetEngine.RecvChain>
 
+    /**
+     * The epoch of [senderId]'s newest mint in [groupId] we hold a recv chain for — the greatest `(mintedAt, epoch)` — or
+     * null with none: what an ack of its seeds names once the user accepts the group (ADR 2026-12.ajfq, contract revisions
+     * 6 and 8). Never the highest epoch number: a sender that wiped and re-minted from epoch 1 keeps its old era's chains
+     * draining beside the new one for 48 h, and acking the old era's higher number would raise its acked epoch past
+     * epochs we never adopted, so it would never re-send them.
+     */
+    suspend fun newestMintEpoch(
+        groupId: String,
+        senderId: String,
+    ): Int?
+
     /** Stored out-of-order keys for exactly `(groupId, senderId, epoch, idx)`, any mint era. */
     suspend fun skippedKeys(
         groupId: String,
