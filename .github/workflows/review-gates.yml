@@ -48,6 +48,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ci.yml's ACTION PINS
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ci.yml's ACTION PINS
       - name: Run the owed reviewers' checks
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

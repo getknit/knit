@@ -18,6 +18,12 @@ name: CI
 # proprietary component governed by Gradle's Terms of Use rather than the MIT licence, and it loads
 # whenever caching is on (it is, by default). Don't "upgrade" that one.
 #
+# Every setup-gradle site sets `cache-cleanup: never`. A warm build reads its .pom and .module files through Gradle's
+# parsed-descriptor cache, never the files, so no access is recorded; the cleanup that runs after a green job then
+# deletes every one of them from the saved cache, and the next push's jobs fetch them all again (237 for `help` alone)
+# while they configure. That burst is what Maven Central answers 429 (Mesh-in-a-box, 2026-12-04). Gradle's own
+# 30-day cleanup still prunes what no build uses.
+#
 # android-actions/setup-android is given an explicit `packages:` at every site, because its default
 # is `tools platform-tools` and Google stopped serving the obsolete `tools` package on 2026-09-15 —
 # sdkmanager then exits 1 and takes every job that uses the action with it
@@ -61,6 +67,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Assemble debug APK
         run: ./gradlew :app:assembleDebug --stacktrace --console=plain
       - name: JVM unit tests
@@ -89,6 +97,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Watch app JVM unit tests
         run: ./gradlew -Pknit.wear=true :wear:testDebugUnitTest --stacktrace --console=plain
       - name: Upload watch unit-test report
@@ -119,6 +129,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Run the mesh/lab scenarios three times
         run: |
           for run in 1 2 3; do
@@ -152,6 +164,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Run the mesh/lab scenarios with boards three times
         run: |
           for run in 1 2 3; do
@@ -186,6 +200,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Run the mesh/lab scenarios under chaos
         run: >-
           ./gradlew :app:testDebugUnitTest --tests 'app.getknit.knit.mesh.lab.*' --rerun --stacktrace --console=plain
@@ -230,6 +246,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Validate the previews against their references
         id: validate
         run: ./gradlew :app:validateDebugScreenshotTest --stacktrace --console=plain
@@ -262,6 +280,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Audit every preview's layout
         run: python3 -I scripts/preview-layout-audit.py
       - name: Upload the findings
@@ -336,6 +356,8 @@ jobs:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - if: steps.changed.outputs.run == 'true'
         uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       # A tool-cache Python, so pip can install (the runner's is PEP 668 externally managed). Pillow scales the screen
       # renders to Weblate's 2,000 px limit; pinned because its encoder decides the bytes, and a different version
       # would re-upload every screen once.
@@ -373,6 +395,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       # The hosted runner has KVM, but /dev/kvm is not open to the runner user until a udev rule says so; without
       # it the emulator falls back to software and the boot outlasts Gradle's setup timeout.
       - name: Enable KVM
@@ -448,6 +472,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       # Type-resolved only (ADR 2026-11.acs5): `detekt` stands for `detektAll`, which compiles the debug app, its
       # three test kinds and :wear first. --build-cache reuses what setup-gradle restored; --continue reports every
       # variant. With the tests of our own rules.
@@ -473,6 +499,8 @@ jobs:
         with:
           packages: platform-tools # NOT the default `tools platform-tools` — see ACTION PINS above
       - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-cleanup: never # see ACTION PINS above
       - name: Android Lint
         run: ./gradlew lint -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" --stacktrace --console=plain
       - name: Upload lint report

@@ -147,6 +147,13 @@ plugin marker (`settings.gradle.kts` lets only Central serve `org.jetbrains.kotl
 retries (429, 5xx, socket errors), so a healthy or a 404 lookup never waits. `org.gradle.internal.network.retry.*`
 is the publishing retry and does nothing for resolution.
 
+The retry only rides out the limit. The burst itself came from setup-gradle's `cache-cleanup`, so every GitHub
+`setup-gradle` site sets `cache-cleanup: never`. A warm build reads its `.pom` and `.module` files through Gradle's
+parsed-descriptor cache and records no access to them, so the cleanup after a green job removed all of them from the
+saved Gradle home, and every job on the next push fetched them again while configuring. On 2026-12-04 a Mesh-in-a-box
+job did that through a 429 that outlasted the 62 s retry. A warm `help` without the cleanup makes no request; after it,
+the same build makes 243: the 237 `.pom` and `.module` files and 6 of their signatures.
+
 ## Static analysis: detekt / ktlint Gradle plugins
 
 `detekt` runs via the **`dev.detekt` Gradle plugin** (detekt 2.0.x — the first line that supports
