@@ -5,6 +5,7 @@ import app.getknit.knit.mesh.IntroState
 import app.getknit.knit.mesh.IntroSync
 import app.getknit.knit.mesh.SeedSendFloor
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.ScopeConfigPayload
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.spool.FakeSpool
@@ -282,6 +283,42 @@ class OneSidedAddLabTest {
         }
 
     /**
+     * A group scope config Bob's phone issues for a group that is still a request (ADR 2026-12.ajfq, quiet-ticks §3): the
+     * config seals only while every other member's session is confirmed and exported, and Bob's quiet row with Alice isn't
+     * exported, so it mints Bob no seed and seals nothing to her. Once Bob accepts the group, the ack that accept sends
+     * ends the quiet row, and the config goes.
+     */
+    @Test
+    fun aGroupScopeConfigSealsNothingTowardSomeoneWhoAddedUs() =
+        runBlocking {
+            val (alice, bob) = pair()
+            alice.importCard(bob.mintCard())
+            awaitHeldRequest(alice, bob)
+            val groupId = alice.createGroup(bob)
+            assertTrue(alice.sendGroup(groupId, "a group bob never asked for"))
+            lab.awaitReceipt(alice, alice.ownMessageId(groupId, "a group bob never asked for"), bob)
+
+            val config =
+                ScopeConfigPayload(
+                    groupId = groupId,
+                    spools = listOf("wss://public-2.spool.getknit.app/spool/v1"),
+                    maxFrames = 400,
+                    ttlMs = 48 * 60 * 60_000L,
+                    maxBlob = 65_536,
+                    version = 1,
+                )
+            assertFalse("bob's config waits for the group", bob.sendScopeConfig(groupId, config))
+            assertEquals("bob minted no seed", 0L, bob.metrics.groups().groupSeedsSent)
+            assertStillOneSided(alice, bob, "after bob's config")
+
+            bob.accept(groupId)
+            lab.await(1) { if (alice.session(bob)?.confirmed == true) 1 else 0 }
+            assertTrue("bob's config goes once he has sealed to her", bob.sendScopeConfig(groupId, config))
+            assertTrue(alice.sendGroup(groupId, "now you are in"))
+            lab.assertConverged(listOf(alice, bob), atLeast = 2) { groupId }
+        }
+
+    /**
      * The spool-on group case (ADR 2026-12.ajfq, quiet-ticks revision 2): Alice's group holds a root, which her seed
      * carries. Bob adopts seed and root, and his root-only gossip back to her — the root echoed from her own seed, since
      * adoption records no gossip — is held while he is quiet, across a re-link and the 60 s re-offer: her add stays
@@ -379,6 +416,8 @@ class OneSidedAddLabTest {
                 assertTrue("$text: the tick went clear", bob.metrics.receipts().receiptsQuiet > quiet)
                 assertEquals("$text: bob sealed nothing", 0, bob.session(alice)?.sendEpoch)
                 assertFalse("$text: alice is unconfirmed", alice.session(bob)?.confirmed == true)
+                // Bob's request goes with the block, by design; Alice's intro does not, and still waits for an answer.
+                assertEquals("$text: alice's intro waits", IntroState.SENT, alice.introState(bob))
             }
             bob.block(alice)
             tickGoesClear("while blocked")

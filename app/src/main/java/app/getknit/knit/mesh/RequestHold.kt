@@ -178,13 +178,23 @@ class AcceptanceSnapshot(
      * or written to), or the peer is a member of an active group ([activeGroups], `GroupRepository.active`) this snapshot
      * accepts. The quiet test of a tick, a seed ack and a key request reads it (ADR 2026-12.ajfq, #377), and it must stay
      * equal to the gate's half: one that accepted where the gate refuses would seal, and a seal opens the gate's
-     * sealed-before clause. No block clause, on purpose: none of these reads moves with a block, so blocking a peer never
-     * turns a seal toward them into a clear frame or back.
+     * sealed-before clause. The gate's own two clauses read [isAccepted] and [isAcceptedGroupMember], so the two halves are
+     * one rule by construction. No block clause, on purpose: none of these reads moves with a block, so blocking a peer
+     * never turns a seal toward them into a clear frame or back.
      */
     suspend fun acceptsPeer(
         peerId: String,
         activeGroups: suspend () -> Collection<GroupEntity>,
-    ): Boolean = isAccepted(peerId) || activeGroups().any { peerId in GroupMembersStore.decode(it.members) && isAccepted(it.groupId) }
+    ): Boolean = isAccepted(peerId) || isAcceptedGroupMember(peerId, activeGroups)
+
+    /**
+     * Whether [peerId] is a member of an active group ([activeGroups], `GroupRepository.active`) this snapshot accepts: the
+     * group half of [acceptsPeer], and the intro answer gate's `acceptedGroupMember` clause (ADR 2026-11.sc3w).
+     */
+    suspend fun isAcceptedGroupMember(
+        peerId: String,
+        activeGroups: suspend () -> Collection<GroupEntity>,
+    ): Boolean = activeGroups().any { peerId in GroupMembersStore.decode(it.members) && isAccepted(it.groupId) }
 
     companion object {
         /** A snapshot for [me] over the settings, the peers and the messages, read as it is asked. */

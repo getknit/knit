@@ -895,10 +895,10 @@ class MeshManager(
                 IntroSync.answerGate(
                     blocked = peerId in settings.blockedNodeIds.first(),
                     sealedBefore = { ratchet.sessionFor(peerId)?.let { !RatchetSessions.neverSealed(it) } == true },
+                    // The two reads `AcceptanceSnapshot.acceptsPeer` makes, so the quiet test of a tick, a seed ack or a key
+                    // request (ADR 2026-12.ajfq) judges acceptance exactly as this gate does.
                     dmAccepted = { snapshotOnce().isAccepted(peerId) },
-                    acceptedGroupMember = {
-                        groups.active().any { peerId in GroupMembersStore.decode(it.members) && snapshotOnce().isAccepted(it.groupId) }
-                    },
+                    acceptedGroupMember = { snapshotOnce().isAcceptedGroupMember(peerId) { groups.active() } },
                 )
             },
             // A session the peer started with nothing sealed under its current root: its init, still unanswered. A row
@@ -7027,7 +7027,13 @@ class MeshManager(
         return true
     }
 
-    /** [sendScopeConfig]'s group half: the sender-key form, with every member's session confirmed, or nothing. */
+    /**
+     * [sendScopeConfig]'s group half: the sender-key form, with every member's session confirmed, or nothing. That check
+     * reads [RatchetSessions.exportedRoots], which holds back a responder row we have never sealed on while its peer's DM
+     * isn't accepted, and it is what keeps a seed this send mints ([distributeGroupSeed], ungated) off a member we are
+     * quiet toward (ADR 2026-12.ajfq): such a group gets no config until this phone has sealed to that member (the ack its
+     * group's accept sends, say) or the user has accepted their DM. `OneSidedAddLabTest` pins it.
+     */
     private suspend fun sealScopeConfigGroup(
         groupId: String,
         content: MessageContent,

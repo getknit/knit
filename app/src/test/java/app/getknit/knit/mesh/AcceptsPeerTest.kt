@@ -10,10 +10,11 @@ import org.junit.Test
 /**
  * [AcceptanceSnapshot.acceptsPeer], the quiet test's acceptance (ADR 2026-12.ajfq, #377), must stay equal to the intro
  * answer gate's acceptance half (ADR 2026-11.sc3w): one that accepted where the gate refuses would seal a tick, and the
- * seal opens the gate's sealed-before clause. The gate's lambda lives inside `MeshManager`'s private `IntroSync`, so each
- * row is judged by [IntroSync.answerGate] with its two acceptance reads wired exactly as `MeshManager`'s `mayAnswer`
- * wires them (not blocked, nothing sealed before), over the same snapshot and the same active groups, and both must
- * give the row's expected answer.
+ * seal opens the gate's sealed-before clause. `MeshManager`'s `mayAnswer` makes the gate's two acceptance reads through
+ * [AcceptanceSnapshot.isAccepted] and [AcceptanceSnapshot.isAcceptedGroupMember], the same two [AcceptanceSnapshot.acceptsPeer]
+ * makes, so the halves are one rule by construction. This table pins that rule: each row is judged by
+ * [IntroSync.answerGate] with its group clause spelled out as sc3w states it (not blocked, nothing sealed before), over
+ * the same snapshot and the same active groups, and both must give the row's expected answer.
  */
 class AcceptsPeerTest {
     private val me = "me"
