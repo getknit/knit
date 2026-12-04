@@ -1562,7 +1562,7 @@ and compares it, pixel for pixel, with a PNG committed under `app/src/screenshot
   sample data, so a screen whose previews use short names needs a worst-case preview to be checked at all: every
   screen is in one of `gen-screenshot-tests.py`'s `WORST_CASE` (previews that draw its growable content at its
   longest, each with Small and SmallLongText references at 360×640), `SAFE` (why nothing can squeeze its controls) or
-  `OWED` (a worst case it needs and lacks: the chat's composer with the keyboard up, the chat list's banners), and the
+  `OWED` (a worst case it needs and lacks: the chat's composer with the keyboard up), and the
   script stops on a screen in none. A sheet's body is drawn as tall as its content and a dialog not at all, so the
   squeezed check cannot see either: a sheet or dialog with a button row under translated text scrolls the text itself. The walkie call's squeeze shipped because every walkie preview used a short name and no group
   call screen had a preview at all; one would have failed this gate.

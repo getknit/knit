@@ -1321,6 +1321,63 @@ fun ChatListScreenClonePreview() =
         )
     }
 
+// The tallest the pinned banners get, for the layout audit (`WORST_CASE`): the clone banner over the critical "all radios
+// off" warning, which has no dismiss. The view model never shows the mesh's own pause beside a radio warning.
+@Preview(showBackground = true)
+@Composable
+fun ChatListScreenBannersRadioPreview() =
+    KnitPreview {
+        ChatListScreenContent(
+            state = ChatListUiState(conversations = previewConversations(), radioWarning = RadioWarning.AllRadiosOff, cloneVisible = true),
+            now = PREVIEW_NOW,
+            onOpenConversation = {},
+            onSearch = {},
+            onNewMessage = {},
+            onOpenSettings = {},
+            onOpenYourMesh = {},
+            onOpenDiagnostics = {},
+            onOpenMessageRequests = {},
+            onOpenDonate = {},
+            onOpenAddContact = {},
+            onShareApp = {},
+            onOpenRadioSettings = {},
+            onDismissRadioWarning = {},
+            onSignOut = {},
+            onDismissClone = {},
+            onResumeMesh = {},
+            onStartMesh = {},
+            onDeleteConversation = {},
+        )
+    }
+
+// The clone banner over the mesh's own pause, with its deadline: the other pair the band can hold at once.
+@Preview(showBackground = true)
+@Composable
+fun ChatListScreenBannersPausedPreview() =
+    KnitPreview {
+        ChatListScreenContent(
+            state = ChatListUiState(conversations = previewConversations(), pausedUntil = PREVIEW_NOW + 3_600_000L, cloneVisible = true),
+            now = PREVIEW_NOW,
+            onOpenConversation = {},
+            onSearch = {},
+            onNewMessage = {},
+            onOpenSettings = {},
+            onOpenYourMesh = {},
+            onOpenDiagnostics = {},
+            onOpenMessageRequests = {},
+            onOpenDonate = {},
+            onOpenAddContact = {},
+            onShareApp = {},
+            onOpenRadioSettings = {},
+            onDismissRadioWarning = {},
+            onSignOut = {},
+            onDismissClone = {},
+            onResumeMesh = {},
+            onStartMesh = {},
+            onDeleteConversation = {},
+        )
+    }
+
 // Cold-start loading state: the skeleton placeholder rows shown until the state flow first emits.
 @Preview(showBackground = true)
 @Composable

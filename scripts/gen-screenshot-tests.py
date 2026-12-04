@@ -114,6 +114,12 @@ WORST_CASE = {
         "CallScreenWalkieGroupTranscriptPreview",
         "CallScreenCallerContextPreview",
     ],
+    # The banners pinned over the list, at their tallest: the clone banner over the critical radio warning, or over
+    # the mesh's own pause (the view model never shows the two beside each other). The list gives way to them.
+    "ChatListScreenContent": [
+        "ChatListScreenBannersRadioPreview",
+        "ChatListScreenBannersPausedPreview",
+    ],
 }
 
 SAFE = {
@@ -161,8 +167,6 @@ OWED = {
     # squeeze the field and its buttons, and no preview draws the keyboard. The notices above the thread are unweighted
     # too, though the thread gives way first.
     "ChatScreenContent": "a composer with every optional row, at a keyboard-up height",
-    # Three pinned banners above the list: only all three at once in a long language overflow the body.
-    "ChatListScreenContent": "every banner at once, in long text",
 }
 
 WORST_CASE_SHOTS = [

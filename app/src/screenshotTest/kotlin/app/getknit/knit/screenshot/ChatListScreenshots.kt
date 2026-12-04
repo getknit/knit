@@ -3,6 +3,8 @@ package app.getknit.knit.screenshot
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
+import app.getknit.knit.ui.chatlist.ChatListScreenBannersPausedPreview
+import app.getknit.knit.ui.chatlist.ChatListScreenBannersRadioPreview
 import app.getknit.knit.ui.chatlist.ChatListScreenClonePreview
 import app.getknit.knit.ui.chatlist.ChatListScreenFirstRunPreview
 import app.getknit.knit.ui.chatlist.ChatListScreenLoadingPreview
@@ -90,6 +92,24 @@ fun ChatListScreenRadioWarning() = ChatListScreenRadioWarningPreview()
 @ScreenShots
 @Composable
 fun ChatListScreenClone() = ChatListScreenClonePreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun ChatListScreenBannersRadio() = ChatListScreenBannersRadioPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun ChatListScreenBannersPaused() = ChatListScreenBannersPausedPreview()
 
 @PreviewTest
 @ScreenShots
