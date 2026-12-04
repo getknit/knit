@@ -427,7 +427,8 @@ class MeshcoreDirectLabTest {
                     .loraDirectUnreachable
                     .toInt()
             }
-            assertEquals(1, unreachable(alice))
+            // The counter moves before the status row is republished (`settle` publishes last): await the row.
+            lab.await(1) { unreachable(alice) }
 
             val counters = alice.meshcoreHooks.counters
             val foreignBefore = counters.foreignDms.get()
