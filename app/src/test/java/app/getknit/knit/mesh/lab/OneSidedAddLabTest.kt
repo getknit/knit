@@ -3,6 +3,7 @@ package app.getknit.knit.mesh.lab
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.mesh.IntroState
 import app.getknit.knit.mesh.IntroSync
+import app.getknit.knit.mesh.SeedSendFloor
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
@@ -99,13 +100,18 @@ class OneSidedAddLabTest {
     ) {
         add()
         lab.await(2) { listOf(alice.session(bob), bob.session(alice)).count { it?.confirmed == true } }
-        assertFalse("the request clears", alice.nodeId in bob.contactRequesters())
+        // Awaited, not read once (chaos seed 918829841): an init of Alice's that opens between the accept's write and Bob's
+        // acceptance watcher is answered at once by the gate, which reads the accept live, so Alice can confirm before the
+        // watcher's pass clears the request. The clear follows; a request that stood for good still fails here.
+        lab.await(1) { if (alice.nodeId in bob.contactRequesters()) 0 else 1 }
         lab.await(2) { listOf(alice.dmExportRoot(bob), bob.dmExportRoot(alice)).count { it != null } }
         assertArrayEquals("one DM scope root on both sides", alice.dmExportRoot(bob), bob.dmExportRoot(alice))
 
         assertTrue(alice.sendDm(bob, "you added me back"))
         assertTrue(bob.sendDm(alice, "I did"))
         lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+        // Bob has handled Alice's DM, and a pipe delivers in order: a request raised again after the clear shows here.
+        assertFalse("the request stays cleared", alice.nodeId in bob.contactRequesters())
     }
 
     /**
@@ -221,9 +227,11 @@ class OneSidedAddLabTest {
             lab.clock.advance(IntroSync.RESEND_FLOOR_MS)
             alice.heal()
             lab.await(1) { if (alice.metrics.keys().introsSent > sent) 1 else 0 }
-            // Bob opened the re-send and held it again, before he adds her: a copy still in flight at the accept would
-            // race the request's clearing, which is the add-back's business and not this one's (chaos seed 736482187).
+            // Bob opened the re-send and held it again, before he adds her (chaos seed 736482187), and its post-commit half
+            // has run too: the request's record runs after the hold is counted, and one still in flight at the accept could
+            // land after the accept's clear. That would be the request store's race, not this scenario's.
             lab.await(1) { if (bob.metrics.keys().introAnswersHeld > holds) 1 else 0 }
+            bob.transport.awaitInboundDrained()
             assertStillOneSided(alice, bob, "after the re-send")
             // As in the dismiss case: the jump moved the calendar, and the digest exchange is the re-offer's. Poke it.
             alice.reoffer()
@@ -258,6 +266,9 @@ class OneSidedAddLabTest {
 
             // Her outbox re-sends the unacked seed on the re-offer; still a request, so still held.
             val held = bob.metrics.groups().groupSeedAcksHeld
+            // Past the back-off's cap, so this re-offer's flush is never floored by a re-send an earlier pass already made
+            // (a link-up or profile flush under a slow schedule: chaos seed 918829849).
+            lab.clock.advance(SeedSendFloor.CAP_MS)
             alice.reoffer()
             lab.await(1) { if (bob.metrics.groups().groupSeedAcksHeld > held) 1 else 0 }
             assertStillOneSided(alice, bob, "after the seed's re-send")

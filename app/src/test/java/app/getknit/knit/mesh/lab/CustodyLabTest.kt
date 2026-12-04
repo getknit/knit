@@ -224,7 +224,19 @@ class CustodyLabTest {
             val groupId = alice.createGroup(bob)
             // Bob has accepted the group before its seed lands: a member quiet toward Alice holds the ack (ADR
             // 2026-12.ajfq), so since then a seed-ack-confirmed session arises only once the member accepts.
+            // Bob's first-snapshot pass has ended, so the count below can only rise on the accept's own pass.
+            lab.await(1) {
+                bob.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            val passes = bob.metrics.keys().acceptancePasses
             bob.accept(groupId)
+            // The accept's watcher pass runs before the seed lands, while Bob holds no row and no seed of the group: it acks
+            // nothing, so the seed's own ack is the one sealed DM parked below. Left racing, the pass can land after the
+            // adoption and ack the same seed again (ADR 2026-12.ajfq's ack on accept), an order the mesh does not fix.
+            lab.await(1) { if (bob.metrics.keys().acceptancePasses > passes) 1 else 0 }
             bob.transport.hold(alice.transport)
             assertTrue(alice.sendGroup(groupId, "founded"))
             lab.await(1) { if (bob.decrypted(groupId).any { (_, body) -> body == "founded" }) 1 else 0 }
