@@ -7,9 +7,15 @@ import app.getknit.knit.mesh.TalkRadioPaths
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.spool.FakeSpool
 import app.getknit.knit.mesh.spool.SpoolCastInfo
+import app.getknit.knit.mesh.spool.SpoolTicket
+import app.getknit.knit.mesh.spool.SpoolTickets
+import app.getknit.knit.mesh.spool.SpoolTicketsTest
+import app.getknit.knit.mesh.spool.SpoolUrl
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -21,8 +27,10 @@ import org.robolectric.RobolectricTestRunner
  * A group mesh call's frames cast through a spool into the group's scope (ADR 2026-12.f92p, `docs/VOICE_CALLS.md`
  * C-3.15-20) between real stacks: a member online but out of every other member's radio range gets the call's offer
  * from a cast beacon, joins, hears and is heard, while the members in range keep their radio copies; a call whose
- * members are all in range casts nothing; and a cast that reaches a relay before the speaker's radio copy still leaves
- * that relay's one hop to a member with no Internet. Every node runs with group casts on, on one relay that carries casts.
+ * members are all in range casts nothing; a cast that reaches a relay before the speaker's radio copy still leaves
+ * that relay's one hop to a member with no Internet; and on a relay that carries casts only for ticket holders, a call
+ * started by a member without a ticket still reaches a remote member who holds one (#380), while with no ticket holder
+ * there its beacons are dropped. Every node runs with group casts on, on one relay that carries casts.
  */
 @RunWith(RobolectricTestRunner::class)
 class GroupCastLabTest {
@@ -155,6 +163,44 @@ class GroupCastLabTest {
         }
 
     /**
+     * Takes Carol out of Alice's and Bob's radio range, all three still online, and lets her radio path lapse with its
+     * window; then Alice starts a session and Bob joins it. Its id.
+     */
+    private suspend fun apart(
+        alice: LabNode,
+        bob: LabNode,
+        carol: LabNode,
+        groupId: String,
+    ): String {
+        lab.unlink(alice, carol)
+        lab.unlink(bob, carol)
+        lab.clock.advance(TalkRadioPaths.WINDOW_MS + 1)
+        val members = listOf(alice, bob, carol)
+        val (joined, session) = alice.groupCalls.start(groupId, members.filter { it !== alice }.map { it.nodeId })
+        assertEquals(GroupJoin.JOINED, joined)
+        join(bob, checkNotNull(session), groupId, members)
+        return session
+    }
+
+    /** [speaker] beacons, a round at a time, until [listener] is offered [session]; whether it was. */
+    private suspend fun offered(
+        speaker: LabNode,
+        listener: LabNode,
+        groupId: String,
+        session: String,
+    ): Boolean {
+        val offer = {
+            val offers = listener.groupCalls.offers.value
+            if (offers[groupId]?.sid == session) 1 else 0
+        }
+        repeat(BEACON_ROUNDS) {
+            speaker.sendGroupTalkKey(groupId)
+            if (lab.tryAwait(1, BEACON_WAIT_MS) { offer() }) return true
+        }
+        return false
+    }
+
+    /**
      * Carol walks out of Alice's and Bob's range, but all three stay online. Her radio path to them lapses with its
      * window, so Alice's beacons are cast into the group's scope: Carol gets the call's offer through the relay, joins,
      * and is heard and hears, and Alice and Bob hear each other.
@@ -173,22 +219,10 @@ class GroupCastLabTest {
             join(bob, session, groupId, listOf(alice, bob, carol))
 
             // Carol has no radio to anyone in the call: the offer comes as a cast.
-            val offered = {
-                if (carol.groupCalls.offers.value[groupId]
-                        ?.sid == session
-                ) {
-                    1
-                } else {
-                    0
-                }
-            }
-            run {
-                repeat(BEACON_ROUNDS) {
-                    alice.sendGroupTalkKey(groupId)
-                    if (lab.tryAwait(1, BEACON_WAIT_MS) { offered() }) return@run
-                }
-            }
-            assertEquals("the offer never came through the relay\n${lab.report(listOf(alice, bob, carol))}", 1, offered())
+            assertTrue(
+                "the offer never came through the relay\n${lab.report(listOf(alice, bob, carol))}",
+                offered(alice, carol, groupId, session),
+            )
             join(carol, session, groupId, listOf(alice, bob, carol))
             keyAll(groupId, listOf(alice, bob, carol))
 
@@ -293,12 +327,77 @@ class GroupCastLabTest {
             lab.assertConverged(listOf(alice, bob, dave), atLeast = 1, custodyAcross = listOf(alice, bob, dave)) { groupId }
         }
 
+    /**
+     * The relay carries casts only for ticket holders, and Carol, online and out of range, holds the only ticket. Alice
+     * holds none and starts the call, so nobody in it has said it holds one: her beacons still go to the relay, which
+     * carries them since Carol is subscribed there with her ticket (#380). Carol gets the offer and joins; her HERE says
+     * she holds a ticket, which unlocks Alice's and Bob's chunks, and the three hear each other.
+     */
+    @Test
+    fun aCallStartedWithoutATicketReachesARemoteTicketHolderThroughAGatedRelay() =
+        runBlocking {
+            val spool = FakeSpool(cast = CAST_BOUNDS, ent = true, entGates = SpoolTicket.FL_CAST)
+            val (alice, bob, carol) = trio(spool)
+            val members = listOf(alice, bob, carol)
+            val ticket = SpoolTicketsTest.ticket(aud = checkNotNull(SpoolUrl.hostname(MeshLab.SPOOL_URL)), fl = SpoolTicket.FL_CAST)
+            assertTrue(SpoolTickets(carol.settings).import(MeshLab.SPOOL_URL, ticket.text) is SpoolTickets.Import.Held)
+            assertTrue(
+                "carol's cast ticket was never accepted\n${lab.report(members)}",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (carol.manager.castTicketed()) 1 else 0 },
+            )
+            val groupId = groupOf(alice, bob, carol)
+            val session = apart(alice, bob, carol, groupId)
+            assertFalse("alice holds no ticket", alice.manager.castTicketed())
+            assertFalse("nobody in alice's call has said it holds one", alice.groupCalls.castUnlocked())
+
+            assertTrue("the offer never came through the gated relay\n${lab.report(members)}", offered(alice, carol, groupId, session))
+            join(carol, session, groupId, members)
+            keyAll(groupId, members)
+            assertTrue("carol's HERE never unlocked alice's chunks", alice.groupCalls.castUnlocked())
+
+            burst(alice, session, b = 0, mark = 1)
+            burst(carol, session, b = 0, mark = 2)
+            burst(bob, session, b = 0, mark = 3)
+            lab.await(CHUNKS) { carol.heardFrom(alice, 1) }
+            lab.await(CHUNKS) { carol.heardFrom(bob, 3) }
+            lab.await(CHUNKS) { alice.heardFrom(carol, 2) }
+            lab.await(CHUNKS) { bob.heardFrom(carol, 2) }
+            lab.await(CHUNKS) { bob.heardFrom(alice, 1) }
+            lab.assertConverged(listOf(alice, bob), atLeast = 1, custodyAcross = listOf(alice, bob)) { groupId }
+        }
+
+    /**
+     * The same call on the same relay with no ticket anywhere: Alice's beacons go up all the same and the relay drops each
+     * one, so Carol is never offered the call while Alice and Bob talk over the radios.
+     */
+    @Test
+    fun onAGatedRelayWithNoTicketHolderTheBeaconsGoUpAndAreDropped() =
+        runBlocking {
+            val spool = FakeSpool(cast = CAST_BOUNDS, ent = true, entGates = SpoolTicket.FL_CAST)
+            val (alice, bob, carol) = trio(spool)
+            val groupId = groupOf(alice, bob, carol)
+            val session = apart(alice, bob, carol, groupId)
+            val before = spool.casts.size
+            repeat(DROPPED_BEACONS) { assertTrue(alice.sendGroupTalkKey(groupId)) }
+            lab.await(before + DROPPED_BEACONS) { spool.casts.size }
+
+            keyAll(groupId, listOf(alice, bob))
+            burst(alice, session, b = 0, mark = 1)
+            lab.await(CHUNKS) { bob.heardFrom(alice, 1) }
+            lab.assertConverged(listOf(alice, bob), atLeast = 1, custodyAcross = listOf(alice, bob)) { groupId }
+            // The fix is proven by the casts awaited above; these two read the relay's own ticket gate, once the pair has
+            // converged, so that a beacon it carried would have landed.
+            assertEquals("the relay carried a cast", 0, spool.castsFanned)
+            assertNull("carol was offered the call", carol.groupCalls.offers.value[groupId])
+        }
+
     private companion object {
         // Room for a burst a node sends at once, and a beacon round beside it.
         val CAST_BOUNDS = SpoolCastInfo(maxBytes = 2_048, rate = 50)
         const val CHUNKS = 4
         const val BURSTS = 3
         const val BEACON_ROUNDS = 10
+        const val DROPPED_BEACONS = 3
         const val BEACON_WAIT_MS = 3_000L
         const val CALL_LOG_TAIL = 12
     }

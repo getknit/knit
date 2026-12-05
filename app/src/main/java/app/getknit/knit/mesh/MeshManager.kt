@@ -7320,7 +7320,8 @@ class MeshManager(
     }
 
     // One signed one-hop beacon around [payload], to every radio neighbour, and cast into the group's scope when [cast]
-    // (ADR 2026-12.f92p; [unlocked]: a member of the call said it holds a cast ticket).
+    // (ADR 2026-12.f92p; [unlocked]: a member of the call said it holds a cast ticket, which a beacon's cast does not
+    // need: `ScopeSync.castGroup` passes a `gcall` through a ticket gate on its own, #380).
     private suspend fun sendBeacon(
         groupId: String,
         payload: ByteArray,
@@ -7584,8 +7585,9 @@ class MeshManager(
     // Whether [frame] of [group]'s is cast too (ADR 2026-12.f92p, [GroupCastPolicy]): group casts wired, a spool that
     // would carry it, and some member it is for — a chunk's the call's ([GroupCastPolicy.Ask.inCall]), a beacon's the
     // group's current members — with no radio path from here and not on the lane; never while this phone owes the group
-    // a re-mint of its scope, nor a chunk or a HERE under a key a leaver holds. A LEAVE may go with no [ask]: own ticket
-    // alone then.
+    // a re-mint of its scope, nor a chunk or a HERE under a key a leaver holds. On a spool that gates casts by ticket, a
+    // chunk needs this phone's ticket or a member's flag ([GroupCastPolicy.Ask.unlocked]); a beacon goes without, and the
+    // spool carries it while a ticket holder is subscribed there (#380). A LEAVE may go with no [ask].
     //
     // Lock-free checks first: with group casts off, no spool carrying the scope or nobody to cast for, a chunk costs no
     // database read (the crypto review of 2026-12-03); the re-mint is read only for a frame that would otherwise go.
@@ -7597,7 +7599,7 @@ class MeshManager(
     ): Boolean {
         if (!groupCastsWired || (ask == null && frame != GroupCastPolicy.Frame.LEAVE)) return false
         val sync = scopeSync ?: return false
-        if (!sync.canCastGroup(groupId, ask?.unlocked == true)) return false
+        if (!sync.canCastGroup(groupId, ask?.unlocked == true, beacon = frame != GroupCastPolicy.Frame.CHUNK)) return false
         val forMembers = if (frame == GroupCastPolicy.Frame.CHUNK) ask?.inCall.orEmpty() else beaconMembers.orEmpty()
         val onLane = groupLane?.takeIf { it.up }?.onLane.orEmpty()
         val me = identity.nodeId()

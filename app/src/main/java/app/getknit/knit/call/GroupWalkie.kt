@@ -414,10 +414,11 @@ class GroupCallManager(
     /**
      * Whether some other member in the joined session ([GroupCallState.inCall]) said, in its newest HERE of that session,
      * that it holds a spool cast ticket (`GroupTalkKeyPayload.c`, ADR 2026-12.f92p): on a spool that gates casts by ticket,
-     * one live supporter there unlocks every caster (C-7.7-9). A HERE that is not the member's newest never sets it, its
-     * LEAVE or another session's HERE ends it, and so does dropping out of [GroupCallState.inCall] (its HERE gone quiet
-     * past [OFFER_MS], or the member no longer among [GroupCallState.members]). False outside a session. Cheap, for a read
-     * per chunk.
+     * one live supporter there unlocks every caster's chunks (C-7.7-9). A beacon never waits on it: it goes to a gated
+     * spool regardless, so the call reaches a supporter who is not in it yet (#380). A HERE that is not the member's
+     * newest never sets it, its LEAVE or another session's HERE ends it, and so does dropping out of
+     * [GroupCallState.inCall] (its HERE gone quiet past [OFFER_MS], or the member no longer among
+     * [GroupCallState.members]). False outside a session. Cheap, for a read per chunk.
      */
     fun castUnlocked(): Boolean =
         synchronized(lock) {

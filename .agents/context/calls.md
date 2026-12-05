@@ -162,7 +162,9 @@ lines.
   `castWalkieBudget`, the group sends' cast branches in `MeshManager` (`groupCasts`, `groupRadioPath`, `callRadioPaths`), `TalkLinks.groupCasts`, `groupMemberPath` /
   `groupLink`, or `BuildConfig.GROUP_CASTS` / `GROUP_CASTS_WIRED`:** READ ADR 2026-12.f92p and C-3.15-20 — a member casts
   only its own frames, a chunk only for a member in the session no radio reaches, never while a re-mint is owed or under
-  a key a leaver holds; a cast is relayed nowhere, and the radio copy behind a cast still does a first copy's work.
+  a key a leaver holds; on a ticket-gated spool a chunk needs a ticket or a member's `c` while a HERE or LEAVE goes
+  regardless (the amendment of 2026-12-05, #380); a cast is relayed nowhere, and the radio copy behind a cast still
+  does a first copy's work.
   `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and

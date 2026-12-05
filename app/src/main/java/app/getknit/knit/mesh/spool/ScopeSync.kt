@@ -787,22 +787,27 @@ class ScopeSync(
      * Whether a group mesh call's frame of [groupId]'s could be cast now (ADR 2026-12.f92p): group casts are on, and
      * some connected spool advertised `cast`, has answered the SUB of the group's current scope, and — where its HELLO
      * gates casts — sees this phone holding a cast ticket there, or [unlocked]: a member of the call said in its HERE
-     * that it holds one (C-7.7-9). Lock-free and synchronous, like [canCast], so the call can ask before it seals.
+     * that it holds one (C-7.7-9), or the frame is a [beacon]. A HERE or LEAVE goes past the ticket gate (the amendment of
+     * 2026-12-05, #380): the spool carries it while some subscriber of the scope holds a ticket there and drops it
+     * silently otherwise, so a call started by a member without one still reaches a remote member who holds one. Lock-free
+     * and synchronous, like [canCast], so the call can ask before it seals.
      */
     fun canCastGroup(
         groupId: String,
         unlocked: Boolean,
+        beacon: Boolean = false,
     ): Boolean {
         if (!groupCasts) return false
         val scope = groupCastScope(groupId) ?: return false
-        return workers.values.any { it.canCast(scope, unlocked) }
+        return workers.values.any { it.canCast(scope, unlocked || beacon) }
     }
 
     /**
      * Casts one signed group call frame of [groupId]'s into the group's current scope through every connected spool
      * that would carry it ([canCastGroup]), and returns how many took it. [cast]'s rules otherwise: sealed once, never
      * under a round lock, never a request. Only this phone's own `gcall` or `gtalk`, addressed to nobody (the cast set's
-     * group arm, outward).
+     * group arm, outward). A `gcall` is a beacon, read off the frame rather than the caller: the cast set admits only a
+     * HERE or a LEAVE of that type, so it passes the ticket gate as [canCastGroup] says, and a `gtalk` needs [unlocked].
      */
     suspend fun castGroup(
         groupId: String,
@@ -815,7 +820,8 @@ class ScopeSync(
         val scope = groupCastScope(groupId) ?: return 0
         if (!ScopeFrames.castEligible(env, selfId(), scope, inbound = false, groupCasts = true)) return 0
         val data = ScopeFrames.sealCast(scope, sig, signed)
-        return workers.values.count { it.castOut(scope, data, unlocked) }
+        val vouched = unlocked || env.type == FrameType.GROUP_CALL
+        return workers.values.count { it.castOut(scope, data, vouched) }
     }
 
     /** The group's current scope, the one its call's casts ride: never a retiring one, a pair scope or a commons. */
@@ -1520,7 +1526,8 @@ class ScopeSync(
         /**
          * Whether this worker's live connection would take a cast for [scope]: the scope belongs here and its SUB was
          * answered (a digest arrived, so the spool counts the subscription), and the connection's own rule holds —
-         * casts advertised, and where its HELLO gates casts a cast ticket here or the peer's. Lock-free like [turnAsk].
+         * casts advertised, and where its HELLO gates casts a cast ticket here, or [peerTicketed]: the gate passed on
+         * another's word (a peer's or a call member's flag) or for a group beacon ([canCastGroup]). Lock-free like [turnAsk].
          */
         fun canCast(
             scope: Scope,

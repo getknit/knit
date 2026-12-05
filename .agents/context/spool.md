@@ -100,7 +100,7 @@ lines.
   `canCast`, `SpoolCast`:** READ spec §7.7 (C-7.7-9 to C-7.7-15), `docs/VOICE_CALLS.md` §2.7 and the ADRs behind each
   form: a 1:1 walkie's `talk` on the pair's DM scope (ADR 2026-10.79yb's amendment (6)), and, where group casts are on,
   a group mesh call's own `gcall` / `gtalk` on the group's current scope (ADR 2026-12.f92p, C-3.15-20; `calls.md`'s
-  group casts entry). A cast is never stored, answered, custodied or presence, is delivered `ttl = 0` and relayed
+  group casts entry), whose beacons pass a spool's ticket gate without the unlock (C-7.7-9, #380). A cast is never stored, answered, custodied or presence, is delivered `ttl = 0` and relayed
   nowhere, and nothing custodial ever joins the set; a group's `gtalk` the call layer holds no key for is dropped before
   `canCarry`.
 - **When touching where a restored phone's DM scopes come from — `ScopeRegistry`'s `restored` seam,
