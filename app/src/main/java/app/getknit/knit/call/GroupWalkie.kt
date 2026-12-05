@@ -15,7 +15,11 @@ import java.security.SecureRandom
  * session [id] on group [groupId], heard by the group's other [members] — its roster less departed, blocked and
  * unaccepted members, as `GroupWalkieEntry` hands them. Each of their chunks is tagged [tag] like a 1:1 session's
  * ([TalkWire.tagOf]), and [heard] is when each member's last chunk came, on this phone's clock, to within
- * [GroupCallManager.HEARD_STEP_MS]. [inCall] are the members whose live HERE beacon names [id].
+ * [GroupCallManager.HEARD_STEP_MS]. [inCall] are the members whose live HERE beacon names [id]; [spoke] those a
+ * chunk of whose this session admitted within [GroupCallManager.OFFER_MS] and whose newest beacon is neither a LEAVE nor
+ * another session's. Wherever members are listed (the call screen's strip, the thread's card) [connected] is drawn,
+ * both together: a member on a fading uplink whose HEREs lapse while her bursts still play is in the call (the field run
+ * of 2026-12-04). Casts and the lane go by [inCall] alone.
  *
  * [callId] is this join's own id, minted here and kept across a glare switch, which moves [id]: what the call surfaces
  * draw, never an id a peer chose (the thread's card has its own, `GroupCallEpisodes`). [kid] names this phone's talk key now (a rekey or
@@ -36,8 +40,12 @@ data class GroupCallState(
     val kid: Int = 0,
     val inCall: Set<String> = emptySet(),
     val startedHere: Boolean = false,
+    val spoke: Set<String> = emptySet(),
 ) {
     val tag: Int get() = TalkWire.tagOf(id)
+
+    /** Who is listed in the call besides this phone, on the call screen and the thread's card: [inCall] and [spoke]. */
+    val connected: Set<String> get() = inCall + spoke
 }
 
 /**
@@ -767,10 +775,23 @@ class GroupCallManager(
                 b == floor.b && floor.q.add(q) -> Unit
                 else -> return null
             }
-            val last = s.heard[senderId]
-            if (last == null || now - last >= HEARD_STEP_MS) publish(s.copy(heard = s.heard + (senderId to now)))
+            noteHeard(s, senderId, now)
             return s.id
         }
+    }
+
+    // Under [lock]: [senderId]'s chunk admitted to [s], noted at most once per [HEARD_STEP_MS]. A chunk under a key this
+    // session took from a HERE naming it, tagged for it, puts the speaker in it ([GroupCallState.spoke]), unless her
+    // newest beacon says otherwise ([inSession]: a burst still in flight after she moved).
+    private fun noteHeard(
+        s: GroupCallState,
+        senderId: String,
+        now: Long,
+    ) {
+        val last = s.heard[senderId]
+        if (last != null && now - last < HEARD_STEP_MS) return
+        val spoke = if (inSession(s, seen[s.groupId], senderId)) s.spoke + senderId else s.spoke
+        publish(s.copy(heard = s.heard + (senderId to now), spoke = spoke))
     }
 
     /**
@@ -804,7 +825,8 @@ class GroupCallManager(
         // Whoever has left the roster since the key was minted is no longer entitled to it, even once back.
         entitled = entitled intersect roster
         if (clock != null) rosterClock = clock
-        val next = rekeyIfDue(s.copy(members = kept, heard = s.heard.filterKeys { it in kept }), now)
+        val next =
+            rekeyIfDue(s.copy(members = kept, heard = s.heard.filterKeys { it in kept }, spoke = s.spoke intersect kept.toSet()), now)
         if (next != s) publish(next)
         takeSeenKeys(next, kept - s.members.toSet(), now)
         refresh(now)
@@ -917,7 +939,7 @@ class GroupCallManager(
         entitled = roster
         keyRoster = roster
         rekeyDue = false
-        val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap(), startedHere = false)
+        val next = s.copy(id = best.key, kid = key.kid, heard = emptyMap(), startedHere = false, spoke = emptySet())
         publish(next)
         takeSeenKeys(next, next.members, now)
         log("group walkie: moved from ${s.id} to ${best.key} ($theirs in it against our $ours)")
@@ -985,7 +1007,8 @@ class GroupCallManager(
         }
     }
 
-    // Under [lock]: the offers and the joined session's [GroupCallState.inCall] as the beacons now stand.
+    // Under [lock]: the offers, and the joined session's [GroupCallState.inCall] and [GroupCallState.spoke], as the beacons
+    // and its chunks now stand.
     private fun refresh(now: Long) {
         val s = _state.value
         val offers =
@@ -995,10 +1018,30 @@ class GroupCallManager(
                 .associateBy { it.groupId }
         if (offers != _offers.value) _offers.value = offers
         if (s != null) {
-            val inCall = seen[s.groupId]?.let { sessionsOf(it, now, s.members)[s.id] }.orEmpty()
-            if (inCall != s.inCall) publish(s.copy(inCall = inCall))
+            val table = seen[s.groupId]
+            val inCall = table?.let { sessionsOf(it, now, s.members)[s.id] }.orEmpty()
+            val spoke = spokeIn(s, table, now)
+            if (inCall != s.inCall || spoke != s.spoke) publish(s.copy(inCall = inCall, spoke = spoke))
         }
     }
+
+    // Under [lock]: [s]'s members heard within [OFFER_MS] whose newest beacon, if one is kept, is a HERE of [s] (live or
+    // not): a LEAVE, or a beacon of another session, takes a member out at once, whatever she said before it.
+    private fun spokeIn(
+        s: GroupCallState,
+        table: Map<String, Seen>?,
+        now: Long,
+    ): Set<String> =
+        s.heard
+            .filter { (member, at) -> member in s.members && now - at <= OFFER_MS && inSession(s, table, member) }
+            .keys
+
+    // Whether [member]'s newest kept beacon, if any, is a HERE of [s]: not a LEAVE, not another session's.
+    private fun inSession(
+        s: GroupCallState,
+        table: Map<String, Seen>?,
+        member: String,
+    ): Boolean = table?.get(member)?.let { !it.left && it.sid == s.id } != false
 
     // Under [lock]: every key held, zeroed; the floors and retired kids kept aside for a join soon after.
     private fun forgetKeys(now: Long) {

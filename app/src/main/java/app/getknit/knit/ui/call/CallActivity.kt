@@ -291,9 +291,10 @@ class CallActivity :
         val speakerId by (walkie?.speaking ?: NO_SPEAKER).collectAsState()
         var speaking by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(speakerId, group) { speaking = speakerId?.takeIf { group != null }?.let { callerName(peers, it) } }
-        // Who is in the group session now: this phone and each member whose live HERE names it.
+        // Who is in the group session now: this phone and each member whose live HERE names it, or whose chunk it just
+        // played (`GroupCallState.connected`).
         val session by (groupCalls?.state ?: NO_GROUP_SESSION).collectAsState()
-        val inCall = session?.takeIf { it.groupId == group }?.inCall
+        val inCall = session?.takeIf { it.groupId == group }?.connected
         var others by remember { mutableStateOf<List<CallParticipant>>(emptyList()) }
         var me by remember { mutableStateOf<CallParticipant?>(null) }
         LaunchedEffect(inCall) {

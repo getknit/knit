@@ -146,7 +146,7 @@ lines.
   `onGroupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`, `SystemCallRequest.group`, `CallFaces.ofCall` /
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call
   button and card (`ChatViewModel.startMeshCall`'s group branch, `groupCallable`, `groupCall`, `ui/chat/GroupCallCard`,
-  `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `HeldTime`,
+  `call/GroupCallEpisodes`, `call/GroupCallLog`), the call screen's `ParticipantStrip`, `GroupCallState.connected` / `spoke`, `HeldTime`,
   `Protocol.CAP_GROUP_WALKIE`, `GROUP_WALKIE_WIRED` or `…debug.CALL --es op groupstart|groupjoin|groupleave`:**
   READ ADR 2026-11.ry36 and `docs/VOICE_CALLS.md` §3.15 (C-3.15-1 to C-3.15-19). **Before touching the group call's
   Wi-Fi Direct lane — `call/GroupLane.kt` (`GroupLaneHandle`, `GroupLaneHooks`, `GroupLaneState`, `GroupLaneTicket`),

@@ -43,8 +43,8 @@ data class CallParticipant(
 )
 
 /**
- * Who is in a group mesh call now: this phone and every member whose live HERE names the session
- * (`GroupCallState.inCall`), each an avatar over a name, the one talking ringed. A count heads the strip; past
+ * Who is in a group mesh call now: this phone and every member whose live HERE names the session, or whose chunk the
+ * session just played (`GroupCallState.connected`), each an avatar over a name, the one talking ringed. A count heads the strip; past
  * [MAX_SHOWN] the rest are a "+N". Members of the group who are not in the call are not drawn.
  */
 @Composable

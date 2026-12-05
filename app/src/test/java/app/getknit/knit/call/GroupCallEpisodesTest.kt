@@ -66,6 +66,16 @@ class GroupCallEpisodesTest {
     }
 
     @Test
+    fun aMemberWhoseHeresLapsedButWhoseBurstPlayedIsListedOnTheCard() {
+        // Alex's HEREs stopped reaching this phone while her bursts still played (the field run of 2026-12-04): she is
+        // out of the beacons' view and in the call's, and the card lists her as the call screen does.
+        val spoke = session().copy(members = listOf("alex"), spoke = setOf("alex"))
+        val joined = update(0L, session = spoke).single()
+        assertEquals(listOf("alex", "me"), joined.record.participants)
+        assertEquals(setOf("alex", "me"), episodes.live(emptyMap(), spoke, "me").getValue("g").inIt)
+    }
+
+    @Test
     fun aGlareMoveAndARestartInsideTheGraceKeepOneCardAndAfterItANewOne() {
         update(0L, offer("alex", sid = "s1"))
         update(30_000L)
