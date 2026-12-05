@@ -71,6 +71,16 @@ internal sealed class Draw(
     class Kem(
         seed: Int,
     ) : Draw(seed)
+
+    /**
+     * An encapsulation another port recorded (`ios-emitted-v1.json`: iOS cannot seed its encapsulation, so it lists what each
+     * produced): handed back as is to an encapsulation key whose SHA-256 is [ekSha256], and to no other. No seed.
+     */
+    class RecordedKem(
+        val ekSha256: String,
+        val kct: ByteArray,
+        val secret: ByteArray,
+    ) : Draw(-1)
 }
 
 internal fun keyPairFrom(seed: Int): RatchetCrypto.KeyPair {
@@ -115,8 +125,21 @@ internal class DrawSource(
     fun kem(ek: ByteArray): KemEncapsulation {
         val index = taken
         val draw = next()
-        check(draw is Draw.Kem) { "$owner encapsulated where its plan has another kind (seed ${draw.seed})" }
-        val sent = recordedKemEncapsulator(fixtureBytes(PqCrypto.MLKEM_SS_BYTES, draw.seed)).encapsulate(ek)
+        val sent =
+            when (draw) {
+                is Draw.Kem -> {
+                    recordedKemEncapsulator(fixtureBytes(PqCrypto.MLKEM_SS_BYTES, draw.seed)).encapsulate(ek)
+                }
+
+                is Draw.RecordedKem -> {
+                    check(TranscriptJson.sha256(ek) == draw.ekSha256) { "$owner encapsulated to another key than its recorded draw's" }
+                    KemEncapsulation(draw.kct.copyOf(), draw.secret.copyOf())
+                }
+
+                else -> {
+                    error("$owner encapsulated where its plan has another kind (seed ${draw.seed})")
+                }
+            }
         // Copies: the engine zeroes the secret once the root is derived.
         kemOutputs[index] = ek.copyOf() to KemEncapsulation(sent.kct.copyOf(), sent.secret.copyOf())
         return sent
@@ -152,6 +175,13 @@ internal class DrawSource(
                             is Draw.GroupSeed -> {
                                 put("kind", "groupSeed")
                                 put("groupSeed", fixtureBytes(GroupRatchetCrypto.SEED_BYTES, draw.seed).toHex())
+                            }
+
+                            is Draw.RecordedKem -> {
+                                put("kind", "kem")
+                                put("ekSha256", draw.ekSha256)
+                                put("kct", draw.kct.toHex())
+                                put("secret", draw.secret.toHex())
                             }
 
                             is Draw.Kem -> {

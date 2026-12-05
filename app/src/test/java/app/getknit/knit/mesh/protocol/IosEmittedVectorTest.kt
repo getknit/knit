@@ -684,6 +684,31 @@ class IosEmittedVectorTest {
         )
     }
 
+    // ---- the post-quantum frames (the pqxdh contract's Vectors) ----------------------------------------------
+
+    private val pq by lazy { IosEmittedPqVectors(file, alice, carol, prekeys) }
+
+    /** `carolPqKeys`: the frame, `kem.sig` and `idk.sig` all verify, and her keys are the ones her seeds derive. */
+    @Test
+    fun `carol's pqkeys frame verifies and carries the keys her seeds derive`() = pq.assertPqKeys()
+
+    /** Every post-quantum seal, replay and frame in the file is one a check here reads: a new one from iOS fails. */
+    @Test
+    fun `every post-quantum entry is read by a check`() = pq.assertCoverage()
+
+    /** `carolPqProfile`: `CAP_PQ` beside her ratchet bits, and `pqv` naming her `pqkeys` version. */
+    @Test
+    fun `carol's post-quantum profile carries the bit and names her pqkeys version`() = pq.assertProfile()
+
+    /** `pq.replay.carolInitiates`: her v4 init rebuilt from its draws to the same signed bytes, and Alice opening it. */
+    @Test
+    fun `carol's v4 init rebuilds from its draws and alice opens it under a post-quantum root`() = runBlocking { pq.assertCarolInitiates() }
+
+    /** `pq.replay.aliceInitiates`: the stand-in Alice's v4 init and Carol's v3 answer rebuilt, each opened by the other. */
+    @Test
+    fun `alice's v4 init and carol's v3 answer rebuild from their draws and confirm a post-quantum session`() =
+        runBlocking { pq.assertAliceInitiates() }
+
     private fun drawOf(entry: JsonObject): Draw =
         when (val kind = field(entry, "kind")) {
             "keyPair" -> Draw.Key(entry.int("seed"))

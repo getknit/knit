@@ -2589,6 +2589,47 @@ class InboundPipelineTest {
             }
         }
 
+    /**
+     * `ios-emitted-v1.json`'s `carolPqKeys` (the iPhone's, signed hedged by CryptoKit) through the real `handlePqKeys` with
+     * post-quantum on: Carol pinned and kept, the clock at her frame's version. It pins her ML-DSA key and her KEM prekey
+     * with no drop, at the version her post-quantum profile's `pqv` names.
+     */
+    @Test
+    fun carolsIosPqkeysFramePinsThroughThePipeline() =
+        runTest {
+            val file = VectorFiles.read("ios-emitted-v1.json")
+            val carol = vectorParty(file, "carol")
+            val frames = file.getValue("frames").jsonObject
+            val rig = Rig(backgroundScope, pq = true)
+            rig.pin(carol)
+            rig.pqKept += carol.nodeId
+            val version =
+                frames
+                    .getValue("carolPqKeys")
+                    .jsonObject
+                    .getValue("version")
+                    .jsonPrimitive.long
+            rig.nowMs = version
+
+            rig.onDeliverHex(frames.getValue("carolPqKeys").jsonObject.hex("wire"), carol)
+
+            assertEquals(
+                0L,
+                rig.metrics
+                    .frames()
+                    .dropsByReason.values
+                    .sum(),
+            )
+            assertNotNull("her ML-DSA key is pinned", rig.pqKeys.pin(carol.nodeId))
+            assertEquals(1L, rig.metrics.keys().pqKeysPinned)
+            val held = checkNotNull(rig.pqKeys.keys(carol.nodeId))
+            assertEquals(version, held.version)
+            val profileWire = checkNotNull(WireCodec.decodeWire(frames.getValue("carolPqProfile").jsonObject.hex("wire")))
+            val profile =
+                checkNotNull(WireCodec.decodePayload<ProfileContent>(checkNotNull(WireCodec.decodeEnvelope(profileWire.signed)).payload))
+            assertEquals("her profile's pqv names the frame pinned", held.version, profile.pqv)
+        }
+
     /** `ratchet-v1.json`'s `malformedEncapsulationKey`: Bob's `pqkeys` frame carrying it is refused before its pin. */
     @Test
     fun theMalformedEncapsulationKeyVectorIsRefusedBeforeItsPin() =
