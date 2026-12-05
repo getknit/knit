@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -80,9 +81,9 @@ import kotlinx.coroutines.delay
 import java.util.Base64
 import java.util.Locale
 
-// The video bubble's width, matched to a picture's so a thread of both lines up; its height follows the video's own
-// aspect, capped so a portrait clip does not fill the screen (ADR 2026-10.hmfe).
-private val VIDEO_WIDTH = 220.dp
+// The video bubble takes a picture's slot, edge to edge (ADR 2026-12.k5bq), so a thread of both lines up; its height
+// follows the video's own aspect, capped a little taller than a picture's so a portrait clip still reads as one without
+// filling the screen (ADR 2026-10.hmfe).
 private val VIDEO_MAX_HEIGHT = 300.dp
 private const val PORTRAIT = 9f / 16f
 private const val LANDSCAPE = 16f / 9f
@@ -107,11 +108,8 @@ private fun videoAspect(
     return (w.toFloat() / h).coerceIn(PORTRAIT, LANDSCAPE)
 }
 
-/** [VIDEO_WIDTH] wide at [aspect], unless that is taller than [VIDEO_MAX_HEIGHT]: then that tall, and narrower. */
-private fun Modifier.videoSize(aspect: Float): Modifier {
-    val height = (VIDEO_WIDTH / aspect).coerceAtMost(VIDEO_MAX_HEIGHT)
-    return size(width = height * aspect, height = height)
-}
+/** [MEDIA_WIDTH] wide at [aspect], its height clamped to [VIDEO_MAX_HEIGHT]; the poster is cropped into it. */
+private fun Modifier.videoSize(aspect: Float): Modifier = mediaSlot(aspect, VIDEO_MAX_HEIGHT)?.let { size(it) } ?: width(MEDIA_WIDTH)
 
 /** Whether `Modifier.blur` draws here: it is ignored before Android 12, so a flagged picture it should hide shows. */
 private val BLUR_COVERS = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -221,9 +219,7 @@ internal fun VideoBubble(
     Box(
         modifier =
             Modifier
-                .padding(vertical = 2.dp)
                 .videoSize(videoAspect(width, height))
-                .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black)
                 .combinedClickable(
                     onClickLabel = if (ready && !hidden) playLabel else null,

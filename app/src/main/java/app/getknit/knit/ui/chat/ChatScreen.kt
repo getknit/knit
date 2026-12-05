@@ -211,6 +211,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -249,7 +250,6 @@ import app.getknit.knit.data.relay.FreeUploadOffer
 import app.getknit.knit.data.relay.RelayReach
 import app.getknit.knit.data.relay.dismissable
 import app.getknit.knit.data.relay.marksNotRelayed
-import app.getknit.knit.data.video.VideoAttachment
 import app.getknit.knit.demo.DemoComposeCommand
 import app.getknit.knit.demo.DemoComposer
 import app.getknit.knit.di.FACE_REDACTION_WIRED
@@ -260,6 +260,7 @@ import app.getknit.knit.mesh.ArrivingFile
 import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.lora.LoraSizeHint
 import app.getknit.knit.mesh.protocol.BodyStyle
+import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.ReplyRef
@@ -295,6 +296,7 @@ import app.getknit.knit.ui.openLocationSettings
 import app.getknit.knit.ui.openUrl
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.preview.PREVIEW_NOW
+import app.getknit.knit.ui.preview.PreviewMedia
 import app.getknit.knit.ui.redact.RedactReviewScreenContent
 import app.getknit.knit.ui.share.ShareInbox
 import app.getknit.knit.ui.theme.KnitMotion
@@ -3344,6 +3346,18 @@ internal fun MessageBubble(
     // The body without its position token, which the card below draws in its place. The raw body stays what
     // "Copy" copies: a pasted `geo:` line is the one form every maps app reads.
     val shownBody = remember(row.body, row.location) { if (row.location != null) GeoUri.strip(row.body) else row.body }
+    // Which arm draws the attachment, and whether it runs edge to edge (ADR 2026-12.k5bq): flush at the top with nothing
+    // above it, and at the bottom, carrying the time and ticks, with nothing below it.
+    val arm = bubbleArmOf(row, sticker, arriving = arrival != null)
+    val media =
+        bubbleMediaLayout(
+            arm = arm,
+            headerAbove = (!row.mine && showSenderName) || row.origin != null || row.quote != null,
+            contentBelow =
+                shownBody.isNotBlank() ||
+                    (row.location != null && !(row.moderationFlagged && !revealed)) ||
+                    row.attachmentRelay.marksNotRelayed(),
+        )
     // Fast light-up then slow fade when a tapped quote scrolls to this bubble (see ChatScreen).
     val highlight by animateFloatAsState(
         targetValue = if (highlighted) 1f else 0f,
@@ -3433,7 +3447,10 @@ internal fun MessageBubble(
                     shape = bubbleShape,
                     modifier =
                         Modifier
-                            .widthIn(max = maxBubbleWidth)
+                            // A bubble with flush media is as wide as the picture, so a caption wraps to it rather than
+                            // leaving a gap beside it.
+                            .widthIn(max = if (media.bleeds) minOf(MEDIA_WIDTH, maxBubbleWidth) else maxBubbleWidth)
+                            .testTag("chat_bubble")
                             .combinedClickable(
                                 // Tap only reveals a moderation-collapsed message; otherwise no tap action
                                 // (and no ripple). Long-press opens the reaction picker.
@@ -3448,7 +3465,13 @@ internal fun MessageBubble(
                             if (sticker) {
                                 Modifier.padding(vertical = 2.dp).testTag("chat_sticker")
                             } else {
-                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                // Flush media meets the bubble's top or bottom edge with no padding between (ADR 2026-12.k5bq).
+                                Modifier.padding(
+                                    start = BUBBLE_PADDING_H,
+                                    end = BUBBLE_PADDING_H,
+                                    top = if (media.flushTop) 0.dp else BUBBLE_PADDING_V,
+                                    bottom = if (media.flushBottom) 0.dp else BUBBLE_PADDING_V,
+                                )
                             },
                     ) {
                         if (!row.mine && showSenderName) {
@@ -3539,144 +3562,180 @@ internal fun MessageBubble(
                             }
                             Spacer(Modifier.height(4.dp))
                         }
-                        if (row.attachmentHash != null) {
-                            if (row.videoDurationMs != null && VideoAttachment.isVideo(row.attachmentMime)) {
-                                // A short video (ADR 2026-10.hmfe): its poster stands in from the first moment, with
-                                // js2p's tap, the arrival ring or the play button over it. Ahead of the tap card and
-                                // the name arm: a video is named only so an older build can show it as a file.
-                                VideoBubble(
-                                    hash = row.attachmentHash,
-                                    poster = row.videoPoster,
-                                    durationMs = row.videoDurationMs,
-                                    width = row.videoWidth,
-                                    height = row.videoHeight,
-                                    ready = row.attachmentReady,
-                                    flagged = row.attachmentFlagged || row.posterFlagged,
-                                    awaitsTap = row.attachmentAwaitsTap,
-                                    declaredSize = row.attachmentSize,
-                                    wait = row.attachmentWait,
-                                    arrival = arrival,
-                                    onPlay = { onVideoClick(row) },
-                                    onDownload = { onDownloadAttachment(row.attachmentHash) },
-                                    onLongClick = { showPicker = true },
-                                )
-                            } else if (row.attachmentAwaitsTap && arrival == null && row.attachmentSize != null) {
-                                // Over the user's limit and only Bluetooth could bring it: nothing is fetched until
-                                // the tap (ADR 2026-10.js2p). Bytes arriving — Wi-Fi Aware needs no tap — put the
-                                // kind's own placeholder and its progress ring back.
-                                TapToDownloadCard(
-                                    label =
-                                        row.attachmentName
-                                            ?: stringResource(
-                                                if (VoiceAudio.isVoice(row.attachmentMime)) {
-                                                    R.string.chat_attachment_voice
-                                                } else {
-                                                    R.string.chat_attachment_photo
-                                                },
-                                            ),
-                                    declaredSize = row.attachmentSize,
-                                    onDownload = { onDownloadAttachment(row.attachmentHash) },
-                                    onLongClick = { showPicker = true },
-                                )
-                            } else if (VoiceAudio.isVoice(row.attachmentMime)) {
-                                // Decoded here, under remember, rather than in ChatRow: the row is a data
-                                // class, so holding the bars as an array would give it identity equality and
-                                // recompose every voice bubble on every emission of the message list.
-                                val bars = remember(row.voicePeaks) { VoiceAudio.decodePeaks(row.voicePeaks) }
-                                val live = voicePlayback?.takeIf { it.hash == row.attachmentHash }
-                                VoiceNoteBubble(
-                                    ready = row.attachmentReady,
-                                    wait = row.attachmentWait,
-                                    hash = row.attachmentHash,
-                                    durationMs = row.voiceDurationMs,
-                                    peaks = bars,
-                                    positionMs = live?.positionMs,
-                                    playing = live?.playing == true,
-                                    // Coral on both sides: both bubble fills are warm (primaryContainer /
-                                    // surfaceVariant), and `secondary` is Knit's slate, which reads as a
-                                    // foreign accent inside one.
-                                    accent = MaterialTheme.colorScheme.primary,
-                                    onToggle = { onVoicePlay(row.attachmentHash, row.attachmentKey) },
-                                    onSeek = { fraction ->
-                                        val total = row.voiceDurationMs ?: 0
-                                        if (total > 0) onVoiceSeek(row.attachmentHash, (fraction * total).toInt())
-                                    },
-                                    onLongClick = { showPicker = true },
-                                    arrival = arrival,
-                                    transcript =
-                                        voiceTranscriptView(
-                                            stored = row.voiceTranscript,
+                        if (arm != BubbleArm.None && row.attachmentHash != null) {
+                            // Flush media under a name or the heard-author line keeps a little air; a quote brings its own.
+                            if (media.bleeds && !media.flushTop && row.quote == null) Spacer(Modifier.height(4.dp))
+                            // Flush media runs past the bubble's side padding to its edges, and the bubble's shape
+                            // rounds it (ADR 2026-12.k5bq).
+                            Box(if (media.bleeds) Modifier.bleedHorizontal(BUBBLE_PADDING_H) else Modifier) {
+                                when (arm) {
+                                    BubbleArm.Video -> {
+                                        // A short video (ADR 2026-10.hmfe): its poster stands in from the first moment, with
+                                        // js2p's tap, the arrival ring or the play button over it. Ahead of the tap card and
+                                        // the name arm: a video is named only so an older build can show it as a file.
+                                        VideoBubble(
                                             hash = row.attachmentHash,
+                                            poster = row.videoPoster,
+                                            durationMs = row.videoDurationMs,
+                                            width = row.videoWidth,
+                                            height = row.videoHeight,
                                             ready = row.attachmentReady,
-                                            speech = voiceSpeech,
-                                        ),
-                                    onTranscribe = { onTranscribeVoice(row.attachmentHash, row.attachmentKey) },
-                                )
-                            } else if (row.attachmentName != null) {
-                                // A named attachment is a file: nothing here decodes, so the bubble names it
-                                // and opens it through a saved copy (ADR 2026-09.qq2r, 2026-09.7ad3). The name is what selects this
-                                // arm, not the mime — an image sent under a wrong type still belongs in the
-                                // image arm, where it is screened and blurred.
-                                FileAttachmentBubble(
-                                    name = row.attachmentName,
-                                    mime = row.attachmentMime,
-                                    declaredSize = row.attachmentSize,
-                                    heldBytes = row.attachmentBytes,
-                                    ready = row.attachmentReady,
-                                    wait = row.attachmentWait,
-                                    hash = row.attachmentHash,
-                                    flagged = row.attachmentFlagged,
-                                    arrival = arrival,
-                                    onOpen = {
-                                        onSaveFile(
-                                            row.attachmentHash,
-                                            row.attachmentKey,
-                                            row.attachmentName,
-                                            row.attachmentMime,
+                                            flagged = row.attachmentFlagged || row.posterFlagged,
+                                            awaitsTap = row.attachmentAwaitsTap,
+                                            declaredSize = row.attachmentSize,
+                                            wait = row.attachmentWait,
+                                            arrival = arrival,
+                                            onPlay = { onVideoClick(row) },
+                                            onDownload = { onDownloadAttachment(row.attachmentHash) },
+                                            onLongClick = { showPicker = true },
                                         )
-                                    },
-                                    onLongClick = { showPicker = true },
-                                )
-                            } else if (row.attachmentMime == LinkPreviewBlob.MIME) {
-                                // A link-preview card the sender fetched (ADR: link previews). Keyed on the
-                                // MIME, before the image arm, since a card is a nameless non-image by design.
-                                // Nothing draws until the container has decoded and its link was found in the
-                                // body — never a spinner: the body's own link is tappable meanwhile.
-                                row.linkCard?.let { card ->
-                                    LinkPreviewCard(
-                                        card = card,
-                                        hash = row.attachmentHash,
-                                        key = row.attachmentKey,
-                                        flagged = row.attachmentFlagged,
-                                        onOpen = { openUrl(context, card.url) },
-                                        onLongClick = { showPicker = true },
+                                    }
+
+                                    BubbleArm.TapToDownload -> {
+                                        // Over the user's limit and only Bluetooth could bring it: nothing is fetched until
+                                        // the tap (ADR 2026-10.js2p). Bytes arriving — Wi-Fi Aware needs no tap — put the
+                                        // kind's own placeholder and its progress ring back.
+                                        TapToDownloadCard(
+                                            label =
+                                                row.attachmentName
+                                                    ?: stringResource(
+                                                        if (VoiceAudio.isVoice(row.attachmentMime)) {
+                                                            R.string.chat_attachment_voice
+                                                        } else {
+                                                            R.string.chat_attachment_photo
+                                                        },
+                                                    ),
+                                            // The arm is chosen only with a declared size (bubbleArmOf).
+                                            declaredSize = row.attachmentSize ?: 0L,
+                                            onDownload = { onDownloadAttachment(row.attachmentHash) },
+                                            onLongClick = { showPicker = true },
+                                        )
+                                    }
+
+                                    BubbleArm.Voice -> {
+                                        // Decoded here, under remember, rather than in ChatRow: the row is a data
+                                        // class, so holding the bars as an array would give it identity equality and
+                                        // recompose every voice bubble on every emission of the message list.
+                                        val bars = remember(row.voicePeaks) { VoiceAudio.decodePeaks(row.voicePeaks) }
+                                        val live = voicePlayback?.takeIf { it.hash == row.attachmentHash }
+                                        VoiceNoteBubble(
+                                            ready = row.attachmentReady,
+                                            wait = row.attachmentWait,
+                                            hash = row.attachmentHash,
+                                            durationMs = row.voiceDurationMs,
+                                            peaks = bars,
+                                            positionMs = live?.positionMs,
+                                            playing = live?.playing == true,
+                                            // Coral on both sides: both bubble fills are warm (primaryContainer /
+                                            // surfaceVariant), and `secondary` is Knit's slate, which reads as a
+                                            // foreign accent inside one.
+                                            accent = MaterialTheme.colorScheme.primary,
+                                            onToggle = { onVoicePlay(row.attachmentHash, row.attachmentKey) },
+                                            onSeek = { fraction ->
+                                                val total = row.voiceDurationMs ?: 0
+                                                if (total > 0) onVoiceSeek(row.attachmentHash, (fraction * total).toInt())
+                                            },
+                                            onLongClick = { showPicker = true },
+                                            arrival = arrival,
+                                            transcript =
+                                                voiceTranscriptView(
+                                                    stored = row.voiceTranscript,
+                                                    hash = row.attachmentHash,
+                                                    ready = row.attachmentReady,
+                                                    speech = voiceSpeech,
+                                                ),
+                                            onTranscribe = { onTranscribeVoice(row.attachmentHash, row.attachmentKey) },
+                                        )
+                                    }
+
+                                    BubbleArm.File -> {
+                                        // A named attachment is a file: nothing here decodes, so the bubble names it
+                                        // and opens it through a saved copy (ADR 2026-09.qq2r, 2026-09.7ad3). The name is what selects this
+                                        // arm, not the mime — an image sent under a wrong type still belongs in the
+                                        // image arm, where it is screened and blurred.
+                                        FileAttachmentBubble(
+                                            name = row.attachmentName,
+                                            mime = row.attachmentMime,
+                                            declaredSize = row.attachmentSize,
+                                            heldBytes = row.attachmentBytes,
+                                            ready = row.attachmentReady,
+                                            wait = row.attachmentWait,
+                                            hash = row.attachmentHash,
+                                            flagged = row.attachmentFlagged,
+                                            arrival = arrival,
+                                            onOpen = {
+                                                onSaveFile(
+                                                    row.attachmentHash,
+                                                    row.attachmentKey,
+                                                    row.attachmentName,
+                                                    row.attachmentMime,
+                                                )
+                                            },
+                                            onLongClick = { showPicker = true },
+                                        )
+                                    }
+
+                                    BubbleArm.LinkCard -> {
+                                        // A link-preview card the sender fetched (ADR: link previews). Keyed on the
+                                        // MIME, before the image arm, since a card is a nameless non-image by design.
+                                        // Nothing draws until the container has decoded and its link was found in the
+                                        // body — never a spinner: the body's own link is tappable meanwhile.
+                                        row.linkCard?.let { card ->
+                                            LinkPreviewCard(
+                                                card = card,
+                                                hash = row.attachmentHash,
+                                                key = row.attachmentKey,
+                                                flagged = row.attachmentFlagged,
+                                                onOpen = { openUrl(context, card.url) },
+                                                onLongClick = { showPicker = true },
+                                                // The bubble's own fill lifted halfway to the surface: the card's words
+                                                // read apart from the body under them, in the bubble's colour family.
+                                                bandColor = lerp(bubbleColor, MaterialTheme.colorScheme.surface, LINK_BAND_LIFT),
+                                            )
+                                        }
+                                    }
+
+                                    BubbleArm.Sticker -> {
+                                        // No tap: a sticker opens no viewer. The long-press is the bubble's own.
+                                        StickerImage(row.attachmentHash, row.attachmentMime, row.attachmentKey, mine = row.mine)
+                                    }
+
+                                    BubbleArm.Photo -> {
+                                        AttachmentImage(
+                                            row.attachmentHash,
+                                            row.attachmentMime,
+                                            row.attachmentKey,
+                                            row.attachmentReady,
+                                            row.attachmentFlagged,
+                                            row.attachmentWait,
+                                            arrival = arrival,
+                                            imageRatios = imageRatios,
+                                            onImageClick = {
+                                                onImageClick(
+                                                    FullscreenImage(it, row.mine, row.senderName, row.sentAt),
+                                                )
+                                            },
+                                            onLongClick = { showPicker = true },
+                                            thumb = row.thumb,
+                                            rowId = row.id,
+                                        )
+                                    }
+
+                                    BubbleArm.None -> {}
+                                }
+                                if (media.metaOnMedia) {
+                                    BubbleMeta(
+                                        row = row,
+                                        now = now,
+                                        style = BubbleMetaStyle.OnMedia,
+                                        modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
                                     )
                                 }
-                            } else if (sticker) {
-                                // No tap: a sticker opens no viewer. The long-press is the bubble's own.
-                                StickerImage(row.attachmentHash, row.attachmentMime, row.attachmentKey, mine = row.mine)
-                            } else {
-                                AttachmentImage(
-                                    row.attachmentHash,
-                                    row.attachmentMime,
-                                    row.attachmentKey,
-                                    row.attachmentReady,
-                                    row.attachmentFlagged,
-                                    row.attachmentWait,
-                                    arrival = arrival,
-                                    imageRatios = imageRatios,
-                                    onImageClick = {
-                                        onImageClick(
-                                            FullscreenImage(it, row.mine, row.senderName, row.sentAt),
-                                        )
-                                    },
-                                    onLongClick = { showPicker = true },
-                                    thumb = row.thumb,
-                                    rowId = row.id,
-                                )
                             }
-                            val drewAttachment = row.attachmentMime != LinkPreviewBlob.MIME || row.linkCard != null
-                            if ((shownBody.isNotBlank() || row.location != null) && drewAttachment) Spacer(Modifier.height(4.dp))
+                            when {
+                                media.bleeds && !media.flushBottom -> Spacer(Modifier.height(6.dp))
+                                shownBody.isNotBlank() || row.location != null -> Spacer(Modifier.height(4.dp))
+                            }
                         }
                         // The position the body carried as a `geo:` line, drawn as a card in its place — and hidden
                         // with the text when the content filter collapsed the message: one verdict, one reveal.
@@ -3804,129 +3863,14 @@ internal fun MessageBubble(
                         if (row.attachmentRelay.marksNotRelayed()) {
                             NotRelayedMarker(commons = relayIsCommons, onClick = { onExplainRelay(row.attachmentRelay) })
                         }
-                        Row(
-                            modifier =
-                                Modifier
-                                    .align(Alignment.End)
-                                    .then(
-                                        // Under a sticker the time and tick sit in a pill of their own, read against it.
-                                        if (sticker) {
-                                            Modifier
-                                                .padding(top = 2.dp)
-                                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                        } else {
-                                            Modifier
-                                        },
-                                    ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Text(
-                                text = bubbleTime(row.sentAt, now),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        // Under a picture that meets the bubble's bottom edge the time and tick ride on it instead (ADR 2026-12.k5bq).
+                        if (!media.metaOnMedia) {
+                            BubbleMeta(
+                                row = row,
+                                now = now,
+                                style = if (sticker) BubbleMetaStyle.StickerPill else BubbleMetaStyle.Footer,
+                                modifier = Modifier.align(Alignment.End),
                             )
-                            // Our own messages show a delivery tick: one check sent, two checks acked — and, on a
-                            // DM their LoRa radio has acked, the LoRa mark ahead of the one check until the receipt.
-                            if (row.mine) {
-                                val tickStatus =
-                                    DeliveryStatus.ofTick(
-                                        received = row.received,
-                                        radioReached = row.radioReached,
-                                        read = row.read,
-                                        ended = row.postEnded,
-                                    )
-                                val tickDescription =
-                                    deliveryLabel(
-                                        status = tickStatus,
-                                        plane = row.deliveredVia,
-                                        mine = true,
-                                        // On a group send the glyph alone says only "at least one
-                                        // member has it"; these make the description say which many.
-                                        delivered = row.deliveredCount,
-                                        total = row.recipientTotal,
-                                        read = row.readCount,
-                                    ).resolve()
-                                // A receipt landing is the one moment a mesh messenger actually earns its
-                                // keep, and until now it passed silently. The glyph and the tick cross
-                                // together as one unit, so the pair reads as a single event rather than as
-                                // two icons independently changing their minds. Keyed on the status, so each
-                                // step (✓, their radio, ✓✓) animates as one.
-                                //
-                                // The description sits on the AnimatedContent rather than on the Icons so
-                                // there is exactly one labelled node at every instant: mid-transition both
-                                // the outgoing ✓ and the incoming ✓✓ are composed, and two Icons carrying
-                                // two different delivery sentences is precisely the sort of thing the ATF
-                                // audit is there to catch. Spoken output is unchanged.
-                                //
-                                // (transitionSpec is not a @Composable lambda, so the transitions are read
-                                // from the theme out here and captured.)
-                                val tickEnter = KnitMotion.enterPop()
-                                val tickExit = KnitMotion.exitPop()
-                                AnimatedContent(
-                                    targetState = tickStatus,
-                                    transitionSpec = { tickEnter togetherWith tickExit },
-                                    label = "deliveryTick",
-                                    modifier = Modifier.semantics { contentDescription = tickDescription },
-                                ) { status ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
-                                        // A plane glyph ahead of the ✓✓ (a globe for the Internet, the
-                                        // radio-waves mark for LoRa) says the receipt came back over that
-                                        // plane rather than a nearby radio. It sits before the tick so the
-                                        // tick keeps the same trailing position on every row, and only once
-                                        // acked: an un-acked send has no plane to show — except the LoRa mark
-                                        // ahead of one check, which says their radio, not their phone, has it.
-                                        val glyph = tickGlyph(status, row.deliveredVia)
-                                        val glyphTag = tickGlyphTag(status, row.deliveredVia)
-                                        if (glyph != null) {
-                                            Icon(
-                                                imageVector = glyph,
-                                                // Decorative: the description above already says
-                                                // "Delivered over the Internet"; announcing both repeats it.
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier =
-                                                    Modifier
-                                                        .size(12.dp)
-                                                        .then(glyphTag?.let { Modifier.testTag(it) } ?: Modifier),
-                                            )
-                                        }
-                                        Icon(
-                                            imageVector = deliveryIcon(status),
-                                            contentDescription = null,
-                                            tint = deliveryTint(status),
-                                            modifier =
-                                                Modifier
-                                                    .size(14.dp)
-                                                    .then(
-                                                        if (status == DeliveryStatus.Read) {
-                                                            Modifier.testTag("chat_tick_read")
-                                                        } else {
-                                                            Modifier
-                                                        },
-                                                    ),
-                                        )
-                                    }
-                                }
-                            }
-                            // A received message has no tick — delivery is not ours to report — but the
-                            // same glyph still says it reached this phone over the Internet or LoRa rather
-                            // than a nearby radio. Here it carries its own description: with no tick beside
-                            // it, nothing else would announce it.
-                            val arrivalGlyph = if (row.mine) null else planeGlyph(row.deliveredVia)
-                            if (arrivalGlyph != null) {
-                                Icon(
-                                    imageVector = arrivalGlyph,
-                                    contentDescription =
-                                        deliveryLabel(DeliveryStatus.Delivered, row.deliveredVia, mine = false).resolve(),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(12.dp).testTag("chat_arrived_${planeTag(row.deliveredVia)}"),
-                                )
-                            }
                         }
                     }
                 }
@@ -4524,17 +4468,11 @@ private fun ReactionChip(
     }
 }
 
-// A picked GIF/sticker can be tiny in pixel terms, so anchor bubble images to a fixed width (not just
-// a max) to scale them up; cap the height for tall images. The slot is reserved at the image's true
-// aspect ratio once known, so re-decoding never changes its height (see [AttachmentImage]).
-private val ATTACHMENT_WIDTH = 220.dp
-private val ATTACHMENT_MAX_HEIGHT = 260.dp
-
-// Floor on the first-view (ratio-unknown) slot so the bubble reserves height and can't collapse to a sliver
-// while Coil decodes the just-arrived blob — the loading spinner sits in this reserved area (see AttachmentImage).
-private val ATTACHMENT_MIN_HEIGHT = 120.dp
-
-/** The image inside a bubble: the photo/GIF once fetched (tap to open fullscreen), or a loading placeholder. */
+/**
+ * The image inside a bubble, edge to edge ([mediaSlot], ADR 2026-12.k5bq): the photo/GIF once fetched (tap to open
+ * fullscreen), or a loading placeholder. A picked GIF can be tiny in pixel terms, so the slot is a fixed width that
+ * scales it up; the bubble's shape rounds it.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AttachmentImage(
@@ -4565,8 +4503,6 @@ private fun AttachmentImage(
     Box(
         modifier =
             Modifier
-                .padding(vertical = 2.dp)
-                .clip(RoundedCornerShape(12.dp))
                 .then(
                     // The image consumes taps itself (reveal / open fullscreen), so a long-press would never
                     // reach the bubble's combinedClickable — wire it here too so it opens the reaction picker.
@@ -4598,7 +4534,7 @@ private fun AttachmentImage(
                 Column(
                     modifier =
                         Modifier
-                            .size(160.dp)
+                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -4624,29 +4560,28 @@ private fun AttachmentImage(
                 // hash above the list). Coil doesn't memory-cache animated GIFs, so each re-decodes as it
                 // scrolls back into view; without a reserved height the slot collapses to zero mid-decode
                 // and snaps back, making the list "skip" when flinging past several GIFs. First view (ratio
-                // unknown) falls back to the width-anchored slot — floored at ATTACHMENT_MIN_HEIGHT so it can't
+                // unknown) falls back to the width-anchored slot — floored at MEDIA_MIN_HEIGHT so it can't
                 // collapse to a sliver during the decode window — and records the ratio on load for next time.
                 val ratio = hash?.let { imageRatios[it] } ?: rowId?.let { imageRatios[thumbSeedKey(it)] }
                 val sizeModifier =
-                    if (ratio != null && ratio > 0f) {
-                        val h = (ATTACHMENT_WIDTH / ratio).coerceAtMost(ATTACHMENT_MAX_HEIGHT)
-                        Modifier.size(width = h * ratio, height = h)
-                    } else {
-                        Modifier
-                            .width(ATTACHMENT_WIDTH)
-                            .heightIn(min = ATTACHMENT_MIN_HEIGHT, max = ATTACHMENT_MAX_HEIGHT)
-                    }
+                    mediaSlot(ratio)?.let { Modifier.size(it) }
+                        ?: Modifier
+                            .width(MEDIA_WIDTH)
+                            .heightIn(min = MEDIA_MIN_HEIGHT, max = MEDIA_MAX_HEIGHT)
                 // `ready` only means the blob bytes are in the DB; Coil still runs an off-thread read → decrypt →
                 // (animated) decode before the first frame paints, and repeats it on every scroll-in since
                 // animated WebP isn't memory-cached. Hold the spinner over the reserved slot until that decode
                 // lands, so the bubble never flashes an empty box or pops in late. Re-arms per hash on scroll-in.
-                var decoded by remember(hash) { mutableStateOf(false) }
+                // A preview's picture comes from its handler in the same frame, with no recomposition after it: drawn settled.
+                val inspecting = LocalInspectionMode.current
+                var decoded by remember(hash) { mutableStateOf(inspecting) }
                 Box(contentAlignment = Alignment.Center) {
                     AsyncImage(
                         model = image,
                         contentDescription = stringResource(R.string.chat_attachment_image_desc),
-                        // ContentScale.Fit preserves aspect ratio; the reserved box already matches it.
-                        contentScale = ContentScale.Fit,
+                        // Cropped into the slot: a picture taller or wider than the slot's clamp loses its edges here,
+                        // never in the viewer a tap opens.
+                        contentScale = ContentScale.Crop,
                         onSuccess = { state ->
                             val measured = state.result.image
                             if (hash != null && measured.width > 0 && measured.height > 0) {
@@ -4667,7 +4602,7 @@ private fun AttachmentImage(
                 Column(
                     modifier =
                         Modifier
-                            .size(160.dp)
+                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .testTag("chat_attachment_unavailable"),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -4697,7 +4632,7 @@ private fun AttachmentImage(
                 Column(
                     modifier =
                         Modifier
-                            .size(160.dp)
+                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surface),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -4747,11 +4682,11 @@ private fun ThumbPlaceholder(
     wait: AttachmentWait,
     imageRatios: MutableMap<String, Float>,
 ) {
-    val shape = ratio?.takeIf { it > 0f } ?: 1f
     if (rowId != null && ratio != null) SideEffect { imageRatios.putIfAbsent(thumbSeedKey(rowId), ratio) }
-    val h = (ATTACHMENT_WIDTH / shape).coerceIn(ATTACHMENT_MIN_HEIGHT, ATTACHMENT_MAX_HEIGHT)
+    // The slot the picture will take (a square while the thumb gives no shape), so nothing jumps when it lands.
+    val slot = mediaSlot(ratio) ?: DpSize(MEDIA_WIDTH, MEDIA_WIDTH)
     Box(
-        modifier = Modifier.size(width = (h * shape).coerceAtMost(ATTACHMENT_WIDTH), height = h).testTag("chat_attachment_thumb"),
+        modifier = Modifier.size(slot).testTag("chat_attachment_thumb"),
         contentAlignment = Alignment.Center,
     ) {
         Image(
@@ -6768,6 +6703,185 @@ fun MessageBubbleWithMentionPreview() =
                 ),
             now = PREVIEW_NOW,
             showSenderName = true,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A photo with nothing beside it (ADR 2026-12.k5bq): the picture is the bubble, the time and read ticks on it. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo",
+                    body = "",
+                    mine = true,
+                    senderName = "Me",
+                    senderNodeId = "node-me",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 3 * 60_000L,
+                    received = true,
+                    read = true,
+                    attachmentHash = "preview-photo",
+                    attachmentMime = "image/jpeg",
+                    attachmentReady = true,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            imageRatios = hashMapOf("preview-photo" to 4f / 3f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A tall photo with a caption: cropped into the slot, flush at the top, the caption wrapping to its width. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoCaptionPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo-caption",
+                    body = "The ridge at sunrise, before the cloud came in over the far valley",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 5 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-photo",
+                    attachmentMime = "image/jpeg",
+                    attachmentReady = true,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            imageRatios = hashMapOf("preview-photo" to 3f / 4f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A group photo replying to a message: the name and quote keep their padded header, the picture runs side to side. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoGroupPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo-group",
+                    body = "",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 8 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-photo",
+                    attachmentMime = "image/jpeg",
+                    attachmentReady = true,
+                    quote =
+                        QuoteView(
+                            messageId = "m-q",
+                            author = "Grace",
+                            snippet = "Anyone at the summit yet?",
+                            hasAttachment = false,
+                            state = QuoteState.Verified,
+                        ),
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = true,
+            imageRatios = hashMapOf("preview-photo" to 4f / 3f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A short video with nothing beside it: the poster is the bubble, its duration at one corner and the time at the other. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubbleVideoPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-video",
+                    body = "",
+                    mine = true,
+                    senderName = "Me",
+                    senderNodeId = "node-me",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 4 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-video",
+                    attachmentMime = "video/mp4",
+                    attachmentReady = true,
+                    videoDurationMs = 42_000L,
+                    videoWidth = 1280,
+                    videoHeight = 720,
+                    videoPoster = "AAAA",
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A link with its card: the card's picture flush across the top, its words on a band, the message under it. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubbleLinkCardPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-link-card",
+                    body = "Worth a read: https://example.com/articles/mesh",
+                    mine = true,
+                    senderName = "Me",
+                    senderNodeId = "node-me",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 6 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-card",
+                    attachmentMime = LinkPreviewBlob.MIME,
+                    attachmentReady = true,
+                    linkCard =
+                        LinkCard(
+                            url = "https://example.com/articles/mesh",
+                            host = "example.com",
+                            title = "Mesh networking in the field",
+                            description = "How a few phones with no signal still find each other, and what that costs in batteries.",
+                            hasImage = true,
+                        ),
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
             onImageClick = {},
             onOpenProfile = {},
             onReact = { _, _ -> },

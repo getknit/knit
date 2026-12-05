@@ -47,6 +47,9 @@ document:
 
 - Deleting a chat from the chat list now shows which one goes: the row stays highlighted while its menu is
   open, and the confirmation names the chat.
+- Photos, videos and link previews in chats now fill their bubble edge to edge, and a photo or video with no
+  caption shows its time and ticks on the picture. Very tall or wide pictures are cropped to fit; tap one to
+  see all of it.
 
 ### Fixed
 
