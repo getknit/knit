@@ -294,28 +294,35 @@ class GroupLaneTest {
             val a = Node("alice")
             val ticket = up(host, a)
             // Mallory is a member with a modified client: proven, then a ping flood far past the host's meter.
-            val socket = java.net.Socket(loopback, ticket.port)
+            // Mallory's join reads under the socket's read timeout, so a host that never answers fails the test instead of
+            // hanging the fork (2026-12-04). The deadlines name the host's state when a step overruns; they cannot end a
+            // wait for an IO thread another class starved, since withContext returns only once its block has run.
+            val socket = java.net.Socket(loopback, ticket.port).apply { soTimeout = 10_000 }
             val link =
-                kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    GroupLaneLink.join(
-                        socket.getInputStream(),
-                        socket.getOutputStream(),
-                        Ids("mallory"),
-                        ticket.secret,
-                        SID,
-                        1,
-                        "host",
-                        "mallory",
-                    )
-                }
+                withTimeoutOrNull(10_000) {
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        GroupLaneLink.join(
+                            socket.getInputStream(),
+                            socket.getOutputStream(),
+                            Ids("mallory"),
+                            ticket.secret,
+                            SID,
+                            1,
+                            "host",
+                            "mallory",
+                        )
+                    }
+                } ?: throw AssertionError("Mallory's join did not finish within 10 s: host ${host.lane.snapshot()}")
             until {
                 host.lane.state.value.members
                     .contains("mallory")
             }
             frozen.set(System.currentTimeMillis())
-            kotlinx.coroutines.withContext(Dispatchers.IO) {
-                runCatching { repeat(GroupLane.BURST * 4) { link.send(GroupLaneFrame.Ping(it.toLong())) } }
-            }
+            withTimeoutOrNull(10_000) {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching { repeat(GroupLane.BURST * 4) { link.send(GroupLaneFrame.Ping(it.toLong())) } }
+                }
+            } ?: throw AssertionError("Mallory's flood did not finish within 10 s: host ${host.lane.snapshot()}")
             until {
                 !host.lane.state.value.members
                     .contains("mallory")
