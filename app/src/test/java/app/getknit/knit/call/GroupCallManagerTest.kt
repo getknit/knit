@@ -374,6 +374,54 @@ class GroupCallManagerTest {
     }
 
     @Test
+    fun aSpeakerWhoseHeresLapsedIsDrawnInTheCallWhileHerChunksPlay() {
+        val groups = manager()
+        groups.join(ids[0], "g1", listOf("bob", "carol"))
+        val tag = TalkWire.tagOf(ids[0])
+        assertTrue(groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100))
+        assertEquals(setOf("bob"), groups.state.value?.connected)
+        // Bob's uplink fades (the field run of 2026-12-04): no HERE of his for longer than OFFER_MS.
+        now += GroupCallManager.OFFER_MS + 1
+        groups.tick()
+        assertEquals(emptySet<String>(), groups.state.value?.inCall)
+        assertEquals(emptySet<String>(), groups.state.value?.connected)
+        // His next burst still plays under the key he gave, and it puts him back on the call screen at once. The
+        // beacons' own view is unchanged: casts and the lane still go by HEREs.
+        assertEquals(ids[0], groups.admit("bob", 5, tag, b = 0, q = 0, sentAt = now))
+        assertEquals(emptySet<String>(), groups.state.value?.inCall)
+        assertEquals(setOf("bob"), groups.state.value?.connected)
+        // Quiet for OFFER_MS after that chunk, he is out again.
+        now += GroupCallManager.OFFER_MS
+        groups.tick()
+        assertEquals(setOf("bob"), groups.state.value?.connected)
+        now += 1
+        groups.tick()
+        assertEquals(emptySet<String>(), groups.state.value?.connected)
+    }
+
+    @Test
+    fun aLeaveOrAnotherSessionsHereTakesASpeakerOffTheCallScreenAtOnce() {
+        val groups = manager()
+        groups.join(ids[0], "g1", listOf("bob", "carol"))
+        val tag = TalkWire.tagOf(ids[0])
+        groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)
+        groups.onBeacon("carol", "g1", here(ids[0], 6), stamp = 100)
+        assertEquals(ids[0], groups.admit("bob", 5, tag, b = 0, q = 0, sentAt = 200))
+        assertEquals(ids[0], groups.admit("carol", 6, tag, b = 0, q = 0, sentAt = 200))
+        assertEquals(setOf("bob", "carol"), groups.state.value?.spoke)
+        // Bob hangs up and Carol's newest HERE names another session: both spoke within OFFER_MS, neither is drawn.
+        groups.onBeacon("bob", "g1", leaving(ids[0], 5), stamp = 300)
+        groups.onBeacon("carol", "g1", here(ids[1], 7), stamp = 300)
+        assertEquals(ids[0], groups.state.value?.id)
+        assertEquals(emptySet<String>(), groups.state.value?.connected)
+        // A chunk of Carol's still in flight under her key for this session plays, and lists her nowhere: her newest
+        // beacon names the other session.
+        now += GroupCallManager.HEARD_STEP_MS
+        assertEquals(ids[0], groups.admit("carol", 6, tag, b = 1, q = 0, sentAt = 300))
+        assertEquals(emptySet<String>(), groups.state.value?.spoke)
+    }
+
+    @Test
     fun aRecordedHereBehindTheMembersLeaveRevivesNothing() {
         val groups = manager()
         groups.onBeacon("bob", "g1", here(ids[0], 5), stamp = 100)

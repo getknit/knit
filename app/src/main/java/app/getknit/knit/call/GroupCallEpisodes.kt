@@ -93,7 +93,7 @@ class GroupCallEpisodes(
             val joined = joinedIn == groupId
             ep.participants += offers[groupId]?.members.orEmpty()
             if (joined) {
-                ep.participants += checkNotNull(session).inCall
+                ep.participants += checkNotNull(session).connected
                 ep.participants += selfId
                 if (ep.joinedSince == null) ep.joinedSince = now
                 ep.everJoined = true
@@ -139,7 +139,7 @@ class GroupCallEpisodes(
             .mapNotNull { groupId ->
                 val ep = open[groupId]?.takeIf { !it.gone } ?: return@mapNotNull null
                 val joined = joinedIn?.groupId == groupId
-                val inIt = if (joined) checkNotNull(joinedIn).inCall + selfId else offers[groupId]?.members.orEmpty()
+                val inIt = if (joined) checkNotNull(joinedIn).connected + selfId else offers[groupId]?.members.orEmpty()
                 groupId to LiveGroupCall(groupId, CallRecord.rowId(ep.id), inIt, joined)
             }.toMap()
     }

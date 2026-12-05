@@ -343,7 +343,8 @@ up the burst was more than `GROUP_MAX_LAG_MS` (8 s) behind its arrival, so `Talk
   the call ran, when it began, who was in it and whether this phone was. The pinned band is gone (maintainer).
   `GroupCallUpkeep` no longer writes a line per leave, and `GroupCallLeft.record` became `moved`, a glare switch.
 - **Who is connected.** The call screen draws `ParticipantStrip` under the group's face: this phone and each member of
-  `GroupCallState.inCall`, the speaker ringed, four faces and then "+N" (maintainer: connected members only).
+  `GroupCallState.inCall` (since the amendment of 2026-12-04, `connected`), the speaker ringed, four faces and then "+N"
+  (maintainer: connected members only).
 - **Held time is not lag.** `HeldTime` records the spans this phone held its talk button (`WalkieTalk.hold`), and
   `TalkQueue` leaves the part of them since a burst's first chunk out of that burst's lag, so what came while this phone
   talked plays whole after the release. The credit is one press at most (`MAX_BURST_MS`, 30 s), and the talk channel
@@ -391,3 +392,20 @@ outlasts its window. Both are still open.
 C-3.15-13's "a group session takes no casts" no longer holds where group casts are on: a member casts its own frames
 through the spool into the group's scope for the members no radio reaches. ADR 2026-12.f92p records it, with the rules
 that keep a member who left from hearing the call from anywhere (`docs/VOICE_CALLS.md` C-3.15-20).
+
+## Amendment 2026-12-04 — a member whose burst plays is listed in the call
+
+`GroupCallState.inCall` counts a member only while a HERE of hers naming the session arrived within `OFFER_MS`, but
+`GroupCallManager.admit` plays her chunks under any key the session holds. On the field run of 2026-12-04 (P7 and P8 on
+poor cellular, P9 on Wi-Fi, over public-1) Alex's relay socket went silent for a minute, her HEREs lapsed, and her next
+burst played on the P9 while the strip showed her out of the call.
+
+Wherever the call's members are listed, the call screen's `ParticipantStrip` and the thread's card
+(`GroupCallEpisodes`), a member is now drawn from `GroupCallState.connected`: `inCall` and `spoke`, the members a chunk
+of whose this session admitted within `OFFER_MS`. An admitted chunk proves what a HERE does: it carries the session's tag
+under a key taken from a HERE naming the session, and a LEAVE retires that key. A member whose newest beacon is a LEAVE,
+or a HERE of another session, leaves `spoke` at once; a glare move empties it. Casts (`GroupCastPolicy.Ask.inCall`,
+`castUnlocked`) and the lane go by `inCall` alone: what reaches a member, and who unlocks a relay, still waits on her
+HERE. Tests: `GroupCallManagerTest.aSpeakerWhoseHeresLapsedIsDrawnInTheCallWhileHerChunksPlay`,
+`aLeaveOrAnotherSessionsHereTakesASpeakerOffTheCallScreenAtOnce`, and
+`GroupCallEpisodesTest.aMemberWhoseHeresLapsedButWhoseBurstPlayedIsListedOnTheCard`.
