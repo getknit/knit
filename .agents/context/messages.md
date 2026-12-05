@@ -261,6 +261,17 @@ lines.
   gets a light outline (`stickerOutline`, the ADR's 2026-11-23 amendment): two layers, never one tint toggled. Tests: `StickerShapeTest`,
   `StickerRepositoryTest`, `AttachmentStoreIngestTest`'s sticker cases, `InboundPipelineTest`'s, `ChatViewModelTest`'s
   tray cases, `ChatScreenContentTest`'s sticker cases.
+- **When touching how media sits in a bubble — `ui/chat/BubbleMedia.kt` (`MEDIA_WIDTH`, `mediaSlot`, `BubbleArm` /
+  `bubbleArmOf`, `bubbleMediaLayout`, `Modifier.bleedHorizontal`, `onMediaReadTint`, `BubbleMetaStyle`),
+  `ui/chat/BubbleMeta.kt`, `MessageBubble`'s padding and attachment `when`, `AttachmentImage`'s slot, `VideoBubble`'s
+  `videoSize`, or `LinkPreviewCard`'s band (`LINK_BAND_LIFT`):** READ ADR 2026-12.k5bq. A photo, a video and a link
+  card's picture run edge to edge in one fixed-width slot (pictures of another shape are cropped into it); they meet
+  the top only with nothing above them and the bottom only with nothing below, and then the time and ticks ride on
+  the picture in `MEDIA_PILL`. `bubbleArmOf` is the one dispatch: the layout and the drawing both read it, so a new
+  attachment arm is added there, never as a branch of its own. A bubble with flush media is capped at `MEDIA_WIDTH`,
+  so a caption wraps to the picture. Previews of loaded media wrap in `PreviewMedia` (a Coil preview handler), and the
+  picture's spinner starts settled under `LocalInspectionMode`. Tests: `BubbleMediaTest`, `BorderlessMediaBubbleTest`,
+  the `MessageBubblePhoto*` / `MessageBubbleVideo` / `MessageBubbleLinkCard` screenshots.
 - **When touching picture previews — `data/image/ThumbHash.kt` / `ThumbFrom.kt` / `PreviewThumbs.kt`,
   `mesh/protocol/Thumb.kt` (`Thumb`, `ThumbSerializer`), `Ingested.thumb`, `MessageContent.thumb` / `ChatContent.thumb`
   (`th`, `MessageContentV2` label 21), `MessageEntity.sealedContent(thumb)`, `compactCopyOf`'s thumb shed,

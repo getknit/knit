@@ -359,3 +359,4 @@ carries; never renumber an old one.
 | [2026-12.ajfq](decisions/2026-12-ajfq-a-tick-to-someone-who-added-us-does-not-answer-their-add.md) | A tick to someone who added us does not answer their add | crypto, receipts, contacts, privacy, groups |
 | [2026-12.f92p](decisions/2026-12-f92p-a-group-mesh-call-crosses-a-spool-as-casts-where-a-member-has-no-radio-path.md) | a group mesh call crosses a spool as casts where a member has no radio path | calls, spool, wire, groups |
 | [2026-12.fc65](decisions/2026-12-fc65-a-group-mesh-call-rides-a-wi-fi-direct-group-one-member-hosts.md) | a group mesh call rides a Wi-Fi Direct group one member hosts, and Bluetooth bridges the members off it | calls, wifi, groups, bluetooth |
+| [2026-12.k5bq](decisions/2026-12-k5bq-a-picture-fills-its-bubble-edge-to-edge.md) | A picture fills its bubble edge to edge | ui, attachments |

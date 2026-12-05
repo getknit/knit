@@ -30,6 +30,7 @@ import app.getknit.knit.ui.chat.LocationCardPreview
 import app.getknit.knit.ui.chat.LoraNoticePreview
 import app.getknit.knit.ui.chat.MessageBubbleEmojiPreview
 import app.getknit.knit.ui.chat.MessageBubbleFormattingPreview
+import app.getknit.knit.ui.chat.MessageBubbleLinkCardPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkPreview
 import app.getknit.knit.ui.chat.MessageBubbleMineLoraReachedPreview
 import app.getknit.knit.ui.chat.MessageBubbleMinePreview
@@ -38,12 +39,16 @@ import app.getknit.knit.ui.chat.MessageBubbleMineViaInternetPreview
 import app.getknit.knit.ui.chat.MessageBubbleNotRelayedLockedPreview
 import app.getknit.knit.ui.chat.MessageBubblePhotoArrivingPreview
 import app.getknit.knit.ui.chat.MessageBubblePhotoArrivingThumbPreview
+import app.getknit.knit.ui.chat.MessageBubblePhotoCaptionPreview
+import app.getknit.knit.ui.chat.MessageBubblePhotoGroupPreview
+import app.getknit.knit.ui.chat.MessageBubblePhotoPreview
 import app.getknit.knit.ui.chat.MessageBubbleStickerArrivingThumbPreview
 import app.getknit.knit.ui.chat.MessageBubbleStickerPreview
 import app.getknit.knit.ui.chat.MessageBubbleTheirsPreview
 import app.getknit.knit.ui.chat.MessageBubbleTheirsViaInternetPreview
 import app.getknit.knit.ui.chat.MessageBubbleTranslatedPreview
 import app.getknit.knit.ui.chat.MessageBubbleTranslationHiddenPreview
+import app.getknit.knit.ui.chat.MessageBubbleVideoPreview
 import app.getknit.knit.ui.chat.MessageBubbleVoiceTapToDownloadPreview
 import app.getknit.knit.ui.chat.MessageBubbleWithMentionPreview
 import app.getknit.knit.ui.chat.MessageDetailsScreenDirectLinkPreview
@@ -127,6 +132,31 @@ fun MessageBubbleMineLoraReached() = MessageBubbleMineLoraReachedPreview()
 @ComponentShots
 @Composable
 fun MessageBubbleWithMention() = MessageBubbleWithMentionPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubblePhoto() = MessageBubblePhotoPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubblePhotoCaption() = MessageBubblePhotoCaptionPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubblePhotoGroup() = MessageBubblePhotoGroupPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleVideo() = MessageBubbleVideoPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleLinkCard() = MessageBubbleLinkCardPreview()
 
 @PreviewTest
 @ComponentShots

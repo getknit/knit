@@ -32,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -50,6 +52,7 @@ import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.ui.components.leftToRight
 import app.getknit.knit.ui.image.LinkCardImage
 import app.getknit.knit.ui.preview.KnitPreview
+import app.getknit.knit.ui.theme.readableOn
 import coil3.compose.AsyncImage
 
 /**
@@ -57,6 +60,9 @@ import coil3.compose.AsyncImage
  * page's title and description, and the host the link points at — drawn from the decoded [card], never
  * from the page again. Tap opens the link; long-press reaches the bubble's reaction picker like every other
  * attachment. One labelled node for TalkBack: "Link preview: title, host".
+ *
+ * In a bubble the card runs edge to edge (ADR 2026-12.k5bq): its picture meets the bubble's sides, and the words sit
+ * on a band of [bandColor] the full width of the bubble, so the card still reads apart from the message under it.
  *
  * A [flagged] card (the recipient's own classifier hid it — its picture, its text, or both, one verdict)
  * stays behind the same placeholder a flagged photo gets until tapped, and the whole card at that, since the
@@ -72,25 +78,25 @@ fun LinkPreviewCard(
     onOpen: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
+    // The band the words sit on: the bubble passes its own fill lifted toward the surface.
+    bandColor: Color = MaterialTheme.colorScheme.surface,
 ) {
     var revealed by remember(hash) { mutableStateOf(false) }
     if (flagged && !revealed) {
-        HiddenCard(onReveal = { revealed = true }, onLongClick = onLongClick, modifier = modifier)
+        HiddenCard(onReveal = { revealed = true }, onLongClick = onLongClick, bandColor = bandColor, modifier = modifier)
         return
     }
     val description = stringResource(R.string.chat_link_card_desc, card.title, card.host)
-    // The card paints its own container, so it has to carry the matching content colour too. Without
-    // this the ripple and the title inherit the *bubble's* content colour — which on an outgoing
-    // message is onPrimaryContainer, a role belonging to a surface this card doesn't draw. The
-    // description and host keep their explicit onSurfaceVariant: that is real de-emphasis against it.
-    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+    // The band is the card's own surface, so it carries the matching content colour too. Without this the
+    // ripple and the title inherit the *bubble's* content colour, a role belonging to a fill the band is
+    // not. The description and host keep their explicit onSurfaceVariant: real de-emphasis against it. Both are
+    // darkened as far as the band needs for 4.5:1, since the band is a blend no role was tuned against.
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant.readableOn(bandColor)
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface.readableOn(bandColor)) {
         Column(
             modifier =
                 modifier
-                    .padding(vertical = 2.dp)
-                    .width(LINK_CARD_WIDTH)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surface)
+                    .width(MEDIA_WIDTH)
                     .combinedClickable(
                         onClickLabel = stringResource(R.string.chat_open_link),
                         onClick = onOpen,
@@ -106,7 +112,13 @@ fun LinkPreviewCard(
             if (card.hasImage) {
                 CardPicture(LinkCardImage(hash, key))
             }
-            Column(modifier = Modifier.padding(10.dp)) {
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .background(bandColor)
+                        .padding(horizontal = BUBBLE_PADDING_H, vertical = 10.dp),
+            ) {
                 Text(
                     text = card.title,
                     style = MaterialTheme.typography.bodyMedium,
@@ -119,13 +131,13 @@ fun LinkPreviewCard(
                     Text(
                         text = text,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = muted,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Spacer(Modifier.height(4.dp))
-                HostLine(card.host)
+                HostLine(card.host, muted)
             }
         }
     }
@@ -134,7 +146,9 @@ fun LinkPreviewCard(
 /** The card's picture in a fixed slot, cropped to fill; a transient spinner until Coil has decoded it. */
 @Composable
 private fun CardPicture(image: LinkCardImage) {
-    var decoded by remember(image.hash) { mutableStateOf(false) }
+    // A preview's picture comes from its handler in the same frame, with no recomposition after it: drawn settled.
+    val inspecting = LocalInspectionMode.current
+    var decoded by remember(image.hash) { mutableStateOf(inspecting) }
     Box(
         modifier = Modifier.fillMaxWidth().height(LINK_CARD_IMAGE_HEIGHT).background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
@@ -157,17 +171,16 @@ private fun CardPicture(image: LinkCardImage) {
 private fun HiddenCard(
     onReveal: () -> Unit,
     onLongClick: () -> Unit,
+    bandColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    // See LinkPreviewCard: the card paints its own container, so it carries the content colour to match.
-    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+    // See LinkPreviewCard: the card paints its own band, so it carries the content colour to match.
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant.readableOn(bandColor)) {
         Column(
             modifier =
                 modifier
-                    .padding(vertical = 2.dp)
-                    .width(LINK_CARD_WIDTH)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .width(MEDIA_WIDTH)
+                    .background(bandColor)
                     .combinedClickable(onClick = onReveal, onLongClick = onLongClick)
                     .padding(vertical = 20.dp, horizontal = 12.dp)
                     .testTag("chat_link_card_hidden"),
@@ -187,11 +200,14 @@ private fun HiddenCard(
 
 /** The host, always left-to-right whatever the page's language, so `example.com` never mirrors. */
 @Composable
-private fun HostLine(host: String) {
+private fun HostLine(
+    host: String,
+    color: Color,
+) {
     Text(
         text = host,
         style = MaterialTheme.typography.labelSmall.leftToRight(),
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
@@ -244,7 +260,7 @@ fun StagedLinkTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            HostLine(card.host)
+            HostLine(card.host, MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -266,8 +282,8 @@ fun LinkPreviewLoadingRow(modifier: Modifier = Modifier) {
     }
 }
 
-/** The card is as wide as a photo attachment, so the two line up down a thread. */
-val LINK_CARD_WIDTH = 220.dp
+/** The location card is as wide as a photo attachment, so the two line up down a thread. */
+val LINK_CARD_WIDTH = MEDIA_WIDTH
 private val LINK_CARD_IMAGE_HEIGHT = 120.dp
 
 private val previewCard =
