@@ -1,7 +1,10 @@
 package app.getknit.knit.mesh.crypto.ratchet
 
 import app.getknit.knit.data.crypto.IdentityKeyStore
+import app.getknit.knit.mesh.crypto.MessageContent
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
 import app.getknit.knit.mesh.protocol.EncEnvelope
+import app.getknit.knit.mesh.protocol.PqInit
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.RatchetInit
@@ -59,7 +62,35 @@ class RatchetSessions(
     // sessions cost one read of the acceptance inputs, not N; asked only when a quiet candidate exists. Read outside
     // the lock — acceptance reads DataStore and Room, and nothing that slow (or that takes the DB) runs under the mutex.
     private val exportsQuiet: suspend (peerIds: Set<String>) -> Set<String> = { it },
+    // Post-quantum (ADR 2026-11.d97g, the pqxdh contract §6–§9). The private seed (`d‖z`) of our KEM prekey `kpkid`
+    // (`IdentityKeyStore.pqPrekeySeedFor`, a copy this facade zeroes), or null when pruned or never held.
+    private val kemSeedFor: (Int) -> ByteArray? = { null },
+    // Where we stand toward a peer post-quantum ([PqPeer]): its lock and, while we are ready toward it, its KEM prekey.
+    // Read inside [locked] by every seal that may mint an init (a Room read joins the transaction; nothing here takes the
+    // mutex), and by every open for the lock. The default is a classical build's: nothing locked, never ready.
+    private val pqPeer: suspend (peerId: String) -> PqPeer = { PqPeer.CLASSICAL },
+    // A session established or replaced under a v4 init, on either side (`MeshMetrics.onPqRoot`, `pqRoots`, contract §10).
+    private val onPqRoot: () -> Unit = {},
+    // Whether a pinned peer is in the keep set (contract §8, revision 10: the lock binds only the keep set). Read outside
+    // [locked], like [exportsQuiet] — acceptance reads DataStore and Room — and only for a peer [pqPeer] says is pinned.
+    private val pqKept: suspend (peerId: String) -> Boolean = { true },
 ) {
+    /**
+     * Where this phone stands toward one peer post-quantum, read under the seal's lock (the pqxdh contract §7, §8): [locked]
+     * when the peer's ML-DSA key is pinned here (`peer_pq_pins`, never the profile row's bits), and [kem] the peer's KEM
+     * prekey exactly while we are **ready** toward it (post-quantum on, a verified prekey no older than 28 days). Ready
+     * implies locked: the prekey and the pin come from one `pqkeys` frame.
+     */
+    class PqPeer(
+        val locked: Boolean,
+        val kem: RatchetEngine.PeerKemPrekey?,
+    ) {
+        companion object {
+            /** A peer we hold no post-quantum pin for: everything classical, as before the change. */
+            val CLASSICAL = PqPeer(locked = false, kem = null)
+        }
+    }
+
     /**
      * One critical section, in the one global order: transaction OUTER, [mutex] INNER. Every locked
      * block in this class goes through here — including the ones whose caller already opened a
@@ -218,9 +249,73 @@ class RatchetSessions(
             ek = r.ek,
             pe = r.pe,
             n = r.n,
-            init = r.init?.let { RatchetEngine.InitPayload(eph = it.eph, pkid = it.pkid, at = it.at) },
+            init =
+                r.init?.let {
+                    RatchetEngine.InitPayload(
+                        eph = it.eph,
+                        pkid = it.pkid,
+                        at = it.at,
+                        // Mapped, never dropped: the pipeline refuses `pq` on a v2 or v3 frame by its version, and the engine
+                        // refuses one beside a carried nonce, so a KEM half here is always a v4 init's.
+                        pq = it.pq?.let { pq -> RatchetEngine.PqInitPayload(kpkid = pq.kpkid, kct = pq.kct) },
+                    )
+                },
             flags = r.flags,
         )
+
+    /** The wire init of an engine header: X3DH's half, and the KEM half while the init is post-quantum. */
+    private fun wireInitOf(init: RatchetEngine.InitPayload?): RatchetInit? =
+        init?.let { RatchetInit(eph = it.eph, pkid = it.pkid, at = it.at, pq = it.pq?.let { pq -> PqInit(pq.kpkid, pq.kct) }) }
+
+    /**
+     * The ML-KEM-1024 secret of [header]'s init, decapsulated once per open (the crypto design pass's N1) under our KEM
+     * prekey `kpkid`, or null: a classical init, a `kpkid` we no longer (or never) held, or a `kct` of the wrong length. The
+     * seed is zeroed here; the secret by the caller once the engine is done with it ([openWith]).
+     */
+    private fun kemSecretFor(header: RatchetEngine.FrameHeader): ByteArray? {
+        val pq = header.init?.pq ?: return null
+        val seed = kemSeedFor(pq.kpkid) ?: return null
+        return try {
+            PqCrypto.mlKemDecapsulate(seed, pq.kct)
+        } finally {
+            seed.fill(0)
+        }
+    }
+
+    /**
+     * Whether a pinned [peerId] is in the keep set, read before the lock ([pqKept]); true for a peer with no pin, whose
+     * answer nothing reads. Handed to [pqFor] inside it.
+     */
+    private suspend fun keptIfPinned(peerId: String): Boolean = !pqPeer(peerId).locked || pqKept(peerId)
+
+    /**
+     * [pqPeer] with the lock bound to the keep set (the pqxdh contract §8, revision 10): a pinned stranger is not locked —
+     * its classical init and its v1 DM open as before, and a DM to it may still start classical — while readiness, which
+     * is only about the frame we hold, stands.
+     */
+    private suspend fun pqFor(
+        peerId: String,
+        kept: Boolean,
+    ): PqPeer {
+        val pq = pqPeer(peerId)
+        return if (pq.locked && !kept) PqPeer(locked = false, kem = pq.kem) else pq
+    }
+
+    /** [RatchetEngine.open] over [ctx], zeroing the KEM secret [contextFor] decapsulated into it, whatever the outcome. */
+    @Suppress("LongParameterList") // the engine's own inputs
+    private fun openWith(
+        ctx: RatchetEngine.OpenContext,
+        header: RatchetEngine.FrameHeader,
+        nonce: ByteArray?,
+        ct: ByteArray,
+        aad: ByteArray,
+        now: Long,
+    ): RatchetEngine.OpenOutcome =
+        try {
+            engine.open(ctx, header, nonce, ct, aad, now)
+        } finally {
+            ctx.kemSecretForInit?.fill(0)
+        }
 
     private suspend fun contextFor(
         selfNodeId: String,
@@ -229,8 +324,10 @@ class RatchetSessions(
         header: RatchetEngine.FrameHeader,
         now: Long,
         frameSentAt: Long?,
+        kept: Boolean,
     ): RatchetEngine.OpenContext {
         val session = store.session(peerId)
+        val kemSecret = kemSecretFor(header)
         return RatchetEngine.OpenContext(
             selfNodeId = selfNodeId,
             peerId = peerId,
@@ -240,7 +337,17 @@ class RatchetSessions(
             ownBasePriv = if (header.pe >= 1) store.localEpochPriv(peerId, header.pe) else null,
             ownIkPriv = dhIdentityPriv(),
             peerIkPub = peerIkPub,
-            spkPrivForInit = header.init?.let { spkPrivFor(it.pkid) },
+            // One init secret (N1): a post-quantum init with no KEM secret reads as a missing prekey, so the engine's
+            // missing-prekey path covers an unknown `kpkid` exactly as an unknown `pkid` (contract §6). Except the anchored
+            // init — the one we already resolved, whose root we hold: its later `pe = 0` frames need only the X25519 base,
+            // and the engine returns at the anchor before anything derives from the KEM half, so a KEM prekey rotated out
+            // since must not turn them into EPOCH_GONE (the stage 3 rule shared with iOS).
+            spkPrivForInit =
+                header.init
+                    ?.takeIf { it.pq == null || kemSecret != null || session?.peerInitEphPub?.contentEquals(it.eph) == true }
+                    ?.let { spkPrivFor(it.pkid) },
+            kemSecretForInit = kemSecret,
+            peerLocked = pqFor(peerId, kept).locked,
             resetRequested = header.flags and RatchetHeader.FLAG_RESET != 0,
             predatesSession = predates(session, frameSentAt),
             sealedSinceLostRace = sealedSinceLostRace(session, frameSentAt),
@@ -282,7 +389,8 @@ class RatchetSessions(
         frameSentAt: Long? = null,
     ): RatchetEngine.OpenOutcome {
         val header = headerOf(wireHeader)
-        return engine.open(contextFor(selfNodeId, peerId, peerIkPub, header, now, frameSentAt), header, nonce, ct, aad, now)
+        val kept = keptIfPinned(peerId)
+        return openWith(contextFor(selfNodeId, peerId, peerIkPub, header, now, frameSentAt, kept), header, nonce, ct, aad, now)
     }
 
     /**
@@ -295,6 +403,14 @@ class RatchetSessions(
     class OpenedUnder(
         val rootTag: Long,
         val active: Boolean,
+        /**
+         * [RatchetEngine.OpenDelta.abandonedOwnInitAt]: this open took the peer's post-quantum init over our own classical
+         * one (the kind rule, contract §8), which a locked peer refused; the caller re-seals our unacked DMs sealed since
+         * then, once the commit is done. Null otherwise.
+         */
+        val abandonedOwnInitAt: Long? = null,
+        /** [RatchetEngine.OpenDelta.abandonedOwnReset]: the init abandoned was our own reset; the caller asks again. */
+        val abandonedOwnReset: Boolean = false,
     )
 
     /**
@@ -320,11 +436,12 @@ class RatchetSessions(
     ): Boolean {
         var before: ScopeView? = null
         var after: ScopeView? = null
+        val kept = keptIfPinned(peerId)
         val committed =
             locked {
                 val header = headerOf(wireHeader)
-                val ctx = contextFor(selfNodeId, peerId, peerIkPub, header, now, frameSentAt)
-                val outcome = engine.open(ctx, header, nonce, ct, aad, now)
+                val ctx = contextFor(selfNodeId, peerId, peerIkPub, header, now, frameSentAt, kept)
+                val outcome = openWith(ctx, header, nonce, ct, aad, now)
                 if (outcome !is RatchetEngine.OpenOutcome.Opened) return@locked false
                 store.applyOpen(peerId, outcome.delta, headerSe = header.se, headerN = header.n)
                 // The caller's row write first, the in-memory stamps after it: a write that throws rolls the
@@ -333,7 +450,17 @@ class RatchetSessions(
                 // finding 11). Still under the lock, so no other open reads the session without its stamps.
                 val activeTag = RatchetCrypto.rootTag(outcome.delta.session.root)
                 val openedTag = outcome.delta.openedRootTag ?: activeTag
-                onOpened(OpenedUnder(rootTag = openedTag, active = openedTag == activeTag))
+                onOpened(
+                    OpenedUnder(
+                        rootTag = openedTag,
+                        active = openedTag == activeTag,
+                        abandonedOwnInitAt = outcome.delta.abandonedOwnInitAt,
+                        abandonedOwnReset = outcome.delta.abandonedOwnReset,
+                    ),
+                )
+                // The responder's `pqRoots` (contract §10, revision 7): an establish or a replacement under a v4 init, never a
+                // reclaim or an init already resolved (the engine sets it only where it adopts).
+                if (outcome.delta.adoptedPqRoot) onPqRoot()
                 if (outcome.delta.purgePeerRecvState) {
                     // A replacement was adopted: start its rate-limit window and clear the reset heuristic —
                     // the session is fresh, old failures are moot.
@@ -390,6 +517,18 @@ class RatchetSessions(
      * phone's current talk key there (ADR 2026-11.ry36's amendment of 2026-11-27), as `GroupRatchetSessions.sealGroup`'s
      * roster read does for the group seal. It may read the store's database, which joins the transaction, and must not
      * take the mutex or seal.
+     *
+     * **The version is the row's, not the caller's** (the pqxdh contract §6, revision 1). [scheme] and [plaintext] are the
+     * caller's classical choice — v2, or v3 where the peer reads it — and the seal keeps it only while the session's own
+     * init is classical or confirmed. While our post-quantum init is unconfirmed ([RatchetEngine.sealsV4]) every frame is
+     * v4, whose plaintext is the named `MessageContent`: [plaintext] itself when [scheme] is v2 (the named layout), else
+     * [named]'s. A compact plaintext with no [named] layout is never sealed v4: null, nothing persisted. Decided under the
+     * same lock as the seal, so a session re-rooted between a caller's read and the seal can't take the compact form.
+     * [allowV4] false seals nothing at all where the row needs v4 (the walkie's unsigned talk chunk, which no v4 may be).
+     *
+     * **The lock** (contract §8): toward a peer whose post-quantum key is pinned this never mints a classical init —
+     * a peer we are not ready toward gets null with no session (the caller's DM waits while `KeyExchange` asks), never a
+     * v1 frame either (the caller's gate). Sealing on a classical root we already hold goes on until our re-root goes out.
      */
     @Suppress("LongParameterList") // the seal's inputs, its scheme, and the two refusals judged under its lock
     suspend fun sealDm(
@@ -401,8 +540,23 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         confirmedOnly: Boolean = false,
+        named: (() -> ByteArray)? = null,
+        allowV4: Boolean = true,
         guard: (suspend () -> Boolean)? = null,
-    ): EncEnvelope? = sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, confirmedOnly, guard)?.envelope
+    ): EncEnvelope? =
+        sealDmTagged(
+            peerId,
+            peerIkPub,
+            peerSpk,
+            plaintext,
+            aad,
+            now,
+            scheme,
+            confirmedOnly,
+            named = named,
+            allowV4 = allowV4,
+            guard = guard,
+        )?.envelope
 
     /**
      * A sealed DM and the [RatchetCrypto.rootTag] of the session root it was sealed under — the root of the session
@@ -419,9 +573,37 @@ class RatchetSessions(
         val envelope: EncEnvelope,
         val rootTag: Long,
         val confirmed: Boolean,
+        /**
+         * The post-quantum re-root this seal sent first (contract §9: a phone sends the re-root and then seals its frame on
+         * the new session), sealed in the same critical section; the caller floods it before [envelope], under the id the
+         * [PqReRootFrame] it handed in names. Null when no re-root went.
+         */
+        val reRoot: EncEnvelope? = null,
     )
 
-    /** [sealDm], returning the root tag of the session the seal committed alongside the envelope ([TaggedSeal]). */
+    /**
+     * What a seal that may re-root needs for the re-root's own frame (contract §9): the AAD of a fresh frame id and the
+     * plaintext of a `CTL_PQ_ROOT` with no other field (the named layout, which v4 seals). Handed in by the one caller that
+     * floods a frame of its own ahead of the sealed DM ([sealDmTagged]); every other seal re-roots never. [flood] is handed
+     * the committed re-root after the lock, before the seal returns, whether or not the frame behind it sealed: a re-root
+     * that went into the row must reach the peer (the stage 3 crypto review).
+     */
+    class PqReRootFrame(
+        val aad: ByteArray,
+        val plaintext: ByteArray,
+        // The re-root and whether it owes the caller our unacked window's re-seal ([ResetSeal.Sealed.reSealsWindow]).
+        val flood: suspend (reRoot: EncEnvelope, reSealsWindow: Boolean) -> Unit = { _, _ -> },
+    )
+
+    /**
+     * [sealDm], returning the root tag of the session the seal committed alongside the envelope ([TaggedSeal]).
+     *
+     * With [pqReRoot], the next-seal re-root (contract §9, revision 1): toward a peer we are ready toward, over a classical
+     * root, the seal first re-roots (a v4 init, `FLAG_RESET`, `CTL_PQ_ROOT`, [ResetCause.PQ_ROOT]'s plan and floors) and then
+     * seals [plaintext] on the new session, both in this one critical section — the mutex is not re-entrant, so the two can
+     * never be two calls. A re-root the plan declines leaves the seal on the classical root, as before. Never with
+     * [confirmedOnly], whose frame must not ride an init.
+     */
     @Suppress("LongParameterList") // as [sealDm]
     suspend fun sealDmTagged(
         peerId: String,
@@ -432,24 +614,170 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         confirmedOnly: Boolean = false,
+        named: (() -> ByteArray)? = null,
+        allowV4: Boolean = true,
+        pqReRoot: PqReRootFrame? = null,
         guard: (suspend () -> Boolean)? = null,
     ): TaggedSeal? {
+        require(pqReRoot == null || !confirmedOnly) { "a confirmed-only seal never re-roots" }
+        val kept = keptIfPinned(peerId)
         var before: ScopeView? = null
         var after: ScopeView? = null
+        var reRooted: ResetSeal.Sealed? = null
         val sealed =
             locked {
                 if (guard != null && !guard()) return@locked null
                 val existing = store.session(peerId)
                 if (confirmedOnly && existing?.confirmed != true) return@locked null
-                sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.also {
-                    before = scopeView(existing)
-                    after = scopeView(it.session)
+                before = scopeView(existing)
+                val plain = Plain(scheme, plaintext, named)
+                // Only when the frame behind it can go v4: a re-root whose frame then could not seal would leave the
+                // peer to learn the new root from our next frame's init alone, under its hour-long incidental floor.
+                val reRoot = pqReRoot?.takeIf { allowV4 }?.let { reRootAtSeal(existing, peerId, peerIkPub, peerSpk, it, plain, now) }
+                reRooted = reRoot
+                val current = if (reRoot != null) store.session(peerId) else existing
+                val committed = sealUnderLock(current, peerId, peerIkPub, peerSpk, plain, aad, now, kept, allowV4)
+                if (committed == null && reRoot != null) log("re-rooted toward $peerId and its frame did not seal: the init rides the next")
+                after = scopeView(committed?.session ?: current)
+                committed?.let {
+                    Committed(
+                        TaggedSeal(it.tagged.envelope, it.tagged.rootTag, it.tagged.confirmed, reRoot?.envelope),
+                        it.session,
+                    )
                 }
             }
-        // A responder's first ever seal ends [neverSealed]: the one way a seal moves the view.
-        if (sealed != null) reportSealChange(peerId, before, after)
+        // A responder's first ever seal ends [neverSealed]: the one way a seal moves the view; a re-root moves the root.
+        if (sealed != null) reportSealChange(peerId, before, after) else reportRootChange(peerId, before, after)
+        // After the lock, before the frame behind it can go: the re-root floods first, and floods even when that frame failed.
+        reRooted?.let { pqReRoot?.flood?.invoke(it.envelope, it.reSealsWindow) }
         return sealed?.tagged
     }
+
+    /**
+     * The next-seal re-root ([sealDmTagged]'s [PqReRootFrame]), under the caller's lock with [existing] read: the sealed
+     * re-root, or null when none is owed (no session, not ready, a root already post-quantum) or its plan declined.
+     */
+    @Suppress("LongParameterList", "ReturnCount") // the seal's inputs; each reason none is owed is its own early return
+    private suspend fun reRootAtSeal(
+        existing: RatchetEngine.SessionState?,
+        peerId: String,
+        peerIkPub: ByteArray,
+        peerSpk: RatchetEngine.PeerPrekey?,
+        frame: PqReRootFrame,
+        plain: Plain,
+        now: Long,
+    ): ResetSeal.Sealed? {
+        if (existing == null || existing.rootIsPq || peerSpk == null) return null
+        if (plain.forVersion(EncEnvelope.VERSION_DM_PQ) == null) return null
+        val kem = pqPeer(peerId).kem ?: return null
+        return pqReRootUnderLock(existing, peerId, peerIkPub, peerSpk, kem, frame.plaintext, frame.aad, now) as? ResetSeal.Sealed
+    }
+
+    /**
+     * Seals the post-quantum **re-root** toward [peerId] at once (contract §9, the smaller id's paced re-root; `MeshManager`
+     * paces it): a v4 init with `FLAG_RESET` carrying [plaintext], a `CTL_PQ_ROOT` with no other field. Owed only while we
+     * are ready toward the peer and hold a session with it whose root is classical, judged here under the lock; else
+     * [ResetSeal.Declined]. [ResetCause.PQ_ROOT]'s plan keeps the receiver's minute floor and qerd's declines, and the seal
+     * stamps `lastResetSentAt` as any re-root does — never `lastUnreadableResetAt`: a re-root is not a reset for our own
+     * 6 h undecryptable floor (contract §9, revision 1).
+     */
+    suspend fun sealPqReRoot(
+        peerId: String,
+        peerIkPub: ByteArray,
+        peerSpk: RatchetEngine.PeerPrekey?,
+        plaintext: ByteArray,
+        aad: ByteArray,
+        now: Long,
+    ): ResetSeal {
+        var before: ScopeView? = null
+        var after: ScopeView? = null
+        val result =
+            locked {
+                peerSpk ?: return@locked ResetSeal.NoPrekey
+                val old = store.session(peerId)
+                if (old == null || old.rootIsPq) return@locked ResetSeal.Declined("no classical session to re-root")
+                val kem = pqPeer(peerId).kem ?: return@locked ResetSeal.Declined("not ready toward the peer")
+                before = scopeView(old)
+                pqReRootUnderLock(
+                    old,
+                    peerId,
+                    peerIkPub,
+                    peerSpk,
+                    kem,
+                    plaintext,
+                    aad,
+                    now,
+                ).also { after = scopeView(store.session(peerId)) }
+            }
+        if (result is ResetSeal.Sealed) reportRootChange(peerId, before, after)
+        return result
+    }
+
+    /**
+     * [ResetCause.PQ_ROOT]'s plan: [resetPlan]'s, but never inside the reset floor over our own reset still unanswered
+     * ([pendingResetInit]). A re-root is never urgent, and one now would drop the root that reset's answer and the peer's
+     * re-seal ride under (the stage 3 crypto review); the next seal or the 60 s tick tries again once the floor ends. And,
+     * holding the classical root as its responder, never until our own clock passes its `establishedAt` (the peer's clock)
+     * by [Protocol.MAX_FUTURE_SKEW_MS] (revision 11): before that the peer may read our init's `at` as stale and keep S0.
+     */
+    private fun pqReRootPlan(
+        peerId: String,
+        old: RatchetEngine.SessionState,
+        peerSpk: RatchetEngine.PeerPrekey,
+        now: Long,
+        kem: RatchetEngine.PeerKemPrekey,
+    ): ResetPlan =
+        if (pendingResetInit(old) != null && now - old.lastResetSentAt < resetFloorMs()) {
+            ResetPlan.Decline("our reset is still on its way")
+        } else if (!old.weAreInitiator && now <= old.establishedAt + Protocol.MAX_FUTURE_SKEW_MS) {
+            // The responder waits out the skew (the pqxdh contract §9, revision 11): its `establishedAt` is the peer's clock,
+            // which judges our re-root's `at` stale (`init.at <= establishedAt`) while ours runs behind it.
+            ResetPlan.Decline("the classical root's stamp is still ahead of our clock")
+        } else {
+            resetPlan(peerId, old, peerSpk, now, ResetCause.PQ_ROOT, kem)
+        }
+
+    /** [sealPqReRoot]'s body under the lock: [ResetCause.PQ_ROOT]'s plan, then the v4 re-root or the decline. */
+    @Suppress("LongParameterList") // the re-root's inputs, as [reRoot]'s
+    private suspend fun pqReRootUnderLock(
+        old: RatchetEngine.SessionState,
+        peerId: String,
+        peerIkPub: ByteArray,
+        peerSpk: RatchetEngine.PeerPrekey,
+        kem: RatchetEngine.PeerKemPrekey,
+        plaintext: ByteArray,
+        aad: ByteArray,
+        now: Long,
+    ): ResetSeal =
+        when (val plan = pqReRootPlan(peerId, old, peerSpk, now, kem)) {
+            is ResetPlan.Decline -> {
+                ResetSeal.Declined(plan.reason)
+            }
+
+            // A marker is never a re-root: the plan's own KEM rule re-roots a classical pending init toward a ready peer.
+            ResetPlan.Mark -> {
+                ResetSeal.Declined("a marker is not a re-root")
+            }
+
+            // The pqxdh contract §8 (A), the coordinator's ruling: a re-root over our own pending classical reset carries
+            // that reset's ask (`CTL_SESSION_RESET`, so the peer runs its reset arm) in place of `CTL_PQ_ROOT`; and over any
+            // pending classical init of ours, the caller re-seals our unacked window under the new root.
+            ResetPlan.ReRoot -> {
+                val content = if (replacesOwnClassicalReset(old)) RESET_ASK else plaintext
+                when (val sealed = reRoot(peerId, old, peerIkPub, peerSpk, content, aad, now, kem, ResetCause.PQ_ROOT)) {
+                    is ResetSeal.Sealed -> ResetSeal.Sealed(sealed.envelope, sealed.reRooted, reSealsWindow = replacesOwnClassicalInit(old))
+                    else -> sealed
+                }
+            }
+        }
+
+    /** Whether [old] is our own classical init still unanswered — a first contact or a reset: a re-root abandons it. */
+    private fun replacesOwnClassicalInit(old: RatchetEngine.SessionState): Boolean =
+        old.weAreInitiator && !old.confirmed && old.initKct == null
+
+    /** [replacesOwnClassicalInit] for our own classical **reset** (or its marker): its stamp is at or past its init's. */
+    private fun replacesOwnClassicalReset(old: RatchetEngine.SessionState): Boolean =
+        replacesOwnClassicalInit(old) && old.lastResetSentAt > 0L && old.lastResetSentAt >= old.establishedAt
 
     /** What [sealAnswer] made of one ctl: sealed, declined (nothing to answer under yet), or impossible as [sealDm]'s null. */
     sealed interface AnswerSeal {
@@ -503,7 +831,9 @@ class RatchetSessions(
         now: Long,
         scheme: Int = EncEnvelope.VERSION_RATCHET,
         rideOwnFirstContact: Boolean = false,
+        named: (() -> ByteArray)? = null,
     ): AnswerSeal {
+        val kept = keptIfPinned(peerId)
         var before: ScopeView? = null
         var after: ScopeView? = null
         val answer =
@@ -511,7 +841,8 @@ class RatchetSessions(
                 val existing = store.session(peerId)
                 if (existing == null || declinesOwnInit(existing, rideOwnFirstContact)) return@locked AnswerSeal.Declined
                 val sealed =
-                    sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme) ?: return@locked AnswerSeal.CannotSeal
+                    sealUnderLock(existing, peerId, peerIkPub, peerSpk, Plain(scheme, plaintext, named), aad, now, kept)
+                        ?: return@locked AnswerSeal.CannotSeal
                 before = scopeView(existing)
                 after = scopeView(sealed.session)
                 AnswerSeal.Sealed(sealed.tagged.envelope, sealed.tagged.rootTag)
@@ -558,20 +889,24 @@ class RatchetSessions(
         now: Long,
         scheme: Int,
         rideOwnFirstContact: Boolean = false,
+        // The named `MessageContent` layout of [plaintext], for a row that seals v4 ([sealDm]'s version rule); null when
+        // [plaintext] already is it (a v2 [scheme]).
+        named: (() -> ByteArray)? = null,
         acceptedPeer: (suspend () -> Boolean)? = null,
     ): AnswerSeal {
         require(acceptedPeer == null || !answer) { "an answer is never gated on acceptance" }
         return when {
             answer -> {
-                sealAnswer(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, rideOwnFirstContact)
+                sealAnswer(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, rideOwnFirstContact, named)
             }
 
             acceptedPeer != null -> {
-                sealUnlessQuiet(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, acceptedPeer)
+                sealUnlessQuiet(peerId, peerIkPub, peerSpk, Plain(scheme, plaintext, named), aad, now, acceptedPeer)
             }
 
             else -> {
-                sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)?.let { AnswerSeal.Sealed(it.envelope, it.rootTag) }
+                sealDmTagged(peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme, named = named)
+                    ?.let { AnswerSeal.Sealed(it.envelope, it.rootTag) }
                     ?: AnswerSeal.CannotSeal
             }
         }
@@ -591,12 +926,13 @@ class RatchetSessions(
         peerId: String,
         peerIkPub: ByteArray,
         peerSpk: RatchetEngine.PeerPrekey?,
-        plaintext: ByteArray,
+        plaintext: Plain,
         aad: ByteArray,
         now: Long,
-        scheme: Int,
         acceptedPeer: suspend () -> Boolean,
     ): AnswerSeal {
+        val kept = keptIfPinned(peerId)
+
         // One pass under the lock with acceptance as known so far ([accepted] null: not read yet). Null back: a
         // never-sealed row with acceptance unknown, so read it outside the lock and pass once more.
         suspend fun pass(accepted: Boolean?): AnswerSeal? {
@@ -609,7 +945,7 @@ class RatchetSessions(
                         return@locked if (accepted == false) AnswerSeal.Quiet else null
                     }
                     val sealed =
-                        sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, scheme)
+                        sealUnderLock(existing, peerId, peerIkPub, peerSpk, plaintext, aad, now, kept)
                             ?: return@locked AnswerSeal.CannotSeal
                     // From this pass's row, the one the seal committed over.
                     before = scopeView(existing)
@@ -629,54 +965,118 @@ class RatchetSessions(
         val session: RatchetEngine.SessionState,
     )
 
-    /** [sealDmTagged]'s body, the caller holding [locked] and having read [existing]: the envelope and the root it committed under. */
-    @Suppress("ReturnCount") // each refusal is its own early return, as the body read inline under `locked` before
+    /**
+     * One seal's plaintext as the caller laid it out ([bytes] for [scheme], v2 or v3) and, where that is the compact
+     * layout, the named one [named] gives: the version is picked under the lock ([sealUnderLock]), so the caller hands both
+     * and never the version (the pqxdh contract §6, revision 1). The named layout is built once, on demand.
+     */
+    private class Plain(
+        val scheme: Int,
+        val bytes: ByteArray,
+        named: (() -> ByteArray)?,
+    ) {
+        init {
+            require(scheme == EncEnvelope.VERSION_RATCHET || scheme == EncEnvelope.VERSION_DM_V3) { "not a classical DM scheme: $scheme" }
+        }
+
+        private val namedBytes: ByteArray? by lazy { if (scheme == EncEnvelope.VERSION_RATCHET) bytes else named?.invoke() }
+
+        /** The plaintext laid out for [version]: the caller's own for its [scheme], the named layout for v4, else null. */
+        fun forVersion(version: Int): ByteArray? =
+            when (version) {
+                scheme -> bytes
+                EncEnvelope.VERSION_DM_PQ -> namedBytes
+                else -> null
+            }
+    }
+
+    /**
+     * [sealDmTagged]'s body, the caller holding [locked] and having read [existing]: the envelope and the root it committed
+     * under. The version comes from the row here ([RatchetEngine.sealsV4]), never the caller (see [sealDm]); and toward a
+     * locked peer ([PqPeer.locked]) no classical init is minted — no session and not ready seals nothing (contract §8).
+     */
+    @Suppress("ReturnCount", "LongParameterList") // each refusal is its own early return; the seal's inputs
     private suspend fun sealUnderLock(
         existing: RatchetEngine.SessionState?,
         peerId: String,
         peerIkPub: ByteArray,
         peerSpk: RatchetEngine.PeerPrekey?,
-        plaintext: ByteArray,
+        plaintext: Plain,
         aad: ByteArray,
         now: Long,
-        scheme: Int,
+        // [keptIfPinned]'s answer, read before the lock.
+        kept: Boolean,
+        allowV4: Boolean = true,
     ): Committed? {
-        require(EncEnvelope.isDmRatchetVersion(scheme)) { "not a DM ratchet scheme: $scheme" }
         val initiation =
-            if (existing == null) {
-                peerSpk ?: return null
-                // Read outside the catch: only X25519's refusal of a peer key is "cannot seal", never our own key store.
-                val ownIk = dhIdentityPriv()
-                refusedAsNull(peerId) { engine.initiate(peerId, ownIk, peerIkPub, peerSpk, now) } ?: return null
-            } else {
-                null
-            }
+            if (existing == null) initiateUnderLock(peerId, peerIkPub, peerSpk, plaintext, kept, allowV4, now) ?: return null else null
         val session = initiation?.session ?: existing ?: return null
+        val v4 = RatchetEngine.sealsV4(session)
+        if (v4 && !allowV4) return null
+        val version = if (v4) EncEnvelope.VERSION_DM_PQ else plaintext.scheme
+        val bytes = plaintext.forVersion(version)
+        if (bytes == null) {
+            log("no seal to $peerId: its session seals v4 and the caller gave no named layout")
+            return null
+        }
         val base = engine.prekeyBase(session, peerSpk)
         val sealed =
-            refusedAsNull(peerId) { engine.seal(session, plaintext, aad, base, now, v3 = scheme == EncEnvelope.VERSION_DM_V3) }
+            refusedAsNull(peerId) { engine.seal(session, bytes, aad, base, now, v3 = version == EncEnvelope.VERSION_DM_V3) }
                 ?: return null
         store.commitSend(sealed.session, initiation?.epoch ?: sealed.newLocalEpoch)
-        val h = sealed.header
-        val envelope =
-            EncEnvelope(
-                v = scheme,
-                // v3 derives its nonce; the field still rides, empty, so a pre-v3 build decodes (and carries) the frame.
-                nonce = sealed.nonce ?: ByteArray(0),
-                ct = sealed.ct,
-                keys = emptyList(),
-                r =
-                    RatchetHeader(
-                        se = h.se,
-                        ek = h.ek,
-                        pe = h.pe,
-                        n = h.n,
-                        init = h.init?.let { RatchetInit(eph = it.eph, pkid = it.pkid, at = it.at) },
-                        flags = h.flags,
-                    ),
-            )
+        // The initiator's `pqRoots` (contract §10, revision 7): counted in the commit of the seal that minted the v4 session.
+        if (initiation != null && initiation.session.rootIsPq) onPqRoot()
+        val envelope = envelopeOf(sealed, version)
         // Read from the seal itself, inside the lock that committed it (ADR 2026-10.8hn6): never from a later sessionFor.
         return Committed(TaggedSeal(envelope, RatchetCrypto.rootTag(sealed.session.root), confirmed = session.confirmed), sealed.session)
+    }
+
+    /**
+     * [sealUnderLock]'s first-contact init, under its lock, or null — nothing persisted — when none may be minted: no prekey;
+     * toward a locked peer we are not ready toward, any (the lock, contract §8: the DM waits while we ask); toward a ready
+     * peer, one whose frame could not go v4 ([allowV4] false, or no named layout); or a key X25519 or the KEM refuses.
+     * Post-quantum exactly while we are ready toward the peer (contract §7).
+     */
+    @Suppress("LongParameterList", "ReturnCount") // the seal's inputs; each refusal is its own early return
+    private suspend fun initiateUnderLock(
+        peerId: String,
+        peerIkPub: ByteArray,
+        peerSpk: RatchetEngine.PeerPrekey?,
+        plaintext: Plain,
+        kept: Boolean,
+        allowV4: Boolean,
+        now: Long,
+    ): RatchetEngine.Initiation? {
+        peerSpk ?: return null
+        val pq = pqFor(peerId, kept)
+        if (pq.locked && pq.kem == null) {
+            log("no init to $peerId: its post-quantum key is pinned and we are not ready toward it (asking)")
+            return null
+        }
+        if (pq.kem != null && (!allowV4 || plaintext.forVersion(EncEnvelope.VERSION_DM_PQ) == null)) return null
+        // Read outside the catch: only X25519's refusal of a peer key is "cannot seal", never our own key store.
+        val ownIk = dhIdentityPriv()
+        return refusedAsNull(peerId) { engine.initiate(peerId, ownIk, peerIkPub, peerSpk, now, pq.kem) }
+    }
+
+    /**
+     * The envelope of one [sealed] frame at [version], the one place a DM ratchet envelope is built: the header as sealed
+     * (its flags already bound where the form binds them), the init with its KEM half when it has one, and `nonce` and
+     * `keys` empty on the derived-nonce forms (v3, v4), never left out, so every shipped build decodes and carries it.
+     */
+    private fun envelopeOf(
+        sealed: RatchetEngine.SealResult,
+        version: Int,
+    ): EncEnvelope {
+        val h = sealed.header
+        check((version == EncEnvelope.VERSION_DM_PQ) == (h.init?.pq != null)) { "v4 is exactly the form of a post-quantum init" }
+        return EncEnvelope(
+            v = version,
+            nonce = sealed.nonce ?: ByteArray(0),
+            ct = sealed.ct,
+            keys = emptyList(),
+            r = RatchetHeader(se = h.se, ek = h.ek, pe = h.pe, n = h.n, init = wireInitOf(h.init), flags = h.flags),
+        )
     }
 
     /**
@@ -714,10 +1114,33 @@ class RatchetSessions(
                 ids.size
             }
         if (distinct < RESET_DISTINCT_FRAMES) return false
-        val persisted = store.session(peerId)?.lastResetSentAt ?: 0L
+        return unreadableFloorOpen(peerId, now)
+    }
+
+    /**
+     * Whether our own 6 h undecryptable floor toward [peerId] is open at [now] ([RESET_MIN_INTERVAL_MS]): since the last
+     * reset that starts it — `lastUnreadableResetAt` on the row, which every reset cause but the post-quantum re-root
+     * writes (contract §9, revision 1), or the in-memory stamp for a peer with no row.
+     */
+    private suspend fun unreadableFloorOpen(
+        peerId: String,
+        now: Long,
+    ): Boolean {
+        val persisted = store.session(peerId)?.lastUnreadableResetAt ?: 0L
         val inMemory = synchronized(lastResetSentAt) { lastResetSentAt[peerId] ?: 0L }
         return now - maxOf(persisted, inMemory) >= RESET_MIN_INTERVAL_MS
     }
+
+    /**
+     * Whether a counted downgrade refusal from [peerId] may send our reset now (the pqxdh contract §8, revision 1: a
+     * threshold of one, not three): the same 6 h floor [noteUndecryptable] keeps, with no distinct-id count in front. The
+     * caller has already judged the frame signed, live and in the current era (`InboundPipeline.isLiveEvidence`); qerd's
+     * declines and the receiver's minute are [sealResetDm]'s.
+     */
+    suspend fun downgradeResetDue(
+        peerId: String,
+        now: Long,
+    ): Boolean = unreadableFloorOpen(peerId, now)
 
     /**
      * Seals a session **reset request** toward [peerId]: the `ctl` reset marker in [plaintext], which makes the
@@ -755,10 +1178,11 @@ class RatchetSessions(
      * A marker seals v2 like every reset: the flag is not bound into a v2 frame's AEAD, and it goes on the
      * header only while an init rides there (the only place a receiver reads it).
      *
-     * A re-root purges **our own** receive state too ([RatchetStore.purgePeerRecvState]). Abandoning a root era
+     * A reset's re-root purges **our own** receive state too ([RatchetStore.purgePeerRecvState]). Abandoning a root era
      * is symmetric: the peer drops its stale rows when it adopts this init, and we drop ours. Since ADR 2026-10.gcrd
      * that is hygiene: every stored chain is tagged with the root that derived it, so a dead era's row never decides
-     * a frame of another.
+     * a frame of another. The post-quantum re-root ([sealPqReRoot]) abandons no era: it keeps our receive state and
+     * numbers past every epoch we hold.
      */
     suspend fun sealResetDm(
         peerId: String,
@@ -771,13 +1195,16 @@ class RatchetSessions(
     ): ResetSeal {
         var before: ScopeView? = null
         var after: ScopeView? = null
+        require(cause != ResetCause.PQ_ROOT) { "a post-quantum re-root goes through sealPqReRoot" }
+        val kept = keptIfPinned(peerId)
         val result =
             locked {
                 peerSpk ?: return@locked ResetSeal.NoPrekey
                 val old = store.session(peerId)
                 before = scopeView(old)
+                val pq = pqFor(peerId, kept)
                 val seal =
-                    when (val plan = resetPlan(peerId, old, peerSpk, now, cause)) {
+                    when (val plan = resetPlan(peerId, old, peerSpk, now, cause, pq.kem)) {
                         is ResetPlan.Decline -> {
                             ResetSeal.Declined(plan.reason)
                         }
@@ -786,8 +1213,14 @@ class RatchetSessions(
                             markReset(checkNotNull(old), peerSpk, plaintext, aad, now)
                         }
 
+                        // The lock (contract §8): never a new classical root toward a locked peer we are not ready toward.
+                        // The caller's want for its `pqkeys` is what ends the wait.
                         ResetPlan.ReRoot -> {
-                            reRoot(peerId, old, peerIkPub, peerSpk, plaintext, aad, now)
+                            if (pq.locked && pq.kem == null) {
+                                ResetSeal.Declined("the peer's post-quantum key is pinned and we are not ready toward it")
+                            } else {
+                                reRoot(peerId, old, peerIkPub, peerSpk, plaintext, aad, now, pq.kem, cause)
+                            }
                         }
                     }
                 after = scopeView(store.session(peerId))
@@ -816,20 +1249,28 @@ class RatchetSessions(
         next: RatchetEngine.SessionState,
     ): Boolean = was?.weAreInitiator == true && !was.confirmed && next.confirmed && next.weAreInitiator
 
-    /** What [sealResetDm] should do against [old]; see its KDoc for the rules. Runs under the lock. */
+    /**
+     * What [sealResetDm] should do against [old]; see its KDoc for the rules. Runs under the lock. [kem] is the peer's KEM
+     * prekey while we are ready toward it (contract §7): then a pending own init that is classical, or whose KEM prekey is
+     * no longer the peer's pinned one, is re-rooted and never marked (contract §7, revision 1) — the same reasoning as a
+     * moved X25519 prekey: a marker under that init is the classical form the peer's lock refuses, or one it may no longer
+     * open.
+     */
+    @Suppress("ReturnCount") // a decision ladder, as before the KEM half
     private fun resetPlan(
         peerId: String,
         old: RatchetEngine.SessionState?,
         peerSpk: RatchetEngine.PeerPrekey,
         now: Long,
         cause: ResetCause,
+        kem: RatchetEngine.PeerKemPrekey?,
     ): ResetPlan {
-        if (cause == ResetCause.REMARK_OWN) return remarkPlan(old, peerSpk.id)
-        if (cause == ResetCause.RESEND_OWN) return remarkPlan(old, pinnedPkid = null)
+        if (cause == ResetCause.REMARK_OWN) return remarkPlan(old, peerSpk.id, kem)
+        if (cause == ResetCause.RESEND_OWN) return remarkPlan(old, pinnedPkid = null, kem = kem)
         if (old == null) return ResetPlan.ReRoot
         val pendingInit = old.weAreInitiator && !old.confirmed
         // An init against a prekey the peer has since replaced may never be adoptable: only a fresh one heals it.
-        if (pendingInit && old.initPkid != peerSpk.id) return ResetPlan.ReRoot
+        if (pendingInit && initLeft(old, peerSpk, kem)) return ResetPlan.ReRoot
         if (cause == ResetCause.AFTER_WIPE) {
             return if (old.lastResetSentAt > 0L) ResetPlan.Decline("a reset already went since the restore") else ResetPlan.Mark
         }
@@ -846,18 +1287,42 @@ class RatchetSessions(
     }
 
     /**
+     * Whether our pending init [old] is one the peer may no longer adopt, so only a fresh init heals it ([resetPlan]): it
+     * names an X25519 prekey the peer has replaced, or — while we are ready toward the peer ([kem]) — it is classical, or
+     * names a KEM prekey other than the peer's pinned one (contract §7, revision 1).
+     */
+    private fun initLeft(
+        old: RatchetEngine.SessionState,
+        peerSpk: RatchetEngine.PeerPrekey,
+        kem: RatchetEngine.PeerKemPrekey?,
+    ): Boolean {
+        if (old.initPkid != peerSpk.id) return true
+        return kem != null && (old.initKct == null || old.initKpkid != kem.id)
+    }
+
+    /**
      * [ResetCause.REMARK_OWN]'s and [ResetCause.RESEND_OWN]'s plan: the marker under our own unanswered reset init — still
-     * against the peer's pinned prekey [pinnedPkid], unless null (a restore's re-send) — or nothing, never a new root.
-     * Runs under the lock.
+     * against the peer's pinned prekey [pinnedPkid], unless null (a restore's re-send) — or nothing, and a new root only
+     * when that init is classical and we are ready toward the peer ([kem], the pqxdh contract §7, revision 1). Runs under
+     * the lock.
      */
     private fun remarkPlan(
         old: RatchetEngine.SessionState?,
         pinnedPkid: Int?,
+        kem: RatchetEngine.PeerKemPrekey?,
     ): ResetPlan {
         val ownReset =
             old != null && old.weAreInitiator && !old.confirmed && old.lastResetSentAt > 0L &&
                 (pinnedPkid == null || old.initPkid == pinnedPkid)
-        return if (ownReset) ResetPlan.Mark else ResetPlan.Decline("no pending reset of ours to mark")
+        return when {
+            !ownReset -> ResetPlan.Decline("no pending reset of ours to mark")
+
+            // The pqxdh contract §7, revision 1: a pending classical init of ours toward a peer we are ready toward is
+            // re-rooted (v4), never marked — a classical marker meets the lock of a peer that has pinned us.
+            kem != null && old.initKct == null -> ResetPlan.ReRoot
+
+            else -> ResetPlan.Mark
+        }
     }
 
     /** [resetPlan] past our own pending init: the floors our init's answer started at the peer. Runs under the lock. */
@@ -894,7 +1359,10 @@ class RatchetSessions(
         return now - at < resetFloorMs()
     }
 
-    /** The reset marker under [old], its root untouched: stamped like any reset, never purged. Runs under the lock. */
+    /**
+     * The reset marker under [old], its root untouched: stamped like any reset, never purged. Runs under the lock. Under a
+     * post-quantum init the marker is v4 (contract §7, revision 1), its flag bound into the AEAD, so it is sealed with it.
+     */
     private suspend fun markReset(
         old: RatchetEngine.SessionState,
         peerSpk: RatchetEngine.PeerPrekey,
@@ -903,15 +1371,23 @@ class RatchetSessions(
         now: Long,
     ): ResetSeal {
         val base = engine.prekeyBase(old, peerSpk)
-        val sealed = refusedAsNull(old.peerId) { engine.seal(old, plaintext, aad, base, now) } ?: return ResetSeal.NoPrekey
-        store.commitSend(sealed.session.copy(lastResetSentAt = now), sealed.newLocalEpoch)
+        // The flag goes on the header only while an init rides there (the only place a receiver reads it).
+        val flags = if (old.confirmed) 0 else RatchetHeader.FLAG_RESET
+        val sealed = refusedAsNull(old.peerId) { engine.seal(old, plaintext, aad, base, now, flags = flags) } ?: return ResetSeal.NoPrekey
+        store.commitSend(sealed.session.copy(lastResetSentAt = now, lastUnreadableResetAt = now), sealed.newLocalEpoch)
         synchronized(lastResetSentAt) { lastResetSentAt[old.peerId] = now }
         synchronized(undecryptable) { undecryptable.remove(old.peerId) }
-        val flags = if (sealed.header.init != null) RatchetHeader.FLAG_RESET else 0
-        return ResetSeal.Sealed(resetEnvelope(sealed, flags), reRooted = false)
+        return ResetSeal.Sealed(resetEnvelope(sealed), reRooted = false)
     }
 
-    /** A fresh initiation replacing [old]: the reset as it always was. Runs under the lock. */
+    /**
+     * A fresh initiation replacing [old]: the reset as it always was. Runs under the lock. Post-quantum (v4, contract §7)
+     * whenever we are ready toward the peer ([kem]). [cause] [ResetCause.PQ_ROOT] is the re-root (contract §9): stamped in
+     * `lastResetSentAt` as every re-root is — its `FLAG_RESET` starts the peer's floor, and everything that reads the stamp
+     * reads it as before — and **not** in `lastUnreadableResetAt` or the in-memory floor, so it never starts our own 6 h
+     * undecryptable floor (revision 1). Every other cause writes both.
+     */
+    @Suppress("LongParameterList") // the reset's inputs, the KEM prekey and the cause that decides its bookkeeping
     private suspend fun reRoot(
         peerId: String,
         old: RatchetEngine.SessionState?,
@@ -920,37 +1396,81 @@ class RatchetSessions(
         plaintext: ByteArray,
         aad: ByteArray,
         now: Long,
+        kem: RatchetEngine.PeerKemPrekey?,
+        cause: ResetCause,
     ): ResetSeal {
         val ownIk = dhIdentityPriv() // outside the catch, as in sealDm
-        val initiation = refusedAsNull(peerId) { engine.initiate(peerId, ownIk, peerIkPub, peerSpk, now) } ?: return ResetSeal.NoPrekey
-        // Over our own reset, still unanswered and still draining the root it replaced, the slot keeps that root:
-        // the one the peer is provably on (it sealed under it), and the one whose scope it still subscribes even
-        // if it did adopt the first reset (its drain). The first reset's root goes — the peer may never have
-        // derived it, and an answer under it is lost; the re-sealed reset is then adopted under the one-minute
-        // floor (ADR 2026-10.j67x).
-        val drained = old?.takeIf { pendingResetInit(it) != null && it.prevRootExpiresAt > now }
-        val session =
-            initiation.session.copy(
-                prevRoot = drained?.prevRoot ?: old?.root,
-                prevRootWeAreInitiator = drained?.prevRootWeAreInitiator ?: old?.weAreInitiator ?: false,
-                prevRootExpiresAt = if (old != null) now + RatchetEngine.PREV_ROOT_TTL_MS else 0L,
-                // Our reset is no race lost: whatever the slot holds now is never ours to reclaim (rule C, ADR 2026-10.4mjm),
-                // the drained root included — a reset over our own first contact's lost race abandons that init for good.
-                prevRootOwnInitAt = null,
-                lastResetSentAt = now,
-            )
-        val sealed = refusedAsNull(peerId) { engine.seal(session, plaintext, aad, peerSpk.pub, now) } ?: return ResetSeal.NoPrekey
+        val afterEpoch = reRootEpochFloor(peerId, old, cause)
+        val initiation =
+            refusedAsNull(peerId) { engine.initiate(peerId, ownIk, peerIkPub, peerSpk, now, kem, afterEpoch) } ?: return ResetSeal.NoPrekey
+        val unreadable = cause != ResetCause.PQ_ROOT
+        val session = reRootSession(initiation.session, old, now, unreadable)
+        val sealed =
+            refusedAsNull(peerId) { engine.seal(session, plaintext, aad, peerSpk.pub, now, flags = RatchetHeader.FLAG_RESET) }
+                ?: return ResetSeal.NoPrekey
         // Abandon our receive side along with the root. Before the root tag (ADR 2026-10.gcrd) a dead era's recv
         // epoch that survived here judged the peer's post-replacement frames of its number against a stale chain
         // index and dropped them as DUPLICATE, which drives no reset; now the tag keeps eras apart and this is
-        // hygiene.
-        store.purgePeerRecvState(peerId)
+        // hygiene. A post-quantum re-root keeps them: the old root drains, and the peer's frames in flight on it still read
+        // on their stored chains under its tag.
+        if (unreadable) store.purgePeerRecvState(peerId)
         store.commitSend(sealed.session, initiation.epoch)
-        synchronized(lastResetSentAt) { lastResetSentAt[peerId] = now }
+        afterReRoot(peerId, now, unreadable, pq = initiation.session.rootIsPq)
+        return ResetSeal.Sealed(resetEnvelope(sealed), reRooted = true)
+    }
+
+    /**
+     * The send epoch [reRoot] numbers past: 0 for a reset, which restarts at 1 and abandons its era (ADR 027); for a
+     * post-quantum re-root, the highest of the row's own and **every epoch we still hold** for the peer. The re-root keeps
+     * a draining root — the one it replaces, or the root our own unanswered reset drained ([reRootSession]'s slot) — and a
+     * number re-minted under it would replace a key the peer's frames on that root are sealed against (`insertLocalEpoch`
+     * replaces), failing them for good (the PqKeysLab finding, and the stage 3 crypto review's drained case).
+     */
+    private suspend fun reRootEpochFloor(
+        peerId: String,
+        old: RatchetEngine.SessionState?,
+        cause: ResetCause,
+    ): Int = if (cause == ResetCause.PQ_ROOT) maxOf(old?.sendEpoch ?: 0, store.highestLocalEpoch(peerId) ?: 0) else 0
+
+    /**
+     * [reRoot]'s new row over [old]. Over our own reset, still unanswered and still draining the root it replaced, the slot
+     * keeps that root: the one the peer is provably on (it sealed under it), and the one whose scope it still subscribes
+     * even if it did adopt the first reset (its drain). The first reset's root goes — the peer may never have derived it,
+     * and an answer under it is lost; the re-sealed reset is then adopted under the one-minute floor (ADR 2026-10.j67x).
+     * [unreadable]: every reset cause but the post-quantum re-root starts our own 6 h undecryptable floor.
+     */
+    private fun reRootSession(
+        initiated: RatchetEngine.SessionState,
+        old: RatchetEngine.SessionState?,
+        now: Long,
+        unreadable: Boolean,
+    ): RatchetEngine.SessionState {
+        val drained = old?.takeIf { pendingResetInit(it) != null && it.prevRootExpiresAt > now }
+        return initiated.copy(
+            prevRoot = drained?.prevRoot ?: old?.root,
+            prevRootWeAreInitiator = drained?.prevRootWeAreInitiator ?: old?.weAreInitiator ?: false,
+            prevRootExpiresAt = if (old != null) now + RatchetEngine.PREV_ROOT_TTL_MS else 0L,
+            // Our reset is no race lost: whatever the slot holds now is never ours to reclaim (rule C, ADR 2026-10.4mjm),
+            // the drained root included — a reset over our own first contact's lost race abandons that init for good.
+            prevRootOwnInitAt = null,
+            prevRootIsPq = drained?.prevRootIsPq ?: old?.rootIsPq ?: false,
+            lastResetSentAt = now,
+            lastUnreadableResetAt = if (unreadable) now else old?.lastUnreadableResetAt ?: 0L,
+        )
+    }
+
+    /** [reRoot]'s in-memory bookkeeping once committed; [pq] counts the initiator's `pqRoots` (contract §10). */
+    private fun afterReRoot(
+        peerId: String,
+        now: Long,
+        unreadable: Boolean,
+        pq: Boolean,
+    ) {
+        if (unreadable) synchronized(lastResetSentAt) { lastResetSentAt[peerId] = now }
         synchronized(undecryptable) { undecryptable.remove(peerId) }
         synchronized(confirmedAt) { confirmedAt.remove(peerId) }
         bumpRootGeneration(peerId)
-        return ResetSeal.Sealed(resetEnvelope(sealed, RatchetHeader.FLAG_RESET), reRooted = true)
+        if (pq) onPqRoot()
     }
 
     /**
@@ -970,28 +1490,13 @@ class RatchetSessions(
             null
         }
 
-    /** A reset always seals v2 — the most compatible form toward a peer that may have reinstalled. */
-    private fun resetEnvelope(
-        sealed: RatchetEngine.SealResult,
-        flags: Int,
-    ): EncEnvelope {
-        val h = sealed.header
-        return EncEnvelope(
-            v = EncEnvelope.VERSION_RATCHET,
-            nonce = checkNotNull(sealed.nonce),
-            ct = sealed.ct,
-            keys = emptyList(),
-            r =
-                RatchetHeader(
-                    se = h.se,
-                    ek = h.ek,
-                    pe = h.pe,
-                    n = h.n,
-                    init = h.init?.let { RatchetInit(eph = it.eph, pkid = it.pkid, at = it.at) },
-                    flags = flags,
-                ),
-        )
-    }
+    /**
+     * A reset's envelope: v2 — the most compatible form toward a peer that may have reinstalled — unless its init is
+     * post-quantum, when it is v4 like every frame of that init (contract §7, revision 1: a reset toward a ready peer is
+     * v4 with `FLAG_RESET`). The flags were sealed into the header ([RatchetEngine.seal]); v2 binds none, v4 binds them.
+     */
+    private fun resetEnvelope(sealed: RatchetEngine.SealResult): EncEnvelope =
+        envelopeOf(sealed, if (sealed.header.init?.pq != null) EncEnvelope.VERSION_DM_PQ else EncEnvelope.VERSION_RATCHET)
 
     private sealed interface ResetPlan {
         data object ReRoot : ResetPlan
@@ -1017,17 +1522,26 @@ class RatchetSessions(
         /**
          * A restore's link-owed reset whose sealed frame was lost before it was kept (a crash between the seal and the
          * write, ADR 2026-11.xp6d): the marker under our own pending reset init, still against the pinned prekey, and
-         * nothing else — no new root (the peer may already be adopting the lost one), declined when no such init is held.
+         * nothing else — no new root (the peer may already be adopting the lost one), declined when no such init is held;
+         * but a classical init toward a peer we are now ready toward is re-rooted v4 (the pqxdh contract §7, revision 1).
          */
         REMARK_OWN,
 
         /**
          * A restore's re-send of its own pending reset into an armed anchor (ADR 2026-11.dgj2): the marker under that init,
-         * nothing else — no new root, declined when no such init is held. Unlike [REMARK_OWN] it does not need the pinned
+         * nothing else — no new root (save a classical init toward a peer we are now ready toward, re-rooted v4 as for
+         * [REMARK_OWN]), declined when no such init is held. Unlike [REMARK_OWN] it does not need the pinned
          * prekey to be the init's: a peer that rotated since keeps the old one for four more weeks and still opens it
          * (`restoreResetOwed` re-roots only past that), and the marker's seal is based on what the init recorded.
          */
         RESEND_OWN,
+
+        /**
+         * The post-quantum re-root (the pqxdh contract §9): ready toward the peer over a classical root, a v4 init carrying
+         * `CTL_PQ_ROOT`. Planned with every other cause's floors (the receiver's minute, qerd's declines), and booked apart:
+         * it never starts our own 6 h undecryptable floor. Only [sealPqReRoot] and a seal's re-root use it.
+         */
+        PQ_ROOT,
     }
 
     /** What [RatchetSessions.restoreReRoot] decided. */
@@ -1051,6 +1565,11 @@ class RatchetSessions(
         class Sealed(
             val envelope: EncEnvelope,
             val reRooted: Boolean,
+            /**
+             * A post-quantum re-root that abandoned our own pending classical init (the pqxdh contract §8 (A)): the caller
+             * re-seals our whole unacked 24 h window to the peer under the new root, after this commit.
+             */
+            val reSealsWindow: Boolean = false,
         ) : ResetSeal
 
         /** Nothing sealed: the peer would refuse a new root now, or already has the reset it needs. */
@@ -1092,6 +1611,12 @@ class RatchetSessions(
         val lowestRetained: Int,
         val highestPeAcked: Int,
     )
+
+    /**
+     * The peers we hold a session with whose root is classical: the session half of the re-root's trigger (the pqxdh
+     * contract §9), which `MeshManager`'s paced at-once re-root filters by readiness and the keep set. One locked read.
+     */
+    suspend fun classicalSessionPeers(): List<String> = locked { store.sessionPeerIds().filter { store.session(it)?.rootIsPq == false } }
 
     /** Debug-bridge ground truth for `EPOCH_GONE`: which of our epoch privs for [peerId] actually survive. */
     suspend fun debugLocalEpochs(peerId: String): List<Pair<Int, Long>> = locked { store.debugLocalEpochs(peerId) }
@@ -1341,11 +1866,23 @@ class RatchetSessions(
          * behind can only be refused as `EPOCH_GONE`. Never for a confirmed session, the peer's own init or a plain one,
          * and never once the pending reset is near the pin, so a re-served profile owes nothing twice. The caller gates
          * it on the peer's armed anchor and on [restoreReRoot]'s floor and cap; the row decides the rest, no clock.
+         *
+         * The KEM half (the pqxdh contract §7 and §8, revision 1), with [readyKemId] the peer's pinned KEM prekey id while
+         * we are ready toward it (null otherwise): the pending reset is classical — a pending classical init of ours toward
+         * a ready peer is re-rooted, never marked — or its `kpkid` is [PEER_PREKEYS_KEPT] ids or more behind the pin, the
+         * X25519 half's rule for the KEM prekeys the peer keeps.
          */
         fun restoreResetOwed(
             state: RatchetEngine.SessionState?,
             pinnedPkid: Int,
-        ): Boolean = state == null || (ownPendingReset(state) != null && pinnedPkid - state.initPkid >= PEER_PREKEYS_KEPT)
+            readyKemId: Int? = null,
+        ): Boolean {
+            if (state == null) return true
+            if (ownPendingReset(state) == null) return false
+            if (pinnedPkid - state.initPkid >= PEER_PREKEYS_KEPT) return true
+            val kpkid = state.initKpkid
+            return readyKemId != null && (state.initKct == null || kpkid == null || readyKemId - kpkid >= PEER_PREKEYS_KEPT)
+        }
 
         /**
          * Whether a restore re-roots its reset toward a peer now ([restoreResetOwed] owed it), bounded so a peer cannot
@@ -1366,8 +1903,10 @@ class RatchetSessions(
             reRootsSoFar: Int,
             floorMs: Long = RESTORE_REROOT_FLOOR_MS,
             cap: Int = RESTORE_REROOT_CAP,
+            // [restoreResetOwed]'s KEM half: the peer's pinned KEM prekey id while we are ready toward it.
+            readyKemId: Int? = null,
         ): RestoreReRoot {
-            if (!restoreResetOwed(state, pinnedPkid)) return RestoreReRoot.NOT_OWED
+            if (!restoreResetOwed(state, pinnedPkid, readyKemId)) return RestoreReRoot.NOT_OWED
             val last = state?.establishedAt ?: 0L
             if (last > 0L && last in (now - floorMs + 1)..now) return RestoreReRoot.FLOORED
             if (reRootsSoFar >= cap) return RestoreReRoot.CAPPED
@@ -1446,5 +1985,8 @@ class RatchetSessions(
 
         /** Pending [rootChanges] a slow collector may lag by before the oldest is dropped; it only needs the newest. */
         private const val ROOT_CHANGES_BUFFER = 64
+
+        /** The reset's ask a re-root over our own pending classical reset carries instead of `CTL_PQ_ROOT` (§8 (A)). */
+        private val RESET_ASK: ByteArray get() = MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode()
     }
 }

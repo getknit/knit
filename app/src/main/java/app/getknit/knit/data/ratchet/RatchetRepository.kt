@@ -30,6 +30,8 @@ class RatchetRepository(
 
     override suspend fun lowestLocalEpoch(peerId: String): Int? = dao.lowestLocalEpoch(peerId)
 
+    override suspend fun highestLocalEpoch(peerId: String): Int? = dao.highestLocalEpoch(peerId)
+
     override suspend fun recvEpochs(
         peerId: String,
         epoch: Int,

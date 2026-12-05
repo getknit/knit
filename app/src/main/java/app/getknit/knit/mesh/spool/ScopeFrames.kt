@@ -235,12 +235,17 @@ object ScopeFrames {
     ): Boolean = env.senderId == selfId && eligibleForCommons(env, scopeId)
 
     /**
-     * The DM half of the §4.4 frame-set rule. Two forms ride a DM scope:
+     * The DM half of the §4.4 frame-set rule, for a DM scope and a pair scope alike. Three forms ride one:
      *
      * - `type = chat` — the sender/recipient pair is exactly this scope's two members, and the payload is
-     *   v2-sealed with the DM ratchet header.
+     *   sealed on the DM ratchet (`EncEnvelope.isDmRatchetVersion`: v2, v3 or v4) with its header.
      * - `type = profile` — from either member. It addresses nobody, so it is matched on **sender alone**;
      *   requiring a recipient pair (as this rule did until ADR 022) is what kept it off the plane.
+     * - `type = pqkeys` — from either member, matched on sender alone for the same reason (C-4.4-5; ADR 2026-11.d97g,
+     *   the pqxdh contract §5): the peer's post-quantum keys, or our own. A group scope and a commons take none
+     *   ([eligibleForGroup], [eligibleForCommons]). It is signed like any frame and carries no secret, so the scope grants
+     *   its sender nothing the flood does not. What we push is our own wrapper of it ([SpoolPqKeys]), and what we pull is
+     *   delivered here and never flooded on ([open]).
      *
      * The profile form is what carries `ProfileContent.prekey`, and the prekey is the one thing a sealed
      * `CTL_PROFILE` can never carry — sealing a session-starter under a session that must already exist is
@@ -260,7 +265,7 @@ object ScopeFrames {
         peerId: String,
     ): Boolean {
         if (env.group != null) return false
-        if (env.type == FrameType.PROFILE) return env.senderId == selfId || env.senderId == peerId
+        if (env.type == FrameType.PROFILE || env.type == FrameType.PQKEYS) return env.senderId == selfId || env.senderId == peerId
         if (env.type != FrameType.CHAT) return false
         val recipient = env.recipientId ?: return false
         val pairMatches =
@@ -352,7 +357,11 @@ object ScopeFrames {
      *
      * The returned [Opened.wire] is the custody re-serve shape: the same `signed`/`sig` bytes under a
      * fresh wrapper with a full hop budget (ttl default, hops 0), exactly what
-     * [app.getknit.knit.mesh.ForwardSync.onDigest] stamps when it re-serves to a neighbor.
+     * [app.getknit.knit.mesh.ForwardSync.onDigest] stamps when it re-serves to a neighbor. A `pqkeys` frame is the one
+     * exception (C-4.4-18; the pqxdh contract §5, revision 1): a delivery to this phone alone, `ttl = 0` and
+     * `relay = false` as a cast's is, so the router delivers it and floods it to no neighbour and the pipeline fans it out
+     * on no fast path. Its author flooded the frame when it published, and a re-flood of every copy each member pulls
+     * would put a 9 kB frame on the radios once a day per scope.
      */
     @Suppress("ReturnCount") // one guard per §4.4 step reads better than a nested pyramid
     fun open(
@@ -371,6 +380,9 @@ object ScopeFrames {
         // door's only gate, since a commons post never meets the router.
         if (!FrameId.admits(env)) return null
         if (!eligibleFor(env, selfId, scope)) return null
+        if (env.type == FrameType.PQKEYS) {
+            return Opened(WireEnvelope(ttl = 0, hops = 0, relay = false, sig = unsealed.sig, signed = unsealed.signed), env)
+        }
         return Opened(WireEnvelope(sig = unsealed.sig, signed = unsealed.signed), env)
     }
 

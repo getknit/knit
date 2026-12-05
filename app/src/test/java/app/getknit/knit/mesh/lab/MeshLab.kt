@@ -40,6 +40,7 @@ import app.getknit.knit.data.LocalMessageDelete
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageReceiptRepository
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.PinRepository
 import app.getknit.knit.data.ReactionRepository
@@ -49,6 +50,8 @@ import app.getknit.knit.data.commons.CommonsMemberEntity
 import app.getknit.knit.data.commons.CommonsRepository
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.crypto.KeystoreSecret
+import app.getknit.knit.data.crypto.PqSpoolWrapper
+import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.data.crypto.Unwrapped
 import app.getknit.knit.data.draft.DraftRepository
 import app.getknit.knit.data.forward.ForwardEntity
@@ -63,6 +66,7 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.StatusNotices
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.peer.PeerPqKeysEntity
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.data.ratchet.GroupRootRepository
@@ -131,6 +135,8 @@ import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
@@ -183,6 +189,7 @@ import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.MemoryRatchetStore
+import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.PrekeyInfo
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.Protocol
@@ -1492,6 +1499,14 @@ data class LabLimits(
      * Null, the default, bounds an air link by its own rate alone; a link with no air is never bounded.
      */
     val nodeAirBytesPerSecond: Long? = null,
+    /**
+     * Whether the node's build has post-quantum on (ADR 2026-11.d97g, the pqxdh contract §2): the switch's build default,
+     * one `PostQuantumSwitch` per boot handed to the identity key store, the manager and the DM ratchet as `di/AppModule` and
+     * `di/MeshModule` hand theirs. Off by default, so a lab node is a build from before the flip: it mints, publishes and
+     * pins nothing post-quantum and only relays `pqkeys`. Once its identity has published or pinned, the switch stays on
+     * whatever this says (contract §2), as a phone's does. [LabNode.postQuantum] moves it across a restart.
+     */
+    val postQuantum: Boolean = false,
 ) {
     /** These limits with the Internet plane's timed waits cut to [MeshLab.CALENDAR_ROUND_MS] (see [spoolTickMs]). */
     fun calendarRounds(): LabLimits = copy(spoolTickMs = MeshLab.CALENDAR_ROUND_MS, spoolAttachmentRetryMs = MeshLab.CALENDAR_ROUND_MS)
@@ -1616,6 +1631,20 @@ class LabNode internal constructor(
     var blindAdvert: Boolean = limits.blindAdvert
 
     /**
+     * Whether the node's build has post-quantum on ([LabLimits.postQuantum]): read at each boot, so a [restart] that flips
+     * it is the same phone's next build. A switch that has published or pinned stays on regardless (contract §2).
+     */
+    @Volatile
+    var postQuantum: Boolean = limits.postQuantum
+
+    /**
+     * This boot's post-quantum switch (`PostQuantumSwitch`, the one `di/AppModule` builds): read by the key store at each
+     * call, so null — before the first boot — answers off, and a restart's new switch takes over at its boot.
+     */
+    @Volatile
+    private var pqSwitch: PostQuantumSwitch? = null
+
+    /**
      * How far the presence-key engine's clock runs ahead of [now] (ADR 2026-11.xp6d's B3): a clock-ahead mint without
      * stamping every frame the node sends into the future, which custody would refuse and the oracle would see.
      */
@@ -1643,6 +1672,21 @@ class LabNode internal constructor(
                 val acceptance = AcceptanceSnapshot.of(settings, peers, messages, nodeId)
                 ids.filterTo(HashSet()) { acceptance.isAccepted(it) }
             },
+            // Post-quantum (ADR 2026-11.d97g), as `di/MeshModule` wires it: our KEM prekeys' seeds, the peer's lock and
+            // readiness from the pin table, the `pqRoots` counter, and the keep set the lock binds. On this node's clock.
+            kemSeedFor = keyStore::pqPrekeySeedFor,
+            pqPeer = { peerId ->
+                val pins = PeerPqRepository(db)
+                val locked = pins.locked(peerId)
+                PqReadiness.ratchetPeer(
+                    on = pqSwitch?.isOn() == true,
+                    locked = locked,
+                    held = if (locked) pins.keys(peerId) else null,
+                    now = now(),
+                )
+            },
+            onPqRoot = { metrics.onPqRoot() },
+            pqKept = { peerId -> manager.pqKeepSet().keeps(peerId) },
         ).also { ratchetSessions = it }
 
     /** The [app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto.rootTag] of the session this node holds with [peer] now. */
@@ -1703,6 +1747,18 @@ class LabNode internal constructor(
     /** This node's presence-key rows: its own keys and the ones its peers handed it (the step-5 read side). */
     val presenceKeys: PresenceKeyRepository by lazy { PresenceKeyRepository(db) }
 
+    /**
+     * This boot's post-quantum switch, as `di/AppModule` builds it: the build default ([postQuantum]) and withheld bits, and
+     * on for good once the identity published or pinned. One instance, read by the key store, the ratchet and the manager.
+     */
+    private fun newPostQuantumSwitch(): PostQuantumSwitch =
+        PostQuantumSwitch(
+            buildDefault = postQuantum,
+            withheldCapabilities = withheldCapabilities(),
+            published = { keyStore.lastPublishedPqKeys() != null },
+            log = { line -> Log.i("PostQuantum", "$name: $line") },
+        ).also { pqSwitch = it }
+
     /** What the node's link HELLO advertises at this boot: the holder query, and tag reading when [blindAdvert]. */
     private fun helloCapabilities(): Long =
         (if (limits.answersHolderQueries) Protocol.CAP_BLOB_HAVE else 0L) or (if (blindAdvert) Protocol.CAP_BLIND_ADVERT else 0L)
@@ -1745,7 +1801,9 @@ class LabNode internal constructor(
             every { read() } answers { secretBytes?.let { bytes -> Unwrapped.Present(bytes.copyOf()) } ?: Unwrapped.Absent }
             every { store(any(), any()) } answers { secretBytes = firstArg<ByteArray>().copyOf() }
         }
-    private val keyStore = IdentityKeyStore(secret)
+
+    // Nothing post-quantum is minted while the switch is off (`di/AppModule`); read at each call, across restarts.
+    private val keyStore = IdentityKeyStore(secret, pqOn = { pqSwitch?.isOn() == true })
     val identity = Identity(keyStore) { "device-$name" }
 
     val db: KnitDatabase =
@@ -2309,6 +2367,7 @@ class LabNode internal constructor(
                 creditsWaiting = { custodyCreditsWaiting() }
             }
         metrics = MeshMetrics()
+        val postQuantumSwitch = newPostQuantumSwitch()
         // The Internet plane is opted into through the same two settings the relay editor writes; the
         // settings file persists, so a restart() dials the same spool again.
         optIntoRelays()
@@ -2500,6 +2559,7 @@ class LabNode internal constructor(
                 onLinkSignal = { sender, signal, sentAt, viaRadio -> links?.onSignal(sender, signal, sentAt, viaRadio) },
                 extraCapabilities = profileCapabilities(),
                 withheldCapabilities = withheldCapabilities(),
+                postQuantum = postQuantumSwitch,
                 // The presence key's engine, as the DI module wires it (ADR 2026-11.xp6d): the direct contacts over this node's
                 // stores, the commons store always bound as Koin binds it, a short link-up wait, and the B3 clock seam.
                 directContacts =
@@ -4330,6 +4390,57 @@ class LabNode internal constructor(
 
     /** The peer row this node pinned for [nodeId] — for an id no [LabNode] stands behind (a forged profile's phantom). */
     suspend fun pinned(nodeId: String): PeerEntity? = peers.find(nodeId)
+
+    /** Our own `pqkeys` frame as `identity.key` records it (ADR 2026-11.d97g), or null before the first publish. */
+    fun publishedPqKeys(): PublishedPqKeys? = keyStore.lastPublishedPqKeys()
+
+    /** The recorded publish's id, read off its signed bytes; null before the first publish. */
+    fun publishedPqKeysId(): String? = publishedPqKeys()?.let { WireCodec.decodeEnvelope(it.signed)?.id }
+
+    /** Whether our recorded `pqkeys` still owes its one flood (the pqxdh contract §4, revision 9). */
+    fun pqFloodOwed(): Boolean = keyStore.pqFloodOwed()
+
+    /** The one spool wrapper of our `pqkeys` (contract §5, revision 5), or null before the first spool round wraps one. */
+    fun pqSpoolWrapper(): PqSpoolWrapper? = keyStore.pqSpoolWrapper()
+
+    /** The `pqkeys` frame this node holds for [peer] (the pin table's frame row), or null. */
+    suspend fun pqKeysOf(peer: String): PeerPqKeysEntity? = manager.pqKeys.keys(peer)
+
+    /** Whether this node has pinned [peer]'s ML-DSA key (the lock's pin, which outlives an evicted frame). */
+    suspend fun pqPinned(peer: String): Boolean = manager.pqKeys.locked(peer)
+
+    /**
+     * The `pqkeys` wants this node's next pass would read ([PqReadiness.wants] over the pin table and the keep set), without
+     * `MeshManager.pqWants`' side effect of reopening ids at the router, so a scenario's read moves nothing it observes.
+     */
+    suspend fun pqWantsNow(): List<PqWant> =
+        PqReadiness.wants(
+            on = manager.pqOn(),
+            rows = manager.pqKeys.wantRows(),
+            me = nodeId,
+            now = now(),
+            keeps = manager.pqKeepSet()::keeps,
+        )
+
+    /** The bytes of `pqkeys` frames this node holds for peers outside its keep set: the pool `PeerPqRepository` bounds. */
+    suspend fun pqPoolBytes(): Long {
+        val keeps = manager.pqKeepSet()
+        return db
+            .peerPqDao()
+            .keySizesOldestFirst()
+            .filterNot { keeps.keeps(it.nodeId) }
+            .sumOf { it.bytes }
+    }
+
+    /**
+     * Rotates this node's prekeys now, both kinds in one write, as the weekly cadence does (`IdentityKeyStore.rotatePrekey`,
+     * the restore's own mint), then runs [heal], whose basket publishes the owed `pqkeys` and the profile. A 7-day jump
+     * would do it through `rotatePrekeyIfDue`, past the lab's 48 h bound on a jump before a heal.
+     */
+    suspend fun rotatePrekeysNow() {
+        keyStore.rotatePrekey(now())
+        heal()
+    }
 
     /** The proof of key this node keeps for [nodeId] (`peer_profiles`, ADR 2026-09.g64k), or null. */
     suspend fun storedProof(nodeId: String): WireEnvelope? = peers.profileFrame(nodeId)

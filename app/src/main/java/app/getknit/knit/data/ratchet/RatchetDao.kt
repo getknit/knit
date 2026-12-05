@@ -39,7 +39,8 @@ interface RatchetDao {
     // re-minted number can collide with a surviving dead-era row. The live era must win — keeping the
     // dead key makes every peer frame based on the fresh epoch fail its AEAD with nothing to see in the
     // header. The frames the old key could still have served are pre-reset ciphertext, already stranded
-    // by the re-root itself.
+    // by the reset itself. A post-quantum re-root never collides: it numbers past every epoch held
+    // ([highestLocalEpoch]), since the root it replaces keeps draining.
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLocalEpoch(row: RatchetLocalEpochEntity)
 
@@ -55,6 +56,11 @@ interface RatchetDao {
     // only pull it down, which keeps the retired-base gate on the side of counting (ADR 2026-10.9wvr).
     @Query("SELECT MIN(epoch) FROM ratchet_local_epochs WHERE peerId = :peerId")
     suspend fun lowestLocalEpoch(peerId: String): Int?
+
+    // The highest NUMBER held, whatever era minted it: a post-quantum re-root numbers its epochs past it, so it never
+    // re-mints a key some era's frames in flight are still sealed against (the pqxdh stage 3 crypto review).
+    @Query("SELECT MAX(epoch) FROM ratchet_local_epochs WHERE peerId = :peerId")
+    suspend fun highestLocalEpoch(peerId: String): Int?
 
     @Query("DELETE FROM ratchet_local_epochs WHERE peerId = :peerId AND epoch IN (:epochs)")
     suspend fun deleteLocalEpochs(

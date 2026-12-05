@@ -1,9 +1,12 @@
 package app.getknit.knit.mesh.spool
 
+import app.getknit.knit.mesh.FakeLoopTransport
+import app.getknit.knit.mesh.MeshRouter
 import app.getknit.knit.mesh.crypto.GroupLaneSeal
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.CommonsPost
+import app.getknit.knit.mesh.protocol.DEFAULT_TTL
 import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
@@ -14,6 +17,11 @@ import app.getknit.knit.mesh.protocol.ReactionContent
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.frameIdOf
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +35,7 @@ import org.junit.Test
  * security boundary of the plane — it is what stops a scope from becoming a general-purpose upload
  * channel — so it is tested as a full accept/reject matrix, in both directions.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 @Suppress("LargeClass") // the whole frame-set matrix, one scope form after another, over one set of fixtures
 class ScopeFramesTest {
     private val alice = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -749,4 +758,96 @@ class ScopeFramesTest {
         assertEquals(0, opened.wire.ttl)
         assertFalse(opened.wire.relay)
     }
+
+    // `pqkeys` (C-4.4-5 to C-4.4-7, C-4.4-18; ADR 2026-11.d97g, the pqxdh contract §5): a member's post-quantum keys.
+
+    @Test
+    fun `either member's pqkeys rides a DM scope and a pair scope, matched on sender since it addresses nobody`() {
+        val mine = pqKeysFrame(frameIdOf("pq1"), from = alice).envelope
+        val theirs = pqKeysFrame(frameIdOf("pq2"), from = bob).envelope
+        assertNull("fixture must address nobody, or it is not exercising the sender-only match", mine.recipientId)
+        for (scope in listOf(scope(), pairScope())) {
+            assertTrue("our own, in ${scope.label} (pair = ${scope.pair})", ScopeFrames.eligibleFor(mine, alice, scope))
+            assertTrue("the peer's, in ${scope.label} (pair = ${scope.pair})", ScopeFrames.eligibleFor(theirs, alice, scope))
+        }
+    }
+
+    @Test
+    fun `a third party's pqkeys rides no DM or pair scope, nor one that names a group`() {
+        val stranger = pqKeysFrame(frameIdOf("pq3"), from = mallory).envelope
+        assertFalse(ScopeFrames.eligibleFor(stranger, alice, scope()))
+        assertFalse(ScopeFrames.eligibleFor(stranger, alice, pairScope()))
+        // The group field must be unset on any DM-form frame, a member's own included.
+        val grouped =
+            pqKeysFrame(frameIdOf("pq4"), from = bob).envelope.let {
+                RelayEnvelope(
+                    type = it.type,
+                    id = it.id,
+                    senderId = it.senderId,
+                    sentAt = it.sentAt,
+                    group = GroupInfo(id = groupId, members = founding.toList(), createdBy = alice),
+                    payload = it.payload,
+                )
+            }
+        assertFalse(ScopeFrames.eligibleFor(grouped, alice, scope()))
+    }
+
+    @Test
+    fun `no group scope and no commons takes a pqkeys, even a founding member's or our own`() {
+        val member = pqKeysFrame(frameIdOf("pq5"), from = carol).envelope
+        val mine = pqKeysFrame(frameIdOf("pq6"), from = alice).envelope
+        assertTrue("fixture: carol is a founding member", carol in founding)
+        assertFalse(ScopeFrames.eligibleFor(member, alice, groupScope()))
+        assertFalse(ScopeFrames.eligibleFor(mine, alice, groupScope()))
+        assertFalse(ScopeFrames.eligibleFor(member, alice, commonsScope()))
+        assertFalse(ScopeFrames.eligibleFor(mine, alice, commonsScope()))
+        assertFalse(ScopeFrames.pushableToCommons(mine, alice, commonsId))
+    }
+
+    @Test
+    fun `a pqkeys blob opens into a delivery for this phone alone, while a profile keeps the re-serve shape`() {
+        val keys = pqKeysFrame(frameIdOf("pq7"), from = bob)
+        val sealed = ScopeFrames.seal(scope(), keys.sig, keys.signed)
+        val opened = checkNotNull(ScopeFrames.open(scope(), alice, sealed.blobId, sealed.blob))
+        assertArrayEquals("the bytes ride verbatim", keys.signed, opened.wire.signed)
+        assertArrayEquals(keys.sig, opened.wire.sig)
+        assertEquals(0, opened.wire.ttl)
+        assertEquals(0, opened.wire.hops)
+        assertFalse(opened.wire.relay)
+
+        val profile = profileFrame(FrameId.profileId(bob, 1_000L), from = bob)
+        val sealedProfile = ScopeFrames.seal(scope(), profile.sig, profile.signed)
+        val reserved = checkNotNull(ScopeFrames.open(scope(), alice, sealedProfile.blobId, sealedProfile.blob)).wire
+        assertEquals(DEFAULT_TTL, reserved.ttl)
+        assertTrue(reserved.relay)
+    }
+
+    /**
+     * A `pqkeys` pulled from a spool is pinned and never flooded on the radios (C-4.4-18; the pqxdh contract §5, revision 1),
+     * through the real router and a linked neighbour: "never flooded" is the router's reading of the wrapper [ScopeFrames.open]
+     * hands it. A profile opened the same way beside it shows the neighbour hears a frame that is flooded.
+     */
+    @Test
+    fun `a pqkeys opened from a scope is delivered here and the router floods it to no neighbour`() =
+        runTest {
+            val here = FakeLoopTransport(alice)
+            val neighbour = FakeLoopTransport(carol)
+            here.connect(neighbour)
+            val heard = mutableListOf<String>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { neighbour.inbound.collect { heard += it.envelope.id } }
+            val delivered = mutableListOf<String>()
+            val router = MeshRouter(here, this, jitter = { 0L }) { _, env, _, _, _, _ -> delivered += env.id }
+            val source = ScopeSync.SPOOL_SOURCE_PREFIX + "wss://spool.test/spool/v1"
+            val profileId = FrameId.profileId(bob, 1_000L)
+
+            for (frame in listOf(pqKeysFrame(frameIdOf("pq8"), from = bob), profileFrame(profileId, from = bob))) {
+                val sealed = ScopeFrames.seal(scope(), frame.sig, frame.signed)
+                val opened = checkNotNull(ScopeFrames.open(scope(), alice, sealed.blobId, sealed.blob))
+                assertTrue("${frame.envelope.type} is admitted", router.handleInbound(opened.wire, opened.env, source))
+            }
+            advanceUntilIdle()
+
+            assertEquals(listOf(frameIdOf("pq8"), profileId), delivered)
+            assertEquals("the profile is flooded on and the pqkeys is not", listOf(profileId), heard)
+        }
 }

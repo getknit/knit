@@ -81,6 +81,7 @@ import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.pq.PqResetBudget
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -443,6 +444,12 @@ class InboundPipeline(
     private val pqOn: () -> Boolean = { false },
     private val pqKeepSet: suspend () -> PqKeepSet = { PqKeepSet.NONE },
     private val onPqKeysPinned: (nodeId: String, version: Long, firstPin: Boolean) -> Unit = { _, _, _ -> },
+    // A classical init (or v1 DM) refused from a locked peer this phone is not ready toward (the pqxdh contract §5, revision
+    // 8): raise one post-quantum want for that peer, stranger or not (MeshManager's one-off want set, cleared on pin).
+    private val onDowngradeWant: (nodeId: String) -> Unit = {},
+    // The kind rule took a peer's post-quantum init over our own classical one (contract §8, revision 1): re-seal our
+    // unacked DMs to it authored at or after [since] (our clock, the abandoned init's), which the locked peer refused.
+    private val resealSince: suspend (peerId: String, since: Long) -> Unit = { _, _ -> },
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -450,6 +457,9 @@ class InboundPipeline(
 
     // The lane invites taken and held per sender ([handleLaneInvite]); in memory, as the call session is.
     private val laneInbox = GroupLaneInbox()
+
+    // The threshold-one resets to peers kept only through a group (the pqxdh contract §8, revision 16): one budget for all.
+    private val groupOnlyResets = PqResetBudget(GROUP_ONLY_RESETS_PER_HOUR)
 
     /**
      * A pulled blob just landed (the [BlobExchange] `onObtained` hook): attribute it to whoever advertised
@@ -603,7 +613,8 @@ class InboundPipeline(
         fromNodeId: String,
         kind: TransportKind,
         onLink: Boolean = false,
-        // The link that delivered it proved [fromNodeId] ([InboundFrame.proven]): read here only by a direct link's signal.
+        // The link that delivered it proved [fromNodeId] ([InboundFrame.proven]): read by a direct link's signal and by the
+        // key exchange's post-quantum answer (only a proven asker may be answered as kept).
         proven: Boolean = false,
     ) {
         // What the source's *plane* is read for: a delivery receipt records which plane it reached us on, so the
@@ -641,7 +652,7 @@ class InboundPipeline(
             }
 
             FrameType.KEY_REQ, FrameType.PQKEYS -> {
-                handleKeyFrame(env, wire, fromNodeId)
+                handleKeyFrame(env, wire, fromNodeId, proven)
             }
 
             FrameType.TYPING -> {
@@ -670,10 +681,13 @@ class InboundPipeline(
         env: RelayEnvelope,
         wire: WireEnvelope,
         fromNodeId: String,
+        // The link proved [fromNodeId] ([InboundFrame.proven]): only then may its post-quantum asks be answered as a kept
+        // peer's (the pqxdh contract §5, revision 12; an unproven HELLO id is a claim, #232).
+        proven: Boolean,
     ) {
         if (env.type == FrameType.PQKEYS) return handlePqKeys(env, wire)
         decodeCounted<KeyReqContent>(env.payload)?.let {
-            keyExchange.onRequest(it.nodeIds, it.pq?.take(KeyReqContent.MAX_PQ_WANTS), fromNodeId)
+            keyExchange.onRequest(it.nodeIds, it.pq?.take(KeyReqContent.MAX_PQ_WANTS), fromNodeId, proven)
         }
     }
 
@@ -760,14 +774,21 @@ class InboundPipeline(
     )
 
     private fun talkSealOf(payload: ByteArray): TalkSealed? {
-        TalkSeal.decode(payload)?.let { (r, ct) -> return TalkSealed(r, null, ct) }
+        TalkSeal.decode(payload)?.let { (r, ct) -> return TalkSealed(r, null, ct).takeIf { r.init?.pq == null } }
         val enc =
             WireCodec
                 .decodePayload<ChatContent>(payload)
                 ?.enc
-                ?.takeIf { EncEnvelope.isDmRatchetVersion(it.v) && it.g == null && nonceShapeValid(it) }
+                // Never v4: a talk chunk rides unsigned over the radio, and no unsigned frame may carry an init (the pqxdh
+                // contract §6); the sender seals none while its post-quantum init is unconfirmed.
+                ?.takeIf {
+                    EncEnvelope.isDmRatchetVersion(
+                        it.v,
+                    ) && it.v != EncEnvelope.VERSION_DM_PQ && it.g == null && nonceShapeValid(it)
+                }
         val r = enc?.r ?: return null
-        return TalkSealed(r, enc.nonce.takeIf { enc.v != EncEnvelope.VERSION_DM_V3 }, enc.ct)
+        if (!pqShapeValid(enc)) return null
+        return TalkSealed(r, carriedNonce(enc), enc.ct)
     }
 
     /**
@@ -2427,10 +2448,7 @@ class InboundPipeline(
         // other branch can act on the frame: its AEAD is the authenticator, so nothing may run ahead of a
         // successful open. Not the plaintext branch, and not the exists-gate below, which would otherwise
         // let anyone who overheard a DM id on the air make us seal and flood a receipt for it.
-        if (!signed && !admitsUnsigned(enc)) {
-            metrics.onDropped(DropReason.UNSIGNED_REFUSED)
-            return
-        }
+        if (refusedAtTheDoor(env, enc, signed)) return
         if (enc == null) {
             // The room's composer offers no mic and no paperclip, but that is the sender's choice: a voice note or a
             // file named in a room post would land unscreened, so the receiver drops it (RoomAttachments). A post that
@@ -2483,14 +2501,33 @@ class InboundPipeline(
             }
 
             else -> {
-                val plain =
-                    runCatchingUnlessCancelled { decrypt(env, enc, me) }.getOrElse {
-                        Log.w(TAG, "drop encrypted chat ${env.id}: ${it.message}")
-                        null
-                    } ?: return
-                deliverChat(env, plaintextContent(content, plain), me, conversationId, plane, plain, via = source?.fromNodeId)
+                decryptAndDeliverV1(env, content, enc, me, conversationId, plane, signed, source)
             }
         }
+    }
+
+    /**
+     * [decryptAndDeliver]'s v1 arm (and any version past [EncEnvelope.MAX_SUPPORTED_VERSION], which [decrypt] drops): a v1 DM
+     * from a locked peer is refused first ([refusesV1Dm], the pqxdh contract §8), then the static wrap opens and delivers.
+     */
+    @Suppress("LongParameterList") // decryptAndDeliver's own inputs, handed through
+    private suspend fun decryptAndDeliverV1(
+        env: RelayEnvelope,
+        content: ChatContent,
+        enc: EncEnvelope,
+        me: String,
+        conversationId: String,
+        plane: DeliveryPlane,
+        signed: Boolean,
+        source: InboundFrame?,
+    ) {
+        if (refusesV1Dm(env, enc, me, signed)) return
+        val plain =
+            runCatchingUnlessCancelled { decrypt(env, enc, me) }.getOrElse {
+                Log.w(TAG, "drop encrypted chat ${env.id}: ${it.message}")
+                null
+            } ?: return
+        deliverChat(env, plaintextContent(content, plain), me, conversationId, plane, plain, via = source?.fromNodeId)
     }
 
     /**
@@ -2626,11 +2663,11 @@ class InboundPipeline(
         val missed: (Any?) -> Unit = { why -> ratchetOnlyMissed(env.id, heldId, why) }
         val wireHeader = enc.r
         val peerIkPub = pinnedDhKey(env.senderId)
-        if (wireHeader == null || !nonceShapeValid(enc) || peerIkPub == null) {
+        if (wireHeader == null || !dmShapeValid(enc) || peerIkPub == null) {
             missed(null)
             return true
         }
-        val nonce = enc.nonce.takeIf { enc.v != EncEnvelope.VERSION_DM_V3 }
+        val nonce = carriedNonce(enc)
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
         val now = System.currentTimeMillis()
         val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt)
@@ -2640,9 +2677,13 @@ class InboundPipeline(
         }
         val plain = decodePlaintext(enc, peek.plaintext)
         if (heldId && plain?.ctl != null) return false
+        var abandoned: Long? = null
+        var abandonedReset = false
         val committed =
             db.withWriteTransaction {
-                ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt) {
+                ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt) { under ->
+                    abandoned = under.abandonedOwnInitAt
+                    abandonedReset = under.abandonedOwnReset
                     if (!heldId) loraSeen.markRatchetDone(env.id)
                     if (plain != null && plain.ctl == null) applyInlineAcks(env, plain, plane)
                 }
@@ -2653,6 +2694,7 @@ class InboundPipeline(
         if (!committed) missed("the commit refused what the peek opened")
         if (committed) {
             settleOpened(env)
+            afterKindRule(env.senderId, me, abandoned, abandonedReset, reSeals = true)
             onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
             if (!heldId) backFillThumb(env, me, plain)
         }
@@ -2719,13 +2761,14 @@ class InboundPipeline(
         source: InboundFrame? = null,
     ) {
         val wireHeader = enc.r
-        // v2/v3 are DM-only; a group-addressed or header-less envelope is malformed by construction.
-        if (wireHeader == null || env.group != null || !nonceShapeValid(enc)) {
+        // v2/v3/v4 are DM-only; a group-addressed or header-less envelope is malformed by construction, and so is a v4
+        // without its post-quantum init or a v2/v3 carrying one ([pqShapeValid]) — refused before any key work, never
+        // reset evidence (the pqxdh contract §6).
+        if (wireHeader == null || env.group != null || !dmShapeValid(enc)) {
             metrics.onDropped(DropReason.RATCHET_BAD_HEADER)
             return
         }
-        val v3 = enc.v == EncEnvelope.VERSION_DM_V3
-        val nonce = enc.nonce.takeIf { !v3 }
+        val nonce = carriedNonce(enc)
         val peerIkPub = pinnedDhKey(env.senderId)
         if (peerIkPub == null) {
             // Unreachable in practice: verifyInbound already required the pinned bundle.
@@ -2755,19 +2798,9 @@ class InboundPipeline(
         // roster it carries (so the commit below adopts it), or — carrying none — is parked whole with the
         // chain left where it was, so the replay after the roster lands opens it again.
         if (source != null && holdGroupKeyForUnknownGroup(source, plain, me)) return
-        val commit: suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean = { onOpened ->
-            val committed =
-                db.withWriteTransaction {
-                    ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt, onOpened)
-                }
-            // After the transaction and outside the session lock: the hook may seal an answer of its own. The id opened, so
-            // a reopen guard on it ends first (#347): a copy waiting on the router's turn then dedups.
-            if (committed) {
-                settleOpened(env)
-                onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
-            }
-            committed
-        }
+        // A reset re-seals everything unacked itself (handleCtlDm): the kind rule's re-seal would only send it twice.
+        val reSealsAbandoned = plain.ctl != MessageContent.CTL_SESSION_RESET
+        val commit = v2Commit(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now, reSealsAbandoned)
         if (plain.ctl != null) {
             handleCtlDm(env, plain, me, now, plane, commit, source, wireHeader.init?.eph)
             return
@@ -2784,6 +2817,104 @@ class InboundPipeline(
             persistDecides = true,
         )
     }
+
+    /**
+     * What a commit that took [peerId]'s post-quantum init over our own classical one owes (the pqxdh contract §8): the
+     * re-seal of our DMs since [abandonedAt] (unless [reSeals] is off: the peer's reset re-seals them itself), and, when that
+     * init was our own reset ([abandonedReset]), the reset's ask again ([askResetAgain]).
+     */
+    private suspend fun afterKindRule(
+        peerId: String,
+        me: String,
+        abandonedAt: Long?,
+        abandonedReset: Boolean,
+        reSeals: Boolean,
+    ) {
+        if (reSeals) abandonedAt?.let { resealAbandonedInit(peerId, it) }
+        // No reset goes to a stranger (revision 10): only a kept peer is asked again.
+        if (abandonedReset && pqKeepSet().keeps(peerId)) askResetAgain(peerId, me)
+    }
+
+    /**
+     * The kind rule took [peerId]'s post-quantum init over our own pending classical **reset** (the pqxdh contract §8,
+     * revision 10): the peer refused that reset unread — a lock, or a qerd decline — so its recovery half (the 24 h re-seal,
+     * the forced seed flush) never ran there. Ask again: a `CTL_SESSION_RESET` sealed under the root we just adopted, as
+     * its responder (confirmed only, no init and no flag, so it is no reset of ours and starts no floor), whose arrival runs
+     * the peer's ordinary ctl arm. Post-commit and outside the lock; a failure is logged, never thrown.
+     */
+    private suspend fun askResetAgain(
+        peerId: String,
+        me: String,
+    ) {
+        runCatchingUnlessCancelled {
+            val bundle = pinnedDhKey(peerId) ?: return@runCatchingUnlessCancelled
+            val id = FrameId.new()
+            val now = clock()
+            val aad = MessageCrypto.header(id, me, now, peerId)
+            val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode()
+            val sealed =
+                ratchet.sealDm(peerId, bundle, null, plaintext, aad, now, EncEnvelope.VERSION_RATCHET, confirmedOnly = true)
+                    ?: return@runCatchingUnlessCancelled
+            Log.i(TAG, "asking $peerId again for our reset's recovery, under its post-quantum root")
+            originate(
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = id,
+                    senderId = me,
+                    sentAt = now,
+                    recipientId = peerId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                ),
+            )
+        }.onFailure { Log.w(TAG, "reset ask to $peerId failed: ${it.message}") }
+    }
+
+    /** [resealSince] for [peerId] after a commit that abandoned our classical init from [since] ([RatchetSessions.OpenedUnder]). */
+    private suspend fun resealAbandonedInit(
+        peerId: String,
+        since: Long,
+    ) {
+        Log.i(TAG, "took $peerId's post-quantum init over our classical one: re-sealing our unacked DMs since $since")
+        runCatchingUnlessCancelled { resealSince(peerId, since) }.onFailure { Log.w(TAG, "re-seal to $peerId failed: ${it.message}") }
+    }
+
+    /**
+     * [decryptAndDeliverV2]'s commit: the re-open under the lock inside a write transaction with the caller's row write
+     * ([RatchetSessions.commitOpen]), then — after the transaction and outside the session lock, since the hook may seal an
+     * answer of its own — the follow-ups of a committed open. The id opened, so a reopen guard on it ends first (#347): a
+     * copy waiting on the router's turn then dedups. An open that took a post-quantum init over our own classical one
+     * re-seals what we sent under ours (the pqxdh contract §8).
+     */
+    @Suppress("LongParameterList") // the open's own inputs, handed through
+    private fun v2Commit(
+        env: RelayEnvelope,
+        me: String,
+        peerIkPub: ByteArray,
+        wireHeader: RatchetHeader,
+        nonce: ByteArray?,
+        ct: ByteArray,
+        aad: ByteArray,
+        now: Long,
+        reSealsAbandoned: Boolean,
+    ): suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean =
+        { onOpened ->
+            var abandoned: Long? = null
+            var abandonedReset = false
+            val committed =
+                db.withWriteTransaction {
+                    ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, ct, aad, now, env.sentAt) { under ->
+                        abandoned = under.abandonedOwnInitAt
+                        abandonedReset = under.abandonedOwnReset
+                        onOpened(under)
+                    }
+                }
+            if (committed) {
+                settleOpened(env)
+                afterKindRule(env.senderId, me, abandoned, abandonedReset, reSealsAbandoned)
+                onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
+            }
+            committed
+        }
 
     /**
      * A DM's ratchet step committed, or its id is settled by a row already held: a reopen guard naming its sender ends
@@ -2977,6 +3108,12 @@ class InboundPipeline(
             MessageContent.CTL_APP_UPDATE -> {
                 plain.au?.let { onAppUpdateSignal(env, it, me, source) }
             }
+
+            // The post-quantum re-root (the pqxdh contract §9): the commit above replaced the session through the ordinary
+            // path and the old root drains. Nothing else: unlike CTL_SESSION_RESET it re-seals nothing, forces no seed
+            // flush, writes no row and notifies nobody, and it is never echoed — the answer every opened init gets
+            // (IntroSync.onPeerFrameOpened, held until the user accepts the sender) is what confirms the initiator.
+            MessageContent.CTL_PQ_ROOT -> {}
 
             else -> {}
         }
@@ -3906,18 +4043,62 @@ class InboundPipeline(
             ?.let { PublicKeyBundle.decode(it) }
             ?.dhPublicKey()
 
-    /** The one envelope shape the unsigned door admits (ADR 059): v3, the DM form, and nothing group-shaped. */
+    /**
+     * [decryptAndDeliver]'s door, true when it refused (and counted) the frame: an unsigned one outside [admitsUnsigned]'s
+     * shape (`UNSIGNED_REFUSED`), and a v4 while post-quantum is off, which this build reads as a shipped build does —
+     * dropped here (`UNKNOWN_ENVELOPE_VERSION`), carried all the same, since the carry gate never reads `v` (the pqxdh
+     * contract §2).
+     */
+    private fun refusedAtTheDoor(
+        env: RelayEnvelope,
+        enc: EncEnvelope?,
+        signed: Boolean,
+    ): Boolean {
+        if (!signed && !admitsUnsigned(enc)) {
+            metrics.onDropped(DropReason.UNSIGNED_REFUSED)
+            return true
+        }
+        if (enc?.v != EncEnvelope.VERSION_DM_PQ || pqOn()) return false
+        metrics.onDropped(DropReason.UNKNOWN_ENVELOPE_VERSION)
+        Log.w(TAG, "drop encrypted chat ${env.id}: v4 with post-quantum off")
+        return true
+    }
+
+    /**
+     * The one envelope shape the unsigned door admits (ADR 059): v3, the DM form, and nothing group-shaped. Any unsigned v4
+     * is refused here (the pqxdh contract §6, revision 1), and an unsigned v3 carrying a post-quantum init is a bad header
+     * ([pqShapeValid]); neither is ever counted as evidence. A classical init on an unsigned v3 tick is still admitted, as
+     * `vectors/ratchet-v1.json`'s `ctlPlane` step 17 pins it: the contract's "any init" would move that frozen vector, so
+     * this build refuses none it reads today and sends none ([MeshManager]'s `sealedTick` signs a tick that rides an init).
+     */
     private fun admitsUnsigned(enc: EncEnvelope?): Boolean =
         enc != null && enc.v == EncEnvelope.VERSION_DM_V3 && enc.r != null && enc.g == null
 
     /**
-     * v2 carries its 12-byte nonce; v3 carries the field empty and derives it (ADR 059). Anything else is
-     * structurally malformed — its own drop, and like every BAD_HEADER never a reset trigger.
+     * v2 carries its 12-byte nonce; v3 and v4 carry the field empty and derive it (ADR 059, the pqxdh contract §6). Anything
+     * else is structurally malformed — its own drop, and like every BAD_HEADER never a reset trigger.
      */
     private fun nonceShapeValid(enc: EncEnvelope): Boolean =
-        if (enc.v == EncEnvelope.VERSION_DM_V3) enc.nonce.isEmpty() else enc.nonce.size == AesGcm.IV_BYTES
+        if (enc.v == EncEnvelope.VERSION_RATCHET) enc.nonce.size == AesGcm.IV_BYTES else enc.nonce.isEmpty()
 
-    /** The plaintext schema follows the envelope version: v3 carries the labeled compact layout, v2 the named one. */
+    /**
+     * The post-quantum half of a DM header's shape (the pqxdh contract §6, the bad headers): a v4 envelope carries `r`, its
+     * init, and that init's KEM half, and no wrapped keys; a v2 or v3 init never carries one. The KEM half's own bounds
+     * (`kct` 1,568 bytes, `kpkid` 1 or more) are the engine's `headerSane`. False is `RATCHET_BAD_HEADER`, before any key
+     * work.
+     */
+    private fun pqShapeValid(enc: EncEnvelope): Boolean {
+        val pq = enc.r?.init?.pq
+        return if (enc.v == EncEnvelope.VERSION_DM_PQ) pq != null && enc.keys.isEmpty() else pq == null
+    }
+
+    /** A DM envelope's whole shape before any key work: its nonce field ([nonceShapeValid]) and its KEM half ([pqShapeValid]). */
+    private fun dmShapeValid(enc: EncEnvelope): Boolean = nonceShapeValid(enc) && pqShapeValid(enc)
+
+    /** The nonce a DM envelope carries: v2's own 12 bytes, or null for the derived-nonce forms (v3, v4). */
+    private fun carriedNonce(enc: EncEnvelope): ByteArray? = enc.nonce.takeIf { enc.v == EncEnvelope.VERSION_RATCHET }
+
+    /** The plaintext schema follows the envelope version: v3 carries the labeled compact layout, v2 and v4 the named one. */
     private fun decodePlaintext(
         enc: EncEnvelope,
         plaintext: ByteArray,
@@ -3957,16 +4138,8 @@ class InboundPipeline(
         // the two can then only make a floored reset's hold stale, never let it outlive its era (ADR 2026-11.sfms).
         generation: Long = ratchet.rootGeneration(env.senderId),
     ) {
-        val reason =
-            when (outcome) {
-                RatchetEngine.OpenOutcome.Failed.NO_SESSION -> DropReason.RATCHET_NO_SESSION
-                RatchetEngine.OpenOutcome.Failed.EPOCH_GONE -> DropReason.RATCHET_EPOCH_GONE
-                RatchetEngine.OpenOutcome.Failed.DUPLICATE -> DropReason.RATCHET_DUPLICATE
-                RatchetEngine.OpenOutcome.Failed.BAD_HEADER -> DropReason.RATCHET_BAD_HEADER
-                RatchetEngine.OpenOutcome.Failed.AEAD_FAIL -> DropReason.RATCHET_AEAD_FAIL
-                RatchetEngine.OpenOutcome.Failed.RESET_FLOORED -> DropReason.RATCHET_RESET_FLOORED
-                else -> DropReason.DECRYPT_FAILED
-            }
+        val reason = dropReasonOf(outcome)
+        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) return onDowngradeDrop(env, me, now, authenticated)
         metrics.onDropped(reason)
         // The header fields are the whole diagnosis for these: EPOCH_GONE says only "we could not find a
         // base key", and which one — our local epoch `pe`, or the signed prekey when `pe` is 0 — is what
@@ -4017,6 +4190,137 @@ class InboundPipeline(
                 initEph = r?.init?.eph,
                 generation = generation,
             )
+        }
+    }
+
+    /**
+     * [onRatchetFailure]'s downgrade refusal. Only a signed frame counts (`RATCHET_DOWNGRADE_REFUSED`, `pqDowngradeRefused`,
+     * the log line) and may reach [onDowngradeRefused]: an unsigned v3 tick carrying a classical init is anyone's bytes on the
+     * air, so it is counted as `UNSIGNED_REFUSED` and nothing else (the stage 3 reviews).
+     */
+    private suspend fun onDowngradeDrop(
+        env: RelayEnvelope,
+        me: String,
+        now: Long,
+        authenticated: Boolean,
+    ) {
+        if (!authenticated) {
+            metrics.onDropped(DropReason.UNSIGNED_REFUSED)
+            return
+        }
+        // The lock binds only the keep set (revision 10): a pinned stranger's classical init that would replace a
+        // post-quantum root is dropped with no count and no reset.
+        if (!pqLocked(env.senderId)) {
+            metrics.onDropped(DropReason.RATCHET_CLASSICAL_REFUSED)
+            return
+        }
+        metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
+        metrics.onPqDowngradeRefused()
+        Log.w(TAG, "refused a classical init from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+        onDowngradeRefused(env, me, now)
+    }
+
+    /** Whether [nodeId] is locked (the pqxdh contract §8, revision 10): its post-quantum key pinned and it in the keep set. */
+    private suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId) && pqKeepSet().keeps(nodeId)
+
+    /**
+     * Whether [session] is a post-quantum root of our own — our v4 init still unanswered, or one the peer answered (the
+     * pqxdh contract §8, revision 11): that init is already what a locked peer must take, and it takes it, so a reset of
+     * ours on top would only re-root past it. Not our own classical init: the locked peer refuses that one too, and our
+     * reset (v4 toward a ready peer) is what ends the wait.
+     */
+    private fun meetsOwnInit(session: RatchetEngine.SessionState): Boolean = session.weAreInitiator && session.rootIsPq
+
+    /** The drop reason a typed DM open failure is counted under ([onRatchetFailure]). */
+    private fun dropReasonOf(outcome: RatchetEngine.OpenOutcome): DropReason =
+        when (outcome) {
+            RatchetEngine.OpenOutcome.Failed.NO_SESSION -> DropReason.RATCHET_NO_SESSION
+            RatchetEngine.OpenOutcome.Failed.EPOCH_GONE -> DropReason.RATCHET_EPOCH_GONE
+            RatchetEngine.OpenOutcome.Failed.DUPLICATE -> DropReason.RATCHET_DUPLICATE
+            RatchetEngine.OpenOutcome.Failed.BAD_HEADER -> DropReason.RATCHET_BAD_HEADER
+            RatchetEngine.OpenOutcome.Failed.AEAD_FAIL -> DropReason.RATCHET_AEAD_FAIL
+            RatchetEngine.OpenOutcome.Failed.RESET_FLOORED -> DropReason.RATCHET_RESET_FLOORED
+            RatchetEngine.OpenOutcome.Failed.DOWNGRADE_REFUSED -> DropReason.RATCHET_DOWNGRADE_REFUSED
+            else -> DropReason.DECRYPT_FAILED
+        }
+
+    /**
+     * The lock's v1 half (the pqxdh contract §8, revisions 1 and 10): a v1 DM addressed to us from a peer whose
+     * post-quantum key is pinned and that is in our keep set is refused, counted (`RATCHET_DOWNGRADE_REFUSED`,
+     * `pqDowngradeRefused`), and true; a group v1 frame is still accepted, since a group with a pre-ratchet member
+     * stays classical. A refusal feeds [onDowngradeRefused] only when its `sentAt` (the sender's clock) is at or after
+     * the pin (our clock) less [Protocol.MAX_FUTURE_SKEW_MS]: a v1 DM older than the pin is the peer's past, re-served,
+     * never evidence it still downgrades.
+     */
+    private suspend fun refusesV1Dm(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+        me: String,
+        signed: Boolean,
+    ): Boolean {
+        val dmToUs = env.group == null && env.recipientId == me
+        if (enc.v > EncEnvelope.MAX_SUPPORTED_VERSION || !dmToUs) return false
+        val pin = pqKeys.pin(env.senderId) ?: return false
+        // A pinned stranger isn't locked (revision 10): its v1 DM opens as before.
+        if (!pqKeepSet().keeps(env.senderId)) return false
+        metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
+        metrics.onPqDowngradeRefused()
+        Log.w(TAG, "refused a v1 DM from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+        // The wall clock the ratchet's floors are stamped on, as the v2 open path takes it.
+        if (signed && env.sentAt >= pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS) onDowngradeRefused(env, me, System.currentTimeMillis())
+        return true
+    }
+
+    /**
+     * A counted downgrade refusal from [env]'s sender (the pqxdh contract §8, revision 1, the maintainer's decision): the
+     * threshold-one post-quantum reset. Signed frames only (the caller's), and only as evidence about the session we hold
+     * now: [isLiveEvidence]'s era gate (pz9g, gcrd), so a re-served classical frame from before our own reset never fires
+     * another. Not ready toward the sender — a locked stranger whose prekey the pool evicted, or one aged past 28 days —
+     * raises one want for its `pqkeys` instead (revision 8), which the reset can follow on the next refusal once it lands.
+     * Ready, the reset goes at once within today's floors: our 6 h undecryptable floor
+     * ([RatchetSessions.downgradeResetDue]), and [sendSessionReset]'s qerd declines and the receiver's minute. It is v4,
+     * so the peer re-seals what it sent us under the new root and the refused frame's message comes back.
+     */
+    private suspend fun onDowngradeRefused(
+        env: RelayEnvelope,
+        me: String,
+        now: Long,
+    ) {
+        val sender = env.senderId
+        val session = ratchet.sessionFor(sender)
+        if (session != null && !isLiveEvidence(env, session, now)) {
+            Log.d(TAG, "downgrade gate: ${env.id} from $sender pre-era sentAt=${env.sentAt} establishedAt=${session.establishedAt}")
+            return
+        }
+        // Our own post-quantum init is what the peer must take (revision 11, [meetsOwnInit]): a reset of ours on top would
+        // only re-root past it.
+        if (session != null && meetsOwnInit(session)) {
+            Log.d(TAG, "downgrade gate: ${env.id} from $sender meets our own init, which the peer adopts")
+            return
+        }
+        if (!PqReadiness.ready(pqOn(), pqKeys.keys(sender)?.version, clock())) {
+            Log.d(TAG, "downgrade gate: not ready toward $sender, asking for its pqkeys")
+            onDowngradeWant(sender)
+            return
+        }
+        if (!ratchet.downgradeResetDue(sender, now)) return
+        // The pqxdh contract §8, revision 16: a direct contact (accepted, verified, or a DM the user wrote) gets the at-once
+        // reset uncapped; a peer kept only through a group draws on one budget shared by all of them. Past it, the 3-frame
+        // heuristic decides, and the decline is counted.
+        // As for the heuristic's reset: the sender's re-seal of this very frame keeps its id, which the router would
+        // otherwise dedup for ten minutes (#347's guard). Whichever path answers below, the 3-frame fallback included.
+        reopenFrame(env.id, sender)
+        val budgeted = !isAccepted(sender, me)
+        if (budgeted && !groupOnlyResets.take(now)) {
+            metrics.onPqDowngradeResetDeclined()
+            Log.d(TAG, "downgrade gate: $sender is kept only through a group and the hour's resets are spent")
+            maybeRequestReset(env, me, now)
+            return
+        }
+        sendSessionReset(sender, me, now, RatchetSessions.ResetCause.UNREADABLE)?.let {
+            // A reset that sealed nothing (qerd declined it) spends nothing of the shared budget (the stage 3 crypto review).
+            if (budgeted) groupOnlyResets.refund(now)
+            Log.d(TAG, "no post-quantum reset to $sender: $it")
         }
     }
 
@@ -5957,6 +6261,7 @@ class InboundPipeline(
                 now,
                 scheme,
                 rideOwnFirstContact,
+                named = withReads.content::encode,
             )
         val tagged =
             when (outcome) {
@@ -5984,7 +6289,7 @@ class InboundPipeline(
                     return ReceiptSeal.CANNOT_SEAL
                 }
             }
-        if (scheme == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        if (tagged.env.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         originateTick(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -6624,10 +6929,10 @@ class InboundPipeline(
             pqDropped.note(sender, env.id, wire.signed.size, now)
             return refusePqKeys(env, clockRefusal, "version ${content.version} is outside our clock's window")
         }
-        // Step 4's order: the pin's version floor, which outlives an evicted frame, or the frame held.
+        // Step 4's order: the pin's version floor, which outlives an evicted frame, or the frame held. With no frame held, the
+        // floor's own version is the evicted frame re-served, and it re-pins (`PeerPqRepository.staleFor`).
         val pinned = pqKeys.pin(sender)
-        val floor = maxOf(pinned?.versionFloor ?: Long.MIN_VALUE, pqKeys.keys(sender)?.version ?: Long.MIN_VALUE)
-        if (content.version <= floor) {
+        if (pqKeys.staleFor(content.version, pinned?.versionFloor, pqKeys.keys(sender)?.version)) {
             metrics.onDropped(DropReason.PQKEYS_STALE)
             return
         }
@@ -7587,6 +7892,9 @@ class InboundPipeline(
          */
         private const val REJOIN_REKEY_FLOOR_MS = 60 * 60_000L
 
+        /** Threshold-one resets an hour toward peers kept only through a group, all of them together (§8, revision 16). */
+        internal const val GROUP_ONLY_RESETS_PER_HOUR = 4
+
         /**
          * The v2 DM failures that feed the session-reset heuristic (ADR 023) — the ratchet outcomes that
          * can mean "this pair's state has diverged".
@@ -7598,6 +7906,7 @@ class InboundPipeline(
          * chain desync, which the three purge sites now fix at the source. RESET_FLOORED is out (ADR 2026-11.sfms): the peer
          * asked to re-root inside our floor, which says nothing is diverged; the frame is held and re-opened instead.
          */
+
         @VisibleForTesting
         internal val RESET_TRIGGERING_DROPS =
             setOf(

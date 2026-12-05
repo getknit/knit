@@ -225,6 +225,8 @@ internal class RatchetDmVectors(
             for (case in headerBounds()) add(case)
             for (case in keyRefusals()) add(case)
             for (case in pipelineRefusals()) add(case)
+            // The post-quantum cases (the pqxdh contract's Vectors), appended: every case above does not move.
+            for (case in RatchetPqNegatives(alice, bob, aliceSpk1, bobSpk1, t0).negatives()) add(case)
         }
 
     private suspend fun headerBounds(): List<JsonObject> {
@@ -391,6 +393,8 @@ internal class RatchetDmVectors(
             put("group", RatchetGroupVectors.formatJson())
             // Stage 5's carol section, after every earlier key (which do not move).
             put("carol", RatchetCarolVectors.formatJson())
+            // The post-quantum transcripts (dmV4, and the v4 negatives), after every earlier key, which do not move.
+            put("pq", RatchetPqTranscripts.formatJson())
         }
 
     companion object {

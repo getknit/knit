@@ -6,6 +6,7 @@ import app.getknit.knit.mesh.KeyExchange
 import app.getknit.knit.mesh.MeshMetrics
 import app.getknit.knit.mesh.Peer
 import app.getknit.knit.mesh.PqAnswerGate
+import app.getknit.knit.mesh.PqAskPlanner
 import app.getknit.knit.mesh.StoredPqKeys
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
@@ -53,6 +54,9 @@ class KeyExchangePqTest {
         var wants: List<PqWant> = emptyList()
         val capable = HashSet<String>()
         val accepts = HashSet<String>()
+
+        // The authors whose classical key the pin store lacks; every other id reads as pinned.
+        val unpinned = HashSet<String>()
         val stored = HashMap<String, StoredPqKeys>()
         val storeReads = CopyOnWriteArrayList<String>()
         val metrics = MeshMetrics()
@@ -75,6 +79,7 @@ class KeyExchangePqTest {
                 maxPqAsks = maxPqAsks,
                 pqAnswers = gate,
                 acceptsPeer = { it in accepts },
+                pinned = { it !in unpinned },
             )
 
         init {
@@ -83,7 +88,7 @@ class KeyExchangePqTest {
                     received.add(frame)
                     if (frame.envelope.type == FrameType.KEY_REQ) {
                         val req = WireCodec.decodePayload<KeyReqContent>(frame.envelope.payload)!!
-                        exchange.onRequest(req.nodeIds, req.pq, frame.fromNodeId)
+                        exchange.onRequest(req.nodeIds, req.pq, frame.fromNodeId, proven = true)
                     }
                 }
             }
@@ -147,13 +152,105 @@ class KeyExchangePqTest {
             h.transport.connect(x.transport)
             h.capable += "x"
             h.stored[A] = StoredPqKeys(pqFrame(A, 4), 4)
+            h.accepts += "r"
 
-            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "r")
-            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 3)), "r") // the barrier: a want it can answer
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "r", proven = true)
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 3)), "r", proven = true) // the barrier: a want it can answer
 
             assertEquals("only the answerable want was served", 1, r.pqFrames().size)
             assertEquals("a pq ask is never forwarded", 0, x.asks().size)
             assertEquals("and records nothing", 0, h.exchange.pqAskCount())
+        }
+
+    /**
+     * The pqxdh contract §5, revision 10: to an asker outside its keep set a holder answers for its own id alone — a stranger
+     * probing guessed ids learns nothing of whose frames it keeps. A kept asker gets the frames it holds for others.
+     */
+    @Test
+    fun aHolderAnswersAStrangerOnlyForItsOwnId() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = backgroundScope.node("h")
+            val stranger = backgroundScope.node("s")
+            val kept = backgroundScope.node("k")
+            h.transport.connect(stranger.transport)
+            h.transport.connect(kept.transport)
+            h.stored[A] = StoredPqKeys(pqFrame(A, 5), 5)
+            h.stored["h"] = StoredPqKeys(pqFrame("h", 5), 5)
+
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5), PqWant("h", 5)), "s")
+            assertEquals("the stranger gets the holder's own frame alone", 1, stranger.pqFrames().size)
+            assertEquals(
+                "h",
+                stranger
+                    .pqFrames()
+                    .single()
+                    .envelope.senderId,
+            )
+
+            h.accepts += "k"
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "k", proven = true)
+            assertEquals("a kept asker is answered for others too", 1, kept.pqFrames().size)
+        }
+
+    /**
+     * The pqxdh contract §5, revision 12: an unproven link's id is only a claim (#232), so an asker on one is a stranger
+     * whatever kept id it claims — answered for the holder's own id alone, and charged to the overall bucket.
+     */
+    @Test
+    fun anUnprovenLinkClaimingAKeptIdIsAnsweredOnlyForTheHoldersOwnId() =
+        runTest(UnconfinedTestDispatcher()) {
+            val own = pqFrame("h", 5)
+            val cost = (own.signed.size + own.sig.size).toLong()
+            // An overall bucket of exactly one frame: a stranger's answer spends it, a kept one's never would.
+            val h = backgroundScope.node("h", gate = PqAnswerGate(burstBytes = 10 * cost, globalBurstBytes = cost))
+            val k = backgroundScope.node("k")
+            h.transport.connect(k.transport)
+            h.accepts += "k"
+            h.stored[A] = StoredPqKeys(pqFrame(A, 5), 5)
+            h.stored["h"] = StoredPqKeys(own, 5)
+
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5), PqWant("h", 5)), "k", proven = false)
+            assertEquals("its own frame alone", listOf("h"), k.pqFrames().map { it.envelope.senderId })
+            h.exchange.onRequest(emptyList(), listOf(PqWant("h", 5)), "k2", proven = false)
+            assertEquals("the unproven answer spent the overall bucket", 1L, h.metrics.keys().keysServed)
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "k", proven = true)
+            assertEquals("proven, it is kept again: answered for others", listOf("h", A), k.pqFrames().map { it.envelope.senderId })
+        }
+
+    /**
+     * The blobs follow-up: an unproven asker is budgeted and memoed apart from the id it claims. A link claiming kept K
+     * that drains its own bucket leaves the real K's untouched: proven, K is still answered for a third author.
+     */
+    @Test
+    fun anUnprovenClaimantNeverDrainsTheRealPeersBudget() =
+        runTest(UnconfinedTestDispatcher()) {
+            val own = pqFrame("h", 5)
+            val cost = (own.signed.size + own.sig.size).toLong()
+            // One frame's worth (and a little slack: another author's frame is a few bytes longer) per asker.
+            // A one-second refill, well inside the serve memo's 25 s, so a refilled bucket can't hide a shared memo.
+            val h =
+                backgroundScope.node(
+                    "h",
+                    gate = PqAnswerGate(burstBytes = cost + cost / 2, globalBurstBytes = 100 * cost, refillWindowMs = 1_000),
+                )
+            val k = backgroundScope.node("k")
+            h.transport.connect(k.transport)
+            h.accepts += "k"
+            h.stored["h"] = StoredPqKeys(own, 5)
+            h.stored[A] = StoredPqKeys(pqFrame(A, 5), 5)
+
+            h.exchange.onRequest(emptyList(), listOf(PqWant("h", 5)), "k", proven = false)
+            h.exchange.onRequest(emptyList(), listOf(PqWant("h", 5)), "k", proven = false)
+            assertEquals("the claimant's repeat is held back (its own memo and bucket)", 1, k.pqFrames().size)
+
+            // Budgeted apart: the real K's bucket is untouched, so it is answered for a third author at once.
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "k", proven = true)
+            assertEquals("the real K's bucket is untouched", listOf("h", A), k.pqFrames().map { it.envelope.senderId })
+
+            // Memoed apart: inside the claimant's memo window, the real K's ask for the same frame is still served.
+            clock += 1_000
+            h.exchange.onRequest(emptyList(), listOf(PqWant("h", 5)), "k", proven = true)
+            assertEquals("the real K's memo is its own", listOf("h", A, "h"), k.pqFrames().map { it.envelope.senderId })
         }
 
     @Test
@@ -164,8 +261,9 @@ class KeyExchangePqTest {
             r.transport.connect(h.transport)
             h.stored[A] = StoredPqKeys(pqFrame(A, 5, signedBytes = PqKeysContent.MAX_SIGNED_BYTES + 1), 5)
             h.stored[B] = StoredPqKeys(pqFrame(B, 5, signedBytes = PqKeysContent.MAX_SIGNED_BYTES), 5)
+            h.accepts += "r" // a kept asker: a stranger gets the holder's own id alone (revision 10)
 
-            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 1), PqWant(B, 1)), "r")
+            h.exchange.onRequest(emptyList(), listOf(PqWant(A, 1), PqWant(B, 1)), "r", proven = true)
 
             assertEquals(listOf(B), r.pqFrames().map { it.envelope.senderId })
         }
@@ -192,7 +290,8 @@ class KeyExchangePqTest {
             val asker = backgroundScope.node("asker")
             holder.transport.connect(asker.transport)
             authors.forEach { holder.stored[it] = StoredPqKeys(pqFrame(it, 1), 1) }
-            holder.exchange.onRequest(emptyList(), authors.map { PqWant(it, 1) }, "asker")
+            holder.accepts += "asker"
+            holder.exchange.onRequest(emptyList(), authors.map { PqWant(it, 1) }, "asker", proven = true)
             assertEquals("a reader takes the first 32", authors.take(32), asker.pqFrames().map { it.envelope.senderId })
         }
 
@@ -205,16 +304,17 @@ class KeyExchangePqTest {
             h.transport.connect(r.transport)
             h.transport.connect(s.transport)
             h.stored[A] = StoredPqKeys(pqFrame(A, 5), 5)
+            h.accepts += listOf("r", "s")
             val want = listOf(PqWant(A, 5))
 
-            h.exchange.onRequest(emptyList(), want, "r")
-            h.exchange.onRequest(emptyList(), want, "r")
-            h.exchange.onRequest(emptyList(), want, "s") // another asker is not held by r's memo
+            h.exchange.onRequest(emptyList(), want, "r", proven = true)
+            h.exchange.onRequest(emptyList(), want, "r", proven = true)
+            h.exchange.onRequest(emptyList(), want, "s", proven = true) // another asker is not held by r's memo
             assertEquals(1, r.pqFrames().size)
             assertEquals(1, s.pqFrames().size)
 
             clock = 1_000
-            h.exchange.onRequest(emptyList(), want, "r")
+            h.exchange.onRequest(emptyList(), want, "r", proven = true)
             assertEquals("past the window it goes again", 2, r.pqFrames().size)
         }
 
@@ -233,21 +333,22 @@ class KeyExchangePqTest {
             h.transport.connect(r.transport)
             h.transport.connect(s.transport)
             frames.forEachIndexed { i, f -> h.stored["author${i + 1}"] = StoredPqKeys(f, 1) }
+            h.accepts += listOf("r", "s")
             val all = (1..6).map { PqWant("author$it", 1) }
 
-            h.exchange.onRequest(emptyList(), all, "r")
+            h.exchange.onRequest(emptyList(), all, "r", proven = true)
             assertEquals(
                 "three frames' worth, then nothing",
                 listOf("author1", "author2", "author3"),
                 r.pqFrames().map { it.envelope.senderId },
             )
-            h.exchange.onRequest(emptyList(), all, "r")
+            h.exchange.onRequest(emptyList(), all, "r", proven = true)
             assertEquals("a repeat asker buys nothing more", 3, r.pqFrames().size)
-            h.exchange.onRequest(emptyList(), all, "s")
+            h.exchange.onRequest(emptyList(), all, "s", proven = true)
             assertEquals("another asker has its own budget", 3, s.pqFrames().size)
 
             clock = 1_000 // a third of the window: one frame's worth back
-            h.exchange.onRequest(emptyList(), all, "r")
+            h.exchange.onRequest(emptyList(), all, "r", proven = true)
             assertEquals(listOf("author4"), r.pqFrames().drop(3).map { it.envelope.senderId })
         }
 
@@ -256,7 +357,8 @@ class KeyExchangePqTest {
         runTest(UnconfinedTestDispatcher()) {
             val frame = pqFrame(A, 5)
             val cost = (frame.signed.size + frame.sig.size).toLong()
-            val h = backgroundScope.node("h", gate = PqAnswerGate(burstBytes = 10 * cost, globalBurstBytes = 2 * cost))
+            // The author itself: a stranger is answered for the holder's own id alone (revision 10).
+            val h = backgroundScope.node(A, gate = PqAnswerGate(burstBytes = 10 * cost, globalBurstBytes = 2 * cost))
             val askers = (1..3).map { backgroundScope.node("sybil$it") }
             askers.forEach { h.transport.connect(it.transport) }
             h.stored[A] = StoredPqKeys(frame, 5)
@@ -283,7 +385,7 @@ class KeyExchangePqTest {
             val kept = backgroundScope.node("kept")
             a.transport.connect(kept.transport)
             a.accepts += "kept"
-            a.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "kept")
+            a.exchange.onRequest(emptyList(), listOf(PqWant(A, 5)), "kept", proven = true)
             assertEquals("a peer the author keeps is still answered", 1, kept.pqFrames().size)
 
             // An asker the author doesn't keep: linked to it, and to a CAP_PQ neighbour that holds the frame.
@@ -293,6 +395,7 @@ class KeyExchangePqTest {
             u.transport.connect(h.transport)
             u.capable += listOf(A, "h")
             h.stored[A] = StoredPqKeys(frame, 5)
+            h.accepts += "u" // the neighbour keeps u, so it answers for A (revision 10)
             u.wants = listOf(PqWant(A, 5))
             u.exchange.onPqTick()
             clock = GRACE_MS
@@ -403,6 +506,91 @@ class KeyExchangePqTest {
             r.exchange.onNeighborAdded(Peer(A))
             assertEquals("the author, linked now, is asked at once", listOf(PqWant(A, 5)), a.pqAsked())
         }
+
+    /**
+     * `MeshManager.reofferToNeighbors`, the 60 s round: [KeyExchange.onPqTick] once, then [KeyExchange.reaskMissing] for each
+     * neighbour linked all along. It once handed each to [KeyExchange.onNeighborAdded], whose link-up waiver asked every
+     * `CAP_PQ` neighbour not yet asked this round in the one tick (the pqkeys lab).
+     */
+    @Test
+    fun reOffersInsideTheCooldownAskNoNewHolderAndALinkUpAsksTheNewcomerAlone() =
+        runTest(UnconfinedTestDispatcher()) {
+            val r = backgroundScope.node("r")
+            val holders = (1..3).map { backgroundScope.node("h$it") }
+            holders.forEach { r.transport.connect(it.transport) }
+            r.capable += holders.map { it.id }
+            r.wants = listOf(PqWant(A, 5))
+            r.exchange.want(B) // a profile still missing: the round re-asks it of every neighbour
+            r.reofferRound()
+            clock = GRACE_MS
+            r.reofferRound()
+            assertEquals("one capable neighbour first", 1, holders.sumOf { it.pqAsked().size })
+
+            repeat(3) {
+                clock += (COOLDOWN_MS - 1) / 3
+                r.reofferRound()
+            }
+            assertEquals("no re-offer inside the cooldown asks another holder", 1, holders.sumOf { it.pqAsked().size })
+            assertTrue("the round still re-asks the missing profile", holders.all { h -> h.asks().count { B in it.nodeIds } >= 2 })
+
+            val late = backgroundScope.node("h4")
+            r.transport.connect(late.transport)
+            r.capable += late.id
+            r.exchange.onNeighborAdded(Peer(late.id))
+            assertEquals("a genuine link-up asks the newcomer at once", listOf(PqWant(A, 5)), late.pqAsked())
+            assertEquals("and no one beside it", 1, holders.sumOf { it.pqAsked().size })
+
+            clock += 2 * COOLDOWN_MS // the newcomer's ask was the want's second: its cooldown doubled
+            r.reofferRound()
+            assertEquals("past the cooldown the ask widens", 1 + PqAskPlanner.WIDEN_FANOUT, holders.sumOf { it.pqAsked().size })
+            assertEquals("the newcomer is not asked again this round", 1, late.pqAsked().size)
+        }
+
+    @Test
+    fun aWantWhoseAuthorsProfileIsStillMissingIsNotAskedUntilItPins() =
+        runTest(UnconfinedTestDispatcher()) {
+            val r = backgroundScope.node("r")
+            val a = backgroundScope.node(A)
+            r.transport.connect(a.transport)
+            r.unpinned += A
+            r.exchange.want(A) // a frame of A's dropped for its key: the profile is asked for, still missing
+            r.wants = listOf(PqWant(A, 5))
+            r.exchange.onPqTick()
+            clock = GRACE_MS
+            r.exchange.onPqTick()
+            assertEquals("no post-quantum ask ahead of the profile it needs", 0, a.pqAsked().size)
+
+            r.unpinned -= A
+            r.exchange.onProfilePinned(A, WireEnvelope(relay = false, sig = byteArrayOf(1), signed = byteArrayOf(2)))
+            r.exchange.onPqTick() // first sight now
+            assertEquals(0, a.pqAsked().size)
+            clock += GRACE_MS
+            r.exchange.onPqTick()
+            assertEquals("asked once the profile pinned and the grace ran", listOf(PqWant(A, 5)), a.pqAsked())
+        }
+
+    /**
+     * A contact re-imported by invite or QR after a restart: pinned in the store, the proof cache cold, so the import's
+     * `want` puts it in the profile wants. Its post-quantum ask still goes out after the grace: the pin decides, not that.
+     */
+    @Test
+    fun aPinnedAuthorInTheProfileWantsIsStillAskedAfterTheGrace() =
+        runTest(UnconfinedTestDispatcher()) {
+            val r = backgroundScope.node("r")
+            val a = backgroundScope.node(A)
+            r.transport.connect(a.transport)
+            r.exchange.want(A) // the import path: pinned, nothing cached
+            r.wants = listOf(PqWant(A, 5))
+            r.exchange.onPqTick()
+            clock = GRACE_MS
+            r.exchange.onPqTick()
+            assertEquals(listOf(PqWant(A, 5)), a.pqAsked())
+        }
+
+    private suspend fun Node.reofferRound() {
+        exchange.onPqTick()
+        transport.neighbors.value.forEach { exchange.reaskMissing(it) }
+    }
 
     @Test
     fun nothingIsAskedWhilePostQuantumIsOffAndTheGraceRestartsWhenItIsOn() =

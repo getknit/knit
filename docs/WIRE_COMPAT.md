@@ -41,6 +41,10 @@ Each evolves independently; bump the right one:
   `blobhave` and `blobhas` (the blob holder query and its answer: unsigned, point-to-point, ADR 2026-10.6e5t),
   `blobprog` (a file receiver's progress report to its sender: unsigned, point-to-point, ADR 2026-10.nsr7),
   `blobcancel` (an asker withdraws its ask: unsigned, point-to-point, ADR 2026-10.nsr7),
+  `talk` (one walkie chunk sealed on the DM ratchet: unsigned, non-custodial, flooded a few hops at most,
+  `docs/VOICE_CALLS.md` §3.11), `link` (a direct link's offer or answer: signed, never flooded, custodied or relayed,
+  ADR 2026-10.a5yj, `docs/DIRECT_LINKS.md`), `pqkeys` (a phone's post-quantum keys: signed, flooded once per
+  publish, non-custodial, fetched with `keyreq`'s `pq` ask, ADR 2026-11.d97g; the precedent below),
   `gcall` and `gtalk` (the group walkie's key beacon and chunk: signed, non-custodial, relayed one hop by type and only
   once verified; in every build since 2.14.0-alpha.0, ADR 2026-11.ry36; `.agents/context/crypto.md`). The beacon's sealed `gt` payload
   gained `p` additively: absent on a here, so a here is Phase 1's bytes, and 1 on a leave, whose `k` is empty and never
@@ -60,7 +64,10 @@ Each evolves independently; bump the right one:
   `EncEnvelope.r` — `docs/FORWARD_SECRECY_RATCHET.md` — and the group sender-key form's rides
   `EncEnvelope.g` — `docs/GROUP_FORWARD_SECRECY.md`; forms split on addressing, not on `v`),
   `3` = the DM ratchet with a derived nonce (the field rides empty), a header-bound AAD and the labeled
-  `MessageContentV2` plaintext (ADR 059; `docs/FORWARD_SECRECY_RATCHET.md` §5).
+  `MessageContentV2` plaintext (ADR 059; `docs/FORWARD_SECRECY_RATCHET.md` §5),
+  `4` = the form a DM frame takes while it carries a post-quantum init (`RatchetInit.pq`), until its session
+  confirms, with the named `MessageContent` inside, never the compact one (ADR 2026-11.d97g;
+  `docs/FORWARD_SECRECY_RATCHET.md` §5). A future compact group form takes the next free number.
 - **`MessageContent.v`**: the decrypted plaintext schema (never emitted while it equals the default — which
   is why the v3 compact schema is discriminated by `EncEnvelope.v` and carries a label-0 version of its own).
 
@@ -1111,6 +1118,36 @@ text key and `FastFrameCodec` carries `signed` verbatim. `vectors/wire-v1.json` 
 30 B under a named key for the largest hash; in the room the placeholder is as public as the post. Sealed, the content
 stays private, but the seal does not pad, so a picture DM is about 30 B longer than another attachment DM and its
 length tells a carrier "picture". The iOS port reading `th`, then emitting it, is owed.
+
+**Precedent — post-quantum key agreement, five additive moves at once (`CAP_PQ`, `pqkeys`, `EncEnvelope.v = 4`, three
+nullable fields and `CTL_PQ_ROOT`; ADR 2026-11.d97g's Phase 1a and 1e, paired with knit-ios, December 2026).** Each
+move takes a route an earlier precedent opened, and nothing is parked beyond `docs/NEXT_WIRE_BREAK.md` item 17, which
+makes it mandatory at the break. (1) **The bit.** `CAP_PQ = 0x1000000` (bit 24, the next free one) rides the signed
+profile only, through `MeshManager.capabilitiesWith` and never `LOCAL_CAPABILITIES`, so no HELLO, advert or Wi-Fi Aware
+SSI carries it (`ProtocolTest`): the `CAP_DOORBELL` precedent from the other side. It is a hint to fetch, never the
+gate: a sender seals v4 on the prekey it holds. A pinned profile's `CAP_PQ` is sticky, and a peer whose post-quantum
+key is pinned keeps its ratchet bits too, whatever a newer profile says. (2) **The type.** `pqkeys` is a new `type`
+string with its own content class, added **non-custodial** by the `commons` route: `FrameType.isCustodial` is
+untouched, so no fielded build holds a row another would not, and `custody-v1.json` does not move. Unlike `commons` it
+rides the radios: flooded once per publish under a canonical `FrameId` (every build since v2.10.0 drops another shape,
+rule 7) and fetched on demand. A shipped build decodes it, relays it while it has TTL, verifies it when its sender is
+pinned, and keeps and serves nothing. At about 9 kB it never fits a fast path, LoRa's allow-list refuses it, and the
+door caps its `signed` at 10,240 bytes before decode. (3) **The version.** `EncEnvelope.v = 4` follows v3's lessons:
+`nonce` and `keys` ride empty, never left out, so every older decoder shape still decodes, and therefore carries, a v4
+envelope and drops it locally (`UNKNOWN_ENVELOPE_VERSION`;
+`InboundPipelineTest.anEnvelopeOfAnUnknownVersionIsDroppedLocallyAndStillCarried` asserts both halves, where the older
+case asserted only the drop). Every reader of `v` moved together: `EncEnvelope.isDmRatchetVersion` admits 4, so
+`ScopeFrames.eligibleForDm` carries a v4 DM on the spool. v4 is a DM form by rule, as v3 is: a v4 without the DM
+header, or a v2 or v3 init carrying `pq`, is `RATCHET_BAD_HEADER`. ADR 059 had earmarked the number for a compact group
+form, which now takes the next free one. Once a session confirms its frames are v2 and v3 byte for byte, so the steady
+state costs nothing. (4) **The fields.** `RatchetInit.pq`, `ProfileContent.pqv` and `KeyReqContent.pq`, each nullable,
+declared after every existing field and elided when absent (rule 1), so no fixture moved (`WireSerializationTest`: a
+frame without them is byte for byte what it was). `PqInit` and `PqWant` are nested types whose fields are all required
+(rule 6). An older reader ignores all three, and a shipped build answers a `keyreq`'s `nodeIds` as before. (5) **The
+ctl.** `CTL_PQ_ROOT = 14`, the next free value, is sent only inside a v4 session, which no older build opens. *Metadata
+cost:* a `pqkeys` frame names its sender in the clear, as a profile does, about 9 kB a week per phone. A session's
+first frames grow by about 1.6 kB until it confirms, which tells a carrier that a new or re-rooted post-quantum session
+exists between a pair it already sees; nothing after that.
 
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that

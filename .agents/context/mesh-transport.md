@@ -600,7 +600,10 @@ link. The lab's `LabTransport` keeps the same memo (`dupSkipped`), so the box st
 (`SideChannelLabTest.aFrameCrossesEachPipeOnce`). ADR 2026-09.6nmy. The invariant holds only if a frame marked on
 the way in reaches the router: a link's reader therefore waits for room in the plane's inbound queue instead of
 dropping, the wait a suspension `FramedLink.close()` cancels, and marks the crossing after the hand-off and only while
-its link is still the plane's (`LinkInbound`, `LinkCrossings.firstCrossingIf`; ADR 2026-11.43f7, #331).
+its link is still the plane's (`LinkInbound`, `LinkCrossings.firstCrossingIf`; ADR 2026-11.43f7, #331). A `pqkeys` frame
+written point to point (`relay = false`, `KeyExchange`'s answer to a `keyreq`) keys apart from its flood (`FrameKey`'s
+`a:` namespace), so the memo never withholds an answer because the flood crossed: the asker may have dropped the flood
+unread and reopened its id (`InboundPipeline.reopenPqKeysFor`). A profile keeps its flood's key.
 
 The loops around the radio no longer poll on a fixed short tick: `scanLoop`'s paused branch waits 60 s while
 the adapter is off (the `STATE_ON` receiver wakes it) and the longest connect watchdog + 3 s while a connect is in

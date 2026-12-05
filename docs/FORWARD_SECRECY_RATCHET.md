@@ -7,7 +7,8 @@ crypto scheme; `mesh/crypto/ratchet/` is the reference implementation and
 `RatchetCryptoTest`/`RatchetEngineTest` are the executable anchors (an iOS/CryptoKit port implements
 this file, not the Kotlin). Crypto scheme **v3** (ADR 059, 2026-08-29) is this same ratchet — chain, epochs,
 header and bootstrap unchanged — with a derived nonce, a header-bound AAD and a compact plaintext; §4, §5
-and §6 carry the deltas inline rather than as a separate document.
+and §6 carry the deltas inline rather than as a separate document. Scheme **v4** (ADR 2026-11.d97g, 2026-12-04)
+is the form a session's first frames take when its root mixes in an ML-KEM-1024 secret; §2.1, §5 and §7 carry it.
 
 ## 1. Why, and why this shape
 
@@ -73,6 +74,12 @@ downgraded — outbound falls back to v1). A prekey whose signature verifies but
 public key (a low-order point, #172) is treated exactly as an absent one: it is not pinned, and a newer profile
 carrying it clears the pin. A seal that still meets a refused key — a prekey pinned before this rule, or a peer
 identity key — is "cannot seal", never an error: the sender takes the same fallback it takes without a prekey.
+
+**Not for a locked peer** (ADR 2026-11.d97g, Phase 1e). Once a peer's post-quantum identity key is pinned from
+its first verified `pqkeys` frame, the peer is *locked*: a newer profile carrying `prekey = null`, or without
+`CAP_RATCHET` / `CAP_CRYPTO_V3`, clears neither the prekey pin nor the ratchet bits, and nothing falls back to v1.
+A DM to a locked peer is sealed post-quantum, or on a classical root already held until it re-roots, or it waits.
+The lock is what keeps a forger from talking a pinned peer back to a classical scheme; its receive half is §7.
 
 ## 3. Session bootstrap (X3DH, no one-time prekeys)
 
@@ -221,9 +228,28 @@ would carry, which is the per-build custody rule ADR 006 forbids. The plaintext 
 `MessageContentV2` schema (integer keys, raw ids; `mesh/crypto/MessageContentV2.kt`), discriminated by the
 envelope version, with a reserved label-0 version of its own. Old builds: decode, `v > MAX_SUPPORTED_VERSION`,
 `UNKNOWN_ENVELOPE_VERSION`, carry. Group form stays v2 — and v3 is the DM form *by rule*: a group-addressed
-v3 envelope is `RATCHET_BAD_HEADER` on every v3 build, so a compact group form is a v4 (roster-gated), never a
-v3 variant. Resets and group-key ctl DMs stay v2; `MessageContentV2` reserves label 13 for a raw-seed `gk`
-and label 12 for length padding, both additive under `ignoreUnknownKeys`.
+v3 envelope is `RATCHET_BAD_HEADER` on every v3 build, so a compact group form is a new version (roster-gated),
+never a v3 variant. That version is the next free one, not 4: v4 is the post-quantum init form below. Resets and
+group-key ctl DMs stay v2; `MessageContentV2` reserves label 13 for a raw-seed `gk` and label 12 for length
+padding, both additive under `ignoreUnknownKeys`.
+
+`EncEnvelope` **v4** (ADR 2026-11.d97g, Phase 1a; `MAX_SUPPORTED_VERSION = 4`, `EncEnvelope.VERSION_DM_PQ`) is the
+form of a DM frame that carries a **post-quantum init**, and of no other frame:
+
+```
+EncEnvelope { v = 4, nonce = h'', ct, keys = [], r: RatchetHeader }   // the named MessageContent, never the compact one
+RatchetInit  { eph, pkid, at, pq: PqInit { kpkid: Int, kct: bytes(1568) } }   // pq: nullable, declared last
+sessionRoot = HKDF-SHA256(ikm = 0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3 ‖ ss_kem, salt = 0*32, info = "knit/dm/v4/pqxdh", L = 32)
+ss_kem      = ML-KEM-1024.Decaps(the private key for kpkid, kct)
+```
+
+The initiator's frames are v4 from the init until the session confirms (messages, ticks, ctl and seed DMs,
+resets), then v2 and v3 exactly as above under the post-quantum root; the seal picks the version from the session
+row, never from the caller. The KEM prekey comes from the peer's `pqkeys` frame, not its profile, and `kpkid` has
+its own id space. The AAD binds a 140-byte v4 header binding (`knit/dm/v4/hdr`, carrying `kpkid` and `SHA-256(kct)`)
+and the nonce derives under `knit/dm/v4/nonce`. A v2 or v3 init carrying `pq`, and a v4 without it, are bad headers.
+Old builds: decode, `UNKNOWN_ENVELOPE_VERSION`, carry. The full rules (readiness, the downgrade lock, the re-root) are
+the ADR's 2026-12-04 amendment and the pqxdh contract it cites.
 
 Capability gating: `Protocol.CAP_RATCHET = 0x10` (append-only). Outbound v2 requires the peer's
 pinned, authenticated profile to carry **both** the capability bit **and** a valid `PrekeyInfo` —
@@ -277,6 +303,28 @@ skipped-key path absorbs.
   2× custody TTL) so its in-flight epochs still open; numbering monotone, no collisions. They open
   read-only (§4): the winner never takes the loser's pre-adoption epoch as its DH base, and seals
   against the loser's SPK, init attached, until the loser answers under the winning root.
+  **The kind rule comes first** (ADR 2026-11.d97g): a post-quantum init (v4, §5) beats a classical one whatever
+  the ids, and only two inits of one kind race by node id. A side that adopts the peer's post-quantum init over its
+  own classical one re-seals its whole unacked 24 h window (never filtered by its init's stamp), which a locked peer
+  refused, and never reclaims that root; a race resolved over one's own pending re-root or reset re-seals the same
+  window, won or lost; a v4 loser's frames still open read-only by decapsulating its `kct`.
+- **The downgrade lock** (ADR 2026-11.d97g, Phase 1e). From a peer whose post-quantum identity key is pinned (§2.1),
+  a classical init (a v2 or v3 frame carrying one, or a v1 DM addressed to us) never establishes, replaces or races a
+  session, past the idempotence anchor, the held-root paths and the staleness checks, so frames of a classical
+  session already answered still open. The lock binds only a peer in the keep set. A signed, live refusal in the
+  session's current era sends the v4 reset at once (a threshold of 1, inside the 6 h floor and the declines below) —
+  uncapped to a direct contact, and to a peer kept only through a group within one shared budget of 4 an hour, past
+  which the 3-frame heuristic decides. An existing classical session between two phones that hold each other's
+  post-quantum keys **re-roots**: a `FLAG_RESET` v4 init whose content is `CTL_PQ_ROOT` (14) and nothing else,
+  replaced through the ordinary path below with none of a reset's side effects (no re-seal, no seed flush, no echo).
+  Unlike a reset, the re-rooting side abandons nothing: it numbers its new epochs past **every epoch it still holds**
+  for the peer (never re-minting a key the draining root's frames are sealed against) and keeps its receive state, so
+  the old root drains on both sides. A re-root that replaces its own pending classical reset carries
+  `CTL_SESSION_RESET` instead (the peer runs its reset arm), and one that replaces any pending classical init of its
+  own re-seals its unacked 24 h window under the new root — best effort: the re-seal is launched in memory after the
+  re-root floods, and a restart before it runs loses it; the peer's downgrade reset (`CTL_SESSION_RESET`, which runs
+  our `resealUnacked`) is the backstop. A re-root stamps `lastResetSentAt`, so the peer's floor
+  applies, but not `lastUnreadableResetAt`, which the 6 h floor reads.
 - **Init idempotence.** A session's resolved peer-init is remembered by its ephemeral key
   (`peerInitEphPub`). Re-served copies — which outlive the resolution by up to the custody TTL, and
   can carry a *newer* timestamp than the session they lost to — match the anchor and are treated as

@@ -103,9 +103,16 @@ class PeerPqRepositoryTest : RoomDbTest() {
             assertNull(repo.keys("s"))
 
             assertEquals(PeerPqRepository.Stored.STALE, repo.storeFrame("s", version = 150))
-            assertEquals(PeerPqRepository.Stored.STALE, repo.storeFrame("s", version = 200))
             assertNull("nothing rolled back", repo.keys("s"))
             assertEquals(200L, repo.pin("s")?.versionFloor)
+            // The evicted frame itself, re-served: it re-pins (the floor's own version, no frame held).
+            assertEquals(PeerPqRepository.Stored.UPDATED, repo.storeFrame("s", version = 200, kemId = 2))
+            assertEquals(2, repo.keys("s")?.kemId)
+            assertEquals(
+                "held again: the same version is stale",
+                PeerPqRepository.Stored.STALE,
+                repo.storeFrame("s", version = 200, kemId = 2),
+            )
             assertEquals(PeerPqRepository.Stored.UPDATED, repo.storeFrame("s", version = 300, kemId = 3))
             assertEquals(300L, repo.pin("s")?.versionFloor)
         }
@@ -174,5 +181,22 @@ class PeerPqRepositoryTest : RoomDbTest() {
             val rows = repo.wantRows().sortedBy { it.nodeId }
 
             assertEquals(listOf(PqWantRow("pq-held", 50, 40), PqWantRow("pq-none", 60, null)), rows)
+        }
+
+    /**
+     * The stage 3 security review: a pinned peer whose row a full-row writer clobbered back to a profile without `CAP_PQ`
+     * is still a want row, since the send-side lock reads the pin and would park its DMs with no ask behind them.
+     */
+    @Test
+    fun aPinnedPeerIsAWantRowEvenWhenItsRowLostTheBit() =
+        runTest {
+            val peers = db.peerDao()
+            peers.upsert(PeerEntity("clobbered", capabilities = Protocol.CAP_RATCHET))
+            peers.upsert(PeerEntity("classical", capabilities = Protocol.CAP_RATCHET))
+            val repo = PeerPqRepository(db, poolMaxBytes = 0)
+            repo.storeFrame("clobbered", version = 40)
+            repo.boundPool { false }
+
+            assertEquals(listOf(PqWantRow("clobbered", null, null)), repo.wantRows())
         }
 }

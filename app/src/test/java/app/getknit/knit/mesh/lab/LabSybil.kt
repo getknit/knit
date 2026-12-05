@@ -1,9 +1,16 @@
 package app.getknit.knit.mesh.lab
 
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.KeyReqContent
+import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqKeysContent
+import app.getknit.knit.mesh.protocol.PqPrekey
+import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RatchetHeader
@@ -171,6 +178,61 @@ class LabSybil(
         return WireEnvelope(ttl = 1, sig = party.sign(bytes), signed = bytes)
     }
 
+    // This identity's post-quantum keys (ADR 2026-11.d97g), from its own seed: an ML-DSA-87 seed and an ML-KEM-1024 one.
+    private val pqRandom = Random(seed.toLong() xor PQ_SEED_SALT)
+    private val xi = pqRandom.nextBytes(PqCrypto.MLDSA_SEED_BYTES)
+    private val kemPub by lazy { PqCrypto.mlKemPublicKey(pqRandom.nextBytes(PqCrypto.MLKEM_SEED_BYTES)) }
+    private val idkPub by lazy { PqCrypto.mlDsaPublicKey(xi) }
+
+    /**
+     * Its `pqkeys` frame at [version], stamped [sentAt], signed as a publisher signs one (the pqxdh contract §4): `kem.sig`
+     * by its Ed25519 key, `idk.sig` by ML-DSA over the bytes built from its node id and bundle. With [badIdkSig] the
+     * ML-DSA signature is noise of the right length, which only step 8's verify can refuse. Under a fresh canonical id.
+     */
+    fun pqKeys(
+        version: Long,
+        sentAt: Long = version,
+        badIdkSig: Boolean = false,
+    ): WireEnvelope {
+        val signedBytes =
+            RatchetCrypto.pqkeysSigningBytes(nodeId, party.bundle.sigPublicKey(), party.bundle.dhPublicKey(), version, 1, kemPub)
+        val idkSig = if (badIdkSig) Random(version).nextBytes(PqCrypto.MLDSA_SIG_BYTES) else PqCrypto.mlDsaSign(xi, signedBytes)
+        return signed(
+            RelayEnvelope(
+                type = FrameType.PQKEYS,
+                id = FrameId.new(),
+                senderId = nodeId,
+                sentAt = sentAt,
+                payload =
+                    WireCodec.encodePayload(
+                        PqKeysContent(
+                            version = version,
+                            kem = PqPrekey(1, kemPub, party.sign(RatchetCrypto.pqspkSigningBytes(1, kemPub))),
+                            idk = PqIdentity(idkPub, idkSig),
+                        ),
+                    ),
+            ),
+        )
+    }
+
+    /** A `keyreq` asking for [pq] alone, signed by this identity, point to point (`relay = false`) as `KeyExchange` asks. */
+    fun keyRequest(
+        pq: List<PqWant>,
+        sentAt: Long,
+    ): WireEnvelope {
+        val bytes =
+            WireCodec.encodeEnvelope(
+                RelayEnvelope(
+                    type = FrameType.KEY_REQ,
+                    id = FrameId.new(),
+                    senderId = nodeId,
+                    sentAt = sentAt,
+                    payload = WireCodec.encodePayload(KeyReqContent(emptyList(), pq)),
+                ),
+            )
+        return WireEnvelope(relay = false, sig = party.sign(bytes), signed = bytes)
+    }
+
     private fun signed(env: RelayEnvelope): WireEnvelope {
         val bytes = WireCodec.encodeEnvelope(env)
         return WireEnvelope(sig = party.sign(bytes), signed = bytes)
@@ -189,6 +251,7 @@ class LabSybil(
         ): EncEnvelope = EncEnvelope(nonce = random.nextBytes(NONCE_BYTES), ct = random.nextBytes(ctBytes), keys = emptyList())
 
         private const val NONCE_BYTES = 12
+        private const val PQ_SEED_SALT = 0x5051_4B45_5953L
         private const val TAG_BYTES = 16
     }
 }

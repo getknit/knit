@@ -6,6 +6,18 @@ doc). **Don't start a deferred item without explicit direction.**
 
 ## Already shipped (was deferred)
 
+- **Post-quantum key agreement, Phase 1a and 1e BUILT** (2026-12-04, ADR 2026-11.d97g's amendment of that day,
+  getknit/knit #68; on `feat/pqxdh` behind `BuildConfig.POST_QUANTUM`, off until the interop run with knit-ios passes
+  and both branches flip it). Between two phones whose post-quantum is on, a DM session's root mixes an ML-KEM-1024
+  secret into X3DH (crypto scheme v4 until the session confirms), existing classical sessions re-root on their own, and
+  each phone publishes, in a non-custodial `pqkeys` frame, an ML-DSA-87 identity key derived from its Ed25519 seed that
+  peers pin once and that locks them against a classical downgrade. **Still owed:** the vectors, the mesh-lab
+  scenarios, the interop run, the flip and trials T1 to T3; the knit-ios half (knit-ios ADR 2026-12.w2fp, #70 there).
+  **Deferred from it:** 1b (a post-quantum pair secret for the LoRa compact DM, which stays classical and is
+  disclosed), 1c (the X-Wing link key share), 1d (hybrid TLS, calls' DTLS-SRTP, a stronger backup recovery key), safety
+  number v2 and the contact card's `pq` field, Phase 2 (mandatory at the wire break, `docs/NEXT_WIRE_BREAK.md` item 17)
+  and Phase 3 (post-quantum healing).
+
 - **Screening names BUILT** (2026-11-14, ADR 2026-11.y4pc) — your own name and status are refused when set, and
   everyone else's name, status, group name and board long name are drawn as the alias, blank or the members' title
   while Content filtering hides them, through the word lists and `NameScreen` (no toxicity model). **Still owed:** the
@@ -885,9 +897,10 @@ doc). **Don't start a deferred item without explicit direction.**
   against the 681-B ceiling there, but **675–683 B untranscoded** — so anything that ever falls back to `0x03`
   for an ungated peer must drop that budget ~20 B or accept a `loraTooBig` on a tenth of the DMs the composer
   just promised would fit (`CoordinationPlaneSizeBudgetTest` pins both budget tests on the transcoded form for
-  exactly that reason); **(b) the compact group form as v4** (derived nonce + labeled plaintext for `g`,
-  roster-gated on every member's pinned capability; ~12 + 20–40 B a post,
-  no packet-count change on its own — v3 is the DM form by executable rule, ADR 059 amendment); **(c)** seed
+  exactly that reason); **(b) the compact group form as a new envelope version** (derived nonce + labeled plaintext
+  for `g`, roster-gated on every member's pinned capability; ~12 + 20–40 B a post,
+  no packet-count change on its own — v3 is the DM form by executable rule, ADR 059 amendment; it takes the next free
+  version, not v4, which is the post-quantum init form since ADR 2026-11.d97g); **(c)** seed
   `profileVersion` from the wall clock on first run, so a reinstalled peer's stale `CAP_CRYPTO_V3` /
   `CAP_RATCHET` pin is cleared by its next profile rather than by its edit count climbing back; **(d)** re-tune
   `INLINE_ACK_BYTES` (23) for the 17-B compact ack; **(e)** `docs/NEXT_WIRE_BREAK.md` item 8 — make the
@@ -903,9 +916,10 @@ doc). **Don't start a deferred item without explicit direction.**
   verifies — today a forged frame carrying a real id shadows the genuine one for the SeenSet window (10 min,
   every frame type, pre-existing); (2) shorten the DM epoch cadence (`RatchetEngine.MAX_EPOCH_AGE_MS` = 24 h
   bounds post-compromise recovery to a day; `ek` already rides every frame, so a shorter cadence costs
-  nothing on the wire — check the epoch-row/TTL budget first). Rejected outright for the mesh: post-quantum
-  KEM material (ML-KEM-768 keys/ciphertexts are 1.1–1.2 kB), key-committing AEAD, header encryption, length
-  padding (label 12 exists if ever wanted), tag truncation.
+  nothing on the wire — check the epoch-row/TTL budget first). Rejected outright for the mesh: key-committing
+  AEAD, header encryption, length padding (label 12 exists if ever wanted), tag truncation. Post-quantum KEM
+  material was on this list until ADR 2026-11.d97g: it no longer costs LoRa packets (no DM-form frame airs there),
+  and Phase 1a and 1e are built (above).
 - **True DM routing** — DMs still flood; only the addressed recipient delivers/acks. Store-and-forward now
   *carries* undelivered DMs (`context/store-and-forward.md`), but there is still no routing table.
 - **Group key-gap retransmit (v1-fallback residual only)** — the group ratchet's outbox +

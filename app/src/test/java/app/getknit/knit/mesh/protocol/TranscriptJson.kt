@@ -33,6 +33,13 @@ internal object TranscriptJson {
                     put("eph", init.eph.toHex())
                     put("pkid", init.pkid)
                     put("at", init.at)
+                    // The KEM half of a v4 init (the pqxdh contract §6): absent on every v2 and v3 init, so nothing earlier moves.
+                    init.pq?.let { pq ->
+                        putJsonObject("pq") {
+                            put("kpkid", pq.kpkid)
+                            put("kct", pq.kct.toHex())
+                        }
+                    }
                 }
             }
         }
@@ -97,6 +104,17 @@ internal object TranscriptJson {
             put("prevRootWeAreInitiator", s.prevRootWeAreInitiator)
             put("prevRootExpiresAt", s.prevRootExpiresAt)
             put("lastResetSentAt", s.lastResetSentAt)
+            // The post-quantum fields (the pqxdh contract §6, §9), only on a session that has touched a v4 root or init: a
+            // classical session's digest is the one every earlier entry pins, and none of them moves.
+            if (listOf(s.rootIsPq, s.prevRootIsPq, s.initKct != null, s.initKpkid != null).any { it }) {
+                putJsonObject("pq") {
+                    put("rootIsPq", s.rootIsPq)
+                    put("prevRootIsPq", s.prevRootIsPq)
+                    put("initKpkid", s.initKpkid)
+                    put("initKctSha256", sha256(s.initKct))
+                    put("lastUnreadableResetAt", s.lastUnreadableResetAt)
+                }
+            }
         }
 
     /** Skipped keys as contiguous runs per `(epoch, rootTag)`: a 196-key gap is one entry, not 196. */

@@ -90,6 +90,8 @@ class RatchetVectorTest {
 
     private val file: JsonObject by lazy { VectorFiles.read(FILE) }
 
+    private val pqKats = RatchetPqKats(alice, bob, aliceEph, aliceEpoch1, bobSpk, BOB_SPK_ID, SESSION_AT, aad)
+
     @Test
     fun `the primitive known answers rebuild exactly`() {
         assumeFalse(VectorFiles.writing)
@@ -116,6 +118,9 @@ class RatchetVectorTest {
         val (iv, sealed) = gcmSeal()
         assertArrayEquals(GCM_PLAIN.encodeToByteArray(), AesGcm.decrypt(fixtureBytes(32, SEED_GCM_KEY), iv, sealed, gcmAad()))
     }
+
+    @Test
+    fun `the post-quantum known answers agree with themselves`() = pqKats.assertAgrees()
 
     @Test
     fun `the signed profiles rebuild exactly and carry what they claim`() {
@@ -200,6 +205,19 @@ class RatchetVectorTest {
         assertEquals(transcripts.formatJson(), file.getValue("transcriptFormat"))
     }
 
+    private fun dmV4Json() =
+        runBlocking {
+            RatchetPqTranscripts(alice, bob, prekeys.getValue("aliceSpk1").vector(), prekeys.getValue("bobSpk1").vector(), SESSION_AT)
+                .scenarios()
+        }
+
+    @Test
+    fun `the post-quantum transcripts rebuild exactly and open as they state`() {
+        val dmV4 = dmV4Json()
+        assumeFalse(VectorFiles.writing)
+        assertEquals("ratchet vector section 'dmV4' drifted; regenerate with KNIT_WRITE_VECTORS=1", dmV4, file.getValue("dmV4"))
+    }
+
     @Test
     fun `the negative transcripts rebuild exactly and refuse as they state`() {
         val negative = negativeJson()
@@ -222,6 +240,8 @@ class RatchetVectorTest {
                 put("negative", negativeJson())
                 put("group", groupSectionJson())
                 put("carol", carolSectionJson())
+                // The post-quantum transcripts (the pqxdh contract's Vectors), after every earlier section, which do not move.
+                put("dmV4", dmV4Json())
             },
         )
     }
@@ -276,6 +296,10 @@ class RatchetVectorTest {
             put("group", groupJson())
             put("aesGcm", gcmJson())
             put("export", exportJson())
+            // The post-quantum known answers (the pqxdh contract's Vectors), after every earlier key, which do not move.
+            put("mlkem1024", pqKats.mlkemJson())
+            put("mldsa87", pqKats.mldsaJson())
+            put("pqxdh", pqKats.pqxdhJson())
         }
 
     private fun x3dhJson() =
@@ -611,7 +635,10 @@ class RatchetVectorTest {
         const val ABOUT =
             "Ratchet vectors for the forward-secrecy ratchet (companion change A9 for the iOS port): the primitive " +
                 "known answers walked through one first exchange, the signed ratchet profiles, whole DM transcripts (dm) and " +
-                "single-frame refusals (negative) through the session layer. RatchetVectorTest rebuilds and checks them. " +
+                "single-frame refusals (negative) through the session layer; and post-quantum (the pqxdh contract): the " +
+                "ML-KEM-1024, ML-DSA-87 and PQXDH known answers (kats.mlkem1024, kats.mldsa87, kats.pqxdh), the v4 refusals " +
+                "appended to negative, and the v4 transcripts (dmV4: a v4 opening, a re-root, a re-root over our own reset). " +
+                "RatchetVectorTest rebuilds and checks them. " +
                 "See vectors/README.md."
 
         // fixtureBytes seeds. 1-8 are identities (dave takes 7-8), 21-23 keyed-v1's frame ids and file key.

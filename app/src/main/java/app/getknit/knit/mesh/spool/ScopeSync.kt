@@ -16,6 +16,7 @@ import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
+import app.getknit.knit.mesh.runCatchingUnlessCancelled
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -418,6 +419,13 @@ class ScopeSync(
     // cast it does not is dropped before its signature is checked, so a member casting junk chunks costs every online
     // member an AEAD open and no more (ADR 2026-12.f92p, the security design pass). The default wants every chunk.
     private val groupTalkWanted: (String, String) -> Boolean = { _, _ -> true },
+    // Our own `pqkeys` as the spool carries it (ADR 2026-11.d97g, the pqxdh contract §5; [SpoolPqKeys.current]): the one
+    // persisted wrapper of our published frame, re-wrapped and stored first when it is half the given TTL old. Null while
+    // post-quantum is off or nothing is published. The default has none, which is every test that does not ask.
+    private val ownPqKeys: suspend (ttlMs: Long) -> CarriedFrame? = { null },
+    // Whether a DM or pair scope's peer is one to keep our `pqkeys` live for: its pinned profile carries `CAP_PQ`. A build
+    // without the bit quarantines the frame, so it is never sent one. The default says no.
+    private val pqCapable: suspend (peerId: String) -> Boolean = { false },
 ) {
     private val workers = ConcurrentHashMap<String, Worker>()
     private val sealCache = SealCache(SEAL_CACHE_MAX)
@@ -2259,12 +2267,32 @@ class ScopeSync(
                 flushAccounted() // a table change queues a scope's forget with nothing to heal
                 return
             }
+            // Our own `pqkeys` first, re-wrapped and stored before anything in the round pushes (C-4.4-17).
+            val pq = ownPqKeysFor(due)
             // One custody read serves every scope in the round (it used to be one per scope per round —
             // a full table decode, four times a minute, converged or not).
             val custody = store.liveFrames(clock())
-            due.forEach { heal(conn, it, custody, timed) }
+            due.forEach { heal(conn, it, custody, timed, pq[it.idHex]) }
             flushAccounted()
         }
+
+        /**
+         * Our own `pqkeys` for this round, by the due scopes it is kept live in (C-4.4-15 to C-4.4-17; ADR 2026-11.d97g, the
+         * pqxdh contract §5): each DM or pair scope, never a retiring one, whose peer's pinned profile carries `CAP_PQ`. The
+         * wrapper is asked for once, with the smallest TTL among them, so it is re-wrapped and stored before any of them
+         * pushes. Empty when none takes it, or there is none to give; a failure to sign or store one is that too, and the
+         * next round asks again.
+         */
+        private suspend fun ownPqKeysFor(due: List<Scope>): Map<String, CarriedFrame> =
+            runCatchingUnlessCancelled {
+                val into = due.filter { scope -> !scope.retiring && scope.peerId?.let { pqCapable(it) } == true }
+                if (into.isEmpty()) return@runCatchingUnlessCancelled emptyMap()
+                val own = ownPqKeys(into.minOf { boundsFor(it).ttlMs }) ?: return@runCatchingUnlessCancelled emptyMap()
+                into.associate { it.idHex to own }
+            }.getOrElse { e ->
+                log("${SpoolUrl.host(url)}: no post-quantum keys this round: ${e.javaClass.simpleName}")
+                emptyMap()
+            }
 
         /** §9.1: one scope's heal round against this spool. A no-op while the two digests agree. */
         private suspend fun heal(
@@ -2272,20 +2300,25 @@ class ScopeSync(
             scope: Scope,
             custody: List<CarriedFrame>,
             timed: Boolean,
-        ) = round.withLock { healLocked(conn, scope, custody, timed) }
+            ownPq: CarriedFrame?,
+        ) = round.withLock { healLocked(conn, scope, custody, timed, ownPq) }
 
         private suspend fun healLocked(
             conn: SpoolConnection,
             scope: Scope,
             custody: List<CarriedFrame>,
             timed: Boolean,
+            ownPq: CarriedFrame?,
         ) {
             // The round's custody read serves both halves: the frames, and the attachments they
             // reference. Attachments are healed even when the frame digests already agree — they are
             // outside the digest by design (§6.5), so it can never signal them.
             val frames = if (scope.commonsId != null) commonsFrames(scope.commonsId, custody) else custody
             val dead = if (scope.commonsId != null) tombstonesSeen[scope.idHex].orEmpty() else emptySet()
-            val local = held(scope, frames).filterKeys { it !in dead }
+            // Our own `pqkeys` wrapper counts as held where it is kept live (C-4.4-17): folded into the local digest like a
+            // custodied frame, and pushed whenever the listing lacks it. Its push accounts it too ([pushMissing]), so once a
+            // re-wrap replaces it the copy the spool still lists folds as accounted and is never pulled back.
+            val local = held(scope, ownPq?.let { frames + it } ?: frames).filterKeys { it !in dead }
             // §9.6: fold the accounted band in beside what we hold, so a scope whose spool keeps blobs our
             // custody has aged out can still reach digest equality. Never both — an id that came back into
             // custody would otherwise XOR itself out of the fold and diverge us permanently.
@@ -2562,6 +2595,7 @@ class ScopeSync(
                 if (reply is SpoolReply.Ok) {
                     pushed.add(entry.sealed.blobId)
                     metrics.onSpoolPushed()
+                    accountOwnPqKeys(scope, idHex, entry)
                 } else {
                     if (recorded && reply is SpoolReply.Failed) forgetUpload(scope.idHex, idHex)
                     if (reply is SpoolReply.Failed && !stampDemand(scope.idHex, reply, pow)) refused(reply.code)
@@ -2571,6 +2605,21 @@ class ScopeSync(
                 }
             }
             return pushed
+        }
+
+        /**
+         * Accounts a pushed [entry] when it is our own `pqkeys` wrapper (C-4.4-17), the one held frame custody does not
+         * keep: it is held only while it is the current one, so accounted as it goes in (§9.6, as a direct push is) it folds
+         * as accounted once a re-wrap replaces it, and is never pulled back. Any other frame is custody's, and left alone.
+         */
+        private fun accountOwnPqKeys(
+            scope: Scope,
+            idHex: String,
+            entry: Held,
+        ) {
+            val env = entry.carried.envelope
+            if (env.type != FrameType.PQKEYS) return
+            if (account(scope.idHex, idHex, entry.sealed.blobId, persistUntil(scope, env))) metrics.onSpoolAccounted()
         }
 
         /** The frames this spool lacks and will accept: not held, not tombstoned, not quarantined, live, in size. */

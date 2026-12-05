@@ -72,6 +72,7 @@ import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.PresenceKeyFrame
 import app.getknit.knit.mesh.crypto.PresenceKeyPolicy
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
+import app.getknit.knit.mesh.crypto.SealBytes
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.XeddsaVerify
 import app.getknit.knit.mesh.crypto.b64
@@ -112,6 +113,7 @@ import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqInit
 import app.getknit.knit.mesh.protocol.PqKeysContent
 import app.getknit.knit.mesh.protocol.PqPrekey
 import app.getknit.knit.mesh.protocol.PrekeyInfo
@@ -351,6 +353,8 @@ class InboundPipelineTest {
         groupWalkie: Boolean = true,
         // Whether post-quantum is on (ADR 2026-11.d97g): off, as in every build before the flip, unless a test says.
         pq: Boolean = false,
+        /** Our KEM prekey 1 (ADR 2026-11.d97g): what a v4 init to us encapsulates to. A vector replay passes the file's. */
+        val selfKemSeed: ByteArray = PqCrypto.mlKemNewSeed(),
     ) {
         /** The post-quantum switch the pipeline reads, live; and the keep set ([PqKeepSet]) it reads. */
         @Volatile
@@ -503,6 +507,7 @@ class InboundPipelineTest {
         // the actual applyOpen/commit SQL, not a fake.
         val ratchetMutex = Mutex()
         val ratchetStore = RatchetRepository(db.ratchetDao(), clock = { 5L })
+
         val ratchet =
             RatchetSessions(
                 store = ratchetStore,
@@ -511,7 +516,37 @@ class InboundPipelineTest {
                 engine = ratchetEngine,
                 mutex = ratchetMutex,
                 resetFloorMs = { floorMs },
+                // As `di/MeshModule` wires it: our KEM seeds, and the lock and readiness off the rig's real pin table.
+                kemSeedFor = { if (it == 1) selfKemSeed.copyOf() else null },
+                pqKept = { it in pqKept },
+                pqPeer = { id ->
+                    val locked = pqKeys.locked(id)
+                    PqReadiness.ratchetPeer(pqOn, locked, if (locked) pqKeys.keys(id) else null, nowMs)
+                },
             ).let { if (spyRatchet) spyk(it) else it }
+
+        /** The peers a refused downgrade raised a one-off post-quantum want for, and the kind rule's re-seals (peer, since). */
+        val downgradeWants = mutableListOf<String>()
+        val resealedSince = mutableListOf<Pair<String, Long>>()
+
+        /** The KEM prekey our [self] publishes, as a peer's [RatchetEngine.initiate] takes it. */
+        fun selfKem() = RatchetEngine.PeerKemPrekey(1, PqCrypto.mlKemPublicKey(selfKemSeed))
+
+        /**
+         * Pins [p]'s post-quantum keys (the lock) and a KEM prekey we are ready toward at [version], as a verified `pqkeys`
+         * frame would; the pin's own time is [pinnedAt]. The frame bytes are placeholders: nothing here re-verifies them.
+         * [kept] puts [p] in the keep set too, which the lock binds to (the pqxdh contract §8, revision 10).
+         */
+        suspend fun pinPq(
+            p: Party,
+            kemPub: ByteArray = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed()),
+            version: Long = nowMs,
+            pinnedAt: Long = 1L,
+            kept: Boolean = true,
+        ) {
+            if (kept) pqKept += p.nodeId
+            pqKeys.store(p.nodeId, ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }, version, 1, kemPub, ByteArray(8), ByteArray(64), pinnedAt)
+        }
 
         /** `(sender, payload)` for every gossiped root the pipeline asked MeshManager to adopt, and what it answers. */
         val rootAdoptions = mutableListOf<Pair<String, GroupKeyPayload>>()
@@ -836,6 +871,8 @@ class InboundPipelineTest {
                     pqKeepSet = { PqKeepSet { it in pqKept } },
                     onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
                     reopenFrame = { id, sender -> reopened += id to sender },
+                    onDowngradeWant = { downgradeWants += it },
+                    resealSince = { peer, since -> resealedSince += peer to since },
                 )
         }
 
@@ -2459,6 +2496,139 @@ class InboundPipelineTest {
         assertEquals("not a decode failure: never decoded", 0L, rig.drops(DropReason.PAYLOAD_DECODE_FAILED))
         assertEquals(0L, rig.metrics.keys().keyRequestsSent)
         assertEquals(1L, rig.metrics.frames().profileOversizeRefused)
+    }
+
+    /**
+     * `keyed-v1.json`'s `pqkeysRejects` (the pqxdh contract's Vectors), through the real pipeline with post-quantum on: Alice
+     * pinned and kept, the rig's clock at the entry's fixed `now`, and — where `after` names it — `frames.alicePqKeys` pinned
+     * first. Each must leave exactly its stated drop and nothing pinned past what `after` pinned.
+     */
+    @Test
+    fun theKeyedPqkeysRejectsDropAsTheFileSays() =
+        runTest {
+            val file = VectorFiles.read("keyed-v1.json")
+            val alice = vectorParty(file, "alice")
+            val frames = file.getValue("frames").jsonObject
+            val rejects = file.getValue("pqkeysRejects").jsonObject
+            for ((name, element) in rejects) {
+                val entry = element.jsonObject
+                assertTrue(name, entry.getValue("pipelineReplay").jsonPrimitive.boolean)
+                val rig = Rig(backgroundScope, pq = true)
+                rig.pin(alice)
+                rig.pqKept += alice.nodeId
+                rig.nowMs = entry.getValue("now").jsonPrimitive.long
+                val after = entry.getValue("after").jsonPrimitive.contentOrNull
+                if (after != null) {
+                    rig.onDeliverHex(frames.getValue(after).jsonObject.hex("wire"), alice)
+                    assertNotNull("$name: $after pins first", rig.pqKeys.pin(alice.nodeId))
+                }
+                val pinnedVersion = rig.pqKeys.keys(alice.nodeId)?.version
+                rig.onDeliverHex(entry.hex("wire"), alice)
+                val drop = DropReason.valueOf(entry.getValue("drop").jsonPrimitive.content)
+                assertEquals(name, 1L, rig.drops(drop))
+                assertEquals(
+                    name,
+                    1L,
+                    rig.metrics
+                        .frames()
+                        .dropsByReason.values
+                        .sum(),
+                )
+                assertEquals("$name: the held frame does not move", pinnedVersion, rig.pqKeys.keys(alice.nodeId)?.version)
+                if (after == null) assertNull("$name: nothing pinned", rig.pqKeys.pin(alice.nodeId))
+            }
+        }
+
+    /**
+     * `keyed-v1.json`'s `pqkeysAccepts` through the real pipeline, as the rejects are: each pins, with no drop. The clock
+     * windows' inside edges (`futureVersionEdge`, `agedVersionEdge`), and the equal version re-served after the pool evicted
+     * the frame while the pin stayed (`equalVersionNoPrekey`, revision 10: the eviction is `PeerPqRepository.boundPool`'s
+     * delete of the keys row, done here directly).
+     */
+    @Test
+    fun theKeyedPqkeysAcceptsPinAsTheFileSays() =
+        runTest {
+            val file = VectorFiles.read("keyed-v1.json")
+            val alice = vectorParty(file, "alice")
+            val frames = file.getValue("frames").jsonObject
+            for ((name, element) in file.getValue("pqkeysAccepts").jsonObject) {
+                val entry = element.jsonObject
+                assertTrue(name, entry.getValue("pipelineReplay").jsonPrimitive.boolean)
+                assertEquals(name, "PINNED", entry.getValue("expect").jsonPrimitive.content)
+                val rig = Rig(backgroundScope, pq = true)
+                rig.pin(alice)
+                rig.pqKept += alice.nodeId
+                rig.nowMs = entry.getValue("now").jsonPrimitive.long
+                entry.getValue("after").jsonPrimitive.contentOrNull?.let { after ->
+                    rig.onDeliverHex(frames.getValue(after).jsonObject.hex("wire"), alice)
+                    assertNotNull("$name: $after pins first", rig.pqKeys.keys(alice.nodeId))
+                }
+                if (entry.getValue("prekeyEvicted").jsonPrimitive.boolean) {
+                    rig.db.peerPqDao().deleteKeys(listOf(alice.nodeId))
+                    assertNull(rig.pqKeys.keys(alice.nodeId))
+                    assertNotNull("$name: the pin stays", rig.pqKeys.pin(alice.nodeId))
+                }
+                val wire = entry.hex("wire")
+                rig.onDeliverHex(wire, alice)
+                val version =
+                    checkNotNull(
+                        WireCodec.decodePayload<PqKeysContent>(
+                            checkNotNull(WireCodec.decodeEnvelope(checkNotNull(WireCodec.decodeWire(wire)).signed)).payload,
+                        ),
+                    ).version
+                assertEquals(
+                    name,
+                    0L,
+                    rig.metrics
+                        .frames()
+                        .dropsByReason.values
+                        .sum(),
+                )
+                assertNotNull("$name: pinned", rig.pqKeys.pin(alice.nodeId))
+                assertEquals("$name: its prekey held", version, rig.pqKeys.keys(alice.nodeId)?.version)
+            }
+        }
+
+    /** `ratchet-v1.json`'s `malformedEncapsulationKey`: Bob's `pqkeys` frame carrying it is refused before its pin. */
+    @Test
+    fun theMalformedEncapsulationKeyVectorIsRefusedBeforeItsPin() =
+        runTest {
+            val file = VectorFiles.read("ratchet-v1.json")
+            val bob = vectorParty(file, "bob")
+            val case =
+                file
+                    .getValue("negative")
+                    .jsonArray
+                    .map { it.jsonObject }
+                    .single { it.getValue("name").jsonPrimitive.content == "malformedEncapsulationKey" }
+            val entry = case.getValue("pqkeys").jsonObject
+            assertTrue(entry.getValue("pipelineReplay").jsonPrimitive.boolean)
+            val rig = Rig(backgroundScope, pq = true)
+            rig.pin(bob)
+            rig.pqKept += bob.nodeId
+            rig.nowMs = entry.getValue("now").jsonPrimitive.long
+
+            rig.onDeliverHex(entry.hex("wire"), bob)
+
+            assertEquals(1L, rig.drops(DropReason.valueOf(entry.getValue("drop").jsonPrimitive.content)))
+            assertEquals(
+                1L,
+                rig.metrics
+                    .frames()
+                    .dropsByReason.values
+                    .sum(),
+            )
+            assertNull(rig.pqKeys.pin(bob.nodeId))
+            assertNull(rig.pqKeys.keys(bob.nodeId))
+        }
+
+    /** A vector file's signed [hex] wire, delivered as [author]'s flood from [author] itself. */
+    private suspend fun Rig.onDeliverHex(
+        hex: ByteArray,
+        author: Party,
+    ) {
+        val wire = checkNotNull(WireCodec.decodeWire(hex))
+        pipeline.onDeliver(wire, checkNotNull(WireCodec.decodeEnvelope(wire.signed)), author.nodeId)
     }
 
     @Test
@@ -9380,6 +9550,545 @@ class InboundPipelineTest {
             assertFalse(rig.msgMap.containsKey("dmv"))
         }
 
+    // --- post-quantum: v4, the lock and the re-root (ADR 2026-11.d97g, the pqxdh contract §6–§9) ---
+
+    /**
+     * [author]'s session confirmed by a frame the rig seals back (the author opens it), after [author]'s first contact has
+     * reached the rig: its frames carry no init from then on — the only unsigned tick a build of this stage sends
+     * (`MeshManager` signs a tick that rides an init). The door itself still admits a classical init on an unsigned v3 tick
+     * (`ratchet-v1.json`'s `ctlPlane` step 17); these fixtures model the sender as it is.
+     */
+    private suspend fun Rig.confirm(author: V2Author) {
+        val aad = "confirm|${author.party.nodeId}".toByteArray()
+        val back = checkNotNull(ratchet.sealDm(author.party.nodeId, author.party.bundle.dhPublicKey(), null, "back".toByteArray(), aad, 5L))
+        author.confirmFrom(back, aad)
+    }
+
+    /** A pinned, ratchet-capable [p] whose prekey we hold, so a reset toward it can be sealed. */
+    private fun Rig.pinRatchetPeer(p: Party): RatchetEngine.PeerPrekey {
+        val pub = RatchetCrypto.generateKeyPair().pub
+        pinRatchetCapable(p, pub)
+        return RatchetEngine.PeerPrekey(2, pub)
+    }
+
+    /** The DM frames the pipeline originated toward [p]: their envelopes, decoded. */
+    private fun Rig.sentTo(p: Party): List<EncEnvelope> =
+        originated.filter { it.recipientId == p.nodeId }.mapNotNull { WireCodec.decodePayload<ChatContent>(it.payload)?.enc }
+
+    /**
+     * Contract §2 and WIRE_COMPAT rule 5: an envelope of a version this build does not read — v5 always, v4 with post-quantum
+     * off — is dropped locally and still carried (the carry gate never reads `v`) and kept in custody for onward relay.
+     */
+    @Test
+    fun anEnvelopeOfAnUnknownVersionIsDroppedLocallyAndStillCarried() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val v5 = rig.dmWithEnvVersion(alice, rig.self, id = "dm-v5", v = EncEnvelope.MAX_SUPPORTED_VERSION + 1)
+            assertTrue(rig.pipeline.canCarry(alice.sign(v5), v5))
+            rig.deliver(alice, v5)
+            assertEquals(1L, rig.drops(DropReason.UNKNOWN_ENVELOPE_VERSION))
+            assertFalse(rig.msgMap.containsKey("dm-v5"))
+            assertTrue("custodied for onward relay", rig.forwardStore.has("dm-v5"))
+
+            val v4 = V2Author(alice, rig, kem = rig.selfKem()).dm("dm-v4", "post-quantum")
+            assertEquals(EncEnvelope.VERSION_DM_PQ, WireCodec.decodePayload<ChatContent>(v4.payload)?.enc?.v)
+            assertTrue(rig.pipeline.canCarry(alice.sign(v4), v4))
+            rig.deliver(alice, v4)
+            assertEquals("post-quantum off reads v4 as a shipped build does", 2L, rig.drops(DropReason.UNKNOWN_ENVELOPE_VERSION))
+            assertFalse(rig.msgMap.containsKey("dm-v4"))
+            assertTrue(rig.forwardStore.has("dm-v4"))
+            assertNull(rig.ratchetStore.session(alice.nodeId))
+        }
+
+    /** Contract §6: with post-quantum on, a v4 first contact opens, delivers, and holds a post-quantum root. */
+    @Test
+    fun aV4FirstContactOpensUnderAPostQuantumRoot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.deliver(alice, V2Author(alice, rig, kem = rig.selfKem()).dm("pq-1", "hello"))
+            assertEquals("hello", rig.msgMap["pq-1"]?.body)
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+        }
+
+    /**
+     * The bad headers (contract §6), refused before any key work and never reset evidence: a v4 envelope without its init's
+     * KEM half, a v2 envelope claiming v4, and a v3 envelope carrying a KEM half.
+     */
+    @Test
+    fun aV4WithoutItsKemHalfOrAV3CarryingOneIsABadHeader() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val stripped =
+                V2Author(alice, rig, kem = rig.selfKem()).dm("bad-1", "x", mutateHeader = { h ->
+                    RatchetHeader(h.se, h.ek, h.pe, h.n, h.init?.let { RatchetInit(it.eph, it.pkid, it.at) }, h.flags)
+                })
+            rig.deliver(alice, stripped)
+            rig.deliver(alice, V2Author(alice, rig).dm("bad-2", "x", versionOverride = EncEnvelope.VERSION_DM_PQ))
+            rig.deliver(alice, V2Author(alice, rig, kem = rig.selfKem()).dm("bad-3", "x", versionOverride = EncEnvelope.VERSION_DM_V3))
+            assertEquals(3L, rig.drops(DropReason.RATCHET_BAD_HEADER))
+            assertTrue(rig.msgMap.isEmpty())
+            assertNull(rig.ratchetStore.session(alice.nodeId))
+            assertTrue("no reset", rig.sentTo(alice).isEmpty())
+        }
+
+    /**
+     * The lock (contract §8, revision 1): a classical init from a peer whose post-quantum key is pinned is refused, counted,
+     * and — signed, in era, ready toward it — answered at once by our post-quantum reset (threshold one): v4, `FLAG_RESET`,
+     * `CTL_SESSION_RESET`. A second refusal inside the 6 h floor sends nothing more.
+     */
+    @Test
+    fun aClassicalInitFromALockedPeerIsRefusedAndAnsweredByOnePostQuantumReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice)
+            rig.deliver(alice, V2Author(alice, rig).dm("classical-1", "downgraded"))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertFalse(rig.msgMap.containsKey("classical-1"))
+            val reset = rig.sentTo(alice).single()
+            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
+            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            assertTrue("the frame's re-seal under the same id is let through", rig.reopened.contains("classical-1" to alice.nodeId))
+
+            rig.deliver(alice, V2Author(alice, rig, at = 6L).dm("classical-2", "again"))
+            assertEquals(2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals("our own v4 init now answers the second refusal (meetsOwnInit): nothing more goes", 1, rig.sentTo(alice).size)
+        }
+
+    /**
+     * Revision 8: refusing a classical init from a locked peer we are not ready toward (its prekey aged past 28 days)
+     * raises one post-quantum want for it, and no classical reset ever goes to it.
+     */
+    @Test
+    fun aRefusalWeAreNotReadyForRaisesAWantAndSendsNoReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            rig.deliver(alice, V2Author(alice, rig).dm("classical-1", "downgraded"))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
+            assertTrue(rig.sentTo(alice).isEmpty())
+        }
+
+    /**
+     * Counted only in era (contract §8, pz9g): a classical init sealed before the session we initiated began is refused but
+     * never answered by a reset — custody's re-serve of the peer's past is no evidence. And an unsigned v4 frame is refused at
+     * the door, before any open, and never counted (contract §6).
+     */
+    @Test
+    fun aPreEraRefusalOrAnUnsignedV4NeverSendsAReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            val now = System.currentTimeMillis()
+            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, now))
+            rig.pinPq(alice)
+            rig.deliver(alice, V2Author(alice, rig).dm("old-1", "from before our init", sentAt = 5L))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertTrue("pre-era: no reset", rig.sentTo(alice).isEmpty())
+            assertTrue("and no want", rig.downgradeWants.isEmpty())
+
+            val unsigned =
+                V2Author(
+                    alice,
+                    rig,
+                    kem = rig.selfKem(),
+                ).dm("unsigned-1", "", ctl = MessageContent.CTL_RECEIPT, ack = FrameId.new())
+            rig.pipeline.onDeliver(
+                WireEnvelope(relay = false, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(unsigned)),
+                unsigned,
+                alice.nodeId,
+            )
+            assertEquals(1L, rig.drops(DropReason.UNSIGNED_REFUSED))
+            assertEquals("never counted", 1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+        }
+
+    /** The lock's v1 half (contract §8, revision 1): a v1 DM to us from a locked peer is refused; a group frame never is. */
+    @Test
+    fun aV1DmFromALockedPeerIsRefusedAndAGroupFrameIsNot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice)
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-dm", body = "v1"))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertFalse(rig.msgMap.containsKey("v1-dm"))
+            assertEquals("counted after the pin: the post-quantum reset goes", 1, rig.sentTo(alice).size)
+
+            val group = rig.group(members = listOf(rig.self.nodeId, alice.nodeId), createdBy = alice.nodeId)
+            val header = MessageCrypto.header("v1-group", alice.nodeId, 5L, group.id)
+            val enc =
+                checkNotNull(
+                    alice.crypto.seal(
+                        MessageContent(body = "group").encode(),
+                        header,
+                        mapOf(rig.self.nodeId to rig.self.bundle),
+                    ),
+                )
+            val groupFrame =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "v1-group",
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    group = group,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                )
+            rig.deliver(alice, groupFrame)
+            assertEquals("a group v1 frame is never a downgrade", 1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals("and it is delivered", "group", rig.msgMap["v1-group"]?.body)
+        }
+
+    /**
+     * The re-root (contract §9): a v4 init with `FLAG_RESET` and `CTL_PQ_ROOT` replaces the classical session through the
+     * ordinary path, and nothing else happens — no re-seal, no forced seed flush, no row, and no echo.
+     */
+    @Test
+    fun aPostQuantumReRootReplacesTheSessionAndDoesNothingElse() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.deliver(alice, V2Author(alice, rig).dm("classical", "hello"))
+            assertFalse(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            rig.originated.clear()
+            rig.resealed.clear()
+            rig.groupKeysFlushed.clear()
+
+            val reRoot =
+                V2Author(alice, rig, at = 2 * 60_000L, kem = rig.selfKem())
+                    .dm("re-root", "", ctl = MessageContent.CTL_PQ_ROOT, sentAt = 2 * 60_000L, flags = RatchetHeader.FLAG_RESET)
+            rig.deliver(alice, reRoot)
+            val session = checkNotNull(rig.ratchetStore.session(alice.nodeId))
+            assertTrue("replaced under the post-quantum init", session.rootIsPq)
+            assertFalse(session.prevRootIsPq)
+            assertNotNull("the old root drains", session.prevRoot)
+            assertTrue("no 24 h re-seal", rig.resealed.isEmpty())
+            assertTrue("no forced seed flush", rig.groupKeysFlushed.isEmpty())
+            assertFalse("no row", rig.msgMap.containsKey("re-root"))
+            assertTrue("no echo", rig.sentTo(alice).none { it.v == EncEnvelope.VERSION_DM_PQ })
+        }
+
+    /**
+     * The kind rule's re-seal (contract §8, revision 1): our own classical first contact crosses the peer's post-quantum
+     * init; we adopt theirs whatever the ids, and the DMs we sealed under ours are handed to the re-seal from its stamp.
+     */
+    @Test
+    fun adoptingAPostQuantumInitOverOurClassicalOneReSealsWhatWeSentUnderIt() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            val ours = 1_000L
+            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, ours))
+            rig.deliver(alice, V2Author(alice, rig, at = 2_000L, kem = rig.selfKem()).dm("theirs", "hello", sentAt = 2_000L))
+            assertEquals("hello", rig.msgMap["theirs"]?.body)
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            assertEquals("the whole window (revision 17)", listOf(alice.nodeId to 0L), rig.resealedSince)
+        }
+
+    /**
+     * The stage 3 crypto review's era test: a classical init from a locked peer that meets our own post-quantum init still
+     * unanswered (the race branch) is refused and counted, but answered by nothing more — the kind rule makes the peer adopt
+     * ours, and a reset on top would only re-root past it. No reset, no want.
+     */
+    @Test
+    fun aRefusalThatMeetsOurOwnPostQuantumInitSendsNoReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            rig.pinPq(alice)
+            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+
+            rig.deliver(alice, V2Author(alice, rig, at = 2_000L).dm("classical-late", "x", sentAt = 2_000L))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertTrue("no reset", rig.sentTo(alice).isEmpty())
+            assertTrue("no want", rig.downgradeWants.isEmpty())
+            assertTrue("our own init stands", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+        }
+
+    /**
+     * The stage 3 reviews: an unsigned v3 tick carrying a classical init from a locked peer is anyone's bytes — counted
+     * `UNSIGNED_REFUSED` and nothing else: no `pqDowngradeRefused`, no reset, no want. A signed v1 DM older than the pin is
+     * counted as a downgrade but answered by nothing.
+     */
+    @Test
+    fun anUnsignedOrPrePinRefusalIsNeverEvidence() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, pinnedAt = 20 * 60_000L)
+
+            val tick = V2Author(alice, rig).dm("u-tick", "", ctl = MessageContent.CTL_RECEIPT, ack = FrameId.new(), v3 = true)
+            assertNotNull(
+                WireCodec
+                    .decodePayload<ChatContent>(tick.payload)
+                    ?.enc
+                    ?.r
+                    ?.init,
+            )
+            rig.pipeline.onDeliver(unsigned(tick), tick, alice.nodeId)
+            assertEquals(1L, rig.drops(DropReason.UNSIGNED_REFUSED))
+            assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals(0L, rig.metrics.keys().pqDowngradeRefused)
+
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-old", body = "before the pin"))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals(1L, rig.metrics.keys().pqDowngradeRefused)
+            assertTrue("nothing sent", rig.sentTo(alice).isEmpty())
+            assertTrue("nothing asked", rig.downgradeWants.isEmpty())
+        }
+
+    /**
+     * The stage 3 crypto review: a peer's post-quantum reset that wins over our own classical init by kind re-seals our
+     * unacked DMs once — the reset's own recovery — never a second time through the kind rule's re-seal.
+     */
+    @Test
+    fun aPostQuantumResetOverOurClassicalInitReSealsOnce() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
+            rig.resealed.clear()
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
+                    .dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            assertEquals("the reset's own re-seal", listOf(alice.nodeId), rig.resealed)
+            assertTrue("and not the kind rule's too", rig.resealedSince.isEmpty())
+        }
+
+    /**
+     * The pqxdh contract §8, revision 10: a pinned peer outside the keep set isn't locked. Its classical first contact and
+     * its v1 DM open as before, uncounted; but a classical init that would replace a post-quantum root with it is dropped
+     * (`RATCHET_CLASSICAL_REFUSED`), with no count, no reset and no want.
+     */
+    @Test
+    fun aPinnedStrangerIsNotLockedButNeverReplacesAPostQuantumRoot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, kept = false)
+            rig.deliver(alice, V2Author(alice, rig).dm("first", "hello"))
+            assertEquals("hello", rig.msgMap["first"]?.body)
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1", body = "v1"))
+            assertEquals("v1", rig.msgMap["v1"]?.body)
+            assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+
+            val bob = party()
+            rig.pinRatchetPeer(bob)
+            rig.pinPq(bob, kept = false)
+            rig.deliver(bob, V2Author(bob, rig, kem = rig.selfKem()).dm("pq", "post-quantum"))
+            assertTrue(checkNotNull(rig.ratchetStore.session(bob.nodeId)).rootIsPq)
+            rig.originated.clear() // the DM's own receipt
+            rig.deliver(
+                bob,
+                V2Author(bob, rig, at = 2 * 60_000L).dm("classical-reset", "", sentAt = 2 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals(1L, rig.drops(DropReason.RATCHET_CLASSICAL_REFUSED))
+            assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals(0L, rig.metrics.keys().pqDowngradeRefused)
+            assertTrue("the post-quantum root stands", checkNotNull(rig.ratchetStore.session(bob.nodeId)).rootIsPq)
+            assertTrue(rig.sentTo(bob).isEmpty())
+            assertTrue(rig.downgradeWants.isEmpty())
+        }
+
+    /**
+     * The pqxdh contract §8, revision 10: a restored phone's classical reset (its backup predates `CAP_PQ`) meets a peer
+     * that has it locked; the peer refuses it unread and answers with its own v4 reset. Adopting that by kind, the restored
+     * phone asks again: a `CTL_SESSION_RESET` sealed under the adopted root as its responder — no init, no flag — so the
+     * peer's ordinary ctl arm re-seals its downtime DMs and force-flushes its seeds.
+     */
+    @Test
+    fun adoptingAPostQuantumResetOverOurOwnClassicalResetAsksAgainUnderTheNewRoot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            rig.pqKept += alice.nodeId
+            val ours =
+                rig.ratchet.sealResetDm(
+                    alice.nodeId,
+                    alice.bundle.dhPublicKey(),
+                    spk,
+                    MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
+                    AAD_PQ,
+                    1_000L,
+                    RatchetSessions.ResetCause.AFTER_WIPE,
+                )
+            assertTrue((ours as RatchetSessions.ResetSeal.Sealed).reRooted)
+            rig.originated.clear()
+            rig.resealed.clear()
+
+            val author = V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
+            rig.deliver(
+                alice,
+                author.dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            val held = checkNotNull(rig.ratchetStore.session(alice.nodeId))
+            assertTrue(held.rootIsPq)
+            assertFalse("we are the adopted root's responder", held.weAreInitiator)
+            assertEquals("the peer's own reset re-seals our side once", listOf(alice.nodeId), rig.resealed)
+
+            val ask = rig.originated.single { it.recipientId == alice.nodeId }
+            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(ask.payload)?.enc)
+            assertNull("as responder: no init", enc.r?.init)
+            assertEquals(0, checkNotNull(enc.r).flags)
+            assertEquals("and the peer reads our reset's ask", MessageContent.CTL_SESSION_RESET, author.openFrom(ask).ctl)
+        }
+
+    /**
+     * Security (revision 10): no reset goes to a stranger. A stranger that draws our classical reset and answers with a v4
+     * init wins by kind, as anyone's does, but is never asked again: no `CTL_SESSION_RESET` follows.
+     */
+    @Test
+    fun aStrangerThatWinsOverOurClassicalResetIsNeverAskedAgain() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            val ours =
+                rig.ratchet.sealResetDm(
+                    alice.nodeId,
+                    alice.bundle.dhPublicKey(),
+                    spk,
+                    MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
+                    AAD_PQ,
+                    1_000L,
+                    RatchetSessions.ResetCause.UNREADABLE,
+                )
+            assertTrue("our classical reset went", ours is RatchetSessions.ResetSeal.Sealed)
+            rig.originated.clear()
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
+                    .dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            assertTrue("no ask to a stranger", rig.originated.none { it.recipientId == alice.nodeId })
+        }
+
+    /**
+     * Revision 11's Q5: only our own *post-quantum* init exempts a refusal. Our own classical init unanswered is refused by
+     * the locked peer too, so its in-era classical init is answered by our v4 reset at once.
+     */
+    @Test
+    fun aRefusalOverOurOwnClassicalInitIsAnsweredByThePostQuantumReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val spk = rig.pinRatchetPeer(alice)
+            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
+            assertFalse(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+            rig.pinPq(alice)
+
+            rig.deliver(alice, V2Author(alice, rig, at = 2_000L).dm("classical", "x", sentAt = 2_000L))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            val reset = rig.sentTo(alice).single()
+            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
+            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
+        }
+
+    /**
+     * The pqxdh contract §8, revision 16: threshold-one resets to peers kept only through a group share one budget of 4 an
+     * hour; the fifth is declined (counted, left to the 3-frame heuristic), while a direct contact is never capped. Every
+     * signed refusal still counts `pqDowngradeRefused`.
+     */
+    @Test
+    fun groupOnlyPeersShareAnHourlyResetBudgetAndADirectContactIsNeverCapped() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val peers = (1..5).map { party() }
+            peers.forEachIndexed { i, p ->
+                rig.pinRatchetPeer(p)
+                rig.pinPq(p)
+                rig.deliver(p, V2Author(p, rig).dm("classical-$i", "x"))
+            }
+            assertEquals(listOf(1, 1, 1, 1, 0), peers.map { rig.sentTo(it).size })
+            assertEquals(1L, rig.metrics.keys().pqDowngradeResetDeclined)
+            assertEquals(5L, rig.metrics.keys().pqDowngradeRefused)
+
+            val direct = party()
+            rig.pinRatchetPeer(direct)
+            rig.pinPq(direct)
+            rig.settings.accepted.value = setOf(direct.nodeId)
+            rig.deliver(direct, V2Author(direct, rig).dm("classical-direct", "x"))
+            assertEquals("a direct contact is never capped", 1, rig.sentTo(direct).size)
+            assertEquals(1L, rig.metrics.keys().pqDowngradeResetDeclined)
+        }
+
+    /**
+     * The stage 3 crypto review: a threshold-one reset that seals nothing (here no prekey pinned for the peer) hands its
+     * slot back, so four more group-only peers still get theirs within the hour.
+     */
+    @Test
+    fun aDeclinedResetSpendsNothingOfTheGroupOnlyBudget() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val noPrekey = party()
+            rig.pin(noPrekey)
+            rig.pinPq(noPrekey)
+            rig.deliver(noPrekey, V2Author(noPrekey, rig).dm("declined", "x"))
+            assertTrue("declined: nothing sent", rig.sentTo(noPrekey).isEmpty())
+            assertEquals(0L, rig.metrics.keys().pqDowngradeResetDeclined)
+
+            val peers = (1..4).map { party() }
+            peers.forEachIndexed { i, p ->
+                rig.pinRatchetPeer(p)
+                rig.pinPq(p)
+                rig.deliver(p, V2Author(p, rig).dm("classical-$i", "x"))
+            }
+            assertEquals("the declined reset spent no slot", listOf(1, 1, 1, 1), peers.map { rig.sentTo(it).size })
+            assertEquals(0L, rig.metrics.keys().pqDowngradeResetDeclined)
+        }
+
+    /**
+     * The security follow-up: past the group-only budget, the 3-frame heuristic takes over — the third distinct refused
+     * frame of a declined peer fires its reset — and each declined frame is reopened at the router, so the sender's
+     * re-seal under the same id is not deduped.
+     */
+    @Test
+    fun pastTheBudgetTheThirdDistinctRefusalFiresTheHeuristicReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            repeat(PQ_RESET_BUDGET_FILL) {
+                val p = party()
+                rig.pinRatchetPeer(p)
+                rig.pinPq(p)
+                rig.deliver(p, V2Author(p, rig).dm("spend-$it", "x"))
+            }
+            val late = party()
+            rig.pinRatchetPeer(late)
+            rig.pinPq(late)
+            val author = V2Author(late, rig)
+            rig.deliver(late, author.dm("late-1", "x"))
+            rig.deliver(late, author.dm("late-2", "x"))
+            assertTrue("two distinct refusals: below the heuristic's three", rig.sentTo(late).isEmpty())
+            assertTrue(rig.reopened.contains("late-1" to late.nodeId))
+            rig.deliver(late, author.dm("late-3", "x"))
+            assertEquals("the third fires the heuristic's reset", 1, rig.sentTo(late).size)
+            assertEquals(3L, rig.metrics.keys().pqDowngradeResetDeclined)
+        }
+
     // --- the v2 epoch-ratchet decrypt path ---
 
     /** Author-side v2 ratchet: real engine state driving real wire frames at the pipeline. */
@@ -9388,9 +10097,14 @@ class InboundPipelineTest {
         private val rig: Rig,
         /** The author's session-establishment clock (a later value models a wiped, re-initiating device). */
         private val at: Long = 5L,
+        /** Our KEM prekey when the author is ready toward us: its init is then post-quantum and its frames v4 (d97g). */
+        kem: RatchetEngine.PeerKemPrekey? = null,
     ) {
         private val engine = RatchetEngine()
         private var session: RatchetEngine.SessionState
+
+        /** Our epoch privates by number, so the author can open what the rig seals back ([confirmFrom]). */
+        private val localEpochs = mutableMapOf<Int, ByteArray>()
 
         init {
             val initiation =
@@ -9400,8 +10114,55 @@ class InboundPipelineTest {
                     peerIkPub = rig.self.bundle.dhPublicKey(),
                     peerSpk = RatchetEngine.PeerPrekey(id = SPK_ID, pub = rig.selfSpk.pub),
                     now = at,
+                    peerKem = kem,
                 )
             session = initiation.session
+            localEpochs[initiation.epoch.epoch] = initiation.epoch.priv
+        }
+
+        /** Opens [frame], a DM the rig sent the author, and returns its plaintext (the session takes what it teaches). */
+        fun openFrom(frame: RelayEnvelope): MessageContent {
+            val env = checkNotNull(WireCodec.decodePayload<ChatContent>(frame.payload)?.enc)
+            val aad = MessageCrypto.header(frame.id, frame.senderId, frame.sentAt, frame.recipientId.orEmpty())
+            return checkNotNull(MessageContent.decode(confirmFrom(env, aad)))
+        }
+
+        /**
+         * Opens [env], a frame the rig sealed back to the author under [aad], and takes what it teaches: the rig's epoch as
+         * the DH base and, sealed against one of ours, the confirmation. From then on the author's frames carry no init —
+         * the only kind an unsigned tick may be (the pqxdh contract §6, revision 1).
+         */
+        fun confirmFrom(
+            env: EncEnvelope,
+            aad: ByteArray,
+        ): ByteArray {
+            val r = checkNotNull(env.r)
+            val header =
+                RatchetEngine.FrameHeader(
+                    se = r.se,
+                    ek = r.ek,
+                    pe = r.pe,
+                    n = r.n,
+                    init = r.init?.let { RatchetEngine.InitPayload(it.eph, it.pkid, it.at) },
+                    flags = r.flags,
+                )
+            val ctx =
+                RatchetEngine.OpenContext(
+                    selfNodeId = party.nodeId,
+                    peerId = rig.self.nodeId,
+                    session = session,
+                    recvEpochs = emptyList(),
+                    skippedMsgKeys = emptyList(),
+                    ownBasePriv = localEpochs[r.pe],
+                    ownIkPriv = party.dhPriv,
+                    peerIkPub = rig.self.bundle.dhPublicKey(),
+                    spkPrivForInit = null,
+                )
+            val nonce = env.nonce.takeIf { env.v == EncEnvelope.VERSION_RATCHET }
+            val opened = engine.open(ctx, header, nonce, env.ct, aad, 5L) as RatchetEngine.OpenOutcome.Opened
+            session = opened.delta.session
+            check(session.confirmed) { "the rig's frame confirms the author" }
+            return opened.plaintext
         }
 
         @Suppress("LongMethod") // one parameter per field a fixture may seal; the body is one constructor call
@@ -9445,6 +10206,10 @@ class InboundPipelineTest {
             plaintextOverride: ByteArray? = null,
             /** Overrides the envelope's nonce field after sealing — the malformed-shape tests. */
             nonceOverride: ByteArray? = null,
+            /** Header flags sealed in (a v4 frame binds them, so [mutateHeader] can't add them after). */
+            flags: Int = 0,
+            /** Overrides the envelope version after sealing — the bad-header tests. */
+            versionOverride: Int? = null,
             mutateHeader: (RatchetHeader) -> RatchetHeader = { it },
         ): RelayEnvelope {
             val to = rig.self.nodeId
@@ -9470,10 +10235,16 @@ class InboundPipelineTest {
                     attachmentMime = attachmentMime,
                     attachmentKey = attachmentKey,
                     thumb = thumb,
-                ).sealBytes(v3)
-            check(!v3 || scheme == EncEnvelope.VERSION_DM_V3) { "fixture asked for v3 but the content has no compact form" }
-            val sealed = checkNotNull(engine.seal(session, plaintextOverride ?: plain, aad, rig.selfSpk.pub, now = 5L, v3 = v3))
+                ).let { content ->
+                    if (RatchetEngine.sealsV4(session)) SealBytes(content.encode(), EncEnvelope.VERSION_DM_PQ) else content.sealBytes(v3)
+                }
+            check(!v3 || scheme != EncEnvelope.VERSION_RATCHET) { "fixture asked for v3 but the content has no compact form" }
+            val sealed =
+                checkNotNull(
+                    engine.seal(session, plaintextOverride ?: plain, aad, rig.selfSpk.pub, now = 5L, v3 = v3, flags = flags),
+                )
             session = sealed.session
+            sealed.newLocalEpoch?.let { localEpochs[it.epoch] = it.priv }
             val h = sealed.header
             val header =
                 mutateHeader(
@@ -9482,7 +10253,10 @@ class InboundPipelineTest {
                         ek = h.ek,
                         pe = h.pe,
                         n = h.n,
-                        init = h.init?.let { RatchetInit(eph = it.eph, pkid = it.pkid, at = it.at) },
+                        init =
+                            h.init?.let {
+                                RatchetInit(eph = it.eph, pkid = it.pkid, at = it.at, pq = it.pq?.let { pq -> PqInit(pq.kpkid, pq.kct) })
+                            },
                         flags = h.flags,
                     ),
                 )
@@ -9497,7 +10271,7 @@ class InboundPipelineTest {
                         ChatContent(
                             enc =
                                 EncEnvelope(
-                                    v = scheme,
+                                    v = versionOverride ?: scheme,
                                     nonce = nonceOverride ?: sealed.nonce ?: ByteArray(0),
                                     ct = sealed.ct,
                                     keys = emptyList(),
@@ -13410,6 +14184,33 @@ class InboundPipelineTest {
             assertEquals(1, rig.pqPinned.size)
         }
 
+    /**
+     * The same frame re-served after the pool evicted it re-pins (Android-local step 4, `PeerPqRepository.staleFor`): with no
+     * frame held, the floor's own version is that frame, while an older one is still refused.
+     */
+    @Test
+    fun aPqkeysFrameThePoolEvictedRePinsWhenServedAgain() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.pqKept += alice.nodeId
+            val keys = PqParty()
+            rig.nowMs = 10_000L
+            val frame = pqKeysFrame(alice, keys, version = 9_000L)
+            rig.deliver(alice, frame)
+            rig.db.peerPqDao().deleteKeys(listOf(alice.nodeId))
+            assertNull(rig.pqKeys.keys(alice.nodeId))
+
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 8_000L))
+            assertEquals("below the floor: still stale", 1L, rig.drops(DropReason.PQKEYS_STALE))
+            rig.deliver(alice, frame)
+            assertEquals(9_000L, rig.pqKeys.keys(alice.nodeId)?.version)
+            assertEquals(Triple(alice.nodeId, 9_000L, false), rig.pqPinned.last())
+            rig.deliver(alice, frame)
+            assertEquals("held again: stale", 2L, rig.drops(DropReason.PQKEYS_STALE))
+        }
+
     @Test
     fun aPqkeysFrameFromTheFutureIsRefusedNeverClamped() =
         runTest {
@@ -13940,7 +14741,8 @@ class InboundPipelineTest {
      * states, no message row, no ratchet session and no reset request. This is the layer the file's `pipeline`
      * cases are refused at (a nonce of the wrong shape, v3 to a group, a small-order init key), and it pins the
      * engine cases' drop mapping too. The pipeline opens with `System.currentTimeMillis()` as the ratchet's `now`, not
-     * the rig clock, so only a case whose outcome is independent of time may set `pipelineReplay`.
+     * the rig clock, so only a case whose outcome is independent of time may set `pipelineReplay`. A post-quantum case
+     * runs on a rig with post-quantum on and Bob's KEM seed ([negativeRig]).
      */
     @Test
     fun theRatchetVectorNegativesDropAsTheFileSays() =
@@ -13949,21 +14751,18 @@ class InboundPipelineTest {
             val keys = vectorPrekeys(file)
             val alice = vectorParty(file, "alice")
             val bob = vectorParty(file, "bob")
+            val kemKat =
+                file
+                    .getValue("kats")
+                    .jsonObject
+                    .getValue("mlkem1024")
+                    .jsonObject
             var replayed = 0
+            var pqControls = 0
             for (case in file.getValue("negative").jsonArray.map { it.jsonObject }) {
                 if (!case.getValue("pipelineReplay").jsonPrimitive.boolean) continue
                 val name = case.getValue("name").jsonPrimitive.content
-                val holds =
-                    case
-                        .getValue("parties")
-                        .jsonObject
-                        .getValue("bob")
-                        .jsonObject
-                        .getValue("holdsPrekeys")
-                        .jsonArray
-                        .map { it.jsonPrimitive.content }
-                check(holds.isEmpty() || holds == listOf("bobSpk1")) { "$name: the rig holds one prekey, id $SPK_ID" }
-                val rig = Rig(backgroundScope, self = bob, selfSpk = keys.getValue("bobSpk1"), holdsSpk = holds.isNotEmpty())
+                val rig = negativeRig(case, keys, bob, kemKat)
                 rig.pinRatchetCapable(alice, keys.getValue("aliceSpk1").pub)
                 case["groupMembers"]?.jsonArray?.let { names ->
                     val members = names.map { VectorParty.identity(file, it.jsonPrimitive.content).nodeId }
@@ -13992,10 +14791,58 @@ class InboundPipelineTest {
                 assertTrue(name, rig.msgMap.isEmpty())
                 assertNull(name, rig.ratchet.sessionFor(alice.nodeId))
                 assertEquals(name, 0, rig.resetsSent())
+                if (case
+                        .getValue("parties")
+                        .jsonObject
+                        .getValue("bob")
+                        .jsonObject["holdsKemPrekeys"] != null
+                ) {
+                    assertPqOpeningOpens(case, keys, alice, bob, kemKat)
+                    pqControls++
+                }
                 replayed++
             }
             assertTrue("the file has pipeline cases to replay", replayed > 0)
+            assertTrue("the file has post-quantum cases to replay", pqControls > 0)
         }
+
+    /**
+     * The positive control of a post-quantum negative (the unit-test review): on a rig built as the case's own, Alice's
+     * untampered v4 opening (the case's step 0) opens — a message row and a session whose root is post-quantum — so the
+     * KAT seed wiring holds and a refusal above is the change's, never a key mismatch.
+     */
+    private suspend fun TestScope.assertPqOpeningOpens(
+        case: JsonObject,
+        keys: Map<String, RatchetCrypto.KeyPair>,
+        alice: Party,
+        bob: Party,
+        kemKat: JsonObject,
+    ) {
+        val name = case.getValue("name").jsonPrimitive.content
+        val rig = negativeRig(case, keys, bob, kemKat)
+        rig.pinRatchetCapable(alice, keys.getValue("aliceSpk1").pub)
+        val opening =
+            case
+                .getValue("steps")
+                .jsonArray
+                .first()
+                .jsonObject
+        assertEquals(name, "seal", opening.getValue("op").jsonPrimitive.content)
+        val wire = checkNotNull(WireCodec.decodeWire(opening.hex("wire")))
+        val env = checkNotNull(WireCodec.decodeEnvelope(wire.signed))
+        rig.nowMs = env.sentAt
+        rig.pipeline.onDeliver(wire, env, alice.nodeId, TransportKind.Other)
+        assertEquals(
+            "$name: the untampered opening drops nothing",
+            0L,
+            rig.metrics
+                .frames()
+                .dropsByReason.values
+                .sum(),
+        )
+        assertNotNull("$name: the untampered opening is delivered", rig.msgMap[env.id])
+        assertTrue("$name: under a post-quantum root", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+    }
 
     /**
      * `ratchet-v1.json`'s `dm` scenarios marked `pipelineReplay` (stage 3b's `ctlPlane`) through the real pipeline as
@@ -14057,10 +14904,26 @@ class InboundPipelineTest {
         private var reactionApplies = 0
 
         init {
-            coEvery { rig.ratchet.sealDmTagged(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
-                if (arg<String>(0) == alice.nodeId) sealedToAlice += arg<ByteArray>(3) to arg<Int>(6)
-                callOriginal()
-            }
+            coEvery {
+                rig.ratchet.sealDmTagged(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                )
+            } coAnswers
+                {
+                    if (arg<String>(0) == alice.nodeId) sealedToAlice += arg<ByteArray>(3) to arg<Int>(6)
+                    callOriginal()
+                }
         }
 
         suspend fun step(
@@ -14566,15 +15429,31 @@ class InboundPipelineTest {
         val lastSealScheme: Int? get() = sealed.lastOrNull()?.third
 
         init {
-            coEvery { rig.ratchet.sealDmTagged(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
-                sealed += Triple(arg<String>(0), arg<ByteArray>(3), arg<Int>(6))
-                draws?.onSeal()
-                callOriginal()
-            }
+            coEvery {
+                rig.ratchet.sealDmTagged(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                )
+            } coAnswers
+                {
+                    sealed += Triple(arg<String>(0), arg<ByteArray>(3), arg<Int>(6))
+                    draws?.onSeal()
+                    callOriginal()
+                }
             // A gated ctl (a tick, a seed ack, a key request: ADR 2026-12.ajfq) seals without passing sealDmTagged. The
             // receiver has accepted the group, so each one seals.
-            coEvery { rig.ratchet.sealCtl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
-                if (arg<Any?>(9) != null) {
+            coEvery { rig.ratchet.sealCtl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+                if (arg<Any?>(10) != null) {
                     sealed += Triple(arg<String>(1), arg<ByteArray>(4), arg<Int>(7))
                     draws?.onSeal()
                 }
@@ -14831,6 +15710,50 @@ class InboundPipelineTest {
     ): Party {
         val vector = VectorParty.identity(file, name)
         return Party(vector.crypto, vector.bundle, vector.agreementScalar)
+    }
+
+    /**
+     * Bob's rig for one `ratchet-v1.json` negative case: the X25519 prekey it holds (none, or `bobSpk1`) and, for a
+     * post-quantum case whose Bob holds `bobKem1` (kpkid 1, `kats.mlkem1024`'s seed), post-quantum on and that KEM seed.
+     */
+    private fun TestScope.negativeRig(
+        case: JsonObject,
+        keys: Map<String, RatchetCrypto.KeyPair>,
+        bob: Party,
+        kemKat: JsonObject,
+    ): Rig {
+        val name = case.getValue("name").jsonPrimitive.content
+        val holds =
+            case
+                .getValue("parties")
+                .jsonObject
+                .getValue("bob")
+                .jsonObject
+                .getValue("holdsPrekeys")
+                .jsonArray
+                .map { it.jsonPrimitive.content }
+        check(holds.isEmpty() || holds == listOf("bobSpk1")) { "$name: the rig holds one prekey, id $SPK_ID" }
+        // A post-quantum case's Bob holds bobKem1 (kpkid 1, kats.mlkem1024's seed): post-quantum on, and that seed.
+        val kemHolds =
+            case
+                .getValue("parties")
+                .jsonObject
+                .getValue("bob")
+                .jsonObject["holdsKemPrekeys"]
+                ?.jsonArray
+                ?.map { it.jsonPrimitive.content }
+                .orEmpty()
+        check(kemHolds.isEmpty() || kemHolds == listOf(kemKat.getValue("prekey").jsonPrimitive.content)) {
+            "$name: the rig holds one KEM prekey, kpkid 1"
+        }
+        return Rig(
+            backgroundScope,
+            self = bob,
+            selfSpk = keys.getValue("bobSpk1"),
+            holdsSpk = holds.isNotEmpty(),
+            pq = kemHolds.isNotEmpty(),
+            selfKemSeed = if (kemHolds.isNotEmpty()) kemKat.hex("seed") else PqCrypto.mlKemNewSeed(),
+        )
     }
 
     /** `ratchet-v1.json`'s `profiles.prekeys`, by name, as key pairs. */
@@ -15368,8 +16291,20 @@ class InboundPipelineTest {
             rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
             val dmOut = FrameId.new()
             rig.ownDmTo(alice, dmOut)
+            // A tick from a confirmed session, the unsigned tick a sender of this stage sends (it signs one riding an init).
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm("hello-1", "hello"))
+            rig.confirm(author)
+            rig.originated.clear()
 
-            val tick = V2Author(alice, rig).dm("tick-1", "", ctl = MessageContent.CTL_RECEIPT, ack = dmOut, v3 = true)
+            val tick = author.dm("tick-1", "", ctl = MessageContent.CTL_RECEIPT, ack = dmOut, v3 = true)
+            assertNull(
+                WireCodec
+                    .decodePayload<ChatContent>(tick.payload)
+                    ?.enc
+                    ?.r
+                    ?.init,
+            )
             rig.pipeline.onDeliver(unsigned(tick), tick, alice.nodeId, TransportKind.Bluetooth)
 
             coVerify(exactly = 1) { rig.messages.markReceived(dmOut, DeliveryPlane.Bluetooth) }
@@ -15458,10 +16393,12 @@ class InboundPipelineTest {
             val alice = party()
             rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
             val author = V2Author(alice, rig)
-            // A live session, so the forgeries carry a header the receiver can resolve — the worst case.
+            // A live session, so the forgeries carry a header the receiver can resolve — the worst case: confirmed, as the
+            // sessions whose ticks a sender of this stage sends unsigned are.
             val real1 = FrameId.new()
             rig.deliver(alice, author.dm(real1, "hello", v3 = true))
             assertEquals("hello", rig.msgMap[real1]?.body)
+            rig.confirm(author)
             // (The genuine DM earned its one sealed receipt; nothing below may add another.)
             val receiptsBefore = rig.originated.count { it.type == FrameType.CHAT && it.recipientId == alice.nodeId }
             assertEquals(1, receiptsBefore)
@@ -19039,6 +19976,7 @@ class InboundPipelineTest {
             val hello = FrameId.new()
             rig.deliver(alice, author.dm(hello, "hello", v3 = true))
             assertEquals("hello", rig.msgMap[hello]?.body)
+            rig.confirm(author)
             val dmOut = FrameId.new()
             rig.ownDmTo(alice, dmOut)
 
@@ -19238,6 +20176,12 @@ class InboundPipelineTest {
         }
 
     private companion object {
+        /** The group-only threshold-one resets one hour holds (`InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR`). */
+        const val PQ_RESET_BUDGET_FILL = InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR
+
+        /** The AAD of a seal of ours a post-quantum test makes outside the pipeline: never opened, only its session counts. */
+        val AAD_PQ = "pq|test".toByteArray()
+
         // The group walkie's talk key and session in the beacon and chunk tests.
         const val KID = 0x5eed
 

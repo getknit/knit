@@ -8,13 +8,15 @@ topics: [crypto, wire, security, pfs, identity, interop]
 
 # ADR 2026-11.d97g — post-quantum key agreement ships additively and the wire break makes it mandatory
 
-Status: Proposed (2026-11-30, amended 2026-12-04: ML-KEM-1024 and ML-DSA-87 after NSA's PP-26-4956; the amendment at
-the end). A plan for the maintainer to accept, amend or reject. It records research and a design only: no code, wire
-byte, vector or dependency changed with it. If accepted it amends ADR 059's 2026-08-29 amendment
-("Rejected on the mesh's terms: post-quantum KEM material") and the matching "Rejected outright for the mesh" line in
-`.agents/memory/roadmap.md`. Phases 1 and 3 below are additive under `docs/WIRE_COMPAT.md`; Phase 2 is parked as
-item 17 of `docs/NEXT_WIRE_BREAK.md`. The implementation is the crypto plane's (`crypto-owner`, reviewed by
-`crypto-reviewer` and `security-reviewer`), and every wire change is a paired change with knit-ios.
+Status: Accepted for Phase 1a and 1e (2026-12-04, by the maintainer, as the pqxdh contract amends them; the last
+amendment records them as built). Phases 1b, 1c, 1d, 2 and 3 stay Proposed. Proposed 2026-11-30, when it recorded
+research and a design only; amended 2026-12-04 twice: ML-KEM-1024 and ML-DSA-87 after NSA's PP-26-4956, then Phase 1a
+and 1e as built. Discussion: getknit/knit#68, with its knit-ios twin knit-ios #70; the companion decision is knit-ios
+ADR 2026-12.w2fp. It amends ADR 059's 2026-08-29 amendment ("Rejected on the mesh's terms: post-quantum KEM material")
+and the matching "Rejected outright for the mesh" line in `.agents/memory/roadmap.md`, both amended with it. Phases 1
+and 3 below are additive under `docs/WIRE_COMPAT.md`; Phase 2 is parked as item 17 of `docs/NEXT_WIRE_BREAK.md`. The
+implementation is the crypto plane's (`crypto-owner`, reviewed by `crypto-reviewer` and `security-reviewer`), and every
+wire change is a paired change with knit-ios.
 
 **Why now.** NIST IR 8547 was published final on 2026-10-27: every quantum-vulnerable public-key scheme (ECDH, EdDSA,
 ECDSA, RSA) is deprecated after 2030 and disallowed after 2035. The deadline that matters for Knit is earlier than
@@ -367,3 +369,315 @@ settles open question 1 for the separate frame. The forger section gains the cla
 today than believed, the immutable first pin favours whoever publishes first, so 1e ships with 1a, and a confirmed
 classical attack brings Phase 2 forward (open question 9). Swapping X25519 for P-384 is ruled out. The phases, their
 order and the backup-key advice are unchanged.
+
+## Amendment 2026-12-04 — Phase 1a and 1e as built (pqxdh)
+
+The maintainer accepted Phase 1a and 1e on 2026-12-04 as the pqxdh contract amends them:
+`knit-pair/orders/pqxdh/contract.md`, revision 9 (knit-pair `32025e9`), whose `log.md` records what asked for each
+revision. The contract is shared law with the companion decision, knit-ios ADR 2026-12.w2fp. Where the text above and
+the contract disagree, the contract wins, and this section records the result. The public issue is getknit/knit#68, and
+its twin is knit-ios #70. Built on `feat/pqxdh` (`9a0d88d2f`, `bd19c6471` and the engine after them) behind
+`BuildConfig.POST_QUANTUM`, off by default until the interop run passes and both branches flip it. It replaces the stage
+3 draft that stood here and folds it in. Open questions 1 to 4 are settled below (a separate frame, not custodial; a
+`FLAG_RESET` init with its own ctl, on readiness; ML-DSA-87; BouncyCastle). Questions 5 to 9 stay open, as do 1b, 1c,
+1d, safety number v2 and the contact card's `pq` field.
+
+### The frame, the bit and the fetch
+
+- **`pqkeys` is not custodial.** The proposal had it "flooded and custodied one per sender, a newer one replacing the
+  older". `FrameType.isCustodial` is a fixed list on every fielded build, so a new custodial type is a flag day: a build
+  that knows the type holds rows that a build without it never will, the digest divergence ADR 006 forbids (the KDoc
+  on `isCustodial`, the `meshpost` lesson). Custody also has no rule for a newer frame replacing an older one. The frame
+  takes the route `commons` took (`docs/WIRE_COMPAT.md`): a new `type` string every shipped build relays while it has
+  TTL and keeps nowhere. It floods on the first mint and on each KEM rotation, never on a timer, and a peer that missed
+  it fetches it. `custody-v1.json` does not move, and the custody row of "What it costs" no longer applies.
+- **Its shape.** `PqKeysContent { version, kem: PqPrekey { id, pub, sig }, idk: PqIdentity { pub, sig } }`, under a
+  canonical `FrameId` (every build since v2.10.0 drops another shape) and an ordinary Ed25519 frame signature, which is
+  the classical endorsement. `kem.sig` is Ed25519 over `"knit/dm/v4/pqspk" ‖ u32be(id) ‖ pub`; `idk.sig` is ML-DSA-87
+  over 1,687 bytes, `"knit/pq/v1/pqkeys" ‖ nodeId ‖ sigPub ‖ hpkePub ‖ u64be(version) ‖ u32be(kem.id) ‖ kem.pub`. About
+  9 kB signed; the door refuses a `signed` over `PqKeysContent.MAX_SIGNED_BYTES` (10,240) before decode.
+- **The bit is `CAP_PQ = 0x1000000`** (bit 24), on the profile only, through `capabilitiesWith`: never in
+  `LOCAL_CAPABILITIES`, a HELLO, an advert or a Wi-Fi Aware SSI, and only beside the ratchet bits. It is set exactly
+  when post-quantum is on and a `pqkeys` frame is published. It is the hint to fetch, never the gate: a sender seals v4
+  when it is ready (below), so a stale bit strands nothing. Once a pinned profile carried it, no later profile clears
+  it.
+- **`pqv`.** `ProfileContent.pqv` (about 13 B) rides exactly when the bit does and names the newest `pqkeys` version. A
+  phone wants P's frame when its post-quantum is on, P is in its keep set, P's pinned profile carries the bit, and it
+  holds no frame for P, one older than `pqv`, or one too old to be ready. A `pqv` more than 5 minutes ahead wants
+  nothing until the clock passes it.
+- **The ask** is `KeyReqContent.pq: [PqWant { n, v }]`, at most 32, beside the profile ask's `nodeIds` (written empty
+  when there is none). It goes to P when P is linked, else to one neighbour whose pinned profile carries the bit,
+  widening after a grace; a linked P that leaves two asks unanswered gets the `CAP_PQ` neighbours beside it (revision
+  6), since a stranger can drain P's answer budget. **An ask is never forwarded:** a holder whose frame is older than
+  `v` records nothing and asks nobody. **The author answers for its own id,** the one certain holder, where the profile
+  ask skips self. The answer is the stored frame byte for byte in a `relay = false` wrapper, as a profile answer is.
+- **The keep set is acceptance alone** (revision 4): `AcceptanceSnapshot.acceptsPeer`, a DM the user accepted or started
+  or a co-member of a group the user accepted, never a blocked peer. Never a bare session, and never `mayAnswer`, which
+  also admits any peer whose session ever sealed: requests are capped and can be dismissed, so a fork opening sessions
+  from many identities would otherwise land in the want table and the at-once re-roots. It gates the wants, the frames
+  kept and the at-once re-root. A stranger's frame is pinned from the flood alone, with one exception (revision 8):
+  refusing a classical init from a locked peer this phone isn't ready toward raises one want for it, stranger or not,
+  because the stranger pool can evict its frame while its pin stays.
+- **The start-up flood waits for a link** (revision 9). The frame is recorded with a flood-owed flag before anything
+  else, floods at once if a neighbour is linked, and otherwise once at the session's first link-up as the same frame and
+  id. The flag survives a restart. A publish made with nobody linked would otherwise reach nobody until a peer asked.
+
+### Keys
+
+- **The ML-DSA-87 identity key is derived, never stored:** `ξ = HKDF(ikm = the 32-byte Ed25519 seed, salt = 0*32, info =
+  "knit/pq/v1/mldsa87", L = 32)`. The seed is RFC 8032's secret key (Tink's Ed25519 private key bytes, pinned by
+  `kats.mldsa87`), never the clamped scalar. Every copy of the identity (a backup, a restore, the iPhone's Keychain)
+  regenerates the same key, so the pin can never be lost on its own; this replaces w2fp's stored seed. Signing is pure
+  ML-DSA with an empty context, hedged on Android behind the `PqSigner` seam; a signature is verified, never compared.
+- **The KEM prekey** is ML-KEM-1024, held as its 64-byte seed `d‖z` in `identity.key` (`Stored.pqPrekeys`, nullable,
+  carried by backups), with an id space of its own (`kpkid`, from 1). It rotates with the X25519 prekey in the same
+  write (`SPK_ROTATE_MS`, 7 days), and the newest `SPK_KEEP` (5) privates are kept. Its cadence can drift from the
+  X25519 one's in edge cases (a restore, post-quantum turned on mid-week), which costs nothing: each is judged on its
+  own age.
+- **Readiness.** A phone is ready toward P when its post-quantum is on and it holds P's verified KEM prekey from a frame
+  whose `version` is no older than `PQ_PREKEY_MAX_AGE` (28 days: four rotations against five kept). The prekey and the
+  ML-DSA pin come from one frame.
+
+### The nine checks
+
+A receiver whose post-quantum is on reads a `pqkeys` frame in revision 1's order, the cheap checks first, so a replay
+never reaches an ML-DSA verify:
+
+1. The sender is pinned and isn't this phone. An unpinned sender's frame asks no key and is never parked; our own is
+   skipped and never pinned.
+2. The frame's Ed25519 signature, as for any frame.
+3. Exact lengths (1,568, 64, 2,592 and 4,627 bytes) and a `kem.id` of 1 or more.
+4. Order (revisions 1 and 8). A `version` more than 5 minutes ahead is refused, never clamped, so a far-future frame
+   can't roll a prekey back later. One older than 28 days is refused and never pinned or stored, or a peer whose clock
+   runs that slow would be locked and never ready. Otherwise the raw `version` must beat what is held, with one
+   exception (revision 10): with no frame held (the pool evicted it while the pin stayed), a frame at exactly the
+   pin's `versionFloor` is that frame served again, and it re-pins (`PeerPqRepository.staleFor`). Revision 8's want
+   for a locked stranger needs it to land.
+5. `kem.sig` under the pinned Ed25519 key.
+6. FIPS 203 §7.2's modulus check, run explicitly (revision 2, `PqCrypto.acceptsEncapsulationKey`): every ByteDecode12
+   coefficient is below q = 3329, whatever a library's import says. CryptoKit on macOS 27.2.1 accepted an out-of-range
+   key; BouncyCastle refuses one, and the check runs all the same.
+7. The pin: an ML-DSA key other than the one pinned is refused, counting `pqPinRefused`.
+8. `idk.sig` over the bytes above, rebuilt from the **pinned** bundle and node id.
+9. The ML-DSA key (first time only, counting `pqKeysPinned`), the KEM prekey, the watermark and the frame's bytes are
+   pinned in one write that re-reads the pin.
+
+Admission needs only step 2: no relay runs an ML-DSA verify on a frame it only carries (w2fp's ask 5). No `pqkeys`
+refusal is reset evidence.
+
+### The v4 envelope and the root
+
+- **v4 is the form of a DM frame that carries a post-quantum init, and of no other frame.** An initiator's frames are v4
+  from the init until the session confirms (messages, ticks, ctl and seed DMs and resets alike), then v2 and v3 exactly
+  as today under the post-quantum root. A tick before confirmation is a signed v4. The seal picks the version from the
+  row under its lock (`RatchetEngine.sealsV4`), never from the caller, which hands its classical layout and the named
+  one. The plaintext is always the named `MessageContent`, never the compact layout.
+- **The wire form.** `EncEnvelope { v: 4, nonce: h'', ct, keys: [], r }`, whose `RatchetInit` carries the nullable `pq:
+  PqInit { kpkid, kct }`, declared last. `nonce` and `keys` ride empty, never left out, so every shipped build decodes
+  and carries the envelope and drops it locally (`UNKNOWN_ENVELOPE_VERSION`, WIRE_COMPAT rule 5). Bad headers, refused
+  before any key work: a v4 without `r`, its init or `pq`; a `kct` other than 1,568 bytes; a `kpkid` below 1 (revision
+  7); a v2 or v3 init carrying `pq`.
+- **The root** is `HKDF(ikm = 0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3 ‖ ss_kem, salt = 0*32, info = "knit/dm/v4/pqxdh", L = 32)`, a
+  160-byte ikm, with `ss_kem = ML-KEM-1024.Decaps(the private key for kpkid, kct)`. Everything derived from the root
+  keeps its formula and label. Neither the KEM key nor `kct` enters the KDF: FIPS 203's `K = G(m ‖ H(ek))` binds the
+  key, and `kct` sits under the frame signature and the AAD of every frame that carries it.
+- **The binding** is 140 bytes, `"knit/dm/v4/hdr" ‖ u32be(se) ‖ ek ‖ u32be(pe) ‖ u32be(n) ‖ u8(flags) ‖ 0x01 ‖ eph ‖
+  u32be(pkid) ‖ u64be(at) ‖ u32be(kpkid) ‖ SHA-256(kct)`, so a relabel or a swapped ciphertext fails the AEAD. The nonce
+  is `HKDF(msgKey, 0*32, "knit/dm/v4/nonce" ‖ boundAad, 12)`.
+- **Failures.** An unknown or forgotten `kpkid` takes the missing-prekey path, as an unknown `pkid` does. A corrupt
+  `kct` decapsulates to a wrong secret (implicit rejection) and fails the AEAD, which feeds the reset heuristic as any
+  `AEAD_FAIL` does. The engine decapsulates once per open and zeroes the secret after.
+- **Resets and markers** under a post-quantum init are v4, with `FLAG_RESET` sealed into the binding, and a reset toward
+  a ready peer is a v4 init. A pending classical init of our own toward a ready peer, or one whose KEM prekey moved, is
+  re-rooted, never marked.
+
+### The lock
+
+P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
+
+- No profile clears P's ratchet bits or its X25519 prekey pin, which reverses FSR §2.1 for P; `CAP_PQ` stays sticky for
+  anyone.
+- No new classical init and no v1 DM go to P. A DM is sealed under a post-quantum root, or on a classical root already
+  held until its re-root goes out, or it waits, as a DM to a peer with no pinned key waits today. The send side reads
+  the pin table, never the profile row's bits.
+- A classical init from P (a v2 or v3 frame carrying one, or a v1 DM addressed to us) never establishes, replaces or
+  races a session, and counts `pqDowngradeRefused`. The refusal sits past the engine's idempotence anchor, its
+  anchored-init and held-root paths and its staleness checks, so frames of a classical session already answered still
+  open. A group v1 frame is still accepted: a group with a pre-ratchet member stays classical.
+- **A counted refusal sends the v4 reset at once, at a threshold of 1, not 3** (the maintainer's decision), within
+  today's floors: this phone's 6 h undecryptable floor and qerd's declines, and the receiver's 60 s replacement floor.
+  It counts only when the frame is signed, passes `isLiveEvidence` and falls in the session's current era (ADR
+  2026-09.pz9g, ADR 2026-10.gcrd), and a v1 DM only when its `sentAt` is at or after the pin time minus
+  `MAX_FUTURE_SKEW_MS`. The reset is v4, so an honest peer re-seals its DMs from before its upgrade under the new root.
+  Toward a peer this phone isn't ready toward, the refusal raises one want instead.
+- **The kind rule.** A post-quantum init beats a classical one whatever the ids; between two of a kind the smaller node
+  id's wins, as FSR §7's both-initiate race always had it. Adopting a v4 init over our own classical init re-seals our
+  unacked DMs sealed under the abandoned root (#83's loss), which the locked peer refused. It runs after ADR
+  2026-10.j67x's `derivesPrevRoot` check and drops rule C's claim on the abandoned init (ADR 2026-10.4mjm), so it is
+  never reclaimed. The remnant read covers a v4 loser by decapsulating its `kct`, so a message the larger id sealed on
+  its own re-root survives a crossing.
+
+### The re-root
+
+- **The trigger:** this phone is ready toward P and holds a session whose root is classical. It fires once per root and
+  cannot loop.
+- **The frame** is a v4 init with `flags = FLAG_RESET`, so the 60 s floor, ADR 2026-11.sfms's held reset and the remnant
+  exemption apply as to a reset, and content `ctl = CTL_PQ_ROOT` (14) with no other field (`ResetCause.PQ_ROOT`). The
+  receiver replaces the session through the ordinary path and the old root drains. Nothing else happens: no 24 h
+  re-seal, no forced seed flush, no row, no notification. **No echo:** the answer every opened init already gets
+  (`IntroSync.onPeerFrameOpened`, held until the user accepts the sender) confirms the initiator, which then stops
+  sending the 1.6 kB init.
+- **When.** Both sides re-root at the next DM the user sends toward P, and seal that DM on the new session. The smaller
+  node id (ASCII order) also re-roots at once when the trigger first holds, but only toward its keep set, so a
+  stranger's session goes post-quantum when the user accepts or messages the stranger. **At-once re-roots are paced** by
+  `PqReRootPacer`: 4 in flight and 30 an hour, a slot freed at confirmation, at another root move or after 15 minutes
+  (revision 7), counted in memory, so an update or a Sybil swarm can't burn this phone's custody quota of 200 per
+  sender.
+- **The bookkeeping.** A re-root stamps `lastResetSentAt`, as `reRoot` always did, so the peer's floor starts and every
+  reader of the stamp reads it as before. It does not start this phone's own 6 h undecryptable floor, which now reads
+  `lastUnreadableResetAt`: a separate persisted stamp that every other reset cause writes beside `lastResetSentAt`.
+  Schema v42 backfills `lastUnreadableResetAt = lastResetSentAt` (revision 3), since every earlier reset was a real one.
+- **Group seeds** minted before the re-root stay as exposed as they were. The next mint (at most 24 h or 200 messages
+  later) travels under the new root.
+
+### Restore, the spool and the other planes
+
+- **Restore.** A restore's reset toward a peer whose pinned profile carries `CAP_PQ` waits until this phone is ready
+  toward it, so it is never classical toward a peer that locked us. The hold is in memory, and durable for a contact,
+  whose armed anchor (ADR 2026-11.dgj2) brings it back through `resetOnRestoredPeersPrekey` after a restart. A
+  non-contact co-member loses the hold to a restart, and the heuristic's v4 reset re-roots it, as it did every wiped
+  peer before dgj2. A `pqkeys` pin also fires dgj2's `restoreResetOwed`, whose KEM half follows `PEER_PREKEYS_KEPT`. The
+  restored phone mints a fresh KEM prekey and publishes a frame whose version outranks the snapshot's
+  (`docs/BACKUP_FORMAT.md`); its pins and the peers' frames are carried tables.
+- **The spool** (revisions 1, 3 and 5; `docs/SPOOL_PROTOCOL.md` C-4.4-15 to C-4.4-18). A DM or pair scope admits a
+  member's `pqkeys` on its sender alone; a group scope and a commons take none, and knit-spool doesn't change. A phone
+  keeps its own live in each such scope whose other member's pinned profile carries the bit, as **one persisted
+  wrapper** shared by every scope (`IdentityKeyStore.pqSpoolWrapper`): the published payload byte for byte under a new
+  id, `sentAt = now` and a fresh frame signature, so a wrap is not a publish. A round re-wraps it before anything pushes
+  once its `sentAt` is at or before `now − ttlMs/2` (24 h for the 48 h DM scope), and stores it before pushing. The
+  published frame can't be the copy: past 48 h, C-9.2-1's outward guard and the spool's tombstones (S-6.2-4) refuse it.
+  A pulled `pqkeys` is delivered to its member alone and never flooded on; key answers and the flood serve the published
+  frame.
+- **Other planes.** LoRa refuses `pqkeys` and v4 (`LoraFramePolicy` is an allow-list), and both are too large for a fast
+  path. The doorbell keeps `pqkeys` in its `UPKEEP` set, so the flood never rings a suspended iPhone.
+- **Counters,** one name each on both ports: `pqRoots` (sessions established or replaced under a v4 init: the initiator
+  at mint, the responder at establish or replace, never a reclaim or a re-opened resolved init), `pqKeysPinned`,
+  `pqPinRefused` and `pqDowngradeRefused`.
+
+### The library, the vectors and the schema
+
+- **BouncyCastle 1.86's lightweight API** (`bcprov-jdk18on`), called directly and never installed as a JCE provider, so
+  it never meets the platform's own "BC". This settles open question 4. Conscrypt was ruled out: it registers no raw KEM
+  service, and Tink has no standalone ML-KEM key type. BouncyCastle is pure Java, so F-Droid's byte-reproducible build
+  gains no native code. Before any other code, `BouncyCastlePqTest` proved that it imports an ML-KEM-1024 key from `d‖z`
+  and an ML-DSA-87 key from ξ, decapsulates and verifies, against NIST ACVP answers (7 of 7). 1.87 (2026-11-11) was not
+  taken.
+- **Seams.** Encapsulation (`KemEncapsulator`) and signing (`PqSigner`) sit behind seams. Production encapsulates with a
+  fresh `m` and signs hedged; the recorded and deterministic forms live in the test sources only (`PqTestSeams.kt`). iOS
+  can seed neither, so a transcript is rebuilt from a recorded `kct`, and a signature is verified.
+- **Vectors,** per the contract. The v4 KATs (`kats.mlkem1024`, `kats.mldsa87`, `kats.pqxdh`), the `dmV4` transcript
+  with a re-root, and seven negatives go in `vectors/ratchet-v1.json` (`RatchetVectorTest`). The `pqkeys` frame, the
+  profile with the bit and `pqv`, and the rejects (two of them clock rejects against a fixed `now`) go in
+  `vectors/keyed-v1.json` (`KeyedVectorTest`). iOS's frames come back in `vectors/ios-emitted-v1.json`. Entries are
+  added and none moves.
+- **Schema v42** (`MIGRATION_41_42`): the tables `peer_pq_pins` and `peer_pq_keys`, `peers.pqv`, and on
+  `ratchet_sessions` the columns `rootIsPq`, `prevRootIsPq`, `initKpkid`, `initKct` (the init is rebuilt from the row on
+  every seal) and `lastUnreadableResetAt`. v2.14.0-alpha.1 shipped v41. The sticker-pack branch planned a v42 too, and
+  whichever merges second renumbers.
+
+### Android-local decisions
+
+- **Two side tables,** never columns on `peers`, whose `SELECT *` every directory emission reads and whose upsert is a
+  full replace. `peer_pq_pins` holds the hash of the ML-DSA key, the pin time and a `versionFloor` that only climbs and
+  outlives the frame, so an eviction never lets an older authentic frame roll the prekey back. Neither table is swept
+  with `peers`: `sweepCap` evicting a stranger's row must not reopen first pin to a forger. The pins have their own cap
+  (`PeerPqRepository.MAX_PINS`, 5,000), which evicts pins with no `peers` row first and never a kept one. Frames outside
+  the keep set share a pool capped at `POOL_MAX_BYTES` (1 MB), strangers first.
+- **A per-sender hourly floor** (`PqSenderFloor`). Outside the keep set a sender gets one verify attempt an hour,
+  accepted or refused, so a stranger can't buy an ML-DSA verify and a 9 kB write with every frame.
+- **`PqDropped`** remembers the ids of `pqkeys` frames dropped unread or refused for a reason a later answer may not
+  share (sender unpinned, post-quantum off, outside the clock window, evicted). An answer reuses its flood's id, which
+  the router would dedup, so `InboundPipeline.reopenPqKeysFor` reopens them for a wanted sender. It notes only frames of
+  `pqkeys` size, a sender's first four ids within the `SeenSet` window, and 256 senders, never evicting a live entry.
+- **Answer budgets** (`PqAnswerGate`). Per asker, 72 KiB (eight frames) refilled over 10 minutes. Overall, 288 KiB for
+  askers outside the keep set; a kept asker never draws on it, so a crowd of fresh identities can't starve a contact. A
+  25 s serve memo folds duplicate asks. The asks (`PqAskPlanner`): a 60 s grace, a cooldown climbing to 15 minutes, and
+  256 wants apart from the profile's.
+- **The switch.** `BuildConfig.POST_QUANTUM` (`-PpostQuantum`; off on `feat/pqxdh` until the flip), the debug bridge's
+  `RATCHET --es pq on|off|default`, and the lab's `withheldCapabilities`. It can't turn post-quantum off once this
+  identity has published a `pqkeys` frame or pinned any peer's ML-DSA key: it logs one line and stays on. A release
+  build has no switch.
+- **The door reads v4 strictly.** A v4 that carries a `nonce` or any wrapped `keys` is a bad header too.
+- **Narrowings,** each reported to the supervisor. The next-seal re-root runs only at a DM the user sends, never at a
+  ctl, a tick or an answer. The walkie's unsigned talk chunk is never v4: while our post-quantum init is unconfirmed the
+  walkie sends nothing, and the init's answer confirms it in seconds. An unsigned v3 tick carrying a classical init is
+  still admitted, because `vectors/ratchet-v1.json`'s frozen `ctlPlane` step 17 pins it; an unsigned v4 is refused, an
+  unsigned v3 carrying `pq` is a bad header, and this build sends neither.
+
+### Corrections to the text above
+
+- **The group id** is `Conversations.groupIdFor`, 12 bytes of SHA-256 (`GROUP_ID_BYTES`), not
+  `data/message/Conversations.kt:223`.
+- **The vectors are split,** not all in `keyed-v1.json`: the v4 inits and transcripts are `ratchet-v1.json`'s, and the
+  `pqkeys` frames `keyed-v1.json`'s ("Platforms and libraries", "Kept true by").
+- **The race rule** is FSR §7's both-initiate race (`RatchetEngine.resolveRace`, whose adoption ADR 023 amended), not
+  ADR 2026-09.pz9g, which is the era rule. The kind rule now runs before it.
+- **The gate and the lock.** A sender seals v4 on readiness alone, not on the bit and the prekey together; the bit is
+  the hint to fetch. An existing session re-roots on readiness, not when both profiles carry the bit. The lock is the
+  ML-DSA pin: a pinned bit is sticky, and it locks nothing.
+- **`pqkeys`** is flooded and fetched, never custodied, and costs custody nothing.
+
+### Accepted consequences
+
+From the contract's §11 (revisions 1 and 8):
+
+- **Two kinds of iPhone until Phase 2.** An iPhone on iOS 18 to 25 keeps classical sessions, never claims its
+  post-quantum identity, and weakens every group it is in. Any claim about post-quantum protection names iOS 26 and the
+  phone on the other end.
+- **A locked peer that loses the ability is unreachable from the phones that locked it.** No shipped path does this,
+  since the key is derived and an iPhone's OS doesn't go back; a debug downgrade of the app does.
+- **Until a peer's `pqkeys` arrives, DMs to it are classical,** and someone who blocks the frame keeps them so. After
+  the pin, they can't. A peer whose clock runs more than 28 days slow is never pinned and stays classical.
+- **A phone that missed a rotation's flood** learns of it from `pqv` and asks. Until an answer lands it initiates on the
+  older prekey, which the peer keeps for five rotations. Past 28 days a held prekey isn't ready, and a DM to a locked
+  peer waits for the answer.
+- **A stranger's session stays classical** until the user accepts the stranger or messages them.
+- **The LoRa compact DM is classical** (the maintainer's decision). Toward a peer with a bound LoRa board, every DM's
+  content also goes out as `LoraDirectSeal` (static-static X25519, no forward secrecy) until 1b. It keeps sending, and
+  the user-facing copy names it.
+- **The first frames of a session grow by about 1.6 kB** and leave the fast paths until it confirms. An OS or app update
+  re-roots every eligible session, half of them at once.
+- **Not covered:** a forger with a quantum computer before Phase 2; traffic recorded before a session re-roots; group
+  seeds until their next mint; groups pinned to v1; the LoRa compact DM (1b), the link seal (1c), the spool pair scope's
+  bootstrap metadata and calls' DTLS-SRTP; and the backup recovery key (1d), which now also guards the ML-DSA key
+  derived from the backed-up seed.
+
+### Kept true by
+
+- `PqCryptoTest`, `BouncyCastlePqTest` (NIST ACVP answers), `RatchetCryptoTest`'s v4 layouts (v3's frozen beside them),
+  `IdentityKeyStorePqTest` (a rotation keeps the post-quantum fields), `PostQuantumSwitchTest` and `PqReadinessTest`.
+- `ProtocolTest` (the bit, never in a HELLO or an SSI), `WireSerializationTest` (the new fields round-trip, and a frame
+  without them is byte for byte what it was), `LoraFramePolicyTest` and `DoorbellPolicyTest`.
+- `PqKeysInboundTest`, `PeerPqRepositoryTest`, `KeyExchangePqTest`, `MeshManagerTest`'s post-quantum cases, and
+  `InboundPipelineTest`'s post-quantum section: each of the nine checks, the lock against a newer profile and a newer
+  `pqkeys`, `anEnvelopeOfAnUnknownVersionIsDroppedLocallyAndStillCarried`, the bad headers, and
+  `aPreEraRefusalOrAnUnsignedV4NeverSendsAReset`.
+- `RatchetEnginePqTest` (v4 establish and confirm, an unknown `kpkid`, a tampered `kct`, the lock, the kind rule, the
+  remnant read of a v4 loser), `RatchetSessionsPqTest` and `PqReRootPacerTest`.
+- `SpoolPqKeysTest`, the `pqkeys` cases of `ScopeFramesTest` and `ScopeSyncTest`, `KnitDatabaseMigrationTest` (v42 and
+  its backfill) and `BackupTablesTest`.
+- **Owed before the first handoff:** the contract's vector entries, and the mesh-lab scenarios, each ending in
+  `assertConverged`: a classical pair gains the bit apart, re-roots and converges; crossing re-roots; an old build
+  carrying v4 between two new ones; a restore, then a re-root; a missed rotation fetched on `pqv`; and the
+  malicious-fork cases. Device trials T1 to T3 follow the flip.
+
+### Follow-ups for the maintainer
+
+- `KeyExchange` computes its `kept` exemption eagerly, from a link id the asker only claimed. It should come from a
+  proven link id (`LinkClaims`, #232), computed once an answerable frame is found.
+- A forger can take a sender's four `PqDropped` slots, which delays the real flood's reopening by up to 10 minutes.
+- The deferred start-up flood's flag clears when the flood goes out, even when the only link it went to is hostile; the
+  frame then waits for a peer's ask.
+- `ContactImporter` and `AddContactViewModel` write pins outside a transaction (the #98 class), as they did before.
+- `SpoolPqKeys.current` re-wraps the wrapper `identity.key` holds without checking that its payload is the published
+  frame's; a defence-in-depth check is owed, and so is a floor on the TTL a round hands it.

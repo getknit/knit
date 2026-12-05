@@ -19,10 +19,14 @@ can evolve *additively* without another break. The three layers:
   on the way in: every door refuses one that is not the shape its type is minted with (`FrameId.admits`, ADR
   2026-10.9qr4; `docs/WIRE_COMPAT.md` rule 7).
 - Per-type content (`ChatContent`, `ProfileContent`, `GroupLeaveContent`, `ReceiptContent`,
-  `ReactionContent`, `BlobReqContent`, `BlobHaveContent`, `BlobHasContent`, `KeyReqContent`, `TypingContent`) lives
-  inside `payload`; only endpoints parse it. Current `type`s: `chat`, `groupupdate`, `profile`, `receipt`, `reaction`,
-  `groupleave`, `blobreq`, `blobhave`, `blobhas`, `blobprog`, `blobcancel`, `keyreq`, `typing` (a best-effort, single-hop, never-custodied "now
-  typing" cue — see the typing-indicator flow), `commons`. A `blobreq` may carry an `offset`: the bytes the asker kept
+  `ReactionContent`, `BlobReqContent`, `BlobHaveContent`, `BlobHasContent`, `KeyReqContent`, `TypingContent`,
+  `PqKeysContent`) lives inside `payload`; only endpoints parse it. Current `type`s: `chat`, `groupupdate`, `profile`,
+  `receipt`, `reaction`, `groupleave`, `blobreq`, `blobhave`, `blobhas`, `blobprog`, `blobcancel`, `keyreq`, `typing` (a
+  best-effort, single-hop, never-custodied "now typing" cue — see the typing-indicator flow), `commons`, `talk` (a
+  walkie chunk), `link` (a direct link's signal), `gcall` and `gtalk` (the group walkie's beacon and chunk), and `pqkeys`
+  (a phone's post-quantum keys: flooded once per publish, never custodied, fetched by `keyreq`'s `pq` ask; ADR
+  2026-11.d97g, `docs/WIRE_COMPAT.md`'s precedent). Only `FrameType.isCustodial`'s fixed list is custodied, and a new
+  type never joins it. A `blobreq` may carry an `offset`: the bytes the asker kept
   from a transfer a link drop cut off, answered by a link `FILE_HEADER` that echoes it (ADR 2026-10.wtyc), a `fastOnly`
   (Wi-Fi Aware only, ADR 2026-10.js2p), and a `pull` budget and `until` deadline (how many phones deep it may still
   pull, the receiver counted, absent read as 1; and until when, epoch ms: ADR 2026-10.2drc). A
@@ -36,7 +40,7 @@ can evolve *additively* without another break. The three layers:
 **One signature authenticates every type**: `WireEnvelope.sig` is raw Ed25519 over `signed` (which
 binds `type`/`id`/`senderId`), verified byte-exact in `MeshManager.verifyInbound`; the blob traffic — `blobreq`,
 `blobhave`, `blobhas`, `blobprog`, `blobcancel`, each with `relay = false` (`FrameType.isUnsignedPointToPoint`; a copy marked for relay is refused by `verifyInbound`, counted as `POINT_TO_POINT_FLOODED`, and never flooded by `MeshRouter.scheduleRelay`) — and the v3 live-link delivery tick (ADR 059 — a `relay = false` DM-form chat addressed to
-us, authenticated by its ratchet AEAD) are the only unsigned frames. `MeshManager` signs on origination; `verifyInbound` drops
+us, authenticated by its ratchet AEAD; never a v4, whose post-quantum init must ride a signed frame, ADR 2026-11.d97g) and a `talk` walkie chunk (sealed on the DM ratchet the same way) are the only unsigned frames. `MeshManager` signs on origination; `verifyInbound` drops
 any flooded frame whose signature is missing/invalid or whose key doesn't derive to `senderId`, but
 the router still relays unknown/unverifiable frames verbatim so an old build is never a black hole.
 `Protocol.VERSION`/`capabilities` ride (unauthenticated) in the Wi-Fi Aware `serviceSpecificInfo`

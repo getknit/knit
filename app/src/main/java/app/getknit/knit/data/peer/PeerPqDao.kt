@@ -88,12 +88,15 @@ interface PeerPqDao {
     suspend fun deleteKeys(nodeIds: Collection<String>)
 
     /**
-     * The peers whose stored profile carries [bit] (`CAP_PQ`), each with its `pqv` and the version of the frame held for it:
-     * the want set's rows before its pure filter (`PqWants`).
+     * The peers whose stored profile carries [bit] (`CAP_PQ`) **or whose post-quantum key is pinned**, each with its `pqv`
+     * and the version of the frame held for it: the want set's rows before its pure filter (`PqWants`). The pin half is the
+     * stage 3 security review's: the send-side lock reads `peer_pq_pins`, so a peer row a full-row writer clobbered back to a
+     * profile without the bit must still be asked for, or its DMs would park under the lock with no ask behind them.
      */
     @Query(
         "SELECT p.nodeId AS nodeId, p.pqv AS pqv, k.version AS held FROM peers p " +
-            "LEFT JOIN peer_pq_keys k ON k.nodeId = p.nodeId WHERE (p.capabilities & :bit) = :bit",
+            "LEFT JOIN peer_pq_keys k ON k.nodeId = p.nodeId " +
+            "WHERE (p.capabilities & :bit) = :bit OR p.nodeId IN (SELECT nodeId FROM peer_pq_pins)",
     )
     suspend fun wantRows(bit: Long): List<PqWantRow>
 }

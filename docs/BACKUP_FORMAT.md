@@ -87,12 +87,16 @@ are exactly what the app would create) filled from the live one under a read sna
 inside SQLite (`DatabaseExport`). The mesh keeps running: the live database's write lock is never taken.
 
 Carried (`BackupTables.CARRIED`): `blobs`, `blob_verdicts`, `photo_refusals`, `attachment_holders`, `peers`, `peer_profiles`,
-`peer_badges`, `met_peers`, `groups`, `group_member_clocks`, `group_roots`, `commons`, `commons_members`,
+`peer_badges`, `peer_pq_pins`, `peer_pq_keys`, `met_peers`, `groups`, `group_member_clocks`, `group_roots`, `commons`, `commons_members`,
 `commons_outbox`, `messages`, `reactions`, `pins`, `stickers`, `message_receipts`, `drafts`, `scope_configs`,
 `spool_declared`, `dm_scope_anchors`. Rebuilt on arrival: `messages_fts` (the triggers fill it as the rows land).
 `stickers` is the user's saved stickers (ADR 2026-11.rk6d), each naming a carried blob.
 `peer_profiles` is the signed profile frame each pin came from, public by construction; carried so a restored
 phone can still prove the key of every peer whose frames it will carry again (ADR 2026-09.g64k).
+`peer_pq_pins` and `peer_pq_keys` (DB v42, ADR 2026-11.d97g) are each peer's post-quantum pin and its newest signed
+`pqkeys` frame, public like `peer_profiles`. The pin is the downgrade lock, trust behind the peer like `peers.pubKey`:
+carried so a restore never reopens the first pin to a forger, nor drops the lock that refuses a classical init from
+that peer. The frame beside it is what the restored phone is ready on until the peer's next publish.
 `attachment_holders` is the proof that a DM photo's recipient holds its bytes; carried because a restore is a move
 and the peer still holds them, so the restored phone does not upload to a spool what was already proved (ADR
 2026-10.vy27).

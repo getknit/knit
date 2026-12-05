@@ -20,6 +20,7 @@ import app.getknit.knit.crash.ProcessExitReasons
 import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.forward.ForwardRepository
@@ -76,6 +77,8 @@ import app.getknit.knit.mesh.bluetooth.wear.WearStatusServer
 import app.getknit.knit.mesh.crypto.LinkProver
 import app.getknit.knit.mesh.crypto.LoraDirectSeal
 import app.getknit.knit.mesh.crypto.MessageCrypto
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
@@ -418,10 +421,26 @@ val meshModule =
         single {
             val identityKeys = get<IdentityKeyStore>()
             val metrics = get<MeshMetrics>()
+            val pqPins = PeerPqRepository(get<KnitDatabase>())
             RatchetSessions(
                 store = get(),
                 dhIdentityPriv = identityKeys::dhIdentityPrivate,
                 spkPrivFor = identityKeys::prekeyPrivFor,
+                // Post-quantum (ADR 2026-11.d97g): our KEM prekeys' seeds, the peer's lock and readiness read under the seal's
+                // lock (the pin table, never the profile row), and the `pqRoots` counter.
+                kemSeedFor = identityKeys::pqPrekeySeedFor,
+                pqPeer = { peerId ->
+                    val locked = pqPins.locked(peerId)
+                    PqReadiness.ratchetPeer(
+                        on = get<PostQuantumSwitch>().isOn(),
+                        locked = locked,
+                        held = if (locked) pqPins.keys(peerId) else null,
+                        now = System.currentTimeMillis(),
+                    )
+                },
+                onPqRoot = { metrics.onPqRoot() },
+                // The lock binds only the keep set (contract §8, revision 10), read outside the facade's lock.
+                pqKept = { peerId -> get<MeshManager>().pqKeepSet().keeps(peerId) },
                 mutex = get(ratchetMutex),
                 transact = get(),
                 log = { line -> Log.w("RatchetSessions", line) },

@@ -116,3 +116,15 @@ new *label* is additive, a new *form* is a new version. Noted as policy rather t
 marking a frame seen only after it verifies (a forged frame with a real id shadows the genuine one for the
 SeenSet window — every type, pre-existing), and the epoch cadence (`MAX_EPOCH_AGE_MS` = 24 h bounds
 post-compromise recovery; `ek` already rides every frame, so a shorter cadence costs nothing on the wire).
+
+*Amendment (2026-12-04, ADR 2026-11.d97g).* Two lines of the pre-release review no longer hold. **Post-quantum
+KEM material is no longer rejected.** The arithmetic was right, but its path is gone: since ADR 2026-10.rp3s the
+LoRa plane airs no DM-form frame, profile or seed, so what an ML-KEM key costs is the fast paths' size, not LoRa
+packets. ADR 2026-11.d97g (Phase 1a and 1e, accepted 2026-12-04) carries an ML-KEM-1024 prekey in a separate,
+non-custodial `pqkeys` frame, leaving the profile in every fast path, and mixes a KEM secret into the X3DH root
+through a post-quantum init that rides a session's frames only until it confirms. **`EncEnvelope.v = 4` is that
+init's form** (`EncEnvelope.VERSION_DM_PQ`): a DM frame that carries a post-quantum init, and no other frame. A v4
+without the DM header is a bad header, so v4 is a DM form by rule, as v3 is. The compact group form keeps the rest
+of this amendment's plan, a new version roster-gated on every member's pinned capability, but takes **the next free
+version**, never 4. The v3 rules above stand: a confirmed post-quantum session seals v2 and v3 byte for byte as
+here.

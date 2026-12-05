@@ -1,7 +1,23 @@
 # End-to-end encryption (implemented)
 
 DMs and group chats are E2E-encrypted; the broadcast "Nearby" room stays plaintext by design (no fixed
-recipient set). Three crypto schemes coexist, discriminated by `EncEnvelope.v`:
+recipient set). The crypto schemes coexist, discriminated by `EncEnvelope.v`:
+
+**v4 — a post-quantum session's first frames (ADR 2026-11.d97g, Phase 1a and 1e; behind `BuildConfig.POST_QUANTUM`,
+off on `feat/pqxdh` until the flip).** Between two phones whose post-quantum is on, the X3DH root also mixes in an
+ML-KEM-1024 secret, `HKDF(0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3 ‖ ss_kem, 0*32, "knit/dm/v4/pqxdh")`. The KEM ciphertext rides
+`RatchetInit.pq` on every frame until the session confirms (about 1.6 kB, off the fast paths); after that the session's
+frames are v2 and v3 byte for byte under the post-quantum root, and everything derived from the root (epochs, chains,
+`exportRoot`, the spool scopes) keeps its formula. The KEM prekey and an ML-DSA-87 identity key (derived from the
+Ed25519 seed, never stored) come in the peer's `pqkeys` frame, not its profile: flooded once a week, never custodied,
+fetched by `KeyExchange` (`store-and-forward.md`). A sender seals v4 when it holds the peer's verified prekey from a
+frame under 28 days old (`PqReadiness`); the profile's `CAP_PQ` and `pqv` only say there is one to fetch. Pinning a
+peer's ML-DSA key **locks** it: its ratchet bits and prekey pin never clear, a classical init or a v1 DM from it is
+refused (`pqDowngradeRefused`, then a v4 reset at once within the 6 h floor), and an existing classical session
+re-roots through a `FLAG_RESET` v4 init carrying `CTL_PQ_ROOT`. A post-quantum init beats a classical one in a race,
+whatever the ids. The LoRa compact DM stays classical (Phase 1b), and so does every session with an iPhone below iOS 26
+or an older build. The routing is `crypto.md`'s post-quantum entries; the normative form is FSR §5 and the ADR's
+2026-12-04 amendment.
 
 **v3 — v2's DM form, compacted (ADR 059).** The same ratchet, chain, epochs and header as v2 below, with a
 derived nonce (`RatchetCrypto.messageNonce`; the `nonce` field rides empty so every fielded build still
@@ -77,7 +93,7 @@ forwarding; the v2 path's typed failures (`RATCHET_*` drop reasons) are delivery
 reason, and `canCarry` never inspects the scheme version.
 
 **One signature authenticates every flooded frame** (encrypted *and* plaintext: broadcast `chat`,
-`profile`, `groupupdate`, `groupleave`, `reaction`, `receipt`). `WireEnvelope.sig` is raw Ed25519 over
+`profile`, `groupupdate`, `groupleave`, `reaction`, `receipt`, `pqkeys`). `WireEnvelope.sig` is raw Ed25519 over
 `WireEnvelope.signed` (the canonical `RelayEnvelope` CBOR, which includes the encrypted `ChatContent.enc`
 for a DM/group message), and `MeshManager.verifyInbound` (the gate at the top of `onDeliver`) verifies it
 **byte-exact over the received `signed` bytes** — no re-encode — and drops any that fail, closing the gap

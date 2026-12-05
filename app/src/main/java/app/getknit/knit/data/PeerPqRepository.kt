@@ -58,8 +58,10 @@ class PeerPqRepository(
      * Step 9 of contract §4, in one write transaction: pin [idkPub]'s hash for [nodeId] when none is pinned (our clock
      * [now] as `pinnedAt`), and keep the frame — [version], the KEM prekey, [signed] and [sig]. The pin is re-read inside
      * the transaction, so a different key pinned since the caller's step 7 is refused here rather than overwritten. A
-     * [version] at or below the pin's version floor or the held frame is [Stored.STALE], even with no frame row held (a
-     * pool eviction must not let an older authentic frame roll the prekey back); an accepted one raises the floor.
+     * [version] at or below the held frame's, or below the pin's version floor, is [Stored.STALE], even with no frame row
+     * held (a pool eviction must not let an older authentic frame roll the prekey back); an accepted one raises the floor.
+     * With no frame held, a [version] equal to the floor is the same frame re-served after a pool eviction ([staleFor]) and
+     * is kept again: the peer never signs two frames of one version.
      */
     @Suppress("LongParameterList") // the frame's fields, one argument each
     suspend fun store(
@@ -76,13 +78,23 @@ class PeerPqRepository(
         return db.withWriteTransaction {
             val pinned = dao.pin(nodeId)
             if (pinned != null && !MessageDigest.isEqual(pinned.idkHash, hash)) return@withWriteTransaction Stored.PIN_REFUSED
-            val floor = maxOf(pinned?.versionFloor ?: Long.MIN_VALUE, dao.keys(nodeId)?.version ?: Long.MIN_VALUE)
-            if (version <= floor) return@withWriteTransaction Stored.STALE
+            if (staleFor(version, pinned?.versionFloor, dao.keys(nodeId)?.version)) return@withWriteTransaction Stored.STALE
             if (pinned == null) dao.insertPin(nodeId, hash, now, version) else dao.raiseFloor(nodeId, version)
             dao.upsertKeys(nodeId, version, kemId, kemPub, signed, sig, now)
             if (pinned == null) Stored.FIRST_PIN else Stored.UPDATED
         }
     }
+
+    /**
+     * **Step 4's order** (the pqxdh contract §4), one rule for the pipeline's early check and [store]'s re-check: a frame at
+     * or below the [held] frame's version is stale; with none held, one below the pin's [floor] is, and one equal to it is
+     * the frame a pool eviction took, re-pinned (Android-local; the floor still refuses every older version).
+     */
+    fun staleFor(
+        version: Long,
+        floor: Long?,
+        held: Long?,
+    ): Boolean = if (held != null) version <= maxOf(held, floor ?: Long.MIN_VALUE) else floor != null && version < floor
 
     /**
      * Keeps at most [maxPins] pins. Past it, the pins whose `peers` row is gone go first — a flood of fresh identities that

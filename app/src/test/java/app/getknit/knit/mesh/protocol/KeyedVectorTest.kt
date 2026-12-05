@@ -236,6 +236,9 @@ class KeyedVectorTest {
     // A sealed link (#286): Alice dials Bob in the sealed form, under `link.seal`.
     private val seal = SealVectors(alice, bob)
 
+    // Post-quantum keys (ADR 2026-11.d97g): Alice's `pqkeys` frame, her profile with `CAP_PQ`, and the frames a receiver refuses.
+    private val pq = KeyedPqVectors(alice)
+
     private val file: JsonObject by lazy { VectorFiles.read(FILE) }
 
     private fun frameHex(name: String): String =
@@ -482,6 +485,24 @@ class KeyedVectorTest {
     }
 
     @Test
+    fun `alice's post-quantum frames rebuild byte for byte and verify`() {
+        assumeFalse(VectorFiles.writing)
+        pq.assertFrames(file.getValue("frames").jsonObject)
+    }
+
+    @Test
+    fun `every pinned pqkeys reject fails for its stated reason`() {
+        assumeFalse(VectorFiles.writing)
+        pq.assertRejects(file.getValue("pqkeysRejects").jsonObject, file.getValue("frames").jsonObject)
+    }
+
+    @Test
+    fun `every pinned pqkeys accept pins`() {
+        assumeFalse(VectorFiles.writing)
+        pq.assertAccepts(file.getValue("pqkeysAccepts").jsonObject, file.getValue("frames").jsonObject)
+    }
+
+    @Test
     fun `KNIT_WRITE_VECTORS=1 rewrites the keyed vectors`() {
         assumeTrue(VectorFiles.writing)
         val previousDm = runCatching { frameHex("aliceDmToBob") }.getOrNull()
@@ -506,6 +527,9 @@ class KeyedVectorTest {
                 put("link", linkJson())
                 put("linkKeys", linkKeysJson())
                 put("blind", blind.json())
+                // The post-quantum rejects (the pqxdh contract's Vectors), after every earlier key, which do not move.
+                put("pqkeysRejects", pq.rejectsJson())
+                put("pqkeysAccepts", pq.acceptsJson())
             },
         )
     }
@@ -549,6 +573,9 @@ class KeyedVectorTest {
                 put("body", DM_BODY)
                 put("wire", dm)
             }
+            // The post-quantum frames (the pqxdh contract's Vectors), after every earlier frame, which do not move.
+            put("alicePqKeys", pq.alicePqKeysJson())
+            put("aliceProfilePq", pq.aliceProfilePqJson())
         }
 
     private fun linkJson(): JsonObject =
@@ -645,10 +672,14 @@ class KeyedVectorTest {
             "Keyed vectors: two fixed identities, the frames Alice signs, a v1 DM she seals to Bob, their safety number, " +
                 "the link records a peer reads, and the advert it reads first. aliceProfileAtCap and aliceProfileOverCap are " +
                 "her profile with its status padded so `signed` is exactly the profile cap (8,192 bytes) and one byte over: a " +
-                "receiver pins the first and refuses the second before decoding it. KeyedVectorTest checks them. See vectors/README.md."
+                "receiver pins the first and refuses the second before decoding it. Post-quantum (the pqxdh contract): Alice's " +
+                "pqkeys frame (alicePqKeys), her profile with CAP_PQ and pqv (aliceProfilePq), and pqkeysRejects, the frames of " +
+                "hers a receiver refuses, each with its drop, and pqkeysAccepts, the ones it pins (the clock windows' inside edges " +
+                "and an equal version with no prekey held). For both lists the receiver holds Alice pinned and in its keep set, " +
+                "so no stranger bound a port keeps applies. KeyedVectorTest checks them. See vectors/README.md."
 
         /** The publish stamp of Alice's profile, and the clock the other frames count from. */
-        const val PUBLISHED_AT = 1_756_100_000_000L
+        const val PUBLISHED_AT = KEYED_PUBLISHED_AT
 
         /** E2E and store-and-forward: what a peer that implements only v1 advertises. */
         const val CAPABILITIES = 0x9L

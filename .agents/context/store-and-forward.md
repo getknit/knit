@@ -284,6 +284,21 @@ Pixel 3 in the iOS port's run held 81 frames no fresh peer could read, for their
 feeds `KeyExchange.serveKey`, the door `ForwardSync.onDigest` uses to send a key *ahead* of a backlog (next
 section).
 
+**Post-quantum keys are fetched, never custodied** (ADR 2026-11.d97g, Phase 1a and 1e). A phone's `pqkeys` frame (its
+ML-KEM-1024 prekey and ML-DSA-87 identity key, about 9 kB) is **not custodial**: `FrameType.isCustodial` is the fixed
+list every fielded build holds, and adding a type to it is a flag day (ADR 006's digest divergence), so the frame is
+never in `forward_store`, a digest or a custody round, and `custody-v1.json` does not move. It floods once per publish
+(the first mint and each weekly KEM rotation, or at the session's first link-up when nothing was linked), and a peer
+that missed it learns from the profile's `pqv` that it wants one. `KeyExchange` then asks with `KeyReqContent.pq`
+(`PqWant { n, v }`, up to 32), in a table of its own apart from the profile wants: of P alone while P is linked, of one
+`CAP_PQ` neighbour otherwise, widening, and of both after two asks P left unanswered. Unlike the profile ask, a `pq`
+ask is **never forwarded** (a holder without a frame at version `v` records nothing and asks nobody), the author answers
+for its own id, and the answer is the stored frame byte for byte in a `relay = false` wrapper under the frame's own id,
+which the pipeline reopens if the router already deduped it (`InboundPipeline.reopenPqKeysFor`). Wants and kept frames
+cover the keep set alone (peers the user accepted, never blocked); strangers' frames share a byte-capped pool and are
+pinned only from the flood. What a holder serves from is `peer_pq_keys`, never custody; answers are budgeted per asker
+(`PqAnswerGate`). The routing is `blobs.md`'s `KeyExchange` post-quantum entry and `crypto.md`'s inbound `pqkeys` entry.
+
 ## PendingInbound (park-until-key)
 
 The dropped frame that *triggered* the request is no longer lost: `verifyInbound` also **parks** it in

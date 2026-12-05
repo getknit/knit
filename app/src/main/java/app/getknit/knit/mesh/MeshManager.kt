@@ -89,6 +89,8 @@ import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.pq.PqOneOffWants
+import app.getknit.knit.mesh.crypto.pq.PqReRootPacer
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -182,6 +184,7 @@ import app.getknit.knit.mesh.spool.ScopeRoots
 import app.getknit.knit.mesh.spool.ScopeSpools
 import app.getknit.knit.mesh.spool.ScopeSync
 import app.getknit.knit.mesh.spool.SpoolDialer
+import app.getknit.knit.mesh.spool.SpoolPqKeys
 import app.getknit.knit.mesh.spool.SpoolStatus
 import app.getknit.knit.mesh.spool.SpoolTickets
 import app.getknit.knit.mesh.spool.TicketIssuer
@@ -861,9 +864,11 @@ class MeshManager(
             // may be asked, what this phone holds to answer with (our own frame for our own id), and the keep set.
             pqOn = ::pqOn,
             pqWants = ::pqWants,
-            pqCapable = { nodeId -> (peers.find(nodeId)?.capabilities ?: 0L) and Protocol.CAP_PQ != 0L },
+            pqCapable = ::carriesPq,
             storedPqKeys = ::storedPqKeys,
             acceptsPeer = { nodeId -> pqKeepSet().keeps(nodeId) },
+            // A want is asked only of an author whose classical key is pinned: the answer verifies against it.
+            pinned = { nodeId -> peers.find(nodeId)?.pubKey != null },
         )
 
     // The same-identity clone watch (ADR 2026-09.ypcc): a `profile` under our own node id whose stamp this
@@ -1239,7 +1244,12 @@ class MeshManager(
             pqKeys = pqKeys,
             pqOn = ::pqOn,
             pqKeepSet = ::pqKeepSet,
-            onPqKeysPinned = { _, _, _ -> this.postQuantum.notePinned() },
+            onPqKeysPinned = { nodeId, _, _ ->
+                this.postQuantum.notePinned()
+                sessionScope?.launch { runRound({ Log.w(TAG, "after a post-quantum pin: ${it.message}") }) { afterPqPin(nodeId) } }
+            },
+            onDowngradeWant = ::noteDowngradeWant,
+            resealSince = ::resealSince,
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -1504,6 +1514,12 @@ class MeshManager(
                 openLater = pipeline::mayOpenLater,
                 groupCasts = groupCastsWired,
                 groupTalkWanted = groupTalkWanted,
+                // Our own `pqkeys` for the DM and pair scopes (ADR 2026-11.d97g, the pqxdh contract §5): the one spool
+                // wrapper, re-wrapped under [profileLock]. Read late: [spoolPqKeys] is built below this field. Only for a
+                // peer whose pinned profile carries the bit, and asked only while post-quantum is on, so an off build
+                // reads no peer row for it.
+                ownPqKeys = { ttlMs -> spoolPqKeys.current(ttlMs) },
+                pqCapable = { peerId -> pqOn() && carriesPq(peerId) },
             ).also { sync -> fieldLog?.sampler(SPOOL_FIELD_SAMPLER) { sync.status().map { it.fieldSample() } } }
         }
 
@@ -1591,6 +1607,22 @@ class MeshManager(
      * reads that row.
      */
     private val profileLock = Mutex()
+
+    /**
+     * Our `pqkeys` frame as the spool carries it ([SpoolPqKeys], ADR 2026-11.d97g, the pqxdh contract §5): one wrapper of
+     * the published frame for every DM and pair scope, kept in `identity.key`, signed as every frame of ours is and under
+     * [profileLock], the lock [publishPqKeysIfOwed] records a new frame under, so a wrap never outlives the frame it wraps.
+     */
+    private val spoolPqKeys =
+        SpoolPqKeys(
+            on = ::pqOn,
+            published = identity::lastPublishedPqKeys,
+            stored = identity::pqSpoolWrapper,
+            record = identity::recordPqSpoolWrapper,
+            signRaw = messageCrypto::signRaw,
+            lock = profileLock,
+            clock = clock,
+        )
 
     /**
      * Nearby peers — the smoothed [MeshTransport.reachable] set (seen over the coordination plane), not the
@@ -2182,9 +2214,25 @@ class MeshManager(
      */
     private suspend fun restoreReRootFor(peerId: String): RatchetSessions.RestoreReRoot? {
         if (peerId == identity.nodeId() || settings.restorePending.first() || !scopeAnchors.isArmed(peerId)) return null
+        if (restoreWaitsForPq(peerId)) return null
         val pinned = peers.find(peerId)?.prekeyId ?: return null
-        return RatchetSessions.restoreReRoot(ratchet.sessionFor(peerId), pinned, clock(), restoreReRoots[peerId] ?: 0)
+        return RatchetSessions.restoreReRoot(
+            ratchet.sessionFor(peerId),
+            pinned,
+            clock(),
+            restoreReRoots[peerId] ?: 0,
+            readyKemId = readyKemId(peerId),
+        )
     }
+
+    /**
+     * Whether a restore's reset toward [peerId] waits for our readiness (the pqxdh contract §8, revision 1): post-quantum is
+     * on, its pinned profile carries `CAP_PQ`, and we are not ready toward it yet. Its `pqkeys` pin sends it ([afterPqPin]).
+     */
+    private suspend fun restoreWaitsForPq(peerId: String): Boolean = pqOn() && carriesPq(peerId) && !pqReady(peerId)
+
+    /** [peerId]'s pinned KEM prekey id while we are ready toward it, else null: [RatchetSessions.restoreResetOwed]'s KEM half. */
+    private suspend fun readyKemId(peerId: String): Int? = if (pqReady(peerId)) pqKeys.keys(peerId)?.kemId else null
 
     /** Waits of [resetOnRestoredPeersPrekey], one per peer while it runs. */
     private val prekeyResets = ConcurrentHashMap<String, Job>()
@@ -2247,9 +2295,13 @@ class MeshManager(
      * nothing too while a re-root is owed but floored or capped, since the peer cannot open the init the marker carries.
      */
     private suspend fun restoreResendCause(peer: String): RatchetSessions.ResetCause? {
-        if (!scopeAnchors.isArmed(peer)) return null
+        if (!scopeAnchors.isArmed(peer) || restoreWaitsForPq(peer)) return null
         val session = ratchet.sessionFor(peer)
-        val reRoot = peers.find(peer)?.prekeyId?.let { RatchetSessions.restoreReRoot(session, it, clock(), restoreReRoots[peer] ?: 0) }
+        val readyKem = readyKemId(peer)
+        val reRoot =
+            peers.find(peer)?.prekeyId?.let {
+                RatchetSessions.restoreReRoot(session, it, clock(), restoreReRoots[peer] ?: 0, readyKemId = readyKem)
+            }
         return when {
             reRoot == RatchetSessions.RestoreReRoot.SEND -> RatchetSessions.ResetCause.AFTER_WIPE
             reRoot != null && reRoot != RatchetSessions.RestoreReRoot.NOT_OWED -> null
@@ -2923,6 +2975,9 @@ class MeshManager(
     /** Whether this build's post-quantum is on now ([PostQuantumSwitch.isOn]). */
     internal fun pqOn(): Boolean = postQuantum.isOn()
 
+    /** Whether [nodeId]'s pinned profile carries [Protocol.CAP_PQ]: who `KeyExchange` may ask and the spool sends `pqkeys` to. */
+    private suspend fun carriesPq(nodeId: String): Boolean = (peers.find(nodeId)?.capabilities ?: 0L) and Protocol.CAP_PQ != 0L
+
     /**
      * The post-quantum keep set over one read of acceptance and the block list ([PqKeepSet]): the predicate the `pqkeys`
      * store's bounds, the want set, the key answers and (stage 3) the at-once re-root gate share.
@@ -2938,8 +2993,165 @@ class MeshManager(
         if (!pqOn()) return emptyList()
         val keepSet = pqKeepSet()
         val wants = PqReadiness.wants(on = true, rows = pqKeys.wantRows(), me = identity.nodeId(), now = clock(), keeps = keepSet::keeps)
-        wants.forEach { pipeline.reopenPqKeysFor(it.n) }
-        return wants
+        val all = wants + downgradeWants(wants.mapTo(HashSet()) { it.n }, keepSet)
+        all.forEach { pipeline.reopenPqKeysFor(it.n) }
+        return all
+    }
+
+    /**
+     * The one-off wants (the pqxdh contract §5, revision 8): a locked peer whose classical init we refused while not ready
+     * toward it, stranger or not, asked for once its `pqkeys`: past the frame held when one is (aged out), else at the pin's
+     * `versionFloor`, the frame a pool eviction took; the threshold-one reset can follow once it is pinned. Bounded
+     * ([MAX_DOWNGRADE_WANTS], [PqOneOffWants]: strangers out first) and in memory; cleared on the pin ([afterPqPin]) and
+     * for a peer we are ready toward again. [already] are the peers the ordinary want set asks for.
+     */
+    private suspend fun downgradeWants(
+        already: Set<String>,
+        keepSet: PqKeepSet,
+    ): List<PqWant> {
+        val peersWanted = downgradeWantSet.peers()
+        return peersWanted.mapNotNull { peerId ->
+            if (peerId in already) return@mapNotNull null
+            // Raised only for a locked peer, which is in the keep set (revision 10); one blocked or dropped since is not asked.
+            if (!keepSet.keeps(peerId)) return@mapNotNull null
+            if (pqReady(peerId)) {
+                downgradeWantSet.remove(peerId)
+                return@mapNotNull null
+            }
+            // A frame held (aged out) wants a newer one; none held (the pool evicted it) wants the floor's own frame again,
+            // which step 4 re-pins (`PeerPqRepository.staleFor`).
+            val held = pqKeys.keys(peerId)?.version
+            PqWant(peerId, held?.plus(1) ?: pqKeys.pin(peerId)?.versionFloor ?: 0L)
+        }
+    }
+
+    /** [downgradeWants]' peers, insertion order; see there. */
+    private val downgradeWantSet = PqOneOffWants(MAX_DOWNGRADE_WANTS)
+
+    /** [InboundPipeline]'s refusal hook: a locked peer we are not ready toward refused a classical init of ours to read. */
+    private fun noteDowngradeWant(peerId: String) {
+        sessionScope?.launch {
+            runRound({ Log.w(TAG, "post-quantum ask failed: ${it.message}") }) {
+                // Strangers are evicted first (the stage 3 security review): the keep set is read once, here.
+                if (downgradeWantSet.add(peerId, kept = pqKeepSet().keeps(peerId))) keyExchange.onPqTick()
+            }
+        }
+    }
+
+    /**
+     * A peer's `pqkeys` frame just pinned or moved ([InboundPipeline]'s `onPqKeysPinned`): everything that waited on our
+     * readiness toward it goes now. The one-off want ends; DMs parked pendingKey under the lock flush ([flushPendingFor]); a
+     * restore's reset held for it goes, and dgj2's prekey trigger is asked again ([resetOnRestoredPeersPrekey], contract §8);
+     * and the smaller id's at-once re-root is tried ([reRootAtOnce]).
+     */
+    private suspend fun afterPqPin(peerId: String) {
+        downgradeWantSet.remove(peerId)
+        if (!pqReady(peerId)) return
+        flushPendingFor(peerId)
+        if (restoreResetsAwaitingPq.remove(peerId)) {
+            pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
+                Log.i(TAG, "no session reset to $peerId after its post-quantum keys: $it")
+            }
+        }
+        resetOnRestoredPeersPrekey(peerId)
+        reRootAtOnce(peerId, pqKeepSet())
+    }
+
+    /**
+     * Wiped peers whose restore reset waits for our readiness toward them (contract §8, revision 1): their pinned profile
+     * carries `CAP_PQ`, so a classical reset could meet their lock. [afterPqPin] sends it. In memory, and durable where it
+     * matters: a contact among them has its anchor armed (dgj2's persisted restore marker), and after a restart its pin
+     * reaches [resetOnRestoredPeersPrekey], which finds no session — owed — and sends the reset, v4 now that we are ready.
+     * A restart loses only the non-contacts (a group co-member with no DM): their next frames fail to open here with no
+     * session, and the heuristic's reset (v4 toward a ready peer) re-roots them, as it did for every wiped peer before
+     * dgj2's anchors.
+     */
+    private val restoreResetsAwaitingPq: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** The at-once re-roots' pace ([PqReRootPacer], contract §9). */
+    private val pqReRootPacer = PqReRootPacer(clock = { clock() })
+
+    /**
+     * The smaller id's at-once re-root toward [peerId] (the pqxdh contract §9, revisions 1 and 10): only when our node id is
+     * the smaller (ASCII order), the peer is in [keepSet] (accepted, never blocked or an open request), we are ready toward
+     * it, the session is active (a DM in the thread within [PQ_REROOT_ACTIVE_MS]), and we hold a session with it whose
+     * root is classical — and only within [pqReRootPacer]'s budget. The facade judges
+     * the session and readiness again under its lock ([RatchetSessions.sealPqReRoot]).
+     */
+    private suspend fun reRootAtOnce(
+        peerId: String,
+        keepSet: PqKeepSet,
+    ) {
+        val me = identity.nodeId()
+        if (!reRootAtOnceOwed(peerId, me, keepSet)) return
+        val session = ratchet.sessionFor(peerId) ?: return
+        if (session.rootIsPq) return
+        val peer = peers.find(peerId) ?: return
+        val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return
+        if (!pqReRootPacer.tryStart(peerId)) return
+        val id = FrameId.new()
+        val now = clock()
+        val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode()
+        val aad = MessageCrypto.header(id, me, now, peerId)
+        when (val sealed = ratchet.sealPqReRoot(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now)) {
+            is RatchetSessions.ResetSeal.Sealed -> {
+                pqReRootPacer.started(peerId, ratchet.rootTagFor(peerId))
+                floodPqReRoot(peerId, id, me, now, sealed.envelope, "at once", sealed.reSealsWindow)
+            }
+
+            is RatchetSessions.ResetSeal.Declined -> {
+                pqReRootPacer.cancel(peerId)
+                Log.d(TAG, "no post-quantum re-root to $peerId yet: ${sealed.reason}")
+            }
+
+            RatchetSessions.ResetSeal.NoPrekey -> {
+                pqReRootPacer.cancel(peerId)
+            }
+        }
+    }
+
+    /** [reRootAtOnce]'s gates before the session is read: the smaller id, the keep set, readiness, an active thread. */
+    private suspend fun reRootAtOnceOwed(
+        peerId: String,
+        me: String,
+        keepSet: PqKeepSet,
+    ): Boolean {
+        // Node ids compare as ASCII strings (contract §9): only the smaller re-roots at once.
+        if (me >= peerId || !keepSet.keeps(peerId) || !pqReady(peerId)) return false
+        // Only an active session re-roots at once (the pqxdh contract §9, revision 10): a DM sealed or opened with the peer
+        // in the last 7 days. A dormant one re-roots at the next DM either side sends, which loses no protection.
+        val newest = messages.newestSentAt(peerId) ?: return false
+        return newest >= clock() - PQ_REROOT_ACTIVE_MS
+    }
+
+    /**
+     * The at-once re-roots' 60 s round: free the slots whose re-root confirmed, moved or aged out, then try every classical
+     * session the trigger now holds for (the pacer bounds how many go). Catches a trigger that first held while nothing
+     * else looked — an acceptance, a restart, a prekey that came back into its 28 days.
+     */
+    private suspend fun pqReRootTick() {
+        if (!pqOn()) return
+        pqReRootPacer.settle { peerId, tag ->
+            val session = ratchet.sessionFor(peerId)
+            session != null && !session.confirmed && session.weAreInitiator && RatchetCrypto.rootTag(session.root) == tag
+        }
+        val me = identity.nodeId()
+        val candidates = ratchet.classicalSessionPeers().filter { it > me }
+        if (candidates.isEmpty()) return
+        val keepSet = pqKeepSet()
+        candidates.forEach { reRootAtOnce(it, keepSet) }
+    }
+
+    /**
+     * Re-seals our unacked DMs to [peerId] authored at or after [since] (our clock): the kind rule took the peer's
+     * post-quantum init over our own classical one, under which those DMs went to a peer that refused them as a downgrade
+     * (contract §8, revision 1, #83's loss). Same ids, the ordinary re-seal.
+     */
+    private suspend fun resealSince(
+        peerId: String,
+        since: Long,
+    ) {
+        reseal(unackedToReseal(peerId).filter { it.sentAt >= since }, peerId)
     }
 
     /**
@@ -2963,12 +3175,13 @@ class MeshManager(
     internal suspend fun pqReady(nodeId: String): Boolean = PqReadiness.ready(pqOn(), pqKeys.keys(nodeId)?.version, clock())
 
     /**
-     * Whether [nodeId] is locked: its ML-DSA key is pinned (contract §8). Stage 3's downgrade gate. **Every send-side lock
+     * Whether [nodeId] is locked: its ML-DSA key is pinned and it is in the keep set (contract §8, revision 10: a pinned
+     * stranger isn't locked). Stage 3's downgrade gate. **Every send-side lock
      * check reads this (`peer_pq_pins`), never the profile row's bits**: the full-row `peers` writers (`ContactImporter`,
      * `AddContactViewModel`) read and write outside a transaction and can put back a row from before a profile landed,
      * so the row's `CAP_PQ` and ratchet bits are a hint, while the pin table only ever gains a pin (the security review).
      */
-    internal suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId)
+    internal suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId) && pqKeepSet().keeps(nodeId)
 
     /**
      * The first mesh start after a backup restore (`SettingsStore.restorePending`, set into the settings
@@ -3018,6 +3231,13 @@ class MeshManager(
         // theirs over the first link instead (ADR 2026-11.xp6d, "Restore"): a flood would list them to every relay.
         presenceKeys?.let { engine -> directContacts?.let { engine.onRestore(it.read() - wiped - me) } }
         for (peer in wiped) {
+            // A peer whose pinned profile carries CAP_PQ gets its reset once we are ready toward it, never a classical one
+            // its lock may refuse (the pqxdh contract §8, revision 1): its `pqkeys` pin sends it ([afterPqPin]).
+            if (restoreWaitsForPq(peer)) {
+                restoreResetsAwaitingPq += peer
+                Log.i(TAG, "session reset to $peer waits for its post-quantum keys")
+                continue
+            }
             pipeline.sendSessionReset(peer, me, clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
                 Log.i(TAG, "no session reset to $peer: $it")
             }
@@ -3529,8 +3749,32 @@ class MeshManager(
                 is GroupSealing.Unsealed -> v1Group = group.copy(members = sealing.others)
             }
         }
-        val sealed = messageCrypto.seal(content.encode(), aad, recipientBundles(recipientId, v1Group, me))
+        val sealed =
+            if (v1Barred(
+                    recipientId,
+                    group,
+                    me,
+                )
+            ) {
+                null
+            } else {
+                messageCrypto.seal(content.encode(), aad, recipientBundles(recipientId, v1Group, me))
+            }
         return sealed?.let { ChatSealing.Sealed(ChatSeal(it, confirmed = false)) } ?: ChatSealing.Keyless
+    }
+
+    /**
+     * The lock (the pqxdh contract §8, revision 1): never the v1 wrap to a DM peer whose post-quantum key is pinned. Its DM
+     * waits pendingKey ([ChatSealing.Keyless]) — a new init needs readiness, which the `pqkeys` want brings — and is flushed
+     * on the pin ([afterPqPin]). A group's v1 wrap is still allowed: a group with a pre-ratchet member stays classical.
+     */
+    private suspend fun v1Barred(
+        recipientId: String?,
+        group: GroupInfo?,
+        me: String,
+    ): Boolean {
+        val dm = group == null && recipientId != null && recipientId != me
+        return dm && pqLocked(checkNotNull(recipientId))
     }
 
     /**
@@ -3547,14 +3791,71 @@ class MeshManager(
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) }
         if (bundle == null || (peer.capabilities ?: 0L) and Protocol.CAP_RATCHET == 0L) return null
         val (plaintext, scheme) = content.sealBytes(peer.readsCryptoV3())
-        val sealed = ratchet.sealDmTagged(recipientId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, clock(), scheme)
+        val now = clock()
+        val me = identity.nodeId()
+        val reRootId = FrameId.new()
+        // The next-seal re-root (the pqxdh contract §9): judged and sealed under the seal's own lock; it goes out first.
+        val reRootFrame =
+            RatchetSessions.PqReRootFrame(
+                aad = MessageCrypto.header(reRootId, me, now, recipientId),
+                plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode(),
+                flood = { reRoot, reSeals -> floodPqReRoot(recipientId, reRootId, me, now, reRoot, "the next seal", reSeals) },
+            )
+        val sealed =
+            ratchet.sealDmTagged(
+                recipientId,
+                bundle.dhPublicKey(),
+                ratchetPrekeyOf(peer),
+                plaintext,
+                aad,
+                now,
+                scheme,
+                named = content::encode,
+                pqReRoot = reRootFrame,
+            )
         if (sealed == null) {
             metrics.onDmSealedV1Fallback()
             return null
         }
         metrics.onDmSealedV2()
-        if (scheme == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        if (sealed.envelope.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         return ChatSeal(sealed.envelope, sealed.confirmed, sealed.rootTag)
+    }
+
+    /**
+     * Floods a sealed post-quantum re-root ([RatchetSessions.sealDmTagged]'s, or [reRootAtOnce]'s) to [peerId] under [id], the
+     * id its AAD was built with: an ordinary DM frame, custodied and spool-eligible like a reset. With [reSealsWindow] (it
+     * abandoned our own pending classical init, the pqxdh contract §8 (A)) our whole unacked 24 h window to the peer is
+     * re-sealed under the new root after it, off the send path that may be calling.
+     */
+    @Suppress("LongParameterList") // the frame's own fields, why, and whether a re-seal follows
+    private suspend fun floodPqReRoot(
+        peerId: String,
+        id: String,
+        me: String,
+        now: Long,
+        envelope: EncEnvelope,
+        why: String,
+        reSealsWindow: Boolean,
+    ) {
+        Log.i(TAG, "re-rooting the session with $peerId post-quantum ($why)")
+        originateSigned(
+            RelayEnvelope(
+                type = FrameType.CHAT,
+                id = id,
+                senderId = me,
+                sentAt = now,
+                recipientId = peerId,
+                payload = WireCodec.encodePayload(ChatContent(enc = envelope)),
+            ),
+        )
+        if (reSealsWindow) {
+            sessionScope?.launch {
+                runRound(
+                    { Log.w(TAG, "re-root re-seal to $peerId failed: ${it.message}") },
+                ) { resealSince(peerId, 0L) }
+            }
+        }
     }
 
     /** What [sealGroupRatchet] made of one group frame. */
@@ -4464,7 +4765,8 @@ class MeshManager(
             // says whether anything was read, nor what.
             val read = readSync.readSet(peer.capabilities, listed)
             val rm = read?.let { ReadMask.encode(listed, it) }
-            val (plaintext, scheme) = receiptContent(listed, rm).sealBytes(peer.readsCryptoV3())
+            val receipt = receiptContent(listed, rm)
+            val (plaintext, scheme) = receipt.sealBytes(peer.readsCryptoV3())
             val sealed =
                 when (
                     val outcome =
@@ -4478,6 +4780,7 @@ class MeshManager(
                             now,
                             scheme,
                             acceptedPeer = if (answer) null else acceptedPeerGate(authorId),
+                            named = receipt::encode,
                         )
                 ) {
                     is RatchetSessions.AnswerSeal.Sealed -> {
@@ -4497,7 +4800,6 @@ class MeshManager(
                 me,
                 now,
                 authorId,
-                scheme,
                 riders,
                 read.orEmpty().intersect(listed.take(ReadMask.MAX_IDS).toSet()),
             )
@@ -4560,12 +4862,14 @@ class MeshManager(
         me: String,
         now: Long,
         authorId: String,
-        scheme: Int,
         riders: List<String>,
         read: Set<String>,
     ): TickSeal {
         metrics.onReceiptSealed()
-        val v3 = scheme == EncEnvelope.VERSION_DM_V3
+        // Read off the envelope the seal made, never the scheme asked for: the row picks the version (the pqxdh contract
+        // §6). The unsigned live-link form is v3 with no init alone (ADR 059, revision 1): a tick sealed while our own init
+        // is unconfirmed — a classical one, or any v4 — rides signed.
+        val v3 = sealed.env.v == EncEnvelope.VERSION_DM_V3
         if (v3) metrics.onDmSealedV3()
         return TickSeal.Sealed(
             SealedTick(
@@ -4578,7 +4882,7 @@ class MeshManager(
                         recipientId = authorId,
                         payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
                     ),
-                v3 = v3,
+                v3 = v3 && sealed.env.r?.init == null,
                 rootTag = sealed.rootTag,
                 read = read,
                 riders = riders,
@@ -4600,8 +4904,10 @@ class MeshManager(
     /**
      * A sealed tick and the scheme it was actually sealed under — the unsigned decision below must follow
      * the seal, not the capability read: a content the compact codec refused fell back to v2 and must stay
-     * signed. [rootTag] names the root the seal committed under, the era a DM ✓✓ files itself in: read from the seal,
-     * since a reset adopted on another plane can commit before anything reads the session again (ADR 2026-10.8hn6).
+     * signed; and [v3] is false for a v3 tick that carries our own unconfirmed init, which goes signed too (this build sends
+     * no unsigned frame carrying an init, the pqxdh contract §6). [rootTag] names the root the seal committed under, the era
+     * a DM ✓✓ files itself in: read from the seal, since a reset adopted on another plane can commit before anything reads
+     * the session again (ADR 2026-10.8hn6).
      * [read] is the ids whose read bit it carries: what a `relay = true` hand-off of it tells (ADR 2026-11.z6jw).
      */
     private class SealedTick(
@@ -5193,7 +5499,19 @@ class MeshManager(
         val aad = MessageCrypto.header(id, me, now, recipientId)
         val (plaintext, scheme) = content.sealBytes(peer.readsCryptoV3())
         val sealed =
-            when (val outcome = ratchet.sealAnswer(recipientId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now, scheme)) {
+            when (
+                val outcome =
+                    ratchet.sealAnswer(
+                        recipientId,
+                        bundle.dhPublicKey(),
+                        ratchetPrekeyOf(peer),
+                        plaintext,
+                        aad,
+                        now,
+                        scheme,
+                        named = content::encode,
+                    )
+            ) {
                 is RatchetSessions.AnswerSeal.Sealed -> {
                     outcome.env
                 }
@@ -5211,7 +5529,7 @@ class MeshManager(
                     return false
                 }
             }
-        if (scheme == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        if (sealed.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -6049,6 +6367,7 @@ class MeshManager(
         reopenFlooredResets()
         // The post-quantum asks' own tick (ADR 2026-11.d97g): the want set is re-read and what is due is asked.
         runRound({ Log.w(TAG, "post-quantum asks failed: ${it.message}") }) { keyExchange.onPqTick() }
+        runRound({ Log.w(TAG, "post-quantum re-roots failed: ${it.message}") }) { pqReRootTick() }
         val neighbors = transport.neighbors.value
         // Before the blob re-ask below, so a want the 30-min sweep reclaimed is back in the memo it
         // reads from; skipped with nobody linked, where a want has nowhere to go anyway.
@@ -6057,7 +6376,7 @@ class MeshManager(
         neighbors.forEach { peer ->
             // Re-advertise our custody digest → pull anything we lack, held back while our offers draw nothing (§7, #64).
             forwardSync.reoffer(peer, force)
-            keyExchange.onNeighborAdded(peer) // re-ask for keys we still need
+            keyExchange.reaskMissing(peer) // re-ask for keys we still need; never a link-up to the post-quantum asks
             ackSync.onNeighborAdded(peer) // re-send any broadcast/group delivery tick we owe it
             flushPendingGroupKeysFor(peer.nodeId) // re-send unacked group epoch seeds it never got
         }
@@ -7439,7 +7758,10 @@ class MeshManager(
         val now = clock()
         val aad = MessageCrypto.header(id, me, now, peerId)
         val scheme = if (peer.readsCryptoV3()) EncEnvelope.VERSION_DM_V3 else EncEnvelope.VERSION_RATCHET
-        val sealed = ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), chunk, aad, now, scheme) ?: return null
+        // Never v4 (allowV4 false): the radio copy goes unsigned, and no unsigned frame may carry an init (the pqxdh contract
+        // §6). While our post-quantum init is unconfirmed the walkie sends nothing; the init's answer confirms it in seconds.
+        val sealed =
+            ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), chunk, aad, now, scheme, allowV4 = false) ?: return null
         val compact = sealed.r?.takeIf { sealed.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, sealed.ct) }
         val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = sealed))
         val env = RelayEnvelope(type = FrameType.TALK, id = id, senderId = me, sentAt = now, recipientId = peerId, payload = payload)
@@ -8306,8 +8628,20 @@ class MeshManager(
         val aad = MessageCrypto.header(id, me, now, peerId)
         val v3 = peer.readsCryptoV3()
         val (plaintext, scheme) = shape(v3).sealBytes(v3)
-        val sealed = ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now, scheme) ?: return false
-        if (scheme == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        // A row sealing v4 takes the named layout, shaped as for a v2 reader (the pqxdh contract §6).
+        val sealed =
+            ratchet.sealDm(
+                peerId,
+                bundle.dhPublicKey(),
+                ratchetPrekeyOf(peer),
+                plaintext,
+                aad,
+                now,
+                scheme,
+                named = { shape(false).encode() },
+            )
+                ?: return false
+        if (sealed.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         metrics.onCtlDmSealed(purpose)
         onId(id)
         originateSigned(
@@ -9527,6 +9861,15 @@ class MeshManager(
     }
 
     private companion object {
+        /**
+         * The one-off post-quantum wants a refused downgrade may raise at once (the pqxdh contract §5, revision 8): bounded so a
+         * swarm of locked strangers can't grow it, and far under `KeyExchange`'s 32 wants an ask.
+         */
+        const val MAX_DOWNGRADE_WANTS = 16
+
+        /** How recent a DM must be for an at-once re-root (the pqxdh contract §9, revision 10): 7 days. */
+        const val PQ_REROOT_ACTIVE_MS = 7 * 24 * 60 * 60_000L
+
         /**
          * How long a restore's prekey trigger waits for the rest of a drained batch of profiles before it re-roots
          * ([resetOnRestoredPeersPrekey], ADR 2026-11.dgj2): one pull lands its blobs within milliseconds of each other.

@@ -1,5 +1,7 @@
 package app.getknit.knit.mesh.spool
 
+import app.getknit.knit.data.crypto.PqSpoolWrapper
+import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.fieldlog.FieldEvent
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.mesh.CarriedFrame
@@ -11,6 +13,7 @@ import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
+import app.getknit.knit.mesh.protocol.PqKeysContent
 import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.RatchetInit
 import app.getknit.knit.mesh.protocol.RelayEnvelope
@@ -27,15 +30,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
 
 /**
  * The plane end to end, two members over one in-process spool: §9.1's bidirectional heal, §9.3's
@@ -158,6 +164,9 @@ class ScopeSyncTest {
         // A group mesh call's casts (ADR 2026-12.f92p), and whether the call layer wants a chunk (groupId, sender).
         groupCasts: Boolean = false,
         groupTalkWanted: (String, String) -> Boolean = { _, _ -> true },
+        // Our own `pqkeys` for a round's TTL ([OwnPq.keys]), and whose pinned profile carries `CAP_PQ` (the pqxdh contract §5).
+        ownPqKeys: suspend (Long) -> CarriedFrame? = { null },
+        pqCapable: suspend (String) -> Boolean = { false },
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -209,6 +218,8 @@ class ScopeSyncTest {
                 openLater = openLater,
                 groupCasts = groupCasts,
                 groupTalkWanted = groupTalkWanted,
+                ownPqKeys = ownPqKeys,
+                pqCapable = pqCapable,
             )
         return Member(custody, sync, metrics, delivered, blobs, obtained, wires)
     }
@@ -5296,6 +5307,351 @@ class ScopeSyncTest {
             assertEquals(listOf(p1), member.sync.status().map { it.url })
             member.sync.stop()
             assertEquals(emptySet<String>(), relays.last())
+        }
+
+    // Our own `pqkeys` on the spool (ADR 2026-11.d97g; the pqxdh contract §5, revisions 1, 3 and 5; spec C-4.4-15 to C-4.4-18).
+
+    /**
+     * One member's own post-quantum keys as `identity.key` holds them, in memory: the published `pqkeys` frame, the one spool
+     * wrapper, and every write of it in order. Wrapper ids are minted in order (`w1`, `w2`, …), so a run is the same every
+     * time; the signer is SHA-512, as long as an Ed25519 signature.
+     */
+    private class OwnPq(
+        self: String,
+        publishedAt: Long,
+    ) {
+        val published: PublishedPqKeys =
+            pqKeysFrame(
+                frameIdOf("published"),
+                from = self,
+                sentAt = publishedAt,
+            ).let { PublishedPqKeys(publishedAt, 1, it.sig, it.signed) }
+
+        @Volatile
+        var on = true
+
+        @Volatile
+        var failWrites = false
+
+        @Volatile
+        var wrapper: PqSpoolWrapper? = null
+
+        val writes: MutableList<PqSpoolWrapper> = java.util.Collections.synchronizedList(mutableListOf())
+
+        // Called with each wrapper as it is stored, before the round that wrapped it goes on.
+        var onWrite: (PqSpoolWrapper) -> Unit = {}
+        private var minted = 0
+
+        fun keys(clock: () -> Long) =
+            SpoolPqKeys(
+                on = { on },
+                published = { published },
+                stored = { wrapper },
+                record = {
+                    check(!failWrites) { "the keystore refused the write" }
+                    onWrite(it)
+                    wrapper = it
+                    writes += it
+                },
+                signRaw = { MessageDigest.getInstance("SHA-512").digest(it) },
+                lock = Mutex(),
+                clock = clock,
+                newId = { frameIdOf("w${++minted}") },
+            )
+    }
+
+    /** The DM scope [self] derives with [peer] from [root], as the registry builds it. */
+    private fun dmScope(
+        self: String,
+        peer: String,
+        root: ByteArray = pairwiseRoot,
+    ) = Scope(
+        ScopeCrypto.dmScopeId(root, self, peer),
+        ScopeCrypto.dmSealKeys(root, self, peer),
+        ScopeRegistry.DEFAULT_BOUNDS,
+        peerId = peer,
+    )
+
+    /** The blob id [wrapper] seals to in [scope], hex. */
+    private fun blobOf(
+        scope: Scope,
+        wrapper: PqSpoolWrapper,
+    ): String = hex(ScopeFrames.seal(scope, wrapper.sig, wrapper.signed).blobId)
+
+    private val dayMs = 24 * 60 * 60_000L
+
+    @Test
+    fun `our own pqkeys reaches a CAP_PQ peer as a stored wrapper of the published frame, and is delivered there for it alone`() =
+        runTest {
+            val spool = FakeSpool()
+            // Published three days ago: past the DM scope's 48 h, so the frame itself could never be pushed (C-9.2-1).
+            val wall = 10 * dayMs
+            val own = OwnPq(alice, publishedAt = wall - 3 * dayMs)
+            val keys = own.keys { wall }
+            val sender = member(spool, alice, bob, clock = { wall }, ownPqKeys = { keys.current(it) }, pqCapable = { it == bob })
+            val receiver = member(spool, bob, alice, clock = { wall })
+            sender.sync.start(backgroundScope)
+            receiver.sync.start(backgroundScope)
+            pump()
+
+            val wrapper = checkNotNull(own.wrapper) { "a round with a CAP_PQ peer wraps" }
+            assertEquals("one wrap, stored once", listOf(wrapper), own.writes.toList())
+            val dm = dmScope(alice, bob)
+            assertEquals("the wrapper and nothing else went in", listOf(blobOf(dm, wrapper)), spool.pushedTo(dm.idHex))
+            val original = checkNotNull(WireCodec.decodeEnvelope(own.published.signed))
+            val wrapped = checkNotNull(WireCodec.decodeEnvelope(wrapper.signed))
+            assertEquals(FrameType.PQKEYS, wrapped.type)
+            assertEquals(alice, wrapped.senderId)
+            assertTrue("a new canonical id", wrapped.id != original.id && FrameId.toBytesOrNull(wrapped.id) != null)
+            assertEquals("stamped at the wrap", wall, wrapper.sentAt)
+            assertEquals(wall, wrapped.sentAt)
+            assertArrayEquals("the published payload, byte for byte", original.payload, wrapped.payload)
+            val published = checkNotNull(WireCodec.decodePayload<PqKeysContent>(original.payload))
+            val carried = checkNotNull(WireCodec.decodePayload<PqKeysContent>(wrapped.payload))
+            assertEquals("no new version: a wrap is not a publish", published.version, carried.version)
+            assertArrayEquals(published.kem.pub, carried.kem.pub)
+            assertArrayEquals(published.kem.sig, carried.kem.sig)
+            assertArrayEquals(published.idk.sig, carried.idk.sig)
+
+            // The peer takes it like any frame from the scope, for itself alone: the router floods a `ttl = 0`,
+            // `relay = false` copy to no neighbour. It is not custodial, so it is accounted, and both sides converge.
+            val at = receiver.delivered.indexOfFirst { it.id == wrapped.id }
+            assertTrue("the peer was handed the wrapper", at >= 0)
+            assertEquals(0, receiver.wires[at].ttl)
+            assertFalse(receiver.wires[at].relay)
+            assertEquals(1L, receiver.metrics.spool().spoolAccounted)
+            assertTrue(sender.scopeStatus(dm.idHex).converged)
+            assertTrue(receiver.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `the round re-wraps at half the scope's retention and not before, and stores the new wrapper before it pushes`() =
+        runTest {
+            val spool = FakeSpool()
+            val start = 10 * dayMs
+            var wall = start
+            val own = OwnPq(alice, publishedAt = start - dayMs)
+            val keys = own.keys { wall }
+            val dm = dmScope(alice, bob)
+            // What the spool had taken into the scope when each wrapper was stored.
+            val pushedAtWrite = mutableListOf<List<String>>()
+            own.onWrite = { pushedAtWrite += spool.pushedTo(dm.idHex) }
+            val member = member(spool, alice, bob, clock = { wall }, ownPqKeys = { keys.current(it) }, pqCapable = { true })
+            member.sync.start(backgroundScope)
+            pump()
+            val first = checkNotNull(own.wrapper)
+
+            // A millisecond short of half the DM scope's 48 h: the timed round keeps it.
+            wall = start + ScopeRegistry.DEFAULT_TTL_MS / 2 - 1
+            advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+            runCurrent()
+            assertEquals("kept short of half the retention", listOf(first), own.writes.toList())
+            assertEquals(listOf(blobOf(dm, first)), spool.pushedTo(dm.idHex))
+
+            // At half of it: re-wrapped, stored, then pushed.
+            wall = start + ScopeRegistry.DEFAULT_TTL_MS / 2
+            advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+            runCurrent()
+            assertEquals(2, own.writes.size)
+            val second = own.writes.last()
+            assertEquals(wall, second.sentAt)
+            val (old, new) = listOf(first, second).map { checkNotNull(WireCodec.decodeEnvelope(it.signed)) }
+            assertTrue("a new id", old.id != new.id)
+            assertArrayEquals("the same content", old.payload, new.payload)
+            assertEquals(listOf(blobOf(dm, first), blobOf(dm, second)), spool.pushedTo(dm.idHex))
+            assertEquals(
+                "each wrapper was stored while the spool still lacked it",
+                listOf(emptyList(), listOf(blobOf(dm, first))),
+                pushedAtWrite,
+            )
+            member.sync.stop()
+        }
+
+    /**
+     * A re-wrap leaves the old wrapper at the spool for the rest of its retention. It was accounted as it went in, so it
+     * folds as accounted from then on: never pulled back, and the scope still converges. Pulled back, it would cost the
+     * author a 9 kB download per scope a day on top of the upload, and run its own frame through the router.
+     */
+    @Test
+    fun `a wrapper a re-wrap replaced is never pulled back, and the scope converges`() =
+        runTest {
+            val spool = FakeSpool()
+            val start = 10 * dayMs
+            var wall = start
+            val own = OwnPq(alice, publishedAt = start - dayMs)
+            val keys = own.keys { wall }
+            val dm = dmScope(alice, bob)
+            val member = member(spool, alice, bob, clock = { wall }, ownPqKeys = { keys.current(it) }, pqCapable = { true })
+            member.sync.start(backgroundScope)
+            pump()
+            val first = checkNotNull(own.wrapper)
+
+            wall = start + ScopeRegistry.DEFAULT_TTL_MS / 2
+            advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+            runCurrent()
+            pump()
+            val second = own.writes.last()
+            assertEquals("the round re-wrapped", 2, own.writes.size)
+            // Two more timed rounds, so a pull would have had its chance.
+            repeat(2) {
+                advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+                runCurrent()
+            }
+
+            assertEquals("the spool lists both", setOf(blobOf(dm, first), blobOf(dm, second)), spool.liveIds(dm.idHex))
+            assertTrue("never asked for", blobOf(dm, first) !in spool.pulled)
+            assertTrue(member.delivered.isEmpty())
+            val status = member.scopeStatus(dm.idHex)
+            assertTrue("the held wrapper and the accounted one fold to the spool's digest", status.converged)
+            assertEquals(2, status.localCount)
+            member.sync.stop()
+        }
+
+    @Test
+    fun `the wrapper goes only to a peer whose pinned profile carries the bit, once it gains it, and again when the listing lacks it`() =
+        runTest {
+            val spool = FakeSpool()
+            val wall = 10 * dayMs
+            val own = OwnPq(alice, publishedAt = wall - dayMs)
+            val keys = own.keys { wall }
+            val carolRoot = ByteArray(32) { (it + 50).toByte() }
+            val capable = mutableSetOf(bob)
+            val member =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { wall },
+                    roots = { listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, carolRoot)) },
+                    ownPqKeys = { keys.current(it) },
+                    pqCapable = { it in capable },
+                )
+            // A DM to Carol in custody: its push shows her scope's round ran, so what that round left out is a fact.
+            val toHer = dmFrame(fid("to-carol"), from = alice, to = carol, sentAt = wall)
+            member.custody.store(toHer, ForwardStore.ORIGIN_SELF, wall)
+            val toBob = dmScope(alice, bob)
+            val toCarol = dmScope(alice, carol, carolRoot)
+            member.sync.start(backgroundScope)
+            pump()
+            val wrapper = checkNotNull(own.wrapper)
+            assertEquals(listOf(blobOf(toBob, wrapper)), spool.pushedTo(toBob.idHex))
+            assertEquals(
+                "Carol's build would quarantine it: her scope got her DM and no pqkeys",
+                listOf(hex(ScopeFrames.seal(toCarol, toHer.sig, toHer.signed).blobId)),
+                spool.pushedTo(toCarol.idHex),
+            )
+
+            // Her pinned profile gains the bit: the next timed round keeps the same wrapper live in her scope too.
+            capable += carol
+            advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+            runCurrent()
+            assertTrue(blobOf(toCarol, wrapper) in spool.pushedTo(toCarol.idHex))
+            assertEquals("no re-wrap for a new member", 1, own.writes.size)
+
+            // The spool sheds Bob's scope (S-6.2-8): the next session's listing lacks the wrapper, and the same blob goes again.
+            spool.forget(toBob.idHex)
+            spool.dropSockets()
+            pump(10)
+            assertEquals(listOf(blobOf(toBob, wrapper), blobOf(toBob, wrapper)), spool.pushedTo(toBob.idHex))
+            assertEquals(1, own.writes.size)
+            member.sync.stop()
+        }
+
+    @Test
+    fun `a pair scope takes our pqkeys and a retiring scope does not`() =
+        runTest {
+            val spool = FakeSpool()
+            val wall = 10 * dayMs
+            val own = OwnPq(alice, publishedAt = wall - dayMs)
+            val keys = own.keys { wall }
+            val oldRoot = ByteArray(32) { (it + 90).toByte() }
+            val pairSecret = ByteArray(32) { (it + 110).toByte() }
+            val member =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { wall },
+                    roots = { listOf(ScopeRoots(bob, pairwiseRoot, prevPairwiseRoot = oldRoot, prevRootExpiresAt = wall + dayMs)) },
+                    pairs = { listOf(PairScopeRoots(bob, pairSecret)) },
+                    ownPqKeys = { keys.current(it) },
+                    pqCapable = { true },
+                )
+            member.sync.start(backgroundScope)
+            pump()
+
+            val wrapper = checkNotNull(own.wrapper)
+            val live = dmScope(alice, bob)
+            val pair =
+                Scope(
+                    ScopeCrypto.pairScopeId(pairSecret, alice, bob),
+                    ScopeCrypto.pairSealKeys(pairSecret, alice, bob),
+                    ScopeRegistry.DEFAULT_BOUNDS,
+                    peerId = bob,
+                    pair = true,
+                )
+            val retiring = dmScope(alice, bob, oldRoot)
+            assertEquals(listOf(blobOf(live, wrapper)), spool.pushedTo(live.idHex))
+            assertEquals(listOf(blobOf(pair, wrapper)), spool.pushedTo(pair.idHex))
+            assertTrue("the retiring scope was subscribed", retiring.idHex in spool.subscribedScopes)
+            assertEquals("a retiring scope is drained, never refilled (C-3.1-3)", emptyList<String>(), spool.pushedTo(retiring.idHex))
+            assertTrue("and our view of it does not count a wrapper it never takes", member.scopeStatus(retiring.idHex).converged)
+            member.sync.stop()
+        }
+
+    @Test
+    fun `nothing is wrapped or pushed while post-quantum is off`() =
+        runTest {
+            val spool = FakeSpool()
+            val wall = 10 * dayMs
+            val own = OwnPq(alice, publishedAt = wall - dayMs).apply { on = false }
+            val keys = own.keys { wall }
+            val member = member(spool, alice, bob, clock = { wall }, ownPqKeys = { keys.current(it) }, pqCapable = { true })
+            // The round's own push proves it ran; it is the only thing that went in.
+            val dm = dmFrame(fid("hello"), from = alice, to = bob, sentAt = wall)
+            member.custody.store(dm, ForwardStore.ORIGIN_SELF, wall)
+            member.sync.start(backgroundScope)
+            pump()
+
+            assertEquals(listOf(hex(ScopeFrames.seal(dmScope(alice, bob), dm.sig, dm.signed).blobId)), spool.pushedTo(scopeHex(alice, bob)))
+            assertNull(own.wrapper)
+            assertTrue(own.writes.isEmpty())
+            member.sync.stop()
+        }
+
+    @Test
+    fun `a wrapper the keystore will not store is never pushed, and the next round wraps one`() =
+        runTest {
+            val spool = FakeSpool()
+            val wall = 10 * dayMs
+            val own = OwnPq(alice, publishedAt = wall - dayMs).apply { failWrites = true }
+            val keys = own.keys { wall }
+            val lines = mutableListOf<String>()
+            val member =
+                member(spool, alice, bob, clock = { wall }, ownPqKeys = { keys.current(it) }, pqCapable = { true }, log = { lines += it })
+            val dm = dmFrame(fid("hello"), from = alice, to = bob, sentAt = wall)
+            member.custody.store(dm, ForwardStore.ORIGIN_SELF, wall)
+            member.sync.start(backgroundScope)
+            pump()
+            assertEquals("the round went on without it", 1, spool.pushedTo(scopeHex(alice, bob)).size)
+            assertNull(own.wrapper)
+            assertTrue(lines.any { it.contains("no post-quantum keys this round") })
+
+            own.failWrites = false
+            advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+            runCurrent()
+            val wrapper = checkNotNull(own.wrapper) { "the next round wraps again" }
+            assertTrue(blobOf(dmScope(alice, bob), wrapper) in spool.pushedTo(scopeHex(alice, bob)))
+            assertTrue(
+                "on the same session",
+                member.sync
+                    .status()
+                    .single()
+                    .connected,
+            )
+            member.sync.stop()
         }
 
     /** A [SpoolUploadLedger] that outlives the [ScopeSync] it was handed to, as the database does a process. */

@@ -30,6 +30,8 @@ import app.getknit.knit.mesh.protocol.BlobHasContent
 import app.getknit.knit.mesh.protocol.BlobHaveContent
 import app.getknit.knit.mesh.protocol.BlobReqContent
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.KeyReqContent
+import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
@@ -590,6 +592,19 @@ class LabTransport(
 
     /** Every `blobhas` this node sent that reached its peer, in arrival order. */
     val blobAnswers = CopyOnWriteArrayList<BlobAnswer>()
+
+    /** A `keyreq` that crossed: to whom, the profiles it asked for, and its post-quantum wants (ADR 2026-11.d97g). */
+    data class KeyAsk(
+        val to: String,
+        val nodeIds: List<String>,
+        val pq: List<PqWant>,
+    )
+
+    /**
+     * Every `keyreq` this node sent that reached its peer, in arrival order, recorded on arrival as [blobAsks] is: whom a
+     * post-quantum want was asked of, which `sent` cannot say (it names a frame's type, never its wants).
+     */
+    val keyAsks = CopyOnWriteArrayList<KeyAsk>()
 
     /**
      * The capabilities this node's link advertises to whoever it links with — its HELLO. Every build answers a holder
@@ -2349,6 +2364,12 @@ class LabTransport(
             FrameType.BLOB_HAVE -> {
                 WireCodec.decodePayload<BlobHaveContent>(envelope.payload)?.let { q ->
                     pipes[fromNodeId]?.target?.blobQueries?.add(BlobQuery(nodeId, q.hashes))
+                }
+            }
+
+            FrameType.KEY_REQ -> {
+                WireCodec.decodePayload<KeyReqContent>(envelope.payload)?.let { ask ->
+                    pipes[fromNodeId]?.target?.keyAsks?.add(KeyAsk(nodeId, ask.nodeIds, ask.pq.orEmpty()))
                 }
             }
 

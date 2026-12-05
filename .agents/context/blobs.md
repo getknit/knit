@@ -228,7 +228,12 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   backs off to the heal period. A holder answers only at or above the wanted version, the author for its own id; it
   never forwards an ask and keeps no wanters. Each asker has its own byte budget, and askers outside the keep set
   also draw on an overall bucket, so a crowd of fresh keys can't starve a kept peer. The serve memo stays under the
-  asker's first cooldown. Wired in `MeshManager` (`pqWants`, `storedPqKeys`, `pqKeepSet`, `onPqTick` on the 60 s re-offer)
+  asker's first cooldown. Only a genuine link-up (`onNeighborAdded`) waives the cooldown, for that newcomer alone: the 60 s
+  re-offer runs `onPqTick` once and hands each neighbour to `reaskMissing` (profiles only), never `onNeighborAdded`, or one
+  round asked every `CAP_PQ` neighbour at once. A want whose author's classical key is unpinned (`pinned`, the pin store) is not asked until
+  it pins (its answer would drop `NO_SENDER_KEY`, and the memo withhold the re-serve). A `pqkeys` answer keys apart from its flood in `FrameKey` (the `a:`
+  namespace), so `LinkCrossings` writes it on a link its flood crossed; a profile does not (its key-ahead and custody copy
+  share a digest round). Wired in `MeshManager` (`pqWants`, `storedPqKeys`, `pqKeepSet`, `onPqTick` on the 60 s re-offer)
   and the pipeline's `keyreq` arm (`pq` read up to 32); an answer reuses its flood's id, so `pqWants` reopens a `pqkeys` id
   the pipeline dropped unread (`InboundPipeline.reopenPqKeysFor`). Unit: `KeyExchangePqTest`.
 - **When touching `ForwardRepository`'s quotas or TTLs (`DEFAULT_MAX_ROWS` / `_PER_SENDER` / `_PER_GROUP` /

@@ -97,6 +97,9 @@ class KeyExchange(
     // asks are bounded per asker only; everyone else's also draw on [PqAnswerGate]'s overall bucket, so a crowd of fresh
     // keys can't starve the peers we keep of our answers.
     private val acceptsPeer: suspend (nodeId: String) -> Boolean = { false },
+    // Whether [nodeId]'s classical key is pinned (`PeerRepository`'s `pubKey`): a post-quantum want is asked only then, since
+    // the answer verifies against that key. The default reads every want's author as pinned, as before the filter.
+    private val pinned: suspend (nodeId: String) -> Boolean = { true },
     pqAskGraceMs: Long = PqAskPlanner.GRACE_MS,
     pqMaxCooldownMs: Long = PqAskPlanner.MAX_COOLDOWN_MS,
     maxPqAsks: Int = PqAskPlanner.MAX_ASKS,
@@ -166,13 +169,23 @@ class KeyExchange(
      * re-read the post-quantum wants, asking it first of those it may answer ([askPqKeys]).
      */
     suspend fun onNeighborAdded(peer: Peer) {
-        val wanted = snapshotMissing()
-        if (wanted.isNotEmpty()) {
-            val me = selfId()
-            wanted.chunked(maxIdsPerReq).forEach { transport.send(keyRequest(me, it), peer) }
-            metrics.onKeyRequested()
-        }
+        reaskMissing(peer)
         askPqKeys(newcomer = peer.nodeId)
+    }
+
+    /**
+     * The 60 s re-offer's pass over a neighbour that stayed linked: asks [peer] for every key we're still missing, as
+     * [onNeighborAdded] does, and asks nothing post-quantum. The round's own [onPqTick] does that: handed a neighbour
+     * linked all along, [askPqKeys] would take it for a link-up and waive the cooldown for it, and one round then asked
+     * every `CAP_PQ` neighbour not yet asked at once instead of one and then [PqAskPlanner.WIDEN_FANOUT] a cooldown later
+     * (the pqkeys lab, `PqKeysLabTest`). Only a link that is new waives, and for itself alone.
+     */
+    suspend fun reaskMissing(peer: Peer) {
+        val wanted = snapshotMissing()
+        if (wanted.isEmpty()) return
+        val me = selfId()
+        wanted.chunked(maxIdsPerReq).forEach { transport.send(keyRequest(me, it), peer) }
+        metrics.onKeyRequested()
     }
 
     /** The 60 s tick the caller drives: re-reads the post-quantum wants and asks what is due ([askPqKeys]). */
@@ -189,7 +202,11 @@ class KeyExchange(
             return
         }
         val me = selfId()
-        val wants = pqWants()
+        // Not while the author's classical key is unpinned here: its answer would be dropped `NO_SENDER_KEY`, and the
+        // re-serve after the profile lands withheld on that link for the seen window (`FrameKey`, one answer a window).
+        // The pin store, never [missing]: a pinned peer lands there too (a card re-imported over a cold cache, a relayed
+        // `keyreq`), and its asks would wait out a profile want's TTL. Asked once the profile pins, after a fresh grace.
+        val wants = pqWants().filter { pinned(it.n) }
         val neighbours = transport.neighbors.value.map { it.nodeId }
         // A linked author is asked whatever this says; every other holder must carry the bit, or a shipped build that
         // ignores `pq` would be asked and answer nothing.
@@ -212,7 +229,7 @@ class KeyExchange(
     suspend fun onRequest(
         nodeIds: List<String>,
         fromNodeId: String,
-    ) = onRequest(nodeIds, null, fromNodeId)
+    ) = onRequest(nodeIds, null, fromNodeId, proven = false)
 
     /**
      * A neighbor's `keyreq` with its post-quantum wants ([KeyReqContent.pq], null from a build without them): [nodeIds]
@@ -222,6 +239,9 @@ class KeyExchange(
         nodeIds: List<String>,
         pq: List<PqWant>?,
         fromNodeId: String,
+        // The link proved [fromNodeId] (the pqxdh contract §5, revision 12): an unproven HELLO id is only a claim (#232), so
+        // its asker is a stranger to [answerPq] whatever id it claims.
+        proven: Boolean = false,
     ) {
         val me = selfId()
         val peer = Peer(fromNodeId)
@@ -235,7 +255,7 @@ class KeyExchange(
                 want(nodeId)
             }
         }
-        if (!pq.isNullOrEmpty()) answerPq(pq, peer)
+        if (!pq.isNullOrEmpty()) answerPq(pq, peer, proven)
     }
 
     /**
@@ -248,15 +268,23 @@ class KeyExchange(
     private suspend fun answerPq(
         pq: List<PqWant>,
         peer: Peer,
+        proven: Boolean,
     ) {
         val seen = HashSet<String>()
-        val kept = acceptsPeer(peer.nodeId)
+        val kept = proven && acceptsPeer(peer.nodeId)
+        val me = selfId()
         pq.take(KeyReqContent.MAX_PQ_WANTS).forEach { want ->
             if (!seen.add(want.n)) return@forEach
+            // The pqxdh contract §5 (revision 10): to an asker outside our keep set we answer for our own id alone. A
+            // stranger probing guessed ids would otherwise learn whose frames we keep, which is our keep set.
+            if (!kept && want.n != me) return@forEach
             val held = storedPqKeys(want.n) ?: return@forEach
             if (held.version < want.v || held.frame.signed.size > PqKeysContent.MAX_SIGNED_BYTES) return@forEach
             val bytes = held.frame.signed.size + held.frame.sig.size
-            if (!synchronized(lock) { pqAnswers.admit(peer.nodeId, want.n, held.version, bytes, now(), kept) }) return@forEach
+            // An unproven asker is budgeted and memoed apart from the id it claims (the blobs follow-up): a link claiming a kept
+            // id must not drain that peer's bucket or memo its answer, delaying the real one's upgrade.
+            val asker = if (proven) peer.nodeId else UNPROVEN_ASKER + peer.nodeId
+            if (!synchronized(lock) { pqAnswers.admit(asker, want.n, held.version, bytes, now(), kept) }) return@forEach
             serve(held.frame, peer)
         }
     }
@@ -445,8 +473,14 @@ class KeyExchange(
     }
 
     private companion object {
-        /** Min gap between broadcasts of a request for the same peer, so a flood of drops sends one ask. */
-        const val REQUEST_COOLDOWN_MS = 30_000L
+        /** The prefix that keys an unproven asker apart in [PqAnswerGate]: never a node id's first character. */
+        const val UNPROVEN_ASKER = "?"
+
+        /**
+         * Min gap between broadcasts of a request for the same peer, so a flood of drops sends one ask. The post-quantum
+         * asks keep it as their first cooldown (the pqxdh contract §5), so it is [PqAskPlanner.FIRST_COOLDOWN_MS].
+         */
+        const val REQUEST_COOLDOWN_MS = PqAskPlanner.FIRST_COOLDOWN_MS
 
         /** A stale (never-refreshed) want ages out of [missing] after this — hygiene, not the bound (the cap is).
          *  Long enough not to reclaim an in-progress recovery (re-asked on every re-offer / 15-min heal). */
@@ -631,6 +665,12 @@ internal class PqAskPlanner(
 
         /** From first sight of a want to its first ask: one tick, time for the `pqkeys` flood beside the `pqv`. */
         const val GRACE_MS = 60_000L
+
+        /**
+         * A want's first cooldown, doubling from its second ask: the profile want's own (`KeyExchange`'s request cooldown, the
+         * pqxdh contract §5's "existing cooldown"). The planner takes it as `cooldownMs`; this names the default.
+         */
+        const val FIRST_COOLDOWN_MS = 30_000L
 
         /** The cooldown's ceiling: an unanswerable want is asked once per heal period (`MeshManager`'s 15 min). */
         const val MAX_COOLDOWN_MS = 15 * 60_000L

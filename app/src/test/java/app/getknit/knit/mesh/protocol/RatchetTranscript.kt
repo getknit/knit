@@ -6,6 +6,10 @@ import app.getknit.knit.mesh.crypto.AesGcm
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.MessageContentV2
 import app.getknit.knit.mesh.crypto.MessageCrypto
+import app.getknit.knit.mesh.crypto.pq.KemEncapsulation
+import app.getknit.knit.mesh.crypto.pq.KemEncapsulator
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.recordedKemEncapsulator
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
@@ -58,6 +62,15 @@ internal sealed class Draw(
     class GroupSeed(
         seed: Int,
     ) : Draw(seed)
+
+    /**
+     * An ML-KEM-1024 encapsulation of a v4 init (the engine's `KemEncapsulator` seam): FIPS 203's randomness
+     * `m = fixtureBytes(32, seed)`. iOS cannot seed its encapsulation, so the file also records what the draw produced
+     * (`kct` and the shared secret), which its seam hands back in order (the pqxdh contract, Vectors).
+     */
+    class Kem(
+        seed: Int,
+    ) : Draw(seed)
 }
 
 internal fun keyPairFrom(seed: Int): RatchetCrypto.KeyPair {
@@ -95,6 +108,20 @@ internal class DrawSource(
         return fixtureBytes(GroupRatchetCrypto.SEED_BYTES, draw.seed)
     }
 
+    // What each Kem draw produced, by plan index: the file records it, since the encapsulation key is the peer's.
+    private val kemOutputs = HashMap<Int, Pair<ByteArray, KemEncapsulation>>()
+
+    /** The engine's encapsulation to [ek], from the next draw's recorded `m`. */
+    fun kem(ek: ByteArray): KemEncapsulation {
+        val index = taken
+        val draw = next()
+        check(draw is Draw.Kem) { "$owner encapsulated where its plan has another kind (seed ${draw.seed})" }
+        val sent = recordedKemEncapsulator(fixtureBytes(PqCrypto.MLKEM_SS_BYTES, draw.seed)).encapsulate(ek)
+        // Copies: the engine zeroes the secret once the root is derived.
+        kemOutputs[index] = ek.copyOf() to KemEncapsulation(sent.kct.copyOf(), sent.secret.copyOf())
+        return sent
+    }
+
     private fun next(): Draw {
         check(taken < plan.size) { "$owner drew more than its plan's ${plan.size} draws" }
         return plan[taken++]
@@ -125,6 +152,15 @@ internal class DrawSource(
                             is Draw.GroupSeed -> {
                                 put("kind", "groupSeed")
                                 put("groupSeed", fixtureBytes(GroupRatchetCrypto.SEED_BYTES, draw.seed).toHex())
+                            }
+
+                            is Draw.Kem -> {
+                                put("kind", "kem")
+                                put("m", fixtureBytes(PqCrypto.MLKEM_SS_BYTES, draw.seed).toHex())
+                                val (ek, sent) = checkNotNull(kemOutputs[index]) { "$owner never drew its Kem $index" }
+                                put("ekSha256", TranscriptJson.sha256(ek))
+                                put("kct", sent.kct.toHex())
+                                put("secret", sent.secret.toHex())
                             }
                         }
                     },
@@ -165,6 +201,8 @@ internal class MemoryRatchetStore : RatchetStore {
     ): ByteArray? = localEpochs[peerId to epoch]?.priv
 
     override suspend fun lowestLocalEpoch(peerId: String): Int? = localEpochs.keys.filter { it.first == peerId }.minOfOrNull { it.second }
+
+    override suspend fun highestLocalEpoch(peerId: String): Int? = localEpochs.keys.filter { it.first == peerId }.maxOfOrNull { it.second }
 
     override suspend fun recvEpochs(
         peerId: String,
@@ -253,8 +291,16 @@ internal class TranscriptParty(
     plan: List<Draw>,
     /** The `identities` entry [identity] is. */
     val identityName: String = name,
+    /** The ML-KEM-1024 prekeys it holds privately (`IdentityKeyStore.pqPrekeySeedFor`), for a v4 init to it. */
+    val kemHolds: List<VectorKemPrekey> = emptyList(),
 ) {
     val draws = DrawSource(name, plan)
+
+    /**
+     * The peers' KEM prekeys this party is ready toward, by node id ([Transcript.pinKem]): `RatchetSessions.pqPeer`
+     * answers locked and ready for them, and classical for everyone else, as a build with post-quantum off does.
+     */
+    val kemPins = HashMap<String, VectorKemPrekey>()
 
     // The one ratchet lock both facades share, as production wires them (`ratchetMutex`).
     private var mutex = Mutex()
@@ -272,8 +318,13 @@ internal class TranscriptParty(
             store = store,
             dhIdentityPriv = { identity.agreementScalar },
             spkPrivFor = { id -> holds.firstOrNull { it.id == id }?.keys?.priv },
-            engine = RatchetEngine(newKeyPair = draws::keyPair, newIv = draws::iv),
+            engine = RatchetEngine(newKeyPair = draws::keyPair, newIv = draws::iv, kem = KemEncapsulator(draws::kem)),
             mutex = mutex,
+            kemSeedFor = { id -> kemHolds.firstOrNull { it.id == id }?.seed?.copyOf() },
+            pqPeer = { peerId ->
+                kemPins[peerId]?.let { RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(it.id, it.pub)) }
+                    ?: RatchetSessions.PqPeer.CLASSICAL
+            },
         )
 
     private fun newGroupSessions() = GroupRatchetSessions(groupStore, GroupRatchetEngine(draws::groupSeed, draws::iv), mutex)
@@ -382,6 +433,13 @@ internal class Transcript(
     private val steps = mutableListOf<JsonObject>()
     private val caseFields = LinkedHashMap<String, JsonElement>()
 
+    // Each party's KEM pins before the first step (the file's `kemPins`): a pin taken later is a `pinKem` step, never here.
+    private val startKemPins = LinkedHashMap<String, LinkedHashMap<String, String>>()
+
+    // The plaintext a frame was sealed with where its seal step states it apart from what was offered (a re-root's):
+    // checked against what the peer opens.
+    private val sealedPlaintexts = HashMap<Int, ByteArray>()
+
     /**
      * A second state digest every step adds under `groupState` — the group section's per-party group-ratchet and
      * roster state. Null for the `dm` and `negative` transcripts, whose steps it never touches.
@@ -418,6 +476,19 @@ internal class Transcript(
         prekey: VectorPrekey,
     ) {
         pins[who to peer] = prekey
+    }
+
+    /**
+     * [who] is ready toward [peer] post-quantum, holding [prekey] from its `pqkeys` frame: its seals then mint a v4 init
+     * (the pqxdh contract §7). Also its lock of [peer] (§8), since the prekey and the pin come from one frame.
+     */
+    fun pinKem(
+        who: String,
+        peer: String,
+        prekey: VectorKemPrekey,
+    ) {
+        party(who).kemPins[party(peer).nodeId] = prekey
+        if (steps.isEmpty()) startKemPins.getOrPut(who) { LinkedHashMap() }[peer] = prekey.name
     }
 
     /** A case-level field for the file (the negative cases' summary). */
@@ -488,6 +559,7 @@ internal class Transcript(
                 put("peer", peer)
                 put("now", at)
                 put("peerPrekey", prekey?.name)
+                from.kemPins[to.nodeId]?.let { put("peerKemPrekey", it.name) }
                 putJsonArray("drawsUsed") { for (i in drawsBefore until from.draws.count) add(i) }
                 put("contentBody", content.body)
                 put("plaintextSchema", if (scheme == EncEnvelope.VERSION_DM_V3) "MessageContentV2" else "MessageContent")
@@ -600,6 +672,117 @@ internal class Transcript(
     }
 
     /**
+     * [who] becomes ready toward [peer] here, mid-transcript: it pinned [prekey] from the peer's `pqkeys` frame (and with
+     * it the peer's ML-DSA key: its lock, the pqxdh contract §8). Recorded as a step, since every seal after it reads it.
+     */
+    fun readyToward(
+        who: String,
+        peer: String,
+        prekey: VectorKemPrekey,
+        at: Long,
+    ) {
+        pinKem(who, peer, prekey)
+        steps +=
+            buildJsonObject {
+                put("step", steps.size)
+                put("actor", who)
+                put("op", "pinKem")
+                put("peer", peer)
+                put("now", at)
+                put("kemPrekey", prekey.name)
+                put("kpkid", prekey.id)
+                put("note", "from here the actor is ready toward the peer and has locked it: it holds this KEM prekey")
+                put("state", TranscriptJson.state(party(who), party(peer)))
+            }
+    }
+
+    /**
+     * [actor] re-roots its classical session with [peer] at [at], as `MeshManager.reRootAtOnce` asks
+     * `RatchetSessions.sealPqReRoot` (the pqxdh contract §9): a v4 init with `FLAG_RESET` whose plaintext is the
+     * `CTL_PQ_ROOT` offered here, or the reset's ask (`CTL_SESSION_RESET`) the facade puts in its place over our own
+     * pending classical reset (revision 18). [expect] is `REROOT` or `DECLINED`; a declined re-root seals nothing.
+     */
+    suspend fun reRoot(
+        actor: String,
+        peer: String,
+        at: Long,
+        expect: String,
+        note: String? = null,
+    ): TranscriptFrame? {
+        val from = party(actor)
+        val to = party(peer)
+        val id = frameIdFor("$name/${steps.size}")
+        val offered = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode()
+        val sealedPlaintext = reRootPlaintext(from, to, offered)
+        val drawsBefore = from.draws.count
+        val seal =
+            from.sessions.sealPqReRoot(
+                peerId = to.nodeId,
+                peerIkPub = to.identity.bundle.dhPublicKey(),
+                peerSpk = prekeyFor(actor, peer),
+                plaintext = offered,
+                aad = MessageCrypto.header(id, from.nodeId, at, to.nodeId),
+                now = at,
+            )
+        val result =
+            when (seal) {
+                is RatchetSessions.ResetSeal.Sealed -> if (seal.reRooted) "REROOT" else "MARK"
+                is RatchetSessions.ResetSeal.Declined -> "DECLINED"
+                RatchetSessions.ResetSeal.NoPrekey -> "NO_PREKEY"
+            }
+        assertEquals("$name step ${steps.size}: the re-root's plan", expect, result)
+        val frame =
+            (seal as? RatchetSessions.ResetSeal.Sealed)?.let {
+                assertEquals("$name: a re-root is v4", EncEnvelope.VERSION_DM_PQ, it.envelope.v)
+                assertEquals("$name: and flagged", RatchetHeader.FLAG_RESET, checkNotNull(it.envelope.r).flags and RatchetHeader.FLAG_RESET)
+                val env = chatTo(id, from, at, to, ChatContent(enc = it.envelope))
+                sealedPlaintexts[steps.size] = sealedPlaintext
+                TranscriptFrame(steps.size, from, env, it.envelope, body = "")
+            }
+        steps +=
+            buildJsonObject {
+                put("step", steps.size)
+                put("actor", actor)
+                put("op", "reRoot")
+                put("peer", peer)
+                put("now", at)
+                put("cause", RatchetSessions.ResetCause.PQ_ROOT.name)
+                put("peerPrekey", pins[actor to peer]?.name)
+                from.kemPins[to.nodeId]?.let { put("peerKemPrekey", it.name) }
+                put("result", result)
+                put("reason", (seal as? RatchetSessions.ResetSeal.Declined)?.reason)
+                put("reSealsWindow", (seal as? RatchetSessions.ResetSeal.Sealed)?.reSealsWindow ?: false)
+                putJsonArray("drawsUsed") { for (i in drawsBefore until from.draws.count) add(i) }
+                if (frame != null) {
+                    put("plaintextSchema", "MessageContent")
+                    put("plaintextOffered", offered.toHex())
+                    put("plaintextSealed", sealedPlaintext.toHex())
+                    put("plaintextNote", "sealed CTL_PQ_ROOT as offered, or CTL_SESSION_RESET over our own pending classical reset")
+                    frameFields(frame)
+                }
+                put("state", TranscriptJson.state(from, to))
+                note?.let { put("note", it) }
+            }
+        return frame
+    }
+
+    /**
+     * What a re-root by [from] toward [to] seals, by `RatchetSessions.replacesOwnClassicalReset`: over [from]'s own classical
+     * reset still unanswered, the reset's ask (`CTL_SESSION_RESET`) in place of [offered] (revision 18 (b)), else [offered].
+     * Stated in the file and checked against what the peer opens ([open]).
+     */
+    private fun reRootPlaintext(
+        from: TranscriptParty,
+        to: TranscriptParty,
+        offered: ByteArray,
+    ): ByteArray {
+        val old = from.store.sessionOf(to.nodeId) ?: return offered
+        val ownInit = old.weAreInitiator && !old.confirmed && old.initKct == null
+        val ownReset = ownInit && old.lastResetSentAt > 0L && old.lastResetSentAt >= old.establishedAt
+        return if (ownReset) MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode() else offered
+    }
+
+    /**
      * Opens [frame] as [actor], the way `InboundPipeline.decryptAndDeliverV2` does — from the wire, the v1 header as
      * AAD, the nonce dropped for v3, a lock-free peek and, when it opens, the commit — and asserts the outcome is
      * [expect] (an `OpenOutcome` name, `OPENED` for success). [applies] states what the pipeline does with what
@@ -631,7 +814,8 @@ internal class Transcript(
         val header = checkNotNull(enc.r)
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
         val v3 = enc.v == EncEnvelope.VERSION_DM_V3
-        val nonce = enc.nonce.takeIf { !v3 }
+        // Only v2 carries its nonce; v3 and v4 derive theirs (InboundPipeline.carriedNonce). v4's plaintext is v2's layout.
+        val nonce = enc.nonce.takeIf { enc.v == EncEnvelope.VERSION_RATCHET }
         val peerIk = sender.identity.bundle.dhPublicKey()
         val outcome = me.sessions.peekOpen(me.nodeId, env.senderId, peerIk, header, nonce, enc.ct, aad, at)
         var plaintext: ByteArray? = null
@@ -643,6 +827,13 @@ internal class Transcript(
             )
             plaintext = outcome.plaintext
             frame.body?.let { assertEquals("$name: the body survives", it, decoded?.body) }
+            sealedPlaintexts[frame.step]?.let {
+                assertEquals(
+                    "$name: opens to the plaintext its seal states",
+                    it.toHex(),
+                    outcome.plaintext.toHex(),
+                )
+            }
         }
         val name = outcomeName(outcome)
         assertEquals("$name step ${steps.size}: the stated outcome", expect, name)
@@ -834,6 +1025,12 @@ internal class Transcript(
                         putJsonObject("pins") {
                             for ((key, prekey) in pins) if (key.first == p.name) put(key.second, prekey.name)
                         }
+                        // The post-quantum transcripts' only: absent elsewhere, so no earlier entry moves.
+                        if (p.kemHolds.isNotEmpty()) putJsonArray("holdsKemPrekeys") { p.kemHolds.forEach { add(it.name) } }
+                        // The start state: a pin taken mid-transcript is its `pinKem` step's, never listed here.
+                        startKemPins[p.name]?.let { pinned ->
+                            putJsonObject("kemPins") { for ((peer, prekey) in pinned) put(peer, prekey) }
+                        }
                     }
                 }
             }
@@ -890,6 +1087,7 @@ internal class Transcript(
                 OpenOutcome.Failed.BAD_HEADER -> DropReason.RATCHET_BAD_HEADER
                 OpenOutcome.Failed.AEAD_FAIL -> DropReason.RATCHET_AEAD_FAIL
                 OpenOutcome.Failed.RESET_FLOORED -> DropReason.RATCHET_RESET_FLOORED
+                OpenOutcome.Failed.DOWNGRADE_REFUSED -> DropReason.RATCHET_DOWNGRADE_REFUSED
             }
     }
 }

@@ -123,6 +123,22 @@ enum class DropReason {
      */
     RATCHET_RESET_FLOORED,
 
+    /**
+     * A classical init — a v2 or v3 DM carrying an init, or a v1 DM addressed to us — from a peer whose post-quantum key is
+     * pinned (`RatchetEngine.OpenOutcome.Failed.DOWNGRADE_REFUSED`, the pqxdh contract §8): it never establishes, replaces
+     * or races a session. Counted with `pqDowngradeRefused`. Not one of the three-distinct-ids evidence drops: a signed,
+     * live, in-era refusal sends the post-quantum reset at once (threshold one, within the 6 h floor), or asks for the
+     * peer's `pqkeys` when we are not ready toward it.
+     */
+    RATCHET_DOWNGRADE_REFUSED,
+
+    /**
+     * A classical init from a peer that isn't locked (no pin, or a pinned stranger outside the keep set) that would have
+     * replaced a post-quantum root with it (the pqxdh contract §8, revision 10): dropped, never counted as a downgrade and
+     * never reset-triggering — a stranger's frames buy no reset and send nothing unprompted.
+     */
+    RATCHET_CLASSICAL_REFUSED,
+
     /** A group frame CLAIMING US whose roster failed vetting (unverifiable founding set, smuggled
      *  member, non-founding sender, oversized roster) — see `InboundPipeline.vetRoster`. Frames for
      *  groups we simply aren't in are refused silently (that is every relayed foreign-group frame). */
@@ -758,6 +774,7 @@ class MeshMetrics {
     private val pqKeysPinned = AtomicLong()
     private val pqPinRefused = AtomicLong()
     private val pqDowngradeRefused = AtomicLong()
+    private val pqDowngradeResetDeclined = AtomicLong()
     private val presenceKeysSent = AtomicLong()
     private val presenceKeysStored = AtomicLong()
     private val presenceKeysReplaced = AtomicLong()
@@ -1110,6 +1127,14 @@ class MeshMetrics {
     /** A classical init or a v1 envelope refused from a peer whose ML-DSA key is pinned (the downgrade lock). */
     fun onPqDowngradeRefused() {
         pqDowngradeRefused.incrementAndGet()
+    }
+
+    /**
+     * A counted downgrade refusal from a peer kept only through a group whose at-once v4 reset the shared hourly budget
+     * declined (the pqxdh contract §8, revision 16): the 3-frame heuristic takes it instead. Android-local.
+     */
+    fun onPqDowngradeResetDeclined() {
+        pqDowngradeResetDeclined.incrementAndGet()
     }
 
     /** A `CTL_PRESENCE_KEY` sealed to a linked direct contact and handed to its link (ADR 2026-11.xp6d). */
@@ -2538,6 +2563,7 @@ class MeshMetrics {
             pqKeysPinned = pqKeysPinned.get(),
             pqPinRefused = pqPinRefused.get(),
             pqDowngradeRefused = pqDowngradeRefused.get(),
+            pqDowngradeResetDeclined = pqDowngradeResetDeclined.get(),
             presenceKeysSent = presenceKeysSent.get(),
             presenceKeysStored = presenceKeysStored.get(),
             presenceKeysReplaced = presenceKeysReplaced.get(),
@@ -2902,6 +2928,8 @@ class MeshMetrics {
             val pqKeysPinned: Long = 0,
             val pqPinRefused: Long = 0,
             val pqDowngradeRefused: Long = 0,
+            // Revision 16: threshold-one resets a group-only peer's budget declined.
+            val pqDowngradeResetDeclined: Long = 0,
             // ADR 2026-11.xp6d: presence keys sent and stored, eras replaced, our own rotations, a restored generation
             // clamped, and a restore's resets sent over a link.
             val presenceKeysSent: Long = 0,

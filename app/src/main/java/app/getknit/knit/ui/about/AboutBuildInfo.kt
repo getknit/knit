@@ -96,6 +96,7 @@ internal val BUILD_FLAGS: List<Pair<String, Boolean>> =
         "WEAR_STATUS_LE" to BuildConfig.WEAR_STATUS_LE,
         "DIRECT_LINKS" to BuildConfig.DIRECT_LINKS,
         "PRESENCE_KEYS" to BuildConfig.PRESENCE_KEYS,
+        "POST_QUANTUM" to BuildConfig.POST_QUANTUM,
         "BLIND_ADVERT" to BuildConfig.BLIND_ADVERT,
         "PEER_UPDATE" to BuildConfig.PEER_UPDATE,
         "LIVE_CALLS" to BuildConfig.LIVE_CALLS,

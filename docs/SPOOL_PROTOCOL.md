@@ -6,8 +6,8 @@
 |--------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Protocol version   | 1                                                                                                                                                                       |
 | Status             | Normative. Implemented and shipping (see Appendix A)                                                                                                                    |
-| This revision      | 2026-10-31                                                                                                                                                              |
-| Decision record    | ADR 019 (+ M4/M5/M6 amendments, ADR 020, ADR 021, ADR 042, ADR 062); §7.4: ADR 2026-09.wx8e, ADR 2026-10.xhfr, ADR 2026-10.wqu2, ADR 2026-10.dn2a; §7.6–§7.7: knit-spool ADR 2026-10.bxsg, knit-spool ADR 2026-10.h6pt, knit-spool ADR 2026-10.3wdy, knit-spool ADR 2026-10.zprp, ADR 2026-10.pfzn, knit-spool ADR 2026-10.u5f4; §7.8: ADR 2026-10.97vs, knit-spool ADR 2026-10.2q49                                                                                                              |
+| This revision      | 2026-12-04                                                                                                                                                              |
+| Decision record    | ADR 019 (+ M4/M5/M6 amendments, ADR 020, ADR 021, ADR 042, ADR 062); §7.4: ADR 2026-09.wx8e, ADR 2026-10.xhfr, ADR 2026-10.wqu2, ADR 2026-10.dn2a; §7.6–§7.7: knit-spool ADR 2026-10.bxsg, knit-spool ADR 2026-10.h6pt, knit-spool ADR 2026-10.3wdy, knit-spool ADR 2026-10.zprp, ADR 2026-10.pfzn, knit-spool ADR 2026-10.u5f4; §7.8: ADR 2026-10.97vs, knit-spool ADR 2026-10.2q49; §4.4 `pqkeys`: ADR 2026-11.d97g, knit-ios ADR 2026-12.w2fp                                                                                                              |
 | Client reference   | `mesh/crypto/scope/` (`ScopeCrypto`, `SpoolPow`), `mesh/spool/` (`SpoolRecords`, `ScopeFrames`, `ScopeAttachments`, `GroupRootPolicy`, `ScopeRegistry`, `ScopeSync`)    |
 | Spool reference    | [`knit-spool`](https://github.com/getknit/knit-spool) (AGPL-3.0, separate repository) + its conformance suite                                                           |
 | Executable anchors | `ScopeCryptoTest`, `ScopeVectorTest`, `SpoolPowTest`, `SpoolRecordsTest`, `ScopeAttachmentsTest`, `ScopeFramesTest`, `GroupRootPolicyTest`, `AttachmentDeferPolicyTest` |
@@ -528,9 +528,9 @@ blobId  = SHA-256(blob)
 
 | ID          | Requirement                                                                                                                                                                                                   |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **C-4.4-5** | `type` is `chat` or `profile`; anything else is rejected.                                                                                                                                                     |
-| **C-4.4-6** | For `chat`: sender and recipient are exactly this scope's two members, in either direction. For `profile`, which addresses nobody, the **sender** is one of the two members — there is no recipient to match. |
-| **C-4.4-7** | For `chat`: the payload is v2-sealed, `EncEnvelope.v = 2` with the DM ratchet header (`r`) present. A `profile` carries no `EncEnvelope` and is exempt.                                                       |
+| **C-4.4-5** | `type` is `chat`, `profile` or `pqkeys`; anything else is rejected.                                                                                                                                           |
+| **C-4.4-6** | For `chat`: sender and recipient are exactly this scope's two members, in either direction. For `profile` and `pqkeys`, which address nobody, the **sender** is one of the two members — there is no recipient to match. |
+| **C-4.4-7** | For `chat`: the payload is sealed on the DM ratchet, `EncEnvelope.v` one of its versions (2, 3 since ADR 059, and 4, the post-quantum init form since ADR 2026-11.d97g) with the DM ratchet header (`r`) present. A `profile` or `pqkeys` carries no `EncEnvelope` and is exempt. |
 
 **Group scope.** The sender MUST be in the pinned **founding** roster, and then per type:
 
@@ -588,9 +588,40 @@ blobId  = SHA-256(blob)
 
 | ID           | Requirement                                                                                                                               |
 |--------------|-------------------------------------------------------------------------------------------------------------------------------------------|
-| **C-4.4-12** | A frame that passes MUST re-enter delivery inside a fresh mesh envelope with a full hop budget, through the custody re-serve path (§9.4). |
+| **C-4.4-12** | A frame that passes MUST re-enter delivery inside a fresh mesh envelope with a full hop budget, through the custody re-serve path (§9.4). A `pqkeys` frame is the one exception (C-4.4-18). |
 
 Dedup, idempotent delivery and roster vetting are the existing inbound gates, unchanged.
+
+**`pqkeys`, a member's post-quantum keys** (knit-next ADR 2026-11.d97g and knit-ios ADR 2026-12.w2fp, one amendment
+shared by both clients). The frame rides a DM or pair scope from either member (C-4.4-5 to C-4.4-7), and no group scope
+(C-4.4-11) or commons (C-7.4-6). It is not custodial: no custody store or mesh digest holds it, so a member keeps its own
+in a scope by these rules instead.
+
+| ID           | Requirement |
+|--------------|-------------|
+| **C-4.4-15** | A member whose post-quantum key agreement is on MUST keep its own current `pqkeys` live in each DM or pair scope, never a retiring one, whose other member's pinned `profile` advertises it (the capability bit `0x1000000`), and MUST NOT push one into any other scope: never to a member without the bit, whose build quarantines the frame (C-9.3-1). It pushes no other member's `pqkeys`. |
+| **C-4.4-16** | What it pushes MUST be a **wrapper**, never the published frame: the published frame's `payload` byte for byte under its `type` and `senderId`, a new canonical id (C-4.4-14), `sentAt` the member's clock at the wrap, and a new Ed25519 frame signature. The `version` and both signatures inside the payload are the published frame's, so a wrap is not a publish. One wrapper serves every scope and is kept across a restart; the member's next publish replaces it. |
+| **C-4.4-17** | At the start of each heal round, before it pushes anything, the member MUST re-wrap when its wrapper's `sentAt` is at or before `now − ttlMs/2`, where `ttlMs` is the scope's declared retention (the smallest, when one round heals several scopes), and MUST store the new wrapper before it pushes it. The wrapper counts as held in each scope C-4.4-15 names: it is folded into the local digest (§9.1) and pushed whenever a `list` lacks it. A pushed wrapper also enters the accounted set (§9.6), so once a re-wrap replaces it, it folds as accounted and is never pulled back. C-9.2-1 applies to it unchanged. |
+| **C-4.4-18** | A `pqkeys` frame that passes this section MUST re-enter delivery for this member alone and MUST NOT be flooded on to the mesh: the exception to C-4.4-12 and C-9.4-1. |
+
+> **Why a wrapper.** A member publishes `pqkeys` once a week, when its post-quantum prekey rotates, and a DM scope keeps
+> a frame 48 h. For most of the week the published frame is past C-9.2-1's guard, and once a spool has aged a copy out
+> its tombstone (S-6.2-4) refuses the same bytes, so the published frame cannot be the copy a scope keeps. A wrapper
+> re-stamps the same keys without minting a version: a member that holds the frame ignores the wrapper as an equal
+> version, and one that missed the flood pins it. Re-wrapping at half the retention keeps a live copy listed, at one
+> 9 kB blob per scope a day.
+>
+> **Why one wrapper, kept.** A wrapper per scope, or one per process start, mints a new id each time, and every stale
+> one counts toward its scope's `maxFrames` until it ages out.
+>
+> **Why held, and accounted as it goes in.** A member that folds its current wrapper into its local view agrees with a
+> spool that lists it, and its ordinary heal loop pushes it to a spool that does not, as it refills a custodied frame.
+> Accounting it at the push, as C-9.4-3 accounts a direct push, keeps a replaced wrapper folded for the rest of its
+> retention: otherwise the author would pull its own old wrapper back, a 9 kB download per scope a day.
+>
+> **Why not on the radios.** The author floods its `pqkeys` when it publishes, and a peer that missed the flood asks for
+> it. A copy pulled from a scope is for the member that pulled it: flooding every member's pulled copy would put a 9 kB
+> frame on the radios once a day per scope.
 
 ### 4.5 Attachments
 
@@ -1698,8 +1729,8 @@ nor bounces between client and spool eviction. §6.2's guards close the loop fro
 
 | ID          | Requirement                                                                                                                                                                                                              |
 |-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **C-9.4-1** | A blob that passes §4.4 MUST re-enter delivery wrapped in a fresh mesh envelope with a full hop budget — the custody re-serve shape: same `signed`/`sig`, ttl reset, hops 0 — flowing through the ordinary inbound path. |
-| **C-9.4-2** | Symmetrically, frames the member custodies for a scope, whether from the mesh or from its own sends, are sealed and pushed.                                                                                              |
+| **C-9.4-1** | A blob that passes §4.4 MUST re-enter delivery wrapped in a fresh mesh envelope with a full hop budget — the custody re-serve shape: same `signed`/`sig`, ttl reset, hops 0 — flowing through the ordinary inbound path. A `pqkeys` frame is delivered to the member alone (C-4.4-18). |
+| **C-9.4-2** | Symmetrically, frames the member custodies for a scope, whether from the mesh or from its own sends, are sealed and pushed, and so is its own `pqkeys` wrapper where C-4.4-15 keeps one live.                          |
 | **C-9.4-3** | A member MAY push a frame it does **not** custody, under the same §4.4 frame-set rule, the same C-9.2-1 guard and the same size bounds as any push — and MUST then account it per §9.6, so its own digest folds the blob it will never hold and its own heal loop never pulls it back. The receiving member sees an ordinary blob (C-9.4-1). |
 
 Flood-dedup, idempotent persistence, roster vetting and custody capture are all unchanged. One
@@ -2480,6 +2511,7 @@ wire.
 | §7.5 send-side moderation                       | Spool side shipped (`SPOOL_REQUIRE_MODERATION`); client half not yet implemented — a current client tolerates the field and ignores it (B-2-2) | `knit-spool`                                                     |
 | §4.1–§4.4 sealing and frame rules               | Shipped                                                                                                                                    | `ScopeCrypto`, `ScopeFrames`                                     |
 | §4.5 attachments                                | Shipped                                                                                                                                    | `ScopeCrypto.sealChunk`, `ScopeAttachments`                      |
+| §4.4 `pqkeys` (C-4.4-15 to C-4.4-18)           | Client half built in the reference client, not in a shipped build; the iOS port in development (ADR 2026-11.d97g)                           | `ScopeFrames`, `ScopeSync`, `SpoolPqKeys`                        |
 | §5 scope config ctl, §5.1 homes                 | **On the wire, applied and issued; nothing moves yet.** `ctl = 7` is stored last-writer-wins per issuer, issued by the home rules of §5.1, and places each scope at its relays; every home is `public-1` and the directory read is off, so no config is sent today. Bounds stay §12 defaults | `ScopeConfigPolicy`, `ScopeConfigRepository`, `ScopeSpools`, `ScopeConfigIssuer`, `HomeStore`, `PublicSpools` |
 | §6 spool behaviour                              | Shipped                                                                                                                                    | `knit-spool` + conformance suite                                 |
 | §7 record layer, §7.3 attachment records        | Shipped both sides                                                                                                                         | `SpoolRecords`, `SpoolConnection`, `knit-spool`                  |
@@ -2545,3 +2577,4 @@ the plane itself was unaffected either time, since a spool never decodes a frame
 | 2026-10-31 | **A spool may cap the live subscribers of one scope (§6.4: S-6.4-6 new, with a note; §10.4 paragraph; knit-spool ADR 2026-10.fxcs).** A spool MAY refuse a `sub` entry `quota` when the scope already has as many live subscribers as its cap allows. A commons room and a connection re-subscribing to a scope it holds are exempt. It bounds the copies every push, cast and sig into a scope leaves as, which no per-connection budget does, against a party that subscribes many connections to a scope id it learned. §10.4 states the lockout this adds, inside the harm it already accepts | **Spools:** optional; a spool with no cap is unaffected. **Clients:** none: a `sub` refused `quota` is already parked (C-9.1-5), so a client that predates the rule behaves correctly; no record, error code, derivation or vector moved |
 | 2026-11-14 | **A restore carries each DM scope's anchor (§3.1: C-3.1-6 new, C-3.1-4 amended, two notes and a §10.3 row; knit-next ADR 2026-11.dgj2, #324).** A member's own backup MAY carry, per DM peer, the live scope's id and seal keys; after a restore, while its restore reset is unanswered and for up to `restoreAnchorWindow` (30 days), re-sending the reset before the spool's retention drops it, the member keeps that anchor subscribed as C-3.1-4's retiring scope, so the one refill C-3.1-5 allows lands where the peer still reads. No wire, vector or spool change; a peer needs no new build. |
 | 2026-11-26 | **The reference client keeps the accounted set across a restart (§9.6 note; knit-next ADR 2026-11.p76f).** C-9.6-4 already permitted it. DM and pair scopes only, per (spool, scope); a commons and a frame whose open may succeed later stay in memory, so a restart re-pulls those once. No wire, vector or spool change; a spool sees fewer pulls after a client restarts. |
+| 2026-12-04 | **A member's post-quantum keys ride its DM and pair scopes (§4.4: C-4.4-5 to C-4.4-7 and C-4.4-12 amended, C-4.4-15 to C-4.4-18 new; C-9.4-1 and C-9.4-2 amended; knit-next ADR 2026-11.d97g, knit-ios ADR 2026-12.w2fp).** An amendment shared by the Android and iOS clients. A DM or pair scope takes a `pqkeys` frame from either member, matched on sender alone as a `profile` is; a group scope and a commons take none. A member keeps its own live, as one persisted wrapper of its published frame (the same payload under a new id, a fresh `sentAt` and a new signature), in each live scope whose other member's pinned profile carries the post-quantum bit, re-wraps it at half the scope's retention before a round pushes, and folds it into its local digest, accounting each wrapper it pushes so a replaced one is never pulled back. A pulled `pqkeys` is delivered to the member alone and never flooded on to the mesh. C-4.4-7 also names every DM ratchet version a member admits: v3 (ADR 059, admitted since 2026-08-29 though the requirement still said v2) and the post-quantum v4 | None for spools: a wrapper is an ordinary blob. Clients: one that predates the type quarantines a `pqkeys` blob (C-9.3-1), which is why none is pushed to a member without the bit; no record, derivation or §13 vector moved |

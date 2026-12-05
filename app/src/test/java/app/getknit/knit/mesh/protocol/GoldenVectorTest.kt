@@ -1056,6 +1056,16 @@ class GoldenVectorTest {
                         thumb = TestThumbs.LARGEST,
                     ),
                 ),
+            // A key request carrying post-quantum asks (ADR 2026-11.d97g, the pqxdh contract §5): `pq` after `nodeIds`, each
+            // want a node id and the lowest `pqkeys` version that answers it; `nodeIds` still written, empty. The pq-less
+            // "keyReqContent" above stays byte-identical: the field is absent unless set.
+            "keyReqContentPq" to
+                WireCodec.encodePayload(
+                    KeyReqContent(
+                        nodeIds = emptyList(),
+                        pq = listOf(PqWant(n = nodeId(40), v = 1_756_100_005_000L), PqWant(n = "b", v = 0L)),
+                    ),
+                ),
         )
 
     private fun laneInvite(): GroupLaneInvite = GroupLaneInvite("DIRECT-kn-abcdefgh", "passphrase0123456789ABCD", 45_000, bytes(32, 27))

@@ -19,7 +19,9 @@ import java.util.concurrent.ConcurrentHashMap
  * the memo suppresses is a frame the far end has already handed its router inside a window where the router
  * would drop it again. The one exception is an id the far end reopened (`SeenSet.reopen`'s guard, #347), whose router
  * would deliver a repeat of the same signature again; the memo withholds that repeat for the window, as it did before
- * the guard, and a fresh link or a fresh signature still crosses. Only a frame the far end relayed counts on the way in
+ * the guard, and a fresh link or a fresh signature still crosses. A `pqkeys` answer is not withheld that way: [FrameKey]
+ * keys a point-to-point `pqkeys` frame apart from its flood, so the answer to an explicit `keyreq` crosses a link its flood
+ * already crossed (the asker may have dropped the flood unread and reopened its id). Only a frame the far end relayed counts on the way in
  * ([marksInbound]): a point-to-point one may never have passed its router, as a key sent ahead from its pin store has
  * not (#356). It is keyed per link and forgotten with the link
  * ([forget]): a fresh link to the same peer starts clean, because the peer may have restarted with an empty `SeenSet`

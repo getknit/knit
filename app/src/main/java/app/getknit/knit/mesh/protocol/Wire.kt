@@ -1509,8 +1509,12 @@ class EncEnvelope(
     val g: GroupRatchetHeader? = null,
 ) {
     companion object {
-        /** Highest crypto-scheme version this build understands; a higher [v] is dropped on delivery. */
-        const val MAX_SUPPORTED_VERSION = 3
+        /**
+         * Highest crypto-scheme version this build understands; a higher [v] is dropped on delivery. 4 ([VERSION_DM_PQ])
+         * is understood only while post-quantum is on: a build with it off drops a v4 envelope at delivery as a shipped
+         * build does, and carries it all the same (the pqxdh contract §2).
+         */
+        const val MAX_SUPPORTED_VERSION = 4
 
         /** The ratchet schemes (DM form requires [r]; group form requires [g] — see the class kdoc). */
         const val VERSION_RATCHET = 2
@@ -1532,8 +1536,13 @@ class EncEnvelope(
          */
         const val VERSION_DM_PQ = 4
 
-        /** Whether [v] names a DM epoch-ratchet scheme (v2 or v3 — both carry [r]; the group form is v2 only). */
-        fun isDmRatchetVersion(v: Int): Boolean = v == VERSION_RATCHET || v == VERSION_DM_V3
+        /**
+         * Whether [v] names a DM epoch-ratchet scheme (v2, v3 or v4 — each carries [r]; the group form is v2 only). v4 is the
+         * post-quantum init form of the same ratchet: an unconfirmed v4 initiator's frames are DM frames like any other, so
+         * every reader of this (the decrypt arm, the spool's DM frame set, the custody replays) takes them; a reader that
+         * must not (the walkie's unsigned talk chunk) says so itself.
+         */
+        fun isDmRatchetVersion(v: Int): Boolean = v == VERSION_RATCHET || v == VERSION_DM_V3 || v == VERSION_DM_PQ
     }
 }
 

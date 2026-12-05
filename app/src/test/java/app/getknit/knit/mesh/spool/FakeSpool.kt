@@ -2,6 +2,7 @@ package app.getknit.knit.mesh.spool
 
 import app.getknit.knit.mesh.CarriedFrame
 import app.getknit.knit.mesh.ForwardStore
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.scope.SpoolPow
 import app.getknit.knit.mesh.protocol.ChatContent
@@ -11,6 +12,9 @@ import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupRatchetHeader
+import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqKeysContent
+import app.getknit.knit.mesh.protocol.PqPrekey
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.RatchetHeader
 import app.getknit.knit.mesh.protocol.ReactionContent
@@ -1337,6 +1341,44 @@ fun profileFrame(
             senderId = from,
             sentAt = sentAt,
             payload = WireCodec.encodePayload(ProfileContent(name = name, status = "", version = version)),
+        ),
+    )
+
+/**
+ * Builds a `pqkeys` frame (ADR 2026-11.d97g): a [PqKeysContent] with every key and signature at its real length, so a
+ * sealed one is as large as a real one. It addresses nobody. Like [profileFrame] the signatures are fixtures: the
+ * frame-set rule verifies none, and the pipeline's nine steps are `InboundPipeline`'s tests.
+ */
+fun pqKeysFrame(
+    id: String,
+    from: String,
+    sentAt: Long = 1_000L,
+    version: Long = sentAt,
+): CarriedFrame =
+    carried(
+        id,
+        RelayEnvelope(
+            type = FrameType.PQKEYS,
+            id = id,
+            senderId = from,
+            sentAt = sentAt,
+            payload =
+                WireCodec.encodePayload(
+                    PqKeysContent(
+                        version = version,
+                        kem =
+                            PqPrekey(
+                                id = 1,
+                                pub = ByteArray(PqCrypto.MLKEM_EK_BYTES) { 3 },
+                                sig = ByteArray(ScopeCrypto.SIG_BYTES) { 4 },
+                            ),
+                        idk =
+                            PqIdentity(
+                                pub = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 5 },
+                                sig = ByteArray(PqCrypto.MLDSA_SIG_BYTES) { 6 },
+                            ),
+                    ),
+                ),
         ),
     )
 

@@ -184,14 +184,18 @@ free). Two invariants that are easy to break:
   **cover hint and never an election input** (the ADR 044 election reads `suppressDataPath`'s link set;
   never reuse `linkedPeers` for this) — and `AckSync`'s spool route. The stamp now precedes `deliver`
   on purpose (the receipt answering the revealing DM is originated inside it), and is still not a gate.
-- **The direct push is the one push not sourced from custody, and it is accounted** (`ScopeSync.pushDirect`,
-  spec §9.4 C-9.4-3, ADR 2026-09.y5f3). It carries exactly one frame class — a room post's **signed**
+- **Two pushes are not sourced from custody, and both are accounted.** The direct push (`ScopeSync.pushDirect`,
+  spec §9.4 C-9.4-3, ADR 2026-09.y5f3) carries exactly one frame class — a room post's **signed**
   `relay = false` delivery tick at its ride deadline (`ScopeCrypto.seal` takes the 64-byte signature, so
   ADR 059's unsigned form cannot ride here) — through the same §4.4 rule, the outward dead-on-arrival
   guard and the size bound as a round's push, and then writes the §9.6 accounted set and folds the anchor
   exactly as `reanchor` would. Skip the accounting and the pusher's next round pulls its own tick back
   into custody and onto the radios — the cost the push exists to avoid. It takes the worker's `round`
-  mutex, which `heal` also holds; nothing on the inbound path may push, or that is a deadlock.
+  mutex, which `heal` also holds; nothing on the inbound path may push, or that is a deadlock. The other is our own
+  `pqkeys` wrapper (ADR 2026-11.d97g, spec C-4.4-15 to C-4.4-17, `SpoolPqKeys`): one persisted re-wrap of the
+  published frame, folded into each eligible DM or pair scope's held set as if custodied, pushed by the ordinary heal
+  loop, and accounted at each push so a replaced wrapper is never pulled back. Never push the published `pqkeys` frame
+  itself (C-9.2-1 and the tombstones refuse it within the week), and never another member's.
 - **One frame id, one set of bytes.** A node's own profile is signed from live settings
   (`currentProfileEnvelope`), and its id keys on the publish stamp — so a second signing of the same stamp
   while a settings write is still landing is a *variant*: same id, different `signed`, a second blob at

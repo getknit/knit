@@ -624,7 +624,7 @@ LoRa plane (2026-09.ggq4).
   `x3dhRespondPq` / `headerBindingBytesV4` / `messageNonceV4` / `pqspkSigningBytes` / `pqkeysSigningBytes`,
   `RatchetEngine.PqInitPayload`, or `IdentityKeyStore`'s post-quantum members (`currentPqPrekey`, `pqPrekeySeedFor`,
   `pqPublishOwed`, `recordPublishedPqKeys`, `pqSign`, `Stored.pqPrekeys` / `pqPublished`):** READ ADR 2026-11.d97g
-  (its 2026-12-04 amendment) and the pqxdh contract's §1, §3, §4 and §6 (`knit-pair/orders/pqxdh/contract.md`), which
+  (its two 2026-12-04 amendments) and the pqxdh contract's §1, §3, §4 and §6 (`knit-pair/orders/pqxdh/contract.md`), which
   are byte-for-byte law with iOS. ML-KEM-1024 and ML-DSA-87 through BouncyCastle's lightweight API, never a JCE
   provider; private keys held as seeds (`d‖z`, ξ). ξ is derived from Tink's Ed25519 bytes, which are RFC 8032's seed
   (pinned), and never stored. Production signs hedged and encapsulates with a fresh `m`, each behind its seam; the
@@ -657,8 +657,9 @@ LoRa plane (2026-09.ggq4).
   2026-11.d97g and the pqxdh contract's §4 and §8. The door caps `signed` at `PqKeysContent.MAX_SIGNED_BYTES` before
   decode; an unpinned sender's frame asks no key and is never parked; our own is skipped; the nine steps run in revision
   1's order, cheap ones first, so a replay never reaches an ML-DSA verify; step 4 refuses a version past the skew window
-  or older than 28 days (revision 8) and ignores one at or below the pin's `versionFloor` (which outlives a pool-evicted
-  frame); a sender outside the keep set gets one newer frame an hour (`PQKEYS_SENDER_FLOOR`) before any verify; the signed
+  or older than 28 days (revision 8) and ignores one at or below the frame held, or below the pin's `versionFloor`
+  (which outlives a pool-evicted frame; with none held the floor's own version is that frame re-served, and re-pins:
+  `PeerPqRepository.staleFor`, shared law since revision 10); a sender outside the keep set gets one newer frame an hour (`PQKEYS_SENDER_FLOOR`) before any verify; the signed
   bytes are rebuilt from the **pinned** bundle; the pin and frame land in one write that re-reads the pin. The pin cap
   evicts pins with no `peers` row first, never a kept one; the pool scans only when its running total passes the cap. No `PQKEYS_*` refusal is reset-triggering. The lock
   keeps `CAP_PQ` sticky for anyone and, for a pinned peer, the ratchet bits and the X25519 prekey pin (reversing FSR §2.1
@@ -667,6 +668,25 @@ LoRa plane (2026-09.ggq4).
   frames of `pqkeys` size, keeps a sender's first four ids within the `SeenSet` window, and never evicts a live entry for
   a new sender. Regression: `PqKeysInboundTest`, `InboundPipelineTest`'s `…Pqkeys…` and
   `aLockedPeersProfile…` cases, `PeerPqRepositoryTest`.
+- **When touching the v4 engine and the lock — `RatchetEngine.sealsV4` / `PeerKemPrekey` / `OpenContext.kemSecretForInit` /
+  `peerLocked` / `OpenOutcome.Failed.DOWNGRADE_REFUSED` / `OpenDelta.adoptedPqRoot` / `abandonedOwnInitAt`, the kind rule in
+  `resolveRace`, `RatchetSessions.PqPeer` / `pqPeer` / `kemSeedFor` / `sealPqReRoot` / `PqReRootFrame` /
+  `downgradeResetDue` / `classicalSessionPeers` / `ResetCause.PQ_ROOT`, `PqReRootPacer`, `DropReason.RATCHET_DOWNGRADE_REFUSED`,
+  `InboundPipeline.pqShapeValid` / `refusesV1Dm` / `onDowngradeRefused`, or `MeshManager.reRootAtOnce` / `afterPqPin` /
+  `downgradeWants`:** READ ADR 2026-11.d97g (its amendment "Phase 1a and 1e as built") and the pqxdh contract's §6 to §10. A v4 frame
+  is exactly one whose init carries `pq`; the seal picks it from the row under the lock, the open from the header, and the
+  bad headers (v4 without `pq`, v2/v3 with it, `kct` ≠ 1,568, `kpkid` < 1, `pq` beside a carried nonce) are `BAD_HEADER`.
+  One KEM secret per open, decapsulated in `contextFor` and zeroed after; a missing one nulls the prekey private, so an
+  unknown `kpkid` is the missing-prekey path. The lock binds only the keep set (revision 10: `RatchetSessions.pqKept`, read
+  outside the lock; a pinned stranger is not locked, and its classical init that would replace a post-quantum root is
+  `RATCHET_CLASSICAL_REFUSED`, uncounted). It refuses a classical init from a locked peer past the anchor, held
+  root and staleness checks (never a remnant read), and a v1 DM to us; a refusal counts `pqDowngradeRefused` and, signed,
+  live and in era, sends the v4 reset at once within the 6 h floor (`lastUnreadableResetAt`, which the re-root never
+  writes), or raises one want when not ready. The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
+  reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11); a responder re-roots only once its clock
+  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`), and only a proven, kept asker gets others'
+  `pqkeys` (`KeyExchange.answerPq`, revision 12). Regression:
+  `RatchetEnginePqTest`, `RatchetSessionsPqTest`, `PqReRootPacerTest`, `InboundPipelineTest`'s post-quantum section.
 
 ## Adding an entry
 

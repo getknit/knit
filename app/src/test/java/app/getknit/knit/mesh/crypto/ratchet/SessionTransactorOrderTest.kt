@@ -174,6 +174,11 @@ class SessionTransactorOrderTest {
             return 12
         }
 
+        override suspend fun highestLocalEpoch(peerId: String): Int? {
+            guard("highestLocalEpoch")
+            return null
+        }
+
         override suspend fun recvEpochs(
             peerId: String,
             epoch: Int,

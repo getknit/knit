@@ -83,6 +83,20 @@ lines.
   Behind `BuildConfig.COMMONS` (on in every build since 2.11.0, ADR 2026-09.wx8e's 2026-11-08 amendment; off in the
   slim APK, `-Pcommons=` overrides): the one seam is the `CommonsStore` the DI hands `MeshManager`,
   `InternetRelayViewModel` and `CommonsDetailsViewModel`, null while dark — don't add a second gate downstream of it.
+- **When touching how a `pqkeys` frame rides the spool — `SpoolPqKeys`, `ScopeSync`'s `ownPqKeys` / `pqCapable` /
+  `ownPqKeysFor`, `ScopeFrames.eligibleForDm`'s `pqkeys` arm or `ScopeFrames.open`'s delivery wrapper for one,
+  `MeshManager.spoolPqKeys` / `carriesPq`:** READ ADR 2026-11.d97g, the pqxdh contract's §5 and spec §4.4 (C-4.4-15 to
+  C-4.4-18), an amendment shared with knit-ios. A DM or pair scope takes a member's `pqkeys` on sender alone, as it takes
+  a profile; a group scope and a commons never take one. Our own goes in only as the one wrapper kept in `identity.key`
+  (`IdentityKeyStore.pqSpoolWrapper`: the published payload byte for byte under a new id, `sentAt` now and a fresh
+  signature, made under `profileLock`), never the published frame, which C-9.2-1 and the tombstones refuse within the
+  week. The round re-wraps it before anything pushes once it is half the scope's TTL old (a clock that stepped back
+  re-wraps one from the future too), stores it before the push, and sends it only to a live scope whose peer's pinned
+  profile carries `CAP_PQ`. It counts as held there, so the digest folds it and the heal loop pushes it whenever a
+  listing lacks it, and each push accounts it (§9.6), so a replaced one folds as accounted and is never pulled back. A
+  pulled `pqkeys` is delivered `ttl = 0`, `relay = false` and never flooded on the radios. Key answers and the flood
+  serve the published frame, never the wrapper. The crypto half is `crypto.md`'s post-quantum entries. Regression:
+  `SpoolPqKeysTest`, `ScopeFramesTest`'s `…pqkeys…` cases, `ScopeSyncTest`'s wrapper cases.
 - **When touching the signal lane — `SpoolSig` / `SpoolSigInfo`, `SpoolHello.sig`, `SpoolConnection.canSig` / `sigOut`
   / `SendBudget`, `ScopeSync.sig` / `sigScope` / `handleSig`, `ScopeCrypto.sealSig` / `openSig` / `SIG_SEAL_VERSION`,
   `ScopeFrames.sigEligible` / `openSig` — or how a typing cue is sent or shown (`MeshManager.sendTyping`,

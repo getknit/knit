@@ -34,6 +34,12 @@ interface RatchetStore {
     suspend fun lowestLocalEpoch(peerId: String): Int?
 
     /**
+     * The highest epoch number among our surviving local epoch privs for [peerId], whatever era minted it, or null when
+     * none survive: a post-quantum re-root numbers its epochs past it ([RatchetSessions], the pqxdh stage 3 review).
+     */
+    suspend fun highestLocalEpoch(peerId: String): Int?
+
+    /**
      * Every stored receive chain for [peerId]'s [epoch], whatever root derived it: a reset restarts the peer's
      * numbering, so eras can share a number, and the engine matches each row to its root by
      * [RatchetEngine.RecvEpoch.rootTag] (ADR 2026-10.gcrd).

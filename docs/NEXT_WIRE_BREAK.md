@@ -588,13 +588,22 @@ in `WIRE_COMPAT.md` then and take it off this list.
 
 ### 17. Make post-quantum key agreement mandatory, and every signature width agile
 
-**What.** The enforcement half of ADR 2026-11.d97g (Proposed). Its Phase 1 ships post-quantum confidentiality
-additively, before any break:
+**What.** The enforcement half of ADR 2026-11.d97g (Phase 1a and 1e accepted 2026-12-04; the rest Proposed). Its
+Phase 1 ships post-quantum confidentiality additively, before any break:
 
-- PQXDH as DM scheme v4: an ML-KEM-1024 prekey mixed into the X3DH root.
-- A post-quantum pair secret for the LoRa compact DM.
-- An X-Wing link key share.
-- An ML-DSA-87 identity key (or SLH-DSA, still open) that the classical identity endorses and peers pin.
+- PQXDH as DM scheme v4: an ML-KEM-1024 prekey mixed into the X3DH root. **Built** (1a, on `feat/pqxdh`, behind
+  `BuildConfig.POST_QUANTUM` until the flip).
+- A post-quantum pair secret for the LoRa compact DM (1b, not built).
+- An X-Wing link key share (1c, not built).
+- An ML-DSA-87 identity key, derived from the Ed25519 seed, that the classical identity endorses and peers pin, with
+  the downgrade lock it brings. **Built** (1e, with 1a).
+
+**What shipped additively, and what the break then makes mandatory.** Phase 1a and 1e took only additive routes
+(`docs/WIRE_COMPAT.md`'s post-quantum precedent): a capability bit on the profile alone (`CAP_PQ`), a non-custodial
+`pqkeys` frame, `EncEnvelope.v = 4` for a session's first frames, three nullable fields and a ctl. So today a sender
+seals v4 only toward a peer whose `pqkeys` it holds, a peer without them still gets v3 (or v2, or v1), and the
+downgrade lock protects only a peer that has already published. A forger who suppresses a phone's first `pqkeys`
+frame keeps that pair classical. Nothing about this change is parked here beyond what follows.
 
 This item is what only a break can do with it:
 
@@ -619,9 +628,15 @@ Widening any of them is the break's.
 **At the break.**
 
 - Require the post-quantum capability bit, a verified ML-KEM prekey and a pinned ML-DSA identity on every peer.
-  Refuse a classical-only profile.
+  Refuse a classical-only profile. Every peer is then locked from first contact, and a session's first frame is
+  always v4.
+- Decide whether `pqkeys` stays a separate, non-custodial frame or its content moves into a custodial form (a new
+  custodial type is itself a break, `FrameType.isCustodial`), and whether `CAP_PQ` still means anything once it is
+  required.
 - Retire v1 (item 4) together with v2 and v3 in both directions, keeping the unknown-version rule (drop locally,
-  still carry).
+  still carry). Since Phase 1a a confirmed post-quantum session seals v2 and v3 envelopes byte for byte, so what
+  retires is a classical root, not those numbers, unless the break also mints a steady-state form of its own; refuse
+  an init without `pq` rather than the envelope versions.
 - Make every signature and public-key field an (algorithm, length) pair, and give the spool frame seal a new
   `sealv`.
 - Keep the per-frame Ed25519 signature as relay and custody anti-abuse. The end-to-end authenticator becomes the
@@ -637,7 +652,8 @@ Widening any of them is the break's.
 
 **Watch out.** Retiring v2 and v3 removes the last fallback toward a phone that cannot set the bit. On Android 10–11
 that is a phone without a bundled ML-KEM and ML-DSA implementation (Tink 1.24 needs Conscrypt for them). On iOS it is
-any phone below iOS 26. The dependency choice therefore has to land with Phase 1, not here. The break does not make a
+any phone below iOS 26. The dependency choice therefore has to land with Phase 1, not here, and on Android it did:
+BouncyCastle's lightweight API, pure Java and bundled, runs on every Android version Knit supports. The break does not make a
 per-frame post-quantum signature fit: the smallest candidates (SQIsign, MAYO, UOV) are in NIST's third round, so agility
 here only keeps that step from needing another break.
 

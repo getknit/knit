@@ -1,6 +1,9 @@
 package app.getknit.knit.mesh.crypto.pq
 
+import app.getknit.knit.data.peer.PeerPqKeysEntity
 import app.getknit.knit.data.peer.PqWantRow
+import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
+import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.Protocol
 
@@ -27,6 +30,21 @@ object PqReadiness {
         heldVersion: Long?,
         now: Long,
     ): Boolean = on && heldVersion != null && !aged(heldVersion, now)
+
+    /**
+     * The ratchet facade's view of a peer ([RatchetSessions.PqPeer], read under its seal lock): [locked] from the pin table
+     * (`peer_pq_pins`, never the profile row's bits), and the KEM prekey of [held] — the peer's stored frame — exactly while
+     * this phone is [ready] toward it (contract §7, §8).
+     */
+    fun ratchetPeer(
+        on: Boolean,
+        locked: Boolean,
+        held: PeerPqKeysEntity?,
+        now: Long,
+    ): RatchetSessions.PqPeer {
+        val kem = held?.takeIf { ready(on, it.version, now) }?.let { RatchetEngine.PeerKemPrekey(it.kemId, it.kemPub) }
+        return if (!locked && kem == null) RatchetSessions.PqPeer.CLASSICAL else RatchetSessions.PqPeer(locked, kem)
+    }
 
     /** Whether a frame at [version] is past [PQ_PREKEY_MAX_AGE_MS] at [now]. */
     fun aged(
