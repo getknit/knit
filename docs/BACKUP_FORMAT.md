@@ -54,7 +54,7 @@ Entries, in the order written (largest last, so a reader can refuse early):
 
 | Name | Bytes |
 |---|---|
-| `identity.key` | the plaintext `IdentityKeyStore.Stored` CBOR: the Tink hybrid and Ed25519 private keysets and the signed-prekey list |
+| `identity.key` | the plaintext `IdentityKeyStore.Stored` CBOR: the Tink hybrid and Ed25519 private keysets, the signed-prekey list and, with post-quantum on, the ML-KEM-1024 prekey seeds and the own `pqkeys` frame last published (Compatibility, below) |
 | `db.passphrase` | the 32 random bytes SQLCipher was keyed with (`DatabaseKey`) |
 | `settings.preferences_pb` | the preferences DataStore, as DataStore's own file serializer writes it, minus the phone-bound keys (below) |
 | `knit.db` | a SQLCipher database at `schemaVersion`, keyed with `db.passphrase` as a raw key (`x'<64 hex>'`, no KDF — ADR 2026-09.uzkm), holding the carried tables |
@@ -211,3 +211,11 @@ applied to a file): an older reader ignores them. A new entry name is refused by
 (`NOT_A_BACKUP`), so it needs a format-version bump. A backup whose database is newer than the reading
 build is refused as `NEWER_APP` ("update Knit first"); an older one is installed and Room migrates it on
 the next open, like any upgrade.
+
+The post-quantum keys (ADR 2026-11.d97g) are such an addition, inside `identity.key` rather than beside it:
+`Stored` gained the nullable `pqPrekeys` (each `{id, seed, createdAt}`, the ML-KEM-1024 seed `d‖z`) and
+`pqPublished` (the last own `pqkeys` frame's version, KEM prekey id, `sig` and `signed`), so the format
+version stays. The ML-DSA-87 identity key is not in the file at all: it is derived from the Ed25519 seed,
+so a restore regenerates the key peers pinned. The first start after a restore mints a fresh KEM prekey
+beside the fresh signed prekey (`IdentityKeyStore.rotatePrekey`) and publishes a `pqkeys` frame whose
+version, `max(now, recorded + 1)`, outranks the snapshot's.

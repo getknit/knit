@@ -128,6 +128,21 @@ object FrameType {
     const val GROUP_TALK = "gtalk"
 
     /**
+     * A phone's post-quantum keys (ADR 2026-11.d97g; getknit/knit #68): a [PqKeysContent] — its ML-KEM-1024 prekey,
+     * signed by its Ed25519 identity, and its ML-DSA-87 identity key, which signs the prekey, the node id and both
+     * classical keys. Flooded once per KEM rotation (weekly) with a canonical id, signed like any frame (that signature
+     * is the classical endorsement of the ML-DSA key), and about 9 kB, so it leaves the fast paths.
+     *
+     * **Not custodial** (the [COMMONS] precedent, `docs/WIRE_COMPAT.md`): never in a custody store, digest or round, and
+     * [isCustodial] stays the fixed list it is. A peer that missed the flood learns it wants a newer one from the
+     * profile's [ProfileContent.pqv] and asks for it with [KeyReqContent.pq]; the answer is the stored frame byte for
+     * byte in a `relay = false` wrapper. Every shipped build relays it while it has TTL and keeps nothing; a build whose
+     * post-quantum is off may keep and serve it but never asks. LoRa refuses it. Its `signed` is capped at
+     * [PqKeysContent.MAX_SIGNED_BYTES], checked at the door before decode.
+     */
+    const val PQKEYS = "pqkeys"
+
+    /**
      * Whether a frame of [type] is worth parking for replay when it's dropped for a missing sender key
      * (see `app.getknit.knit.mesh.PendingInbound`): the locally-delivered types only. PROFILE and KEY_REQ
      * are excluded (they bootstrap keys, never wait on one), as are the point-to-point BLOB_REQ and any
@@ -406,6 +421,11 @@ class CommonsPost(
  * absent clears, a presentation field on all three layouts. What it proves is bounded: the radio named here
  * transmitted the words, not that this person typed them. Bound to this identity by the frame's own signature, which
  * covers every field of this content.
+ *
+ * [pqv] is the version of the sender's newest `pqkeys` frame ([PqKeysContent.version], ADR 2026-11.d97g): present
+ * exactly when [capabilities] carries [Protocol.CAP_PQ], absent otherwise. It is how a peer that missed a rotation's
+ * flood learns it wants a newer one and asks ([KeyReqContent.pq]); a missing one reads as 0. Declared after every
+ * other field, and an older reader skips it.
  */
 @Serializable
 data class ProfileContent(
@@ -421,6 +441,7 @@ data class ProfileContent(
     val openToChat: Boolean = false,
     val loraNode: Long? = null,
     val loraKey: String? = null,
+    val pqv: Long? = null,
 )
 
 /** Content of a [FrameType.GROUP_LEAVE] frame: the group the (self-asserted) sender is leaving. */
@@ -562,6 +583,26 @@ data class BlobCancelContent(
 @Serializable
 data class KeyReqContent(
     val nodeIds: List<String>,
+    // The post-quantum asks (ADR 2026-11.d97g, the pqxdh contract §5): whose `pqkeys` frame the sender wants, each at
+    // or above a version. At most [MAX_PQ_WANTS], written and read; [nodeIds] is still written, empty when it has
+    // nothing to ask. Never forwarded: a holder answers from what it holds or not at all. An older reader skips it.
+    val pq: List<PqWant>? = null,
+) {
+    companion object {
+        /** The most post-quantum wants one ask carries, and the most a reader takes from one. */
+        const val MAX_PQ_WANTS = 32
+    }
+}
+
+/**
+ * One post-quantum ask in [KeyReqContent.pq]: node [n]'s `pqkeys` frame, at version [v] or newer. A holder answers with
+ * its stored frame byte for byte in a `relay = false` wrapper only when that frame's version is [v] or more, and the
+ * author answers for its own id. A plain `data class`: no bytes in it.
+ */
+@Serializable
+data class PqWant(
+    val n: String,
+    val v: Long,
 )
 
 /**
@@ -687,6 +728,21 @@ class RatchetInit(
     @ByteString val eph: ByteArray,
     val pkid: Int,
     val at: Long,
+    // The post-quantum half of the init (ADR 2026-11.d97g): only on a v4 envelope, absent on every v2 and v3 frame,
+    // and declared last so an older reader skips it. A v2 or v3 init carrying it is a bad header.
+    val pq: PqInit? = null,
+)
+
+/**
+ * The ML-KEM-1024 half of a post-quantum init ([RatchetInit.pq], `EncEnvelope.VERSION_DM_PQ`): [kpkid] names the
+ * responder's KEM prekey (its own id space, [PqPrekey.id]) and [kct] is the 1,568-byte encapsulation to it whose shared
+ * secret joins the X3DH values in the session root (`RatchetCrypto`). Rides every frame until the session confirms,
+ * like [RatchetInit.eph]. A plain `class` (see [WrappedKey]).
+ */
+@Serializable
+class PqInit(
+    val kpkid: Int,
+    @ByteString val kct: ByteArray,
 )
 
 /**
@@ -724,6 +780,51 @@ class RatchetHeader(
 @Serializable
 class PrekeyInfo(
     val id: Int,
+    @ByteString val pub: ByteArray,
+    @ByteString val sig: ByteArray,
+)
+
+/**
+ * Content of a [FrameType.PQKEYS] frame (ADR 2026-11.d97g): the sender's post-quantum keys. Every field is required,
+ * in this order, and shared byte for byte with knit-ios (the pqxdh contract §4). [version] is the sender's wall clock
+ * in ms when it published, never below its last published version + 1: a receiver refuses one more than
+ * `Protocol.MAX_FUTURE_SKEW_MS` ahead of its own clock (never clamps it), and otherwise keeps it only when the raw
+ * version beats the one it holds, so a far-future frame can never roll a prekey back. [kem] is the ML-KEM-1024 prekey
+ * a v4 init encapsulates to; [idk] the ML-DSA-87 identity key, pinned once per node id, whose signature covers
+ * `RatchetCrypto.pqkeysSigningBytes`. A plain `class` (see [WrappedKey]).
+ */
+@Serializable
+class PqKeysContent(
+    val version: Long,
+    val kem: PqPrekey,
+    val idk: PqIdentity,
+) {
+    companion object {
+        /** The longest `signed` a `pqkeys` frame may have; a longer one is dropped at the door before decode. */
+        const val MAX_SIGNED_BYTES = 10_240
+    }
+}
+
+/**
+ * A post-quantum KEM prekey as published in [PqKeysContent.kem]: its [id] (its own id space from 1, rotated with the
+ * X25519 prekey), the 1,568-byte ML-KEM-1024 encapsulation key [pub], and the owner's detached Ed25519 [sig] over
+ * `RatchetCrypto.pqspkSigningBytes(id, pub)`, so a prekey stored apart from its frame stays re-verifiable as
+ * [PrekeyInfo] does. A plain `class` (see [WrappedKey]).
+ */
+@Serializable
+class PqPrekey(
+    val id: Int,
+    @ByteString val pub: ByteArray,
+    @ByteString val sig: ByteArray,
+)
+
+/**
+ * A post-quantum identity as published in [PqKeysContent.idk]: the 2,592-byte ML-DSA-87 public key [pub], derived from
+ * the owner's Ed25519 seed and so never lost with a backup, and its 4,627-byte pure ML-DSA-87 signature [sig] (empty
+ * context) over `RatchetCrypto.pqkeysSigningBytes`. A plain `class` (see [WrappedKey]).
+ */
+@Serializable
+class PqIdentity(
     @ByteString val pub: ByteArray,
     @ByteString val sig: ByteArray,
 )
@@ -1417,9 +1518,19 @@ class EncEnvelope(
         /**
          * The compact DM form: v2's ratchet, an empty (derived) [nonce], the labeled plaintext — DM form
          * only. A group-addressed v3 envelope is malformed (`RATCHET_BAD_HEADER`) on every v3 build, so a
-         * compact group form is a new version, never a v3 variant (ADR 059).
+         * compact group form is a new version, never a v3 variant (ADR 059) — the next free one, since 4 is the
+         * post-quantum init form ([VERSION_DM_PQ], ADR 2026-11.d97g).
          */
         const val VERSION_DM_V3 = 3
+
+        /**
+         * The post-quantum init form (ADR 2026-11.d97g): a DM frame whose [r] carries a [RatchetInit] with its
+         * [RatchetInit.pq] half, sealed under a root that mixes an ML-KEM-1024 secret into X3DH's. An initiator's frames
+         * are v4 from the init until the session confirms, and v2 / v3 exactly as before after; no other frame is ever
+         * v4. [nonce] and [keys] are written empty, never left out, so every shipped build decodes the envelope, drops
+         * it at the version gate and still carries it. The plaintext is the named `MessageContent`, as v2's is.
+         */
+        const val VERSION_DM_PQ = 4
 
         /** Whether [v] names a DM epoch-ratchet scheme (v2 or v3 — both carry [r]; the group form is v2 only). */
         fun isDmRatchetVersion(v: Int): Boolean = v == VERSION_RATCHET || v == VERSION_DM_V3

@@ -276,6 +276,20 @@ object Protocol {
      */
     const val CAP_LINK_SIG_RADIO = 0x800000L
 
+    /**
+     * Post-quantum DM roots (ADR 2026-11.d97g, Phase 1a and 1e; getknit/knit #68, knit-ios #70): this phone has
+     * published a `pqkeys` frame ([FrameType.PQKEYS]) — its ML-KEM-1024 prekey and its ML-DSA-87 identity key — and
+     * opens a DM whose init carries an ML-KEM ciphertext (`EncEnvelope.VERSION_DM_PQ`). Set exactly while the build's
+     * post-quantum is on and it has published one, and then for good: once published, a phone stays post-quantum.
+     *
+     * **Never in [LOCAL_CAPABILITIES]**, and never on a HELLO, an advert or a Wi-Fi Aware SSI: OR-ed into our own signed
+     * profile alone by `MeshManager.capabilitiesWith`, beside [ProfileContent.pqv]. A send-time input read off the
+     * **pinned** profile only, and sticky there: once a pinned profile has carried it, no later profile clears it. Holding
+     * the peer's verified KEM prekey is the gate for sealing v4, so a bit without one strands nothing. Profile-only:
+     * above the 8 bits a BLE advert carries.
+     */
+    const val CAP_PQ = 0x1000000L
+
     /** This build's advertised capability bitfield. */
     const val LOCAL_CAPABILITIES: Long =
         CAP_E2E or CAP_GROUPS or CAP_REACTIONS or CAP_STORE_FORWARD or CAP_RATCHET or CAP_FAST_COMPACT or

@@ -1,10 +1,13 @@
 package app.getknit.knit.mesh.crypto.ratchet
 
+import app.getknit.knit.mesh.protocol.RatchetHeader
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -208,6 +211,171 @@ class RatchetCryptoTest {
         val tail = withInit.copyOfRange(withInit.size - (1 + 32 + 4 + 8), withInit.size)
         assertArrayEquals(byteArrayOf(1) + eph + byteArrayOf(0, 0, 0, 7) + byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8), tail)
         assertFalse(bare.contentEquals(withInit))
+    }
+
+    // --- crypto scheme v4: the post-quantum root, binding, nonce and signed bytes (ADR 2026-11.d97g, contract §4, §6) ---
+
+    @Test
+    fun thePqRootIsTheReferenceHkdfOfTheThreeDhsAndTheKemSecret() {
+        val ikA = RatchetCrypto.generateKeyPair()
+        val ikB = RatchetCrypto.generateKeyPair()
+        val spkB = RatchetCrypto.generateKeyPair()
+        val ekA = RatchetCrypto.generateKeyPair()
+        val ssKem = deterministicBytes(11)
+
+        val initiator = RatchetCrypto.x3dhInitiatePq(ikA.priv, ekA.priv, ikB.pub, spkB.pub, ssKem)
+        val responder = RatchetCrypto.x3dhRespondPq(ikB.priv, spkB.priv, ikA.pub, ekA.pub, ssKem)
+
+        val ikm =
+            ByteArray(32) { 0xFF.toByte() } +
+                RatchetCrypto.dh(ikA.priv, spkB.pub) +
+                RatchetCrypto.dh(ekA.priv, ikB.pub) +
+                RatchetCrypto.dh(ekA.priv, spkB.pub) +
+                ssKem
+        assertEquals("0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3 ‖ ss_kem", 160, ikm.size)
+        assertArrayEquals(referenceHkdf(ikm, ByteArray(32), "knit/dm/v4/pqxdh".toByteArray(), 32), initiator)
+        assertArrayEquals(initiator, responder)
+        assertFalse(
+            "never the classical root",
+            initiator.contentEquals(RatchetCrypto.x3dhInitiate(ikA.priv, ekA.priv, ikB.pub, spkB.pub)),
+        )
+        assertFalse(
+            "the KEM secret is bound",
+            initiator.contentEquals(RatchetCrypto.x3dhInitiatePq(ikA.priv, ekA.priv, ikB.pub, spkB.pub, deterministicBytes(12))),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            RatchetCrypto.x3dhInitiatePq(ikA.priv, ekA.priv, ikB.pub, spkB.pub, ByteArray(31))
+        }
+    }
+
+    @Test
+    fun theV4HeaderBindingLayoutIsFrozen() {
+        val ek = deterministicBytes(5)
+        val eph = deterministicBytes(6)
+        val kct = ByteArray(1568) { (it * 13).toByte() }
+        val header =
+            RatchetEngine.FrameHeader(
+                se = 0x0102_0304,
+                ek = ek,
+                pe = 0x0000_0005,
+                n = 0x0000_0600,
+                init =
+                    RatchetEngine.InitPayload(
+                        eph,
+                        pkid = 0x0000_0007,
+                        at = 0x0102_0304_0506_0708L,
+                        pq = RatchetEngine.PqInitPayload(kpkid = 0x0A0B_0C0D, kct = kct),
+                    ),
+                // 0, not 1: the init marker that follows is 1, and a flags byte equal to it could not tell the two apart.
+                flags = 0,
+            )
+
+        val bytes = RatchetCrypto.headerBindingBytesV4(header)
+
+        assertEquals(140, bytes.size)
+        val expected =
+            "knit/dm/v4/hdr".toByteArray() + byteArrayOf(1, 2, 3, 4) + ek + byteArrayOf(0, 0, 0, 5) + byteArrayOf(0, 0, 6, 0) +
+                byteArrayOf(0) + byteArrayOf(1) + eph + byteArrayOf(0, 0, 0, 7) + byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8) +
+                byteArrayOf(0x0A, 0x0B, 0x0C, 0x0D) + MessageDigest.getInstance("SHA-256").digest(kct)
+        assertArrayEquals(expected, bytes)
+        val reset =
+            RatchetCrypto.headerBindingBytesV4(
+                RatchetEngine.FrameHeader(header.se, header.ek, header.pe, header.n, header.init, flags = RatchetHeader.FLAG_RESET),
+            )
+        assertEquals("FLAG_RESET is bound at byte 58", 1, reset[58].toInt())
+        assertArrayEquals(bytes.copyOfRange(0, 58), reset.copyOfRange(0, 58))
+        assertArrayEquals(bytes.copyOfRange(59, 140), reset.copyOfRange(59, 140))
+
+        val otherKct = kct.copyOf().also { it[1567] = (it[1567] + 1).toByte() }
+        val swapped =
+            RatchetEngine.FrameHeader(
+                header.se,
+                ek,
+                header.pe,
+                header.n,
+                RatchetEngine.InitPayload(eph, 7, 0x0102_0304_0506_0708L, RatchetEngine.PqInitPayload(0x0A0B_0C0D, otherKct)),
+                flags = 1,
+            )
+        assertFalse("kct is bound", bytes.contentEquals(RatchetCrypto.headerBindingBytesV4(swapped)))
+    }
+
+    @Test
+    fun aV4BindingNeedsAnInitWithItsPostQuantumHalf() {
+        val ek = deterministicBytes(5)
+        assertThrows(IllegalArgumentException::class.java) {
+            RatchetCrypto.headerBindingBytesV4(RatchetEngine.FrameHeader(se = 1, ek = ek, pe = 0, n = 0))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RatchetCrypto.headerBindingBytesV4(
+                RatchetEngine.FrameHeader(se = 1, ek = ek, pe = 0, n = 0, init = RatchetEngine.InitPayload(deterministicBytes(6), 1, 2L)),
+            )
+        }
+    }
+
+    @Test
+    fun theV4NonceIsTheReferenceUnderItsOwnLabel() {
+        val msgKey = RatchetCrypto.messageKey(deterministicBytes(7))
+        val boundAad = "m1|alice|100|bob".toByteArray() + ByteArray(140) { it.toByte() }
+
+        val nonce = RatchetCrypto.messageNonceV4(msgKey, boundAad)
+
+        assertArrayEquals(referenceHkdf(msgKey, ByteArray(32), "knit/dm/v4/nonce".toByteArray() + boundAad, 12), nonce)
+        assertFalse("never v3's nonce", nonce.contentEquals(RatchetCrypto.messageNonce(msgKey, boundAad)))
+    }
+
+    @Test
+    fun thePqspkSigningBytesLayoutIsFrozenAndApartFromTheX25519Ones() {
+        val pub = ByteArray(1568) { (it * 3).toByte() }
+
+        val bytes = RatchetCrypto.pqspkSigningBytes(id = 0x0102_0304, pub = pub)
+
+        assertArrayEquals("knit/dm/v4/pqspk".toByteArray() + byteArrayOf(1, 2, 3, 4) + pub, bytes)
+        assertEquals(16 + 4 + 1568, bytes.size)
+        assertFalse(bytes.contentEquals(RatchetCrypto.spkSigningBytes(0x0102_0304, pub)))
+    }
+
+    @Test
+    fun thePqkeysSigningBytesLayoutIsFrozen() {
+        val nodeId = "abcdefghijklmnopqrstuvwxyz"
+        val sigPub = deterministicBytes(1)
+        val hpkePub = deterministicBytes(2)
+        val kemPub = ByteArray(1568) { (it * 5).toByte() }
+
+        val bytes = RatchetCrypto.pqkeysSigningBytes(nodeId, sigPub, hpkePub, 0x0102_0304_0506_0708L, 0x0000_0009, kemPub)
+
+        assertEquals(1687, bytes.size)
+        assertArrayEquals(
+            "knit/pq/v1/pqkeys".toByteArray() + nodeId.toByteArray() + sigPub + hpkePub +
+                byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8) + byteArrayOf(0, 0, 0, 9) + kemPub,
+            bytes,
+        )
+        assertThrows("a short node id", IllegalArgumentException::class.java) {
+            RatchetCrypto.pqkeysSigningBytes(nodeId.drop(1), sigPub, hpkePub, 1L, 1, kemPub)
+        }
+        assertThrows("a non-ASCII node id", IllegalArgumentException::class.java) {
+            RatchetCrypto.pqkeysSigningBytes("é" + nodeId.drop(1), sigPub, hpkePub, 1L, 1, kemPub)
+        }
+        assertThrows("a short KEM key", IllegalArgumentException::class.java) {
+            RatchetCrypto.pqkeysSigningBytes(nodeId, sigPub, hpkePub, 1L, 1, kemPub.copyOf(1567))
+        }
+        assertThrows("a short bundle key", IllegalArgumentException::class.java) {
+            RatchetCrypto.pqkeysSigningBytes(nodeId, sigPub.copyOf(31), hpkePub, 1L, 1, kemPub)
+        }
+    }
+
+    @Test
+    fun aV3BindingIsUnchangedByThePostQuantumFieldsExistence() {
+        val ek = deterministicBytes(5)
+        val eph = deterministicBytes(6)
+        val v3 =
+            RatchetCrypto.headerBindingBytes(
+                RatchetEngine.FrameHeader(se = 1, ek = ek, pe = 0, n = 0, init = RatchetEngine.InitPayload(eph, 7, 8L)),
+            )
+        assertArrayEquals(
+            "knit/dm/v3/hdr".toByteArray() + byteArrayOf(0, 0, 0, 1) + ek + ByteArray(8) + byteArrayOf(0, 1) + eph +
+                byteArrayOf(0, 0, 0, 7) + byteArrayOf(0, 0, 0, 0, 0, 0, 0, 8),
+            v3,
+        )
     }
 
     // --- signed-prekey bytes + exports ---

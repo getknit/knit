@@ -78,7 +78,9 @@ internal object DoorbellPolicy {
      * wake as the digest does: the typing cue (worthless to a locked phone) and the point-to-point requests the
      * 60 s tick re-sends for as long as a blob or a key is missing (`BlobExchange`, `KeyExchange`), which would
      * otherwise wake the iPhone every minute — the blob holder query and its answer among them (ADR 2026-10.6e5t), and
-     * a receiver's progress report and an asker's cancel (ADR 2026-10.nsr7). A frame whose type could not be read rings.
+     * a receiver's progress report and an asker's cancel (ADR 2026-10.nsr7). A `pqkeys` frame doesn't ring either (ADR
+     * 2026-11.d97g): ~9 kB a sender a week, flooded, asked for and answered on the tick's schedule like a key, so a Sybil
+     * swarm's frames can't wake a suspended iPhone. A frame whose type could not be read rings.
      */
     fun rings(type: String?): Boolean = type == null || type !in UPKEEP
 
@@ -143,6 +145,7 @@ internal object DoorbellPolicy {
             FrameType.BLOB_PROGRESS,
             FrameType.BLOB_CANCEL,
             FrameType.KEY_REQ,
+            FrameType.PQKEYS,
         )
 
     /** One link's ring times. Not thread-safe: a [BleDoorbell]'s loop is its only caller. */

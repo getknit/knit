@@ -94,6 +94,11 @@ litert = "1.4.2"
 # `*Config2026` configurations beside it (RegistryConfiguration stays the registry-based behaviour) and deprecates
 # generateNew(KeyTemplate), unannounced in its notes; IdentityKeyStore inlines it as Tink's @InlineMe says.
 tink = "1.24.0"
+# BouncyCastle's lightweight API for ML-KEM-1024 and ML-DSA-87 (ADR 2026-11.d97g, Phase 1a and 1e): pure Java,
+# used through its `org.bouncycastle.crypto` classes directly and never installed as a JCE provider, so the platform's
+# own repackaged `com.android.org.bouncycastle` is untouched. Tink has no standalone ML-KEM key type, and Conscrypt
+# registers no raw KEM service. 1.86 was already trusted on the test classpath; 1.87 (2026-11-11) is newer.
+bouncycastle = "1.86"
 # WebRTC (libwebrtc's Android SDK: Opus over DTLS-SRTP, ICE/TURN) for live calls (docs/VOICE_CALLS.md, ADR
 # 2026-10.3tee). `compileOnly` everywhere and packaged only where `BuildConfig.LIVE_CALLS` is on (every build since
 # 2.10.0-beta.0; `-PliveCalls`, app/build.gradle.kts), so the release APK carries its ~10 MB per ABI and F-Droid's
@@ -337,6 +342,7 @@ coil-gif = { group = "io.coil-kt.coil3", name = "coil-gif", version.ref = "coil"
 
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 tink-android = { group = "com.google.crypto.tink", name = "tink-android", version.ref = "tink" }
+bouncycastle-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle" }
 webrtc-android = { group = "io.github.webrtc-sdk", name = "android", version.ref = "webrtc" }
 moonshine-voice = { group = "ai.moonshine", name = "moonshine-voice", version.ref = "moonshineVoice" }
 translate-native = { group = "app.getknit", name = "translate-native", version.ref = "translateNative" }

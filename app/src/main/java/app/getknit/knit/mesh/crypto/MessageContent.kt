@@ -293,6 +293,17 @@ data class MessageContent(
          */
         const val CTL_GROUP_TALK_KEY = 13
 
+        /**
+         * [ctl]: this frame re-roots a classical DM session on a post-quantum one (ADR 2026-11.d97g, the pqxdh contract
+         * §9, revision 1). Sent only inside a v4 envelope carrying a `FLAG_RESET` init, with no other field. It is only the
+         * marker that says "this flagged init is not a reset": the receiver replaces the session through the replacement
+         * path and does nothing else — no 24 h re-seal, no forced seed flush, no row, no notification. It is never
+         * answered with another `CTL_PQ_ROOT` (there is no echo): the answer any opened init already gets
+         * (`IntroSync.onPeerFrameOpened`) is what confirms the initiator. A build without the feature never sees one: it
+         * drops the v4 envelope at the version gate.
+         */
+        const val CTL_PQ_ROOT = 14
+
         @OptIn(ExperimentalSerializationApi::class)
         fun decode(bytes: ByteArray): MessageContent? =
             runCatching { cryptoCbor.decodeFromByteArray<MessageContent>(bytes) }.getOrNull()?.normalized()

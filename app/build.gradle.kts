@@ -1755,6 +1755,9 @@ dependencies {
 
     // E2E encryption (Tink — Java + native, no Kotlin metadata / no Gradle plugin, like SQLCipher)
     implementation(libs.tink.android)
+    // Post-quantum ML-KEM-1024 / ML-DSA-87 (mesh/crypto/pq/, ADR 2026-11.d97g): BouncyCastle's lightweight API,
+    // pure Java, never registered as a provider.
+    implementation(libs.bouncycastle.bcprov)
     // QR identity verification (safety-number / QR verify screen). zxing core is the pure-Java codec for
     // both directions — it renders our identity QR (ui/image/QrCode.kt) and decodes camera frames
     // (ui/scan/QrDecoder.kt). CameraX drives the camera; we own the analyze loop so a malformed frame can

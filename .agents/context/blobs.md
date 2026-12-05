@@ -219,6 +219,16 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   frame into `peers` (a `ByteArray` breaks its equality), and don't keep the profile in custody past the quota or TTL
   (that moves the convergent quota rule). Regression: `StrangerBacklogLabTest`, `ForwardSyncTest`'s
   `onDigestServes…Key…` cases.
+- **When touching `KeyExchange`'s post-quantum asks and answers — `PqAskPlanner`, `PqAnswerGate`, `StoredPqKeys`,
+  `onRequest(…, pq, …)`, `onPqKeysPinned`, `onPqTick`, or the injected `pqWants` / `pqCapable` / `storedPqKeys` /
+  `acceptsPeer`:** READ ADR 2026-11.d97g and the pqxdh contract's §5. `pqkeys` is not custodial and never feeds
+  `keyFor` / `serveKey`. Wants are derived from the database on every pass (link-up, heal, the 60 s tick), never on
+  the profile pin, and live in their own bounded table, apart from `missing` / `wanters`. A want is asked after a grace,
+  of the linked author alone for two asks, then of the `CAP_PQ` neighbours beside it, widening, with a cooldown that
+  backs off to the heal period. A holder answers only at or above the wanted version, the author for its own id; it
+  never forwards an ask and keeps no wanters. Each asker has its own byte budget, and askers outside the keep set
+  also draw on an overall bucket, so a crowd of fresh keys can't starve a kept peer. The serve memo stays under the
+  asker's first cooldown. Unit: `KeyExchangePqTest`.
 - **When touching `ForwardRepository`'s quotas or TTLs (`DEFAULT_MAX_ROWS` / `_PER_SENDER` / `_PER_GROUP` /
   `_BROADCAST`, `DEFAULT_MAX_SIGNED_BYTES`, `DEFAULT_TTL_MS`, `DEFAULT_BROADCAST_TTL_MS`), its eviction order (`insertAndTrim`,
   `ForwardDao.largestBucketRows` with `CapEviction`, `evictOldestBy*`), its group gate (`ForwardRepository.carriesGroup`), `StoreDigest`,

@@ -38,6 +38,7 @@ classpath. Rows read: the component, then the project it comes from, then its SP
 | Gson (via Tink) | [Google](https://github.com/google/gson) | Apache-2.0 |
 | Dagger (`dagger`, with `javax.inject` and `jakarta.inject` — via CameraX) | [Google](https://github.com/google/dagger) | Apache-2.0 |
 | Google Tink (`tink-android`) — E2E crypto | [Tink](https://github.com/tink-crypto/tink-java) | Apache-2.0 |
+| Bouncy Castle (`bcprov-jdk18on`) — post-quantum ML-KEM and ML-DSA | [The Legion of the Bouncy Castle](https://www.bouncycastle.org) | MIT |
 | LiteRT / TensorFlow Lite (`com.google.ai.edge.litert`) — on-device ML runtime | [Google AI Edge — LiteRT](https://github.com/google-ai-edge/LiteRT) | Apache-2.0 |
 | SQLCipher for Android (`net.zetetic:sqlcipher-android`) — at-rest DB encryption | [SQLCipher](https://github.com/sqlcipher/sqlcipher-android) · [Zetetic LLC](https://www.zetetic.net/sqlcipher/) | BSD-3-Clause (Zetetic) |
 | &nbsp;&nbsp;↳ OpenSSL (statically linked inside SQLCipher's native library) | [The OpenSSL Project](https://www.openssl.org/) | Apache-2.0 (OpenSSL 3.x) |

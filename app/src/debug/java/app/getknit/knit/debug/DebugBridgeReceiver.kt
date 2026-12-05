@@ -1979,6 +1979,12 @@ class DebugBridgeReceiver :
             .put("dmSealedV2", snap.seals.dmSealedV2)
             // A race loser moved back onto its own init the peer answered (rule C, ADR 2026-10.4mjm).
             .put("ratchetSwappedBack", snap.keys.ratchetSwappedBack)
+            // Post-quantum roots, first ML-DSA pins, pin refusals and downgrade refusals (ADR 2026-11.d97g); knit-ios
+            // reports the same key.
+            .put("pqRoots", snap.keys.pqRoots)
+            .put("pqKeysPinned", snap.keys.pqKeysPinned)
+            .put("pqPinRefused", snap.keys.pqPinRefused)
+            .put("pqDowngradeRefused", snap.keys.pqDowngradeRefused)
             // The advertiser's mark writes and those committed at synchronous=FULL (ADR 2026-11.xp6d, step 5b): a healthy
             // phone shows durable > 0 and notFull 0; restore failures leave a connection at FULL. Counts only.
             .put("presenceMarkWrites", snap.keys.presenceMarkWrites)

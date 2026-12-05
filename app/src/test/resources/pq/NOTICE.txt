@@ -1,0 +1,8 @@
+Known answers for BouncyCastlePqTest and PqCryptoTest.
+
+acvp-pq.json holds one case per check from NIST's ACVP test vectors for FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA):
+the internalProjection.json files under gen-val/json-files/ in https://github.com/usnistgov/ACVP-Server (master,
+fetched 2026-12-04), from the groups ML-KEM-keyGen-FIPS203, ML-KEM-encapDecap-FIPS203, ML-DSA-keyGen-FIPS204,
+ML-DSA-sigVer-FIPS204 and ML-DSA-sigGen-FIPS204 (the external, pure, deterministic ML-DSA-87 case with an empty
+context). Each case keeps its tgId and tcId and its fields' hex as published; fields the tests do not read were left
+out. The ACVP vectors are a work of the United States government.

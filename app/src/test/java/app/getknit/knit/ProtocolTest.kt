@@ -153,6 +153,19 @@ class ProtocolTest {
     }
 
     @Test
+    fun thePostQuantumBitIsTheNextFreeOneAndRidesTheProfileAlone() {
+        // ADR 2026-11.d97g (the pqxdh contract §1, §5): the bit after CAP_LINK_SIG_RADIO, knit-ios's Capabilities.pq. Never
+        // in LOCAL_CAPABILITIES, so no HELLO and no advert or Wi-Fi Aware SSI (both written from it) ever carries it: only
+        // a build that has published a pqkeys frame ORs it into its own signed profile.
+        assertEquals(0x1000000L, Protocol.CAP_PQ)
+        assertEquals(Protocol.CAP_LINK_SIG_RADIO shl 1, Protocol.CAP_PQ)
+        assertEquals(0L, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_PQ)
+        val nonce = ByteArray(Protocol.HELLO_NONCE_BYTES)
+        assertEquals(0L, checkNotNull(Protocol.parse(Protocol.advertise(ID))).capabilities and Protocol.CAP_PQ)
+        assertEquals(0L, checkNotNull(Protocol.parse(Protocol.hello(ID, nonce))).capabilities and Protocol.CAP_PQ)
+    }
+
+    @Test
     fun theLinkSealBitIsTheNextFreeOneAndRidesOnlyBesideTheProofBit() {
         // knit-next #286: the bit after CAP_BLIND_ADVERT. A build carries it only together with CAP_LINK_PROOF, since a
         // sealed link is always a proven link.

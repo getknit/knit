@@ -1,8 +1,14 @@
 package app.getknit.knit.mesh.lora
 
+import app.getknit.knit.mesh.protocol.ChatContent
+import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.GroupInfo
+import app.getknit.knit.mesh.protocol.PqInit
+import app.getknit.knit.mesh.protocol.RatchetHeader
+import app.getknit.knit.mesh.protocol.RatchetInit
 import app.getknit.knit.mesh.protocol.RelayEnvelope
+import app.getknit.knit.mesh.protocol.WireCodec
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,6 +19,7 @@ class LoraFramePolicyTest {
         recipientId: String? = null,
         group: GroupInfo? = null,
         sentAt: Long = 0L,
+        payload: ByteArray = ByteArray(0),
     ) = RelayEnvelope(
         type = type,
         id = "id",
@@ -20,7 +27,7 @@ class LoraFramePolicyTest {
         sentAt = sentAt,
         recipientId = recipientId,
         group = group,
-        payload = ByteArray(0),
+        payload = payload,
     )
 
     private fun fanout(env: RelayEnvelope) = LoraFramePolicy.eligible(env)
@@ -61,6 +68,31 @@ class LoraFramePolicyTest {
             "a group reaction is private",
             fanout(env(FrameType.REACTION, group = GroupInfo(id = "g-x", members = listOf("alice", "bob"), createdBy = "alice"))),
         )
+    }
+
+    @Test
+    fun noPostQuantumFrameEverAirs() {
+        // ADR 2026-11.d97g (the pqxdh contract §5): LoRa refuses a `pqkeys` frame and a v4 DM. The policy is an allow-list
+        // of one shape, so both fall out of it, ours included; this pins that they do.
+        assertFalse("a pqkeys frame never airs", fanout(env(FrameType.PQKEYS)))
+        val v4 =
+            EncEnvelope(
+                v = EncEnvelope.VERSION_DM_PQ,
+                nonce = ByteArray(0),
+                ct = byteArrayOf(1),
+                keys = emptyList(),
+                r =
+                    RatchetHeader(
+                        se = 1,
+                        ek = ByteArray(32),
+                        pe = 0,
+                        n = 0,
+                        init = RatchetInit(ByteArray(32), pkid = 1, at = 1L, pq = PqInit(kpkid = 1, kct = ByteArray(1568))),
+                    ),
+            )
+        val dm = env(FrameType.CHAT, recipientId = "bob", payload = WireCodec.encodePayload(ChatContent(enc = v4)))
+        assertFalse("a v4 DM never rides the fan-out", fanout(dm))
+        assertTrue(LoraFramePolicy.isDmForm(dm))
     }
 
     @Test

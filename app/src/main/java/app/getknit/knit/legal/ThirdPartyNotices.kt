@@ -179,6 +179,14 @@ object ThirdPartyNotices {
                 artifacts = setOf("com.google.crypto.tink:"),
             ),
             ThirdPartyNotice(
+                key = "bouncycastle",
+                name = "Bouncy Castle",
+                project = "The Legion of the Bouncy Castle",
+                url = "https://www.bouncycastle.org",
+                license = License.MIT,
+                artifacts = setOf("org.bouncycastle:"),
+            ),
+            ThirdPartyNotice(
                 key = "litert",
                 name = "LiteRT / TensorFlow Lite",
                 project = "Google AI Edge — LiteRT",

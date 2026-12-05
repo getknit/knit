@@ -620,6 +620,21 @@ LoRa plane (2026-09.ggq4).
   field length-prefixed) signed by the identity key and verified against the pinned bundle whose `NodeId` is the
   expected id. Regression: `GroupLaneSealTest`, `GroupLaneCryptoTest`, `GroupLaneInboxTest`, `GroupCallLaneKeyTest`,
   `InboundPipelineTest`'s lane invite cases (`aLaneInviteOffASpoolIsDroppedBeforeItsKidIsHeldOrItsStampRecorded`), `GoldenVectorTest`'s `groupLane*`.
+- **When touching `mesh/crypto/pq/` (`PqCrypto`, `KemEncapsulator`, `PqSigner`), `RatchetCrypto.x3dhInitiatePq` /
+  `x3dhRespondPq` / `headerBindingBytesV4` / `messageNonceV4` / `pqspkSigningBytes` / `pqkeysSigningBytes`,
+  `RatchetEngine.PqInitPayload`, or `IdentityKeyStore`'s post-quantum members (`currentPqPrekey`, `pqPrekeySeedFor`,
+  `pqPublishOwed`, `recordPublishedPqKeys`, `pqSign`, `Stored.pqPrekeys` / `pqPublished`):** READ ADR 2026-11.d97g
+  (its 2026-12-04 amendment) and the pqxdh contract's §1, §3, §4 and §6 (`knit-pair/orders/pqxdh/contract.md`), which
+  are byte-for-byte law with iOS. ML-KEM-1024 and ML-DSA-87 through BouncyCastle's lightweight API, never a JCE
+  provider; private keys held as seeds (`d‖z`, ξ). ξ is derived from Tink's Ed25519 bytes, which are RFC 8032's seed
+  (pinned), and never stored. Production signs hedged and encapsulates with a fresh `m`, each behind its seam; the
+  recorded-`m` and deterministic forms live in the test sources only (`PqTestSeams.kt`), and a signature is verified,
+  never compared. Verify, the encapsulation-key check and decapsulation answer false or null on a peer's bad bytes,
+  never a throw. The v4 root's ikm and info are assembled only in the two `x3dh*Pq` functions; neither the KEM key nor
+  `kct` enters it (contract §11), the 140-byte binding carries `kpkid` and `SHA-256(kct)`. The KEM prekey has its own id
+  space and rotates with the X25519 one in the same write, newest `SPK_KEEP` kept; nothing post-quantum is minted
+  while `pqOn` answers false; `Stored` is rebuilt only by `copy` (the old three-argument rebuild dropped new fields).
+  Regression: `PqCryptoTest`, `BouncyCastlePqTest`, `RatchetCryptoTest`'s v4 cases, `IdentityKeyStorePqTest`.
 
 ## Adding an entry
 

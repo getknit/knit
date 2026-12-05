@@ -1,11 +1,14 @@
 package app.getknit.knit.data.crypto
 
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import app.getknit.knit.crash.TraceText
 import app.getknit.knit.identity.NodeId
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.cryptoCbor
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqSigner
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import com.google.crypto.tink.InsecureSecretKeyAccess
 import com.google.crypto.tink.KeyTemplates
@@ -14,6 +17,7 @@ import com.google.crypto.tink.PublicKeySign
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.TinkProtoKeysetFormat
 import com.google.crypto.tink.hybrid.HpkePrivateKey
+import com.google.crypto.tink.signature.Ed25519PrivateKey
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromByteArray
@@ -40,12 +44,43 @@ class SignedPrekey(
 )
 
 /**
+ * This device's current ML-KEM-1024 prekey in publishable form (`PqPrekey` in a `pqkeys` frame, ADR 2026-11.d97g): its
+ * id in its own space (`kpkid`), the encapsulation key, and the detached Ed25519 signature over
+ * [RatchetCrypto.pqspkSigningBytes]. The private seed never leaves [IdentityKeyStore].
+ */
+class PqSignedPrekey(
+    val id: Int,
+    val pub: ByteArray,
+    val sig: ByteArray,
+    val createdAt: Long,
+)
+
+/**
+ * The `pqkeys` frame this identity last published, as the publisher recorded it: its content [version] (the order a
+ * receiver keeps, contract §4), the KEM prekey id it carried, and the frame's own [sig] and [signed] bytes, so the
+ * author can serve its frame byte for byte even after a database loss.
+ */
+class PublishedPqKeys(
+    val version: Long,
+    val kpkid: Int,
+    val sig: ByteArray,
+    val signed: ByteArray,
+) {
+    override fun toString(): String = "PublishedPqKeys(version=$version, kpkid=$kpkid, ${signed.size} B)"
+}
+
+/**
  * Generates and persists this device's long-term end-to-end identity keypairs — a Tink **hybrid**
  * keypair (HPKE/X25519 — wraps v1 per-message content keys to us; its X25519 half doubles as the v2
  * ratchet DH identity, see [dhIdentityPrivate]) and an **Ed25519** keypair (signs our outbound
  * frames) — plus the rotating **ratchet signed prekeys** (v2 session bootstrap, X3DH-style). The
  * private material is serialized, wrapped (AES-256-GCM under a hardware-backed AndroidKeyStore key)
  * via [KeystoreSecret], and stored in `filesDir/identity.key`.
+ *
+ * With post-quantum on ([pqOn], ADR 2026-11.d97g; the pqxdh contract §3) the same file holds the rotating
+ * **ML-KEM-1024 prekeys** (seeds `d‖z`, their own id space, rotating with the X25519 prekey) and what this identity
+ * last published as its `pqkeys` frame. The **ML-DSA-87 identity key is derived, never stored**: ξ comes from the Ed25519
+ * seed ([pqSign]), so every copy of the identity (a backup, a restore) regenerates the key peers pin.
  *
  * This lives **outside** the Room database on purpose: the identity (and the prekeys peers may hold
  * in-flight session initiations against) must survive anything that takes `knit.db` down — the
@@ -59,11 +94,18 @@ class SignedPrekey(
  * peer pins the node id this file certifies. It is unwrapped again first, over [rereadDelaysMs], since a Keystore can
  * hand back other bytes than it sealed with its tag verified, and what still fails is a crash whose message and frames
  * carry each read's [CborShape].
+ *
+ * [pqOn] is whether this build's post-quantum is on (contract §2), read at each call; nothing post-quantum is minted
+ * while it answers false, and the first call after it turns true mints. The caller owns the switch; this class never
+ * reads settings, but it treats a file that records a publication as on whatever [pqOn] says (`pqOnHere`), so a
+ * published identity stays on here too.
  */
+@Suppress("TooManyFunctions") // one entry point per key the identity file holds, and the post-quantum ones beside them
 class IdentityKeyStore(
     private val secret: KeystoreSecret,
     private val rereadDelaysMs: List<Long> = KeystoreSecret.RETRY_DELAYS_MS,
     private val sleep: (Long) -> Unit = Thread::sleep,
+    private val pqOn: () -> Boolean = { false },
 ) {
     @Volatile
     private var cached: Loaded? = null
@@ -96,7 +138,7 @@ class IdentityKeyStore(
         val state = loaded()
         val newest = state.stored.prekeys?.maxByOrNull { it.id }
         if (newest != null) return signedPrekey(newest)
-        return signedPrekey(mint(state, now))
+        return signedPrekey(checkNotNull(mint(state, now, x25519 = true, kem = false).prekeys?.maxByOrNull { it.id }))
     }
 
     /**
@@ -104,6 +146,13 @@ class IdentityKeyStore(
      * pruning retention to the newest [SPK_KEEP]. Returns true when a rotation happened — the caller
      * must then bump `profileVersion` so the new prekey re-floods. Old privates are retained so
      * in-flight initiations against a recently superseded prekey still open (~[SPK_KEEP] weeks).
+     *
+     * With post-quantum on ([pqOnHere]), the KEM prekey rotates on the same cadence and, when both are due, in the same
+     * write (contract §3): when there is none yet or the newest is at least [SPK_ROTATE_MS] old. An X25519 rotation never
+     * takes a younger KEM prekey with it (the crypto review's N2), so the [SPK_KEEP] kept KEM privates always span at
+     * least four cadences plus one, however a late switch-on or a lazy mint put the two out of phase. A KEM-only mint
+     * returns false, since the profile has nothing new to carry until the `pqkeys` frame is out; the caller learns of
+     * every KEM mint from [pqPublishOwed], which survives a restart.
      *
      * A prekey that cannot be stored is false too, and the next heal tries again: the old one stands, and a phone that
      * never had one finds out in [currentPrekey], which throws. Both callers run this inline, the mesh start and the
@@ -114,10 +163,13 @@ class IdentityKeyStore(
     fun rotatePrekeyIfDue(now: Long): Boolean {
         val state = loaded()
         val newest = state.stored.prekeys?.maxByOrNull { it.id }
-        if (newest != null && now - newest.createdAt < SPK_ROTATE_MS) return false
+        val x25519Due = newest == null || now - newest.createdAt >= SPK_ROTATE_MS
+        val newestKem = state.stored.pqPrekeys?.maxByOrNull { it.id }
+        val kemDue = pqOnHere(state.stored) && (newestKem == null || now - newestKem.createdAt >= SPK_ROTATE_MS)
+        if (!x25519Due && !kemDue) return false
         return try {
-            mint(state, now)
-            true
+            mint(state, now, x25519 = x25519Due, kem = kemDue)
+            x25519Due
         } catch (e: Exception) {
             Log.w(TAG, "prekey not rotated; trying again at the next heal", e)
             false
@@ -129,11 +181,131 @@ class IdentityKeyStore(
      * restore, where the phone this identity came from may have minted prekeys after the snapshot and a
      * peer may hold one of those ids against a different public key. The caller bumps `profileVersion`
      * (a restore does, unconditionally) so the fresh prekey outranks any the old phone published.
+     *
+     * With post-quantum on ([pqOnHere]: always, for an identity that has published) the KEM prekey is minted too,
+     * for the same reason in its own id space: the old phone may have published a `kpkid` past the snapshot's against
+     * another key. [pqPublishOwed] then answers true.
      */
     @Synchronized
     fun rotatePrekey(now: Long) {
-        mint(loaded(), now)
+        val state = loaded()
+        mint(state, now, x25519 = true, kem = pqOnHere(state.stored))
     }
+
+    /**
+     * The newest KEM prekey in publishable form, minting the first one when post-quantum is on and there is none;
+     * null when it is off and none was ever minted. Rotation is [rotatePrekeyIfDue]'s job, as for [currentPrekey].
+     */
+    @Synchronized
+    fun currentPqPrekey(now: Long): PqSignedPrekey? {
+        val state = loaded()
+        val newest =
+            state.stored.pqPrekeys?.maxByOrNull { it.id }
+                ?: if (pqOnHere(state.stored)) {
+                    mint(state, now, x25519 = false, kem = true).pqPrekeys?.maxByOrNull { it.id }
+                } else {
+                    null
+                }
+        return newest?.let(::pqSignedPrekey)
+    }
+
+    /** The private seed (`d‖z`) of KEM prekey [kpkid], or null when it has been pruned or never existed. */
+    @Synchronized
+    fun pqPrekeySeedFor(kpkid: Int): ByteArray? =
+        loaded()
+            .stored.pqPrekeys
+            ?.firstOrNull { it.id == kpkid }
+            ?.seed
+            ?.copyOf()
+
+    /**
+     * Whether a `pqkeys` frame is owed: post-quantum is on and the newest KEM prekey is not the one the last recorded
+     * publication carried (a first mint, a rotation, a restore). Read from the file rather than kept as a flag, so a
+     * process that dies between a mint and its publication still publishes after the restart.
+     */
+    @Synchronized
+    fun pqPublishOwed(): Boolean {
+        val stored = loaded().stored
+        if (!pqOnHere(stored)) return false
+        val newest = stored.pqPrekeys?.maxOfOrNull { it.id } ?: return false
+        return stored.pqPublished?.kpkid != newest
+    }
+
+    /** What this identity last published as its `pqkeys` frame, or null before its first publication. */
+    @Synchronized
+    fun lastPublishedPqKeys(): PublishedPqKeys? =
+        loaded().stored.pqPublished?.let { PublishedPqKeys(it.version, it.kpkid, it.sig.copyOf(), it.signed.copyOf()) }
+
+    /**
+     * The version the next `pqkeys` frame carries: `max(now, last published + 1)` (contract §4). Wall clock so a
+     * restored identity, whose recorded version is the snapshot's, still outranks what the old phone published since.
+     */
+    @Synchronized
+    fun nextPqKeysVersion(now: Long): Long = maxOf(now, (loaded().stored.pqPublished?.version ?: 0L) + 1)
+
+    /**
+     * Records [published] as this identity's own `pqkeys` frame, in the same wrapped file as the keys, so the author
+     * serves it after a database loss. Versions only climb: a [published] not above the recorded one is a publisher's
+     * bug and throws.
+     */
+    @Synchronized
+    fun recordPublishedPqKeys(published: PublishedPqKeys) {
+        val state = loaded()
+        val last = state.stored.pqPublished?.version
+        require(last == null || published.version > last) { "a pqkeys version only climbs" }
+        val record = StoredPqPublished(published.version, published.kpkid, published.sig.copyOf(), published.signed.copyOf())
+        store(state, state.stored.copy(pqPublished = record))
+    }
+
+    /**
+     * This identity's ML-DSA-87 signature over [message] (a `pqkeys` frame's `idk.sig`, contract §4) through the signing
+     * seam ([PqSigner.HEDGED] in the app). The key is derived for this one call from the Ed25519 seed (contract §3: ξ is
+     * never stored, so every copy of the identity signs with the same key), and ξ and the seed are zeroed after.
+     */
+    fun pqSign(
+        message: ByteArray,
+        signer: PqSigner = PqSigner.HEDGED,
+    ): ByteArray = withPqIdentitySeed { xi -> signer.sign(xi, message) }
+
+    /** This identity's ML-DSA-87 public key, the one a `pqkeys` frame carries and peers pin once. */
+    fun pqIdentityPublicKey(): ByteArray = withPqIdentitySeed(PqCrypto::mlDsaPublicKey)
+
+    /** Runs [use] on ξ, derived from the Ed25519 seed, and zeroes both after, whatever post-quantum's switch says. */
+    private inline fun <T> withPqIdentitySeed(use: (ByteArray) -> T): T {
+        val seed = ed25519Seed()
+        val xi =
+            try {
+                PqCrypto.identitySeed(seed)
+            } finally {
+                seed.fill(0)
+            }
+        return try {
+            use(xi)
+        } finally {
+            xi.fill(0)
+        }
+    }
+
+    /**
+     * Whether post-quantum is on for this store: the caller's [pqOn], or a file that records a publication. Contract §2:
+     * once an identity has published a `pqkeys` frame its peers hold its pin and lock, so it stays on whatever the
+     * switch says — and a restore of a published identity mints and republishes whatever order the caller wires its
+     * switch in (the crypto review's N3).
+     */
+    private fun pqOnHere(stored: Stored): Boolean = pqOn() || stored.pqPublished != null
+
+    /**
+     * The Ed25519 signing key's RFC 8032 secret key (the 32-byte seed, never the clamped scalar), a fresh copy the
+     * caller zeroes. Tink's `Ed25519PrivateKey.privateKeyBytes` is that seed: `IdentityKeyStorePqTest` pins that its
+     * RFC 8032 public key is the bundle's signing key.
+     */
+    @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE) // lint's VisibleForTests refuses any other caller
+    internal fun ed25519Seed(): ByteArray =
+        (
+            loaded()
+                .keys.sigPrivate.primary.key as Ed25519PrivateKey
+        ).privateKeyBytes
+            .toByteArray(InsecureSecretKeyAccess.get())
 
     /** The private half of prekey [id], or null when it has been pruned (initiator must re-init). */
     @Synchronized
@@ -239,24 +411,40 @@ class IdentityKeyStore(
         return state
     }
 
-    /** Mints prekey `newest.id + 1`, persists the pruned list, and returns the new record. */
+    /**
+     * Mints X25519 prekey `newest.id + 1` when [x25519] and KEM prekey `newest kpkid + 1` when [kem], each list pruned to
+     * its newest [SPK_KEEP], and persists both in one write. The rebuild is a [Stored.copy], never a constructor call:
+     * the old three-argument rebuild here would have dropped every field added since on each rotation.
+     */
     private fun mint(
         state: Loaded,
         now: Long,
-    ): StoredPrekey {
-        val pair = RatchetCrypto.generateKeyPair()
-        val nextId = (state.stored.prekeys?.maxOfOrNull { it.id } ?: 0) + 1
-        val fresh = StoredPrekey(id = nextId, priv = pair.priv, createdAt = now)
-        val kept = (state.stored.prekeys.orEmpty() + fresh).sortedByDescending { it.id }.take(SPK_KEEP)
-        val next = Loaded(state.keys, Stored(state.stored.hybridPriv, state.stored.sigPriv, kept))
-        persist(next)
-        cached = next
-        return fresh
+        x25519: Boolean,
+        kem: Boolean,
+    ): Stored {
+        var next = state.stored
+        if (x25519) {
+            val nextId = (next.prekeys?.maxOfOrNull { it.id } ?: 0) + 1
+            val fresh = StoredPrekey(id = nextId, priv = RatchetCrypto.generateKeyPair().priv, createdAt = now)
+            next = next.copy(prekeys = (next.prekeys.orEmpty() + fresh).sortedByDescending { it.id }.take(SPK_KEEP))
+        }
+        if (kem) {
+            val nextId = (next.pqPrekeys?.maxOfOrNull { it.id } ?: 0) + 1
+            val fresh = StoredPqPrekey(id = nextId, seed = PqCrypto.mlKemNewSeed(), createdAt = now)
+            next = next.copy(pqPrekeys = (next.pqPrekeys.orEmpty() + fresh).sortedByDescending { it.id }.take(SPK_KEEP))
+        }
+        store(state, next)
+        return next
     }
 
+    /** Persists [next] beside [state]'s keys, then caches it: a write that throws leaves the cache as it was. */
     @OptIn(ExperimentalSerializationApi::class)
-    private fun persist(state: Loaded) {
-        secret.store(cryptoCbor.encodeToByteArray(state.stored))
+    private fun store(
+        state: Loaded,
+        next: Stored,
+    ) {
+        secret.store(cryptoCbor.encodeToByteArray(next))
+        cached = Loaded(state.keys, next)
     }
 
     private fun signedPrekey(record: StoredPrekey): SignedPrekey {
@@ -265,6 +453,16 @@ class IdentityKeyStore(
             id = record.id,
             pub = pub,
             sig = signer().sign(RatchetCrypto.spkSigningBytes(record.id, pub)),
+            createdAt = record.createdAt,
+        )
+    }
+
+    private fun pqSignedPrekey(record: StoredPqPrekey): PqSignedPrekey {
+        val pub = PqCrypto.mlKemPublicKey(record.seed)
+        return PqSignedPrekey(
+            id = record.id,
+            pub = pub,
+            sig = signer().sign(RatchetCrypto.pqspkSigningBytes(record.id, pub)),
             createdAt = record.createdAt,
         )
     }
@@ -284,14 +482,23 @@ class IdentityKeyStore(
         val stored: Stored,
     )
 
+    /**
+     * The identity file's plaintext. A data class so every rebuild is a `copy` that keeps the fields it does not name
+     * (see [mint]); its generated `toString` would print key bytes, so it is never logged or interpolated.
+     */
     @Serializable
-    private class Stored(
+    private data class Stored(
         val hybridPriv: ByteArray,
         val sigPriv: ByteArray,
         // Additive (nullable): blobs written by older builds parse fine, and cryptoCbor's
         // ignoreUnknownKeys lets an older build read a newer blob (dropping the prekeys is safe — they
         // regenerate).
         val prekeys: List<StoredPrekey>? = null,
+        // Post-quantum (ADR 2026-11.d97g), additive the same way. An older build that rotates its X25519 prekey
+        // rewrites the file without these: a downgrade loses the KEM prekeys peers may hold and the own frame, which a
+        // re-upgrade re-mints and re-publishes.
+        val pqPrekeys: List<StoredPqPrekey>? = null,
+        val pqPublished: StoredPqPublished? = null,
     )
 
     @Serializable
@@ -299,6 +506,23 @@ class IdentityKeyStore(
         val id: Int,
         val priv: ByteArray,
         val createdAt: Long,
+    )
+
+    /** An ML-KEM-1024 prekey: its `kpkid` and its 64-byte seed `d‖z`. */
+    @Serializable
+    private class StoredPqPrekey(
+        val id: Int,
+        val seed: ByteArray,
+        val createdAt: Long,
+    )
+
+    /** [PublishedPqKeys] as stored. */
+    @Serializable
+    private class StoredPqPublished(
+        val version: Long,
+        val kpkid: Int,
+        val sig: ByteArray,
+        val signed: ByteArray,
     )
 
     companion object {
@@ -310,7 +534,12 @@ class IdentityKeyStore(
 
         /** Every field name the identity file holds: the only text [CborShape] may print from it. */
         private val FIELD_NAMES: Set<String> =
-            (Stored.serializer().descriptor.elementNames + StoredPrekey.serializer().descriptor.elementNames).toSet()
+            (
+                Stored.serializer().descriptor.elementNames +
+                    StoredPrekey.serializer().descriptor.elementNames +
+                    StoredPqPrekey.serializer().descriptor.elementNames +
+                    StoredPqPublished.serializer().descriptor.elementNames
+            ).toSet()
 
         /**
          * Whether the unparsed [reads] were the same bytes, and the shape of each different one: `3 reads, the same

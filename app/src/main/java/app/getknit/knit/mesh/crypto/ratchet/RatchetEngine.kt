@@ -116,11 +116,21 @@ class RatchetEngine(
         val flags: Int = 0,
     )
 
-    /** Wire-agnostic mirror of the attached X3DH initiation. */
+    /**
+     * Wire-agnostic mirror of the attached X3DH initiation. [pq] is the post-quantum half (`RatchetInit.pq`, ADR
+     * 2026-11.d97g): only a v4 init carries it, and every v2 and v3 init and binding is built without it.
+     */
     class InitPayload(
         val eph: ByteArray,
         val pkid: Int,
         val at: Long,
+        val pq: PqInitPayload? = null,
+    )
+
+    /** Wire-agnostic mirror of `PqInit`: the responder's KEM prekey id and the ML-KEM-1024 ciphertext to it. */
+    class PqInitPayload(
+        val kpkid: Int,
+        val kct: ByteArray,
     )
 
     /** A peer's published signed prekey, already signature-verified by the caller. */

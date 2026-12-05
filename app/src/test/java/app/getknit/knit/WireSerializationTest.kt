@@ -16,7 +16,13 @@ import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.GroupRatchetHeader
 import app.getknit.knit.mesh.protocol.GroupRootPayload
 import app.getknit.knit.mesh.protocol.GroupSeed
+import app.getknit.knit.mesh.protocol.KeyReqContent
 import app.getknit.knit.mesh.protocol.Mention
+import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqInit
+import app.getknit.knit.mesh.protocol.PqKeysContent
+import app.getknit.knit.mesh.protocol.PqPrekey
+import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.PrekeyInfo
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.ProfilePayload
@@ -352,6 +358,133 @@ class WireSerializationTest {
             WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(ChatContent(enc = WireCodec.decodePayload<EncEnvelope>(v3)!!))),
         )
         assertTrue("v3 sits inside this build's gate", EncEnvelope.VERSION_DM_V3 <= EncEnvelope.MAX_SUPPORTED_VERSION)
+    }
+
+    /** [RatchetInit] as every build before the post-quantum half compiled it (ADR 2026-11.d97g). */
+    @Serializable
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private class RatchetInitPrePqShape(
+        @ByteString val eph: ByteArray,
+        val pkid: Int,
+        val at: Long,
+    )
+
+    private fun pqEnvelope(kct: ByteArray = ByteArray(1568) { (it % 251).toByte() }) =
+        EncEnvelope(
+            v = EncEnvelope.VERSION_DM_PQ,
+            nonce = ByteArray(0),
+            ct = byteArrayOf(2),
+            keys = emptyList(),
+            r =
+                RatchetHeader(
+                    se = 1,
+                    ek = ByteArray(32) { 3 },
+                    pe = 0,
+                    n = 0,
+                    init = RatchetInit(ByteArray(32) { 5 }, pkid = 2, at = 77L, pq = PqInit(kpkid = 9, kct = kct)),
+                    flags = RatchetHeader.FLAG_RESET,
+                ),
+        )
+
+    @Test
+    fun aClassicalInitIsTheBytesItAlwaysWasAndOlderReadersSkipThePqHalf() {
+        // The pqxdh contract §6: `pq` is declared last and absent on every v2 and v3 init, so a classical init encodes
+        // exactly as a build before it did, and the PQ half is invisible to an older reader.
+        val classical = RatchetInit(ByteArray(32) { 1 }, pkid = 4, at = 999L)
+        assertArrayEquals(
+            WireCodec.encodePayload(RatchetInitPrePqShape(ByteArray(32) { 1 }, pkid = 4, at = 999L)),
+            WireCodec.encodePayload(classical),
+        )
+        val withPq = RatchetInit(ByteArray(32) { 1 }, pkid = 4, at = 999L, pq = PqInit(kpkid = 3, kct = ByteArray(1568) { 6 }))
+        val old = requireNotNull(WireCodec.decodePayload<RatchetInitPrePqShape>(WireCodec.encodePayload(withPq)))
+        assertEquals(4, old.pkid)
+        assertEquals(999L, old.at)
+        val back = requireNotNull(requireNotNull(WireCodec.decodePayload<RatchetInit>(WireCodec.encodePayload(withPq))).pq)
+        assertEquals(3, back.kpkid)
+        assertArrayEquals(ByteArray(1568) { 6 }, back.kct)
+    }
+
+    @Test
+    fun everyOlderDecoderShapeDecodesAV4EnvelopeWithItsNonceAndKeysPresentAndEmpty() {
+        // WIRE_COMPAT rule 5, as v3 (above): every fielded shape must decode a v4 envelope so it still carries it, and
+        // the version gate, not a parse error, refuses it. `nonce` and `keys` are written empty, never left out.
+        val v4 = WireCodec.encodePayload(pqEnvelope())
+        val v1Shape = requireNotNull(WireCodec.decodePayload<EncEnvelopeV1Shape>(v4))
+        assertEquals(EncEnvelope.VERSION_DM_PQ, v1Shape.v)
+        assertEquals(0, v1Shape.nonce.size)
+        assertTrue(v1Shape.keys.isEmpty())
+        assertNotNull(requireNotNull(WireCodec.decodePayload<EncEnvelopeV2Shape>(v4)).r)
+        val enc = requireNotNull(WireCodec.decodePayload<EncEnvelope>(v4))
+        val header = requireNotNull(enc.r)
+        val pq = requireNotNull(header.init?.pq)
+        assertEquals(9, pq.kpkid)
+        assertArrayEquals(ByteArray(1568) { (it % 251).toByte() }, pq.kct)
+        assertEquals(RatchetHeader.FLAG_RESET, header.flags)
+        assertNotNull(WireCodec.decodePayload<ChatContent>(WireCodec.encodePayload(ChatContent(enc = enc))))
+    }
+
+    @Test
+    fun aProfileCarriesItsPqKeysVersionOnlyWhenSetAndAnOlderReaderSkipsIt() {
+        val plain = ProfileContent(name = "A", status = "", capabilities = 1L, version = 5L)
+        val withPq = plain.copy(pqv = 1_764_000_000_123L)
+        assertNull(requireNotNull(WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(plain))).pqv)
+        assertEquals(1_764_000_000_123L, requireNotNull(WireCodec.decodePayload<ProfileContent>(WireCodec.encodePayload(withPq))).pqv)
+        assertEquals("A", requireNotNull(WireCodec.decodePayload<ProfileContentPreFlagShape>(WireCodec.encodePayload(withPq))).name)
+        val profileKeys = ProfileContent.serializer().descriptor.elementNames
+        assertEquals("pqv", profileKeys.last())
+    }
+
+    @Test
+    fun aPqKeysContentRoundTripsWithItsKeysInTheContractsOrder() {
+        val content =
+            PqKeysContent(
+                version = 1_764_000_000_000L,
+                kem = PqPrekey(id = 1, pub = ByteArray(1568) { 1 }, sig = ByteArray(64) { 2 }),
+                idk = PqIdentity(pub = ByteArray(2592) { 3 }, sig = ByteArray(4627) { 4 }),
+            )
+        val back = requireNotNull(WireCodec.decodePayload<PqKeysContent>(WireCodec.encodePayload(content)))
+        assertEquals(1_764_000_000_000L, back.version)
+        assertEquals(1, back.kem.id)
+        assertArrayEquals(ByteArray(1568) { 1 }, back.kem.pub)
+        assertArrayEquals(ByteArray(64) { 2 }, back.kem.sig)
+        assertArrayEquals(ByteArray(2592) { 3 }, back.idk.pub)
+        assertArrayEquals(ByteArray(4627) { 4 }, back.idk.sig)
+        // The CBOR map keys knit-ios writes, in this order (contract §4).
+        assertEquals(listOf("version", "kem", "idk"), keysOf(PqKeysContent.serializer().descriptor))
+        assertEquals(listOf("id", "pub", "sig"), keysOf(PqPrekey.serializer().descriptor))
+        assertEquals(listOf("pub", "sig"), keysOf(PqIdentity.serializer().descriptor))
+        assertEquals(listOf("kpkid", "kct"), keysOf(PqInit.serializer().descriptor))
+        assertFalse("pqkeys is never custodial", FrameType.isCustodial(FrameType.PQKEYS))
+        assertFalse("nor replayable", FrameType.isReplayable(FrameType.PQKEYS))
+    }
+
+    private fun keysOf(descriptor: kotlinx.serialization.descriptors.SerialDescriptor): List<String> = descriptor.elementNames.toList()
+
+    /** [KeyReqContent] as every build before the post-quantum ask compiled it. */
+    @Serializable
+    private class KeyReqContentPrePqShape(
+        val nodeIds: List<String>,
+    )
+
+    @Test
+    fun aKeyRequestWithoutPostQuantumWantsIsTheBytesItAlwaysWasAndThePqAskKeepsItsKeys() {
+        // The pqxdh contract §5: `pq` is declared after `nodeIds`, each want is `{n, v}`, and an ask without one encodes as
+        // every older build's does. knit-ios reads these keys.
+        assertArrayEquals(
+            WireCodec.encodePayload(KeyReqContentPrePqShape(listOf("a", "b"))),
+            WireCodec.encodePayload(KeyReqContent(listOf("a", "b"))),
+        )
+        assertEquals(listOf("nodeIds", "pq"), keysOf(KeyReqContent.serializer().descriptor))
+        assertEquals(listOf("n", "v"), keysOf(PqWant.serializer().descriptor))
+        val asked = KeyReqContent(emptyList(), pq = listOf(PqWant("p", 7L)))
+        val back = requireNotNull(WireCodec.decodePayload<KeyReqContent>(WireCodec.encodePayload(asked)))
+        assertEquals(listOf(PqWant("p", 7L)), back.pq)
+        assertTrue(requireNotNull(WireCodec.decodePayload<KeyReqContentPrePqShape>(WireCodec.encodePayload(asked))).nodeIds.isEmpty())
+        // A profile without `pqv` is byte for byte the shape before it.
+        assertArrayEquals(
+            WireCodec.encodePayload(ProfileContentPreFlagShape(name = "A", status = "", version = 5L)),
+            WireCodec.encodePayload(ProfileContent(name = "A", status = "", version = 5L)),
+        )
     }
 
     @Test

@@ -707,6 +707,10 @@ class MeshMetrics {
     private val acceptancePasses = AtomicLong()
     private val contactRequestsRaised = AtomicLong()
     private val ratchetSwappedBack = AtomicLong()
+    private val pqRoots = AtomicLong()
+    private val pqKeysPinned = AtomicLong()
+    private val pqPinRefused = AtomicLong()
+    private val pqDowngradeRefused = AtomicLong()
     private val presenceKeysSent = AtomicLong()
     private val presenceKeysStored = AtomicLong()
     private val presenceKeysReplaced = AtomicLong()
@@ -1039,6 +1043,26 @@ class MeshMetrics {
      */
     fun onRatchetReclaimed() {
         ratchetSwappedBack.incrementAndGet()
+    }
+
+    /** A DM session established or replaced under a post-quantum (v4) init, on either side of it (ADR 2026-11.d97g). */
+    fun onPqRoot() {
+        pqRoots.incrementAndGet()
+    }
+
+    /** A peer's ML-DSA-87 identity key pinned for the first time from a verified `pqkeys` frame (ADR 2026-11.d97g). */
+    fun onPqKeysPinned() {
+        pqKeysPinned.incrementAndGet()
+    }
+
+    /** A `pqkeys` frame refused because it names another ML-DSA key than the one pinned for its sender. */
+    fun onPqPinRefused() {
+        pqPinRefused.incrementAndGet()
+    }
+
+    /** A classical init or a v1 envelope refused from a peer whose ML-DSA key is pinned (the downgrade lock). */
+    fun onPqDowngradeRefused() {
+        pqDowngradeRefused.incrementAndGet()
     }
 
     /** A `CTL_PRESENCE_KEY` sealed to a linked direct contact and handed to its link (ADR 2026-11.xp6d). */
@@ -2463,6 +2487,10 @@ class MeshMetrics {
             acceptancePasses = acceptancePasses.get(),
             contactRequestsRaised = contactRequestsRaised.get(),
             ratchetSwappedBack = ratchetSwappedBack.get(),
+            pqRoots = pqRoots.get(),
+            pqKeysPinned = pqKeysPinned.get(),
+            pqPinRefused = pqPinRefused.get(),
+            pqDowngradeRefused = pqDowngradeRefused.get(),
             presenceKeysSent = presenceKeysSent.get(),
             presenceKeysStored = presenceKeysStored.get(),
             presenceKeysReplaced = presenceKeysReplaced.get(),
@@ -2821,6 +2849,12 @@ class MeshMetrics {
             val contactRequestsRaised: Long = 0,
             // ADR 2026-10.4mjm: a race loser moved back onto its own init, which the peer had answered.
             val ratchetSwappedBack: Long = 0,
+            // ADR 2026-11.d97g: sessions on a post-quantum root, first ML-DSA pins, frames the pin refused, and classical
+            // inits or v1 envelopes the downgrade lock refused.
+            val pqRoots: Long = 0,
+            val pqKeysPinned: Long = 0,
+            val pqPinRefused: Long = 0,
+            val pqDowngradeRefused: Long = 0,
             // ADR 2026-11.xp6d: presence keys sent and stored, eras replaced, our own rotations, a restored generation
             // clamped, and a restore's resets sent over a link.
             val presenceKeysSent: Long = 0,
