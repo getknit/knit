@@ -704,7 +704,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   `BuildConfig.POST_QUANTUM`, off on `feat/pqxdh` until the flip), and every reply carries `pq: {on, wanted, override,
   buildDefault}`: `wanted:false` with `on:true` is the switch's "can't turn off" rule (this identity published its
   `pqkeys` or pinned a peer's). The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
-  `pqPinRefused` / `pqDowngradeRefused`; logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
+  `pqPinRefused` / `pqDowngradeRefused` / `pqDowngradeResetDeclined` / `pqGroupOnlyResetRefunded` (a group-only reset's
+  budget slot handed back because it sealed nothing, counted once per refused frame like `pqDowngradeResetDeclined`:
+  an owed reset's later retries refund uncounted); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
   `published post-quantum keys at version <v>` (MeshManager) are the oracle lines. Exists because every gate in the recovery path returns
   *silently*: a peer we hold no prekey for (`peerPrekeyPinned:false` — a reset from this side is impossible
   until their profile lands), one inside its 6 h floor (`lastResetSentAt` recent), and one whose heuristic

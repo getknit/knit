@@ -48,7 +48,7 @@ form in `docs/GROUP_FORWARD_SECRECY.md`, sealed receipts/reactions as ctl values
 | Identity Ed25519 | device lifetime | `identity.key` | frame signatures (unchanged); signs prekeys |
 | Signed prekey (`SPK`) | rotates every 7 d; privs kept: current + 4 (~35 d) | `identity.key` (`Stored.prekeys`, additive field) | X3DH medium-term DH base; survives DB wipes so in-flight inits stay openable |
 | X3DH ephemeral (`EK`) | one derivation | never stored (pub rides the init until confirm) | binds root freshness |
-| Epoch keypair | until superseded + acked + 48 h (≤16/peer, 30 d hard cap) | `ratchet_local_epochs` | per-epoch DH; **its retention is the PFS window** |
+| Epoch keypair | until superseded + acked + 48 h; while a replaced root drains the acked rule pauses for every older root's epochs, not only `prevRoot`'s, so back-to-back resets hold them to the cap (see §9, item 2) (≤16/peer, 30 d hard cap) | `ratchet_local_epochs` | per-epoch DH; **its retention is the PFS window** |
 | Chain / message keys | delete-as-you-go; skipped keys ≤48 h | `ratchet_recv_epochs` / `ratchet_skipped_keys`, each row tagged with the root that derived it (`rootTag`, §4) | per-message AEAD keys |
 
 Reusing the HPKE X25519 identity key for X3DH is safe by domain separation: every v2 derivation is
@@ -307,19 +307,43 @@ skipped-key path absorbs.
   the ids, and only two inits of one kind race by node id. A side that adopts the peer's post-quantum init over its
   own classical one re-seals its whole unacked 24 h window (never filtered by its init's stamp), which a locked peer
   refused, and never reclaims that root; a race resolved over one's own pending re-root or reset re-seals the same
-  window, won or lost; a v4 loser's frames still open read-only by decapsulating its `kct`.
+  window, won or lost. Whichever way a side abandons a classical init of its own (this rule, its own re-root over it,
+  a lost crossing), it also re-sends under the root it now holds the delivery receipts it sealed under that init, which
+  a locked peer refused unread (a v4 init of ours re-sends none: the peer reads its frames through the v4 remnant
+  read); a v4 loser's frames still open read-only by decapsulating its `kct`.
+- **A locked peer's refused reset's follow-ups are read** (F4, revisions 22 and 25–29). Its unflagged classical
+  frames (an init on `pe = 0`, no `FLAG_RESET`) are read read-only at each refusal site — the race, a stale replay, the
+  replacement — on their own chain under their own root tag: never adopted, anchored, confirmed or counted, and a
+  re-serve reads `DUPLICATE`. The race remnant stays for any peer. A side whose session is post-quantum and confirmed,
+  reading a signed classical remnant (F4's or the race remnant's) newer than that session (as its responder
+  `init.at > establishedAt`; as its initiator `init.at + MAX_FUTURE_SKEW_MS > establishedAt`, judged on the remnant's
+  init, not the frame's `sentAt`), makes its own v4 `UNREADABLE` reset owed, never counted as a refusal: once per
+  remnant init ephemeral and at most once per peer per 6 h, then through the downgrade reset's gates below (the lock
+  re-check, the 6 h floor, the group-only budget, qerd's decline), retried at the pin and on the tick (iOS: its heal
+  pass) for at most 24 h. Each retry re-runs the remnant's own gate — locked, our session post-quantum and confirmed,
+  the remnant newer — in place of the live-evidence and own-init gates, so a session that has moved since settles it.
+  Past the group-only budget it stays owed, deferred until a slot frees, never handed to the 3-frame heuristic, which
+  never counts a frame that opened (revision 29). The peer adopts that reset over its own
+  pending classical init by the kind rule, and its `CTL_SESSION_RESET` re-seals its 24 h under the post-quantum root. A
+  reset's ask sealed under the post-quantum root (revision 22) can't do this: a peer that wiped its state can't open it.
 - **The downgrade lock** (ADR 2026-11.d97g, Phase 1e). From a peer whose post-quantum identity key is pinned (§2.1),
   a classical init (a v2 or v3 frame carrying one, or a v1 DM addressed to us) never establishes, replaces or races a
   session, past the idempotence anchor, the held-root paths and the staleness checks, so frames of a classical
   session already answered still open. The lock binds only a peer in the keep set. A signed, live refusal in the
   session's current era sends the v4 reset at once (a threshold of 1, inside the 6 h floor and the declines below) —
   uncapped to a direct contact, and to a peer kept only through a group within one shared budget of 4 an hour, past
-  which the 3-frame heuristic decides. An existing classical session between two phones that hold each other's
+  which the 3-frame heuristic decides. None goes while an unconfirmed post-quantum init this phone sent is pending
+  toward the peer, which adopts that init by the kind rule; a post-quantum root it initiated and the peer confirmed is
+  judged by the live-evidence gate like any other (revision 30), since a peer that confirmed it and then lost its state
+  can adopt nothing of it, and a flagged classical reset with no follow-up is all it sends. An existing classical session between two phones that hold each other's
   post-quantum keys **re-roots**: a `FLAG_RESET` v4 init whose content is `CTL_PQ_ROOT` (14) and nothing else,
   replaced through the ordinary path below with none of a reset's side effects (no re-seal, no seed flush, no echo).
   Unlike a reset, the re-rooting side abandons nothing: it numbers its new epochs past **every epoch it still holds**
   for the peer (never re-minting a key the draining root's frames are sealed against) and keeps its receive state, so
-  the old root drains on both sides. A re-root that replaces its own pending classical reset carries
+  the old root drains on both sides. A reset of any cause toward a peer whose profile carries `CAP_PQ` (or whose key
+  is pinned) keeps the same bookkeeping: that peer may be locked and refuse the reset as a downgrade, and then keeps
+  sealing on the root the reset replaced, against the epochs minted there. Toward any other peer a reset restarts at 1
+  and purges, as below. A re-root that replaces its own pending classical reset carries
   `CTL_SESSION_RESET` instead (the peer runs its reset arm), and one that replaces any pending classical init of its
   own re-seals its unacked 24 h window under the new root — best effort: the re-seal is launched in memory after the
   re-root floods, and a restart before it runs loses it; the peer's downgrade reset (`CTL_SESSION_RESET`, which runs
@@ -518,7 +542,10 @@ Full compromise of a device at time T exposes, per DM conversation:
    scope, as in every E2E messenger.
 2. **Recorded ciphertext of epochs whose DH is still computable from retained material**: epochs
    whose own-side priv is still in `ratchet_local_epochs` (deleted at superseded + peer-acked +
-   48 h; ≤16 per peer; 30 d hard cap), plus init-epoch traffic sealed against a retained SPK
+   48 h, held past that while a replaced root drains as `prevRoot` — every epoch of the live root is
+   younger than the drain, so only epochs of replaced roots are held longer, and today not only
+   `prevRoot`'s: every older root's too, so resets back to back re-arm the drain and hold them up to the
+   16-row cap or the 30 d hard cap; ≤16 per peer; 30 d hard cap), plus init-epoch traffic sealed against a retained SPK
    (≤ ~35 d).
 3. **Future traffic until both sides complete one fresh epoch each** after the attacker loses live
    access (round-trip healing).
@@ -538,7 +565,7 @@ today); group/broadcast coverage (separate designs).
 | `MAX_EPOCH_NUMBER` | 2^24 | header sanity ceiling (unreachable by a real conversation) |
 | `MAX_EPOCH_JUMP` | 1024 | per-adoption epoch jump bound, once anchored |
 | `MAX_EPOCH_AGE_MS` | 24 h | custody TTL |
-| `PREV_ROOT_TTL_MS` | 48 h | 2× custody TTL; restarts on each re-root over our own pending reset, which keeps the drained root (§7) — uncapped on purpose: the peer may still be on it, and the reset floors bound the chain |
+| `PREV_ROOT_TTL_MS` | 48 h | 2× custody TTL; restarts on each re-root over our own pending reset, which keeps the drained root (§7) — uncapped on purpose: the peer may still be on it, and the reset floors bound the chain; while it runs, the local-epoch sweep's acked rule pauses for every replaced root's epochs (§9, item 2) |
 | recv-epoch / skipped-key sweep | 48 h after last use | 2× custody TTL |
 | skipped keys | ≤200/epoch, ≤2000 global | epoch cap; DoS bound |
 | local epoch privs | superseded+acked+48 h; keep newest 3; ≤16/peer; 30 d hard | the PFS window |

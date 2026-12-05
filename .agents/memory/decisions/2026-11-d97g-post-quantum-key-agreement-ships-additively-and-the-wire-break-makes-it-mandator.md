@@ -509,7 +509,13 @@ P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
   It counts only when the frame is signed, passes `isLiveEvidence` and falls in the session's current era (ADR
   2026-09.pz9g, ADR 2026-10.gcrd), and a v1 DM only when its `sentAt` is at or after the pin time minus
   `MAX_FUTURE_SKEW_MS`. The reset is v4, so an honest peer re-seals its DMs from before its upgrade under the new root.
-  Toward a peer this phone isn't ready toward, the refusal raises one want instead.
+  Toward a peer this phone isn't ready toward, the refusal raises one want instead. No reset goes while an unconfirmed
+  post-quantum init this phone sent is pending toward the peer, which adopts it by kind; one the peer confirmed is
+  judged by the live-evidence gate like any other root (revision 30), or a peer that confirmed it and lost its state,
+  sending only a flagged classical reset, would never be answered. The accepted cost: on a confirmed root this phone
+  initiated, a crossing classical reset stamped inside the skew, or any old signed classical frame of the peer's that
+  custody re-serves past the 48 h stranded tail (after a restart forgot it), buys one v4 reset of a healthy pair. That is
+  at most one per peer per 6 h (the reset floor), never a dark direction.
 - **The kind rule.** A post-quantum init beats a classical one whatever the ids; between two of a kind the smaller node
   id's wins, as FSR §7's both-initiate race always had it. Adopting a v4 init over our own classical init re-seals our
   unacked DMs sealed under the abandoned root (#83's loss), which the locked peer refused. It runs after ADR
@@ -537,6 +543,28 @@ P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
   reader of the stamp reads it as before. It does not start this phone's own 6 h undecryptable floor, which now reads
   `lastUnreadableResetAt`: a separate persisted stamp that every other reset cause writes beside `lastResetSentAt`.
   Schema v42 backfills `lastUnreadableResetAt = lastResetSentAt` (revision 3), since every earlier reset was a real one.
+- **What a reset keeps (the stage 3 lab, draft).** The re-root numbers its epochs past every local epoch held for the
+  peer and keeps its receive state, so the old root drains on both sides. A reset of any cause toward a peer whose
+  stored profile carries `CAP_PQ`, or whose key is pinned, does the same: such a peer may be locked, refuse the reset
+  as a downgrade and keep sealing on the replaced root against the epochs minted there, which a reset restarting at 1
+  re-minted (`AEAD_FAIL se=2 pe=1`). Toward a classical peer a reset keeps ADR 027's restart at 1 and purge, so no vector
+  moves. The local-epoch sweep retires nothing by its acked-past rule while a `prevRoot` drains: the acks are on the new
+  root, and every epoch of the new root is younger than the drain. Abandoning our own classical init (the kind rule, our
+  own re-root over it, a lost crossing) re-sends the ✓✓ sealed under it — selected by that init's root tag and the
+  ledger's TTL, never by stamp — through the ordinary held-tick flush, and never toward a quiet, unaccepted peer (ADR 2026-12.ajfq keeps a DM ✓✓
+  sealed, so they are dropped); a tick whose root moved between its seal and its record is held again. Each signed refused frame id counts once in `pqDowngradeRefused` and
+  `pqDowngradeResetDeclined`; an unsigned v1 copy counts only `UNSIGNED_REFUSED`. A refusal whose reset was deferred (not
+  ready, the 6 h floor, a qerd decline) stays owed and is retried through the same gates — at the pin whichever id is
+  smaller, on the re-root tick once due, or on a later copy — until a reset seals or a final verdict settles it. Each
+  retry checks the lock again (a peer blocked or no longer kept since is owed nothing), a decline backs off from a
+  minute to the 6 h floor, and an owed reset expires a day after the refusal of the newest frame it carries by signed time, the
+  peer's re-seal window; a sealed reset settles every frame of the sender's. A restore's reset held for readiness goes at
+  the pin to a kept peer or a group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an
+  unblock releases it. A locked peer's unflagged classical follow-ups are read read-only at every refusal site (F4) and,
+  over a confirmed post-quantum session they postdate (the race remnant's too), make this phone's own v4 reset owed
+  through the uncounted owed-downgrade path, once per ephemeral and once per peer per 6 h (revision 28; revision 22's
+  ask under the post-quantum root couldn't start the reset it asked for); only an abandoned classical init of ours re-sends the ticks that rode it (F2). The vector
+  `resetTowardPqPeerKeepsEras` pins the reset toward a `CAP_PQ` peer.
 - **Group seeds** minted before the re-root stay as exposed as they were. The next mint (at most 24 h or 200 messages
   later) travels under the new root.
 

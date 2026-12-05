@@ -134,6 +134,23 @@ class DmReAckLedgerTest {
         assertNull("never acked", ledger.heldReceipt(A, "other", 7L, T + 1))
     }
 
+    /**
+     * F2, the stage 3 crypto review: the ✓✓ an abandoned init carried are the author's entries under that init's root,
+     * whatever their stamp, and only those still inside the TTL — never an older root's, never another author's.
+     */
+    @Test
+    fun theTicksOfAnAbandonedInitAreItsRootsLiveEntries() {
+        val ledger = DmReAckLedger(ttlMs = HOUR)
+        ledger.record(A, "older root", rootTag = 6L, receiptId = "r0", now = T)
+        ledger.record(A, "aged", rootTag = 7L, receiptId = "r1", now = T - HOUR)
+        ledger.record(A, "rode", rootTag = 7L, receiptId = "r2", now = T - 1)
+        ledger.record(A, "current", rootTag = 8L, receiptId = "r3", now = T)
+        ledger.record(B, "theirs", rootTag = 7L, receiptId = "r4", now = T)
+
+        assertEquals(listOf("rode"), ledger.sealedUnder(A, rootTag = 7L, now = T))
+        assertTrue("no entry under it", ledger.sealedUnder(A, rootTag = 9L, now = T).isEmpty())
+    }
+
     @Test
     fun theFloorDoublesPerSameEraReSealUpToFourHours() {
         assertEquals(15 * MIN, DmReAckLedger.floorMs(0))

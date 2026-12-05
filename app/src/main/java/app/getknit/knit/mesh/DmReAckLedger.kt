@@ -190,6 +190,25 @@ class DmReAckLedger(
         ) : Read
     }
 
+    /**
+     * [authorId]'s DMs whose last receipt was sealed under the root [rootTag] names and is younger than the TTL at [now],
+     * oldest first: the ✓✓ an abandoned init of ours carried. The kind rule (or our own re-root, or a lost crossing) that
+     * abandons the init takes the ticks sealed under it along, and a locked peer had refused them unread (the stage 3 lab,
+     * F2): the caller holds these again so the ordinary flush re-seals them under the root held now. Selected by root, never
+     * by time: a tick's seal reads its clock before the lock, so a stamp can sit before the init it rode (the stage 3
+     * crypto review). Reads only: [read] still decides each one under its claim.
+     */
+    fun sealedUnder(
+        authorId: String,
+        rootTag: Long,
+        now: Long,
+    ): List<String> =
+        synchronized(this) {
+            entries.entries
+                .filter { (key, entry) -> key.authorId == authorId && entry.rootTag == rootTag && now - entry.sealedAt in 0..<ttlMs }
+                .map { it.key.ackedId }
+        }
+
     /** The entry for [authorId]'s [ackedId]: the cheap look before the rule's locked reads, and for tests. */
     fun entry(
         authorId: String,

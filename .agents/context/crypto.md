@@ -685,8 +685,45 @@ LoRa plane (2026-09.ggq4).
   writes), or raises one want when not ready. The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
   reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11); a responder re-roots only once its clock
   passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`), and only a proven, kept asker gets others'
-  `pqkeys` (`KeyExchange.answerPq`, revision 12). Regression:
-  `RatchetEnginePqTest`, `RatchetSessionsPqTest`, `PqReRootPacerTest`, `InboundPipelineTest`'s post-quantum section.
+  `pqkeys` (`KeyExchange.answerPq`, revision 12). The stage 3 lab's findings: a reset of any cause toward a `CAP_PQ`
+  or pinned peer (`sealResetDm`'s `pqCapable`) numbers past `highestLocalEpoch` and keeps receive state as the re-root
+  does — a locked peer that refused it seals on the replaced root against our old epochs — while a classical peer keeps
+  ADR 027's restart at 1 and purge; `RatchetRepository.sweepLocalEpochs` retires nothing by the acked-past rule while a
+  `prevRoot` drains; abandoning our own classical init re-holds and flushes the ✓✓ that rode it
+  by its root tag (`InboundPipeline.reAckAbandonedEra`, `DmReAckLedger.sealedUnder`, `OpenedUnder.abandonedOwnRootTag`,
+  `ResetSeal.Sealed.abandonedRootTag`; dropped toward a quiet, unaccepted peer, #377; a tick whose root moved between its seal and its record is held again, `reHoldIfRootMoved`); and each refused frame id counts once
+  (`PqRefusedFrames`, per sender), however many copies the re-open lets through; an unsigned v1 copy counts only
+  `UNSIGNED_REFUSED`. Counted is not settled: a refusal whose reset was deferred (not ready, inside the 6 h floor, a
+  reset qerd declined) stays owed per sender (`InboundPipeline.retryOwedDowngrades`) and runs its gates again, uncounted,
+  from its retry-not-before — on a copy, on `MeshManager.afterPqPin` (forced, whichever id is smaller) or on the 60 s
+  re-root tick — taking the group-only budget only on a run about to seal (refunded in a `finally` when nothing sealed).
+  Every retry reads the lock again and settles a frame from a peer no longer locked (blocked, out of every group, its
+  request ended; `onBlocked` also clears it, #329's shape); a decline backs off from 60 s doubling to the 6 h floor; an
+  owed reset expires a day after the refusal of the newest frame it carries, newest by signed time (a retry or an older
+  frame replayed keeps the anchor; declines carry over); a reset that seals settles every frame of the sender's
+  (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
+  before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
+  group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
+  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`). F4 (revisions 22, 25–30): a locked peer's unflagged
+  classical follow-up is read read-only at all three refusal sites (`RatchetEngine.lockedRemnantCandidates`,
+  `isLockedFollowUp`; the race remnant stays for any peer), its own chain under its own tag, never adopted or counted,
+  reported as `OpenDelta.remnantInit` (`OpenedUnder.remnantInitClassical`); a locked side with a confirmed post-quantum
+  session that reads a signed classical remnant newer than it (`init.at` against `establishedAt` on its own clock, Q4:
+  `InboundPipeline.remnantPostdates`) makes its own v4 `UNREADABLE` reset owed through the uncounted owed-downgrade path
+  (`InboundPipeline.oweResetOnRemnant`, `PqRemnantResets`: once per ephemeral, once per peer per 6 h, in memory). Revision
+  28 replaced revision 22's `CTL_SESSION_RESET` ask under the v4 root, which a wiped peer can't open and a heuristic
+  reset only answers with more classical re-seals. `InboundPipeline.meetsOwnInit` settles a refusal only while our own
+  post-quantum init is unconfirmed (revision 30); a confirmed root we initiated goes through `isLiveEvidence`, so a wiped
+  peer's flagged classical reset with no follow-up still gets our v4 reset. The remnant's run swaps `isLiveEvidence` for
+  Q4 on the remnant's init stamp, clamped to our clock plus the skew (revision 30) and re-checked with the lock on every
+  retry (revision 29: a moved session settles it; the owed entry expires after 24 h). It never reopens the id; past the
+  group-only budget it stays owed, deferred as a decline, rather than feeding the 3-frame heuristic (revision 29); it
+  takes the sender's owed entry over whatever its signed time (`PqOwedResets.owe`'s `takeOver`, revision 30: its copies
+  read DUPLICATE, so the entry is its only retry); and it never moves `pqDowngradeRefused` or the declined counter.
+  `PqRefusedFrames.defer` leaves a frame `settleAll` settled mid-run settled, and nothing is owed for it. F2's abandoned root tag
+  is set only for an abandoned classical init of ours. Vector: `ratchet-v1.json` `dmV4.resetTowardPqPeerKeepsEras`. Regression:
+  `RatchetEnginePqTest`, `RatchetSessionsPqTest`, `PqReRootPacerTest`, `PqRefusedFramesTest`, `RatchetRepositoryTest`,
+  `DmReAckLedgerTest`, `InboundPipelineTest`'s post-quantum section, `PqSessionLabTest`, `PqReRootLabTest`.
 
 ## Adding an entry
 

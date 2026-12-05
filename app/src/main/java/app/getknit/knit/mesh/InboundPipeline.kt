@@ -80,7 +80,10 @@ import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqOwedResets
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.pq.PqRefusedFrames
+import app.getknit.knit.mesh.crypto.pq.PqRemnantResets
 import app.getknit.knit.mesh.crypto.pq.PqResetBudget
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
@@ -232,6 +235,10 @@ class InboundPipeline(
     // Injectable wall clock for the receipt we originate (its sentAt is the frame-global custody expiry
     // anchor). Defaults to the real clock; mirrors the house convention — MeshManager, ForwardSync, AckSync.
     private val clock: () -> Long = { System.currentTimeMillis() },
+    // The wall clock the downgrade lock's v1 refusals and its owed retries read (the ratchet's floors are stamped on it, as
+    // the v2 open path takes it). Separate from [clock], which rigs pin small; a rig moves this one to stage a refusal a
+    // day later.
+    private val downgradeClock: () -> Long = { System.currentTimeMillis() },
     private val originate: suspend (RelayEnvelope) -> Unit,
     // The same choke for a frame that is our own delivery receipt. One door of its own so a rig can tell a tick from
     // content; MeshManager hands it [originate] itself since ADR 2026-10.x9fa took the long-range ranking off frames.
@@ -460,6 +467,16 @@ class InboundPipeline(
 
     // The threshold-one resets to peers kept only through a group (the pqxdh contract §8, revision 16): one budget for all.
     private val groupOnlyResets = PqResetBudget(GROUP_ONLY_RESETS_PER_HOUR)
+
+    // The floor on F4's owed reset ([oweResetOnRemnant]): once per remnant init ephemeral, once per peer per 6 h, in memory.
+    private val remnantResets = PqRemnantResets()
+
+    // The signed frames refused as a downgrade: counted once each (F5), and each settled or deferred ([onDowngradeRefused]).
+    private val refusedFrames = PqRefusedFrames(REFUSED_FRAME_SENDERS, REFUSED_FRAMES_PER_SENDER)
+
+    // Per sender, the latest refused frame whose reset is owed (deferred, [onDowngradeRefused]): what the pin and the tick
+    // retry without a copy. In memory, bounded (group-only senders out first), a day at most.
+    private val owedDowngrades = PqOwedResets<OwedDowngrade>(MAX_OWED_DOWNGRADES)
 
     /**
      * A pulled blob just landed (the [BlobExchange] `onObtained` hook): attribute it to whoever advertised
@@ -2677,13 +2694,11 @@ class InboundPipeline(
         }
         val plain = decodePlaintext(enc, peek.plaintext)
         if (heldId && plain?.ctl != null) return false
-        var abandoned: Long? = null
-        var abandonedReset = false
+        var opened: RatchetSessions.OpenedUnder? = null
         val committed =
             db.withWriteTransaction {
                 ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt) { under ->
-                    abandoned = under.abandonedOwnInitAt
-                    abandonedReset = under.abandonedOwnReset
+                    opened = under
                     if (!heldId) loraSeen.markRatchetDone(env.id)
                     if (plain != null && plain.ctl == null) applyInlineAcks(env, plain, plane)
                 }
@@ -2694,7 +2709,7 @@ class InboundPipeline(
         if (!committed) missed("the commit refused what the peek opened")
         if (committed) {
             settleOpened(env)
-            afterKindRule(env.senderId, me, abandoned, abandonedReset, reSeals = true)
+            afterKindRule(env, me, opened, reSeals = true, signed = true)
             onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
             if (!heldId) backFillThumb(env, me, plain)
         }
@@ -2800,7 +2815,7 @@ class InboundPipeline(
         if (source != null && holdGroupKeyForUnknownGroup(source, plain, me)) return
         // A reset re-seals everything unacked itself (handleCtlDm): the kind rule's re-seal would only send it twice.
         val reSealsAbandoned = plain.ctl != MessageContent.CTL_SESSION_RESET
-        val commit = v2Commit(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now, reSealsAbandoned)
+        val commit = v2Commit(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now, reSealsAbandoned, signed)
         if (plain.ctl != null) {
             handleCtlDm(env, plain, me, now, plane, commit, source, wireHeader.init?.eph)
             return
@@ -2819,20 +2834,82 @@ class InboundPipeline(
     }
 
     /**
-     * What a commit that took [peerId]'s post-quantum init over our own classical one owes (the pqxdh contract §8): the
-     * re-seal of our DMs since [abandonedAt] (unless [reSeals] is off: the peer's reset re-seals them itself), and, when that
-     * init was our own reset ([abandonedReset]), the reset's ask again ([askResetAgain]).
+     * What a commit that took the peer's post-quantum init over our own classical one owes (the pqxdh contract §8), read
+     * from [opened]: the re-seal of our DMs since its `abandonedOwnInitAt` (unless [reSeals] is off: the peer's reset
+     * re-seals them itself), the ✓✓ that rode the abandoned init ([reAckAbandonedEra], always: nothing of the peer's
+     * re-sends our ticks), when that init was our own reset (`abandonedOwnReset`), the reset's ask again
+     * ([askResetAgain]), and on a [signed] frame read under a classical remnant, F4's owed reset ([oweResetOnRemnant]).
      */
     private suspend fun afterKindRule(
-        peerId: String,
+        env: RelayEnvelope,
         me: String,
-        abandonedAt: Long?,
-        abandonedReset: Boolean,
+        opened: RatchetSessions.OpenedUnder?,
         reSeals: Boolean,
+        signed: Boolean,
     ) {
-        if (reSeals) abandonedAt?.let { resealAbandonedInit(peerId, it) }
+        if (opened == null) return
+        val peerId = env.senderId
+        val abandonedAt = opened.abandonedOwnInitAt
+        if (reSeals && abandonedAt != null) resealAbandonedInit(peerId, abandonedAt)
+        opened.abandonedOwnRootTag?.let { reAckAbandonedEra(peerId, me, it) }
         // No reset goes to a stranger (revision 10): only a kept peer is asked again.
-        if (abandonedReset && pqKeepSet().keeps(peerId)) askResetAgain(peerId, me)
+        if (opened.abandonedOwnReset && pqKeepSet().keeps(peerId)) askResetAgain(peerId, me)
+        // A classical remnant only (revision 28), and only a signed frame's: an unsigned tick is anyone's bytes on the air.
+        val remnantEph = opened.remnantInitEph?.takeIf { signed && opened.remnantInitClassical }
+        val remnantAt = opened.remnantInitAt
+        if (remnantEph != null && remnantAt != null) oweResetOnRemnant(env, me, remnantEph, remnantAt)
+    }
+
+    /**
+     * F4's owed reset (the pqxdh contract §8, revision 28, replacing revision 22's ask): a signed frame of a locked peer's
+     * just opened read-only under a classical remnant — F4's read of a refused reset's follow-up, or the race remnant (#83)
+     * — whose init is [eph] at [at]. If the flagged opener never reached us (or reached us and was settled), nothing else
+     * starts our v4 reset, since the remnant read refuses and counts nothing; a peer that wiped its state can open nothing
+     * under our post-quantum root, and its own classical reset arm only re-seals what F4 reads again, uncounted. So a side
+     * whose session is post-quantum and confirmed, on a remnant newer than that session ([remnantPostdates], Q4's clock
+     * rule), makes its own v4 `UNREADABLE` reset owed through the downgrade path, uncounted ([onDowngradeRefused] with
+     * `counts = false` and the remnant's `at`): the lock re-check, the 6 h reset floor, the group-only budget and qerd's
+     * decline, retried at the pin and on the tick. The peer adopts that reset over its own pending classical init by the
+     * kind rule, and its `CTL_SESSION_RESET` arm re-seals the peer's 24 h under the post-quantum root.
+     *
+     * At most once per remnant ephemeral and once per peer per 6 h ([PqRemnantResets], in memory). The frame is claimed in
+     * [refusedFrames] only so the settle and defer bookkeeping holds; it is no refusal, so `pqDowngradeRefused`, the declined
+     * counter and the refusal log line never move for it. A frame another run already holds ([PqRefusedFrames.Turn.NONE])
+     * is left to that run.
+     */
+    private suspend fun oweResetOnRemnant(
+        env: RelayEnvelope,
+        me: String,
+        eph: ByteArray,
+        at: Long,
+    ) {
+        val peerId = env.senderId
+        if (!pqLocked(peerId)) return
+        val session = ratchet.sessionFor(peerId) ?: return
+        val now = downgradeClock()
+        // The peer's stamp, clamped to our clock plus the skew (revision 30): a far-future `at` would otherwise read as newer
+        // than every session we move to, and keep its owed entry passing the gate on each retry after the root moved.
+        val clampedAt = minOf(at, now + Protocol.MAX_FUTURE_SKEW_MS)
+        if (!remnantPostdates(session, clampedAt)) return
+        if (!remnantResets.take(peerId, eph, now)) return
+        if (refusedFrames.claim(peerId, env.id, now) == PqRefusedFrames.Turn.NONE) return
+        Log.i(TAG, "a classical remnant from $peerId is newer than our post-quantum session: our reset is owed")
+        onDowngradeRefused(env, me, now, counts = false, remnantAt = clampedAt)
+    }
+
+    /**
+     * Whether a classical remnant whose init is stamped [at] (the peer's clock) is newer than [session], which must be
+     * post-quantum and confirmed (the pqxdh contract §8, Q4's clock rule): as that root's responder `establishedAt` is the
+     * peer's own `init.at`, compared as-is; as its initiator it is our clock, so the peer's stamp gets
+     * [Protocol.MAX_FUTURE_SKEW_MS]. Judged on the remnant's init, never the frame's `sentAt`: a DM that waited for a key
+     * is flushed under the init with its older stamp, and [isLiveEvidence]'s `sentAt` read would settle it as pre-era.
+     */
+    private fun remnantPostdates(
+        session: RatchetEngine.SessionState,
+        at: Long,
+    ): Boolean {
+        if (!session.rootIsPq || !session.confirmed) return false
+        return if (session.weAreInitiator) at + Protocol.MAX_FUTURE_SKEW_MS > session.establishedAt else at > session.establishedAt
     }
 
     /**
@@ -2869,6 +2946,40 @@ class InboundPipeline(
         }.onFailure { Log.w(TAG, "reset ask to $peerId failed: ${it.message}") }
     }
 
+    /**
+     * The ✓✓ an abandoned init of ours carried to [peerId] — sealed under [abandonedRootTag], the root of that init — held
+     * again and flushed now (the stage 3 lab, F2): a tick for a DM we read while our own classical init was pending rides
+     * that init (`sealCtl`'s first contact), a locked peer refuses it unread as a downgrade, and once the kind rule (or our
+     * own re-root, or a lost crossing) abandons the init nothing else re-sends it — the peer's DM stays unacked for good.
+     * The ordinary flush claims each id, reads the ledger (`ROOT_CHANGED`) and seals under the root we hold now, batched, or
+     * holds it again until the peer answers ours. Beside [resealAbandonedInit], which re-seals our DMs. Nothing when the
+     * init still stands (ours won). Selected by root and within the ledger's TTL ([DmReAckLedger.sealedUnder]).
+     *
+     * Toward a peer we are quiet toward — the row ours as responder, never sealed on ([RatchetSessions.neverSealed]), and the
+     * peer one the acceptance half refuses (ADR 2026-12.ajfq, #377) — the ids are dropped: a sealed ✓✓ would answer the
+     * peer's init and end [RatchetSessions.neverSealed] with no act of the user's, a held one would go out sealed, ungated,
+     * at the next root move or heal, and the legacy cleartext receipt floods and is custodied, which ajfq keeps off a DM ✓✓.
+     * Unreachable today (a side whose own init was abandoned has sealed, and `sendEpoch` never falls); the guard stays.
+     */
+    internal suspend fun reAckAbandonedEra(
+        peerId: String,
+        me: String,
+        abandonedRootTag: Long,
+    ) {
+        val current = ratchet.rootTagFor(peerId) ?: return
+        if (current == abandonedRootTag) return
+        val ids = dmReAcks.sealedUnder(peerId, abandonedRootTag, clock())
+        if (ids.isEmpty()) return
+        val session = ratchet.sessionFor(peerId)
+        if (session != null && RatchetSessions.neverSealed(session) && !acceptance(me).acceptsPeer(peerId) { groups.active() }) {
+            Log.i(TAG, "not re-acking ${ids.size} DM(s) of $peerId: quiet toward it, and the user has not accepted it")
+            return
+        }
+        Log.i(TAG, "re-acking ${ids.size} DM(s) of $peerId whose ticks rode an init of ours now abandoned")
+        ids.forEach { holdDeclinedTick(peerId, it) }
+        flushContestedTicks(peerId)
+    }
+
     /** [resealSince] for [peerId] after a commit that abandoned our classical init from [since] ([RatchetSessions.OpenedUnder]). */
     private suspend fun resealAbandonedInit(
         peerId: String,
@@ -2896,21 +3007,21 @@ class InboundPipeline(
         aad: ByteArray,
         now: Long,
         reSealsAbandoned: Boolean,
+        // False for a tick the unsigned door admitted (ADR 059): it never makes a reset owed ([oweResetOnRemnant]).
+        signed: Boolean,
     ): suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean =
         { onOpened ->
-            var abandoned: Long? = null
-            var abandonedReset = false
+            var opened: RatchetSessions.OpenedUnder? = null
             val committed =
                 db.withWriteTransaction {
                     ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, ct, aad, now, env.sentAt) { under ->
-                        abandoned = under.abandonedOwnInitAt
-                        abandonedReset = under.abandonedOwnReset
+                        opened = under
                         onOpened(under)
                     }
                 }
             if (committed) {
                 settleOpened(env)
-                afterKindRule(env.senderId, me, abandoned, abandonedReset, reSealsAbandoned)
+                afterKindRule(env, me, opened, reSealsAbandoned, signed)
                 onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
             }
             committed
@@ -4139,7 +4250,8 @@ class InboundPipeline(
         generation: Long = ratchet.rootGeneration(env.senderId),
     ) {
         val reason = dropReasonOf(outcome)
-        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) return onDowngradeDrop(env, me, now, authenticated)
+        // On [downgradeClock]: the open path's wall clock in production, a rig's staged day in tests.
+        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) return onDowngradeDrop(env, me, downgradeClock(), authenticated)
         metrics.onDropped(reason)
         // The header fields are the whole diagnosis for these: EPOCH_GONE says only "we could not find a
         // base key", and which one — our local epoch `pe`, or the signed prekey when `pe` is 0 — is what
@@ -4215,21 +4327,28 @@ class InboundPipeline(
             return
         }
         metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
-        metrics.onPqDowngradeRefused()
-        Log.w(TAG, "refused a classical init from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
-        onDowngradeRefused(env, me, now)
+        val turn = refusedFrames.claim(env.senderId, env.id, now)
+        if (turn == PqRefusedFrames.Turn.FIRST) {
+            metrics.onPqDowngradeRefused()
+            Log.w(TAG, "refused a classical init from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+        }
+        if (turn != PqRefusedFrames.Turn.NONE) onDowngradeRefused(env, me, now, counts = turn == PqRefusedFrames.Turn.FIRST)
     }
 
     /** Whether [nodeId] is locked (the pqxdh contract §8, revision 10): its post-quantum key pinned and it in the keep set. */
     private suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId) && pqKeepSet().keeps(nodeId)
 
     /**
-     * Whether [session] is a post-quantum root of our own — our v4 init still unanswered, or one the peer answered (the
-     * pqxdh contract §8, revision 11): that init is already what a locked peer must take, and it takes it, so a reset of
-     * ours on top would only re-root past it. Not our own classical init: the locked peer refuses that one too, and our
-     * reset (v4 toward a ready peer) is what ends the wait.
+     * Whether [session] is an **unconfirmed** post-quantum init of our own (the pqxdh contract §8, revisions 11 and 30): that
+     * init is already what a locked peer must take, and it takes it by the kind rule, so a reset of ours on top would only
+     * re-root past it. Not one the peer confirmed (revision 30): a peer that confirmed our root and then lost its state can
+     * no longer adopt anything of it, and its flagged classical reset — with no follow-up for F4 to read — is the only
+     * evidence we get; a confirmed root is judged by [isLiveEvidence] like any other, which still settles a re-served init
+     * from before it. Not our own classical init either: the locked peer refuses that one too, and our reset (v4 toward a
+     * ready peer) is what ends the wait.
      */
-    private fun meetsOwnInit(session: RatchetEngine.SessionState): Boolean = session.weAreInitiator && session.rootIsPq
+    private fun meetsOwnInit(session: RatchetEngine.SessionState): Boolean =
+        session.weAreInitiator && session.rootIsPq && !session.confirmed
 
     /** The drop reason a typed DM open failure is counted under ([onRatchetFailure]). */
     private fun dropReasonOf(outcome: RatchetEngine.OpenOutcome): DropReason =
@@ -4250,7 +4369,8 @@ class InboundPipeline(
      * `pqDowngradeRefused`), and true; a group v1 frame is still accepted, since a group with a pre-ratchet member
      * stays classical. A refusal feeds [onDowngradeRefused] only when its `sentAt` (the sender's clock) is at or after
      * the pin (our clock) less [Protocol.MAX_FUTURE_SKEW_MS]: a v1 DM older than the pin is the peer's past, re-served,
-     * never evidence it still downgrades.
+     * never evidence it still downgrades. An unsigned copy is refused too, but counted `UNSIGNED_REFUSED` only, with no
+     * log; a signed one counts once per frame id ([PqRefusedFrames]).
      */
     private suspend fun refusesV1Dm(
         env: RelayEnvelope,
@@ -4263,65 +4383,270 @@ class InboundPipeline(
         val pin = pqKeys.pin(env.senderId) ?: return false
         // A pinned stranger isn't locked (revision 10): its v1 DM opens as before.
         if (!pqKeepSet().keeps(env.senderId)) return false
+        // An unsigned copy is anyone's bytes on the air: refused, counted as such and nothing else, as [onDowngradeDrop]
+        // counts an unsigned init (the stage 3 security review), so a replay never moves the downgrade oracle.
+        if (!signed) {
+            metrics.onDropped(DropReason.UNSIGNED_REFUSED)
+            return true
+        }
         metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
-        metrics.onPqDowngradeRefused()
-        Log.w(TAG, "refused a v1 DM from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+        // Each frame counts once (F5).
         // The wall clock the ratchet's floors are stamped on, as the v2 open path takes it.
-        if (signed && env.sentAt >= pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS) onDowngradeRefused(env, me, System.currentTimeMillis())
+        val now = downgradeClock()
+        val turn = refusedFrames.claim(env.senderId, env.id, now)
+        if (turn == PqRefusedFrames.Turn.FIRST) {
+            metrics.onPqDowngradeRefused()
+            Log.w(TAG, "refused a v1 DM from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+        }
+        when {
+            turn == PqRefusedFrames.Turn.NONE -> {}
+
+            env.sentAt >= pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS -> {
+                onDowngradeRefused(env, me, now, counts = turn == PqRefusedFrames.Turn.FIRST)
+            }
+
+            // Older than the pin: the peer's past, re-served, never evidence. A final verdict.
+            else -> {
+                refusedFrames.settle(env.senderId, env.id)
+            }
+        }
         return true
     }
 
     /**
-     * A counted downgrade refusal from [env]'s sender (the pqxdh contract §8, revision 1, the maintainer's decision): the
-     * threshold-one post-quantum reset. Signed frames only (the caller's), and only as evidence about the session we hold
-     * now: [isLiveEvidence]'s era gate (pz9g, gcrd), so a re-served classical frame from before our own reset never fires
-     * another. Not ready toward the sender — a locked stranger whose prekey the pool evicted, or one aged past 28 days —
-     * raises one want for its `pqkeys` instead (revision 8), which the reset can follow on the next refusal once it lands.
-     * Ready, the reset goes at once within today's floors: our 6 h undecryptable floor
-     * ([RatchetSessions.downgradeResetDue]), and [sendSessionReset]'s qerd declines and the receiver's minute. It is v4,
-     * so the peer re-seals what it sent us under the new root and the refused frame's message comes back.
+     * A downgrade refusal from [env]'s sender (the pqxdh contract §8, revision 1, the maintainer's decision): the threshold-one
+     * post-quantum reset. Signed frames only (the caller's), claimed per frame ([PqRefusedFrames]): [counts] on the first
+     * copy only, which alone counts a decline; a later copy runs here only while the frame is deferred and past its
+     * retry-not-before. The gates ([downgradeGates]) end the frame one of two ways:
+     *
+     * - **Settled**, for good: a reset sealed; a final verdict (out of era — [isLiveEvidence]'s pz9g/gcrd gate, so a
+     *   re-served classical frame from before our own reset never fires another — or our own unconfirmed post-quantum init
+     *   meets it, [meetsOwnInit]); or the hand-off to the 3-frame heuristic past the group-only budget.
+     * - **Deferred**, owed ([owedDowngrades]): not ready toward the sender (one want for its `pqkeys` is raised, revision 8),
+     *   inside our 6 h undecryptable floor ([RatchetSessions.downgradeResetDue]), or a reset [sendSessionReset] declined
+     *   (qerd's minute guard after the peer adopted an init of ours, a race we won, a reclaim, or no prekey). None of
+     *   those re-seals this frame's message, so the reset stays owed: a copy at or after the retry-not-before runs the
+     *   gates again, uncounted; `MeshManager.afterPqPin` retries the owed frame as soon as we are ready, whichever id is
+     *   smaller and whether or not a copy ever comes; and its 60 s re-root tick retries what has come due. Through the
+     *   same gates each time, so a retry takes the budget only on a run about to seal, and hands it back on a decline.
+     *
+     * The reset is v4, so the peer re-seals what it sent us under the new root and the refused frame's message comes back.
+     *
+     * With [remnantAt], [env] is no refusal but a classical remnant we read (F4's owed reset, [oweResetOnRemnant]), whose
+     * init is stamped [remnantAt]: always uncounted, and remembered with the owed entry so every retry runs the remnant's
+     * gates ([downgradeGates]).
      */
     private suspend fun onDowngradeRefused(
         env: RelayEnvelope,
         me: String,
         now: Long,
+        counts: Boolean,
+        remnantAt: Long? = null,
     ) {
-        val sender = env.senderId
-        val session = ratchet.sessionFor(sender)
-        if (session != null && !isLiveEvidence(env, session, now)) {
-            Log.d(TAG, "downgrade gate: ${env.id} from $sender pre-era sentAt=${env.sentAt} establishedAt=${session.establishedAt}")
-            return
+        // A run that threw retries a minute on rather than holding its frame for good.
+        var verdict: DowngradeVerdict = DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false)
+        try {
+            verdict = downgradeGates(env, me, now, counts, remnantAt)
+        } finally {
+            val sender = env.senderId
+            when (val v = verdict) {
+                DowngradeVerdict.Settled -> {
+                    refusedFrames.settle(sender, env.id)
+                    owedDowngrades.remove(sender, env.id)
+                }
+
+                is DowngradeVerdict.Deferred -> {
+                    // A reset that sealed on another run while this one was in flight settled the frame ([PqRefusedFrames
+                    // .settleAll]): it stays settled, and nothing is owed for it.
+                    if (refusedFrames.defer(sender, env.id, v.notBefore)) {
+                        // Its signed time, clamped to our clock plus the skew, so a stamp far ahead can't hold the entry.
+                        val signedAt = minOf(env.sentAt, now + Protocol.MAX_FUTURE_SKEW_MS)
+                        val owed = OwedDowngrade(env, remnantAt)
+                        // A remnant takes the sender's entry over whatever its signed time (revision 30): its copies read
+                        // DUPLICATE, so the entry is its only way back, while a refusal's copies are refused, and retried, again.
+                        owedDowngrades.owe(
+                            sender,
+                            owed,
+                            env.id,
+                            signedAt,
+                            now,
+                            budgeted = v.budgeted,
+                            declined = v.declined,
+                            takeOver = remnantAt != null,
+                        )
+                    } else {
+                        owedDowngrades.remove(sender, env.id)
+                    }
+                }
+            }
         }
-        // Our own post-quantum init is what the peer must take (revision 11, [meetsOwnInit]): a reset of ours on top would
-        // only re-root past it.
+    }
+
+    /**
+     * An owed downgrade reset's frame ([owedDowngrades]): the refused [frame], or with [remnantAt] the classical remnant F4
+     * read, whose init's stamp the retries judge it by ([oweResetOnRemnant]).
+     */
+    private class OwedDowngrade(
+        val frame: RelayEnvelope,
+        val remnantAt: Long?,
+    )
+
+    /** What [downgradeGates] made of a refused frame: done with for good, or owed a retry from [Deferred.notBefore] on. */
+    private sealed interface DowngradeVerdict {
+        data object Settled : DowngradeVerdict
+
+        /** [declined]: a reset sealed nothing, which backs the next retry off; [budgeted]: the sender is group-only. */
+        data class Deferred(
+            val notBefore: Long,
+            val declined: Boolean,
+            val budgeted: Boolean = false,
+        ) : DowngradeVerdict
+    }
+
+    /**
+     * [onDowngradeRefused]'s gates for [env]; see there for which verdict is which. An uncounted run (a retry: a copy past
+     * its retry-not-before, the pin, the tick) reads the lock again first and settles a frame from a sender no longer
+     * locked — blocked, out of every shared group, its request ended (the stage 3 security review, the #329 shape) — and one
+     * past its [PqOwedResets.DEFAULT_TTL_MS], whose message no reset brings back.
+     *
+     * A remnant's run ([remnantAt], F4's owed reset, the pqxdh contract §8, revisions 28 and 29) swaps three gates, since its
+     * frame opened and is no refusal:
+     * - **The era:** [remnantPostdates] on the remnant's (clamped) init stamp in place of [isLiveEvidence] on the frame's
+     *   `sentAt` (the contract's Q4 rule; the two disagree on a follow-up flushed with an older stamp than its init). The
+     *   session must still be post-quantum and confirmed — so [meetsOwnInit], an unconfirmed init's gate, never holds — and
+     *   a retry after the root moved (the peer's reset adopted, our own reset sealed) settles.
+     * - **No reopen** of its id at the router: the frame opened, and its re-served copies read `DUPLICATE`, so a guard
+     *   would never clear.
+     * - **Past the group-only budget**, it is deferred as a decline (backed off), never handed to the 3-frame heuristic,
+     *   which counts frames we could not open.
+     */
+    @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // one exit per gate, as the ladder reads
+    private suspend fun downgradeGates(
+        env: RelayEnvelope,
+        me: String,
+        now: Long,
+        counts: Boolean,
+        remnantAt: Long? = null,
+    ): DowngradeVerdict {
+        val sender = env.senderId
+        if (!counts) {
+            if (!pqLocked(sender)) {
+                Log.d(TAG, "downgrade gate: ${env.id} from $sender, no longer locked: nothing owed")
+                return DowngradeVerdict.Settled
+            }
+            if (owedDowngrades.entry(sender)?.let { owedDowngrades.expired(it, now) } == true) {
+                Log.d(TAG, "downgrade gate: ${env.id} from $sender owed past a day: dropped")
+                return DowngradeVerdict.Settled
+            }
+        }
+        val session = ratchet.sessionFor(sender)
+        if (remnantAt != null) {
+            if (session == null || !remnantPostdates(session, remnantAt)) {
+                Log.d(TAG, "downgrade gate: remnant ${env.id} from $sender no longer newer than a confirmed post-quantum session")
+                return DowngradeVerdict.Settled
+            }
+        } else if (session != null && !isLiveEvidence(env, session, now)) {
+            Log.d(TAG, "downgrade gate: ${env.id} from $sender pre-era sentAt=${env.sentAt} establishedAt=${session.establishedAt}")
+            return DowngradeVerdict.Settled
+        }
+        // Our own unconfirmed post-quantum init is what the peer must take (revisions 11 and 30, [meetsOwnInit]): a reset of
+        // ours on top would only re-root past it. A remnant's run never meets it: its session is confirmed.
         if (session != null && meetsOwnInit(session)) {
             Log.d(TAG, "downgrade gate: ${env.id} from $sender meets our own init, which the peer adopts")
-            return
+            return DowngradeVerdict.Settled
         }
+        val budgeted = !isAccepted(sender, me)
         if (!PqReadiness.ready(pqOn(), pqKeys.keys(sender)?.version, clock())) {
             Log.d(TAG, "downgrade gate: not ready toward $sender, asking for its pqkeys")
             onDowngradeWant(sender)
-            return
+            return DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false, budgeted = budgeted)
         }
-        if (!ratchet.downgradeResetDue(sender, now)) return
-        // The pqxdh contract §8, revision 16: a direct contact (accepted, verified, or a DM the user wrote) gets the at-once
-        // reset uncapped; a peer kept only through a group draws on one budget shared by all of them. Past it, the 3-frame
-        // heuristic decides, and the decline is counted.
+        if (!ratchet.downgradeResetDue(sender, now)) {
+            return DowngradeVerdict.Deferred(ratchet.downgradeResetDueAt(sender), declined = false, budgeted = budgeted)
+        }
         // As for the heuristic's reset: the sender's re-seal of this very frame keeps its id, which the router would
-        // otherwise dedup for ten minutes (#347's guard). Whichever path answers below, the 3-frame fallback included.
-        reopenFrame(env.id, sender)
-        val budgeted = !isAccepted(sender, me)
+        // otherwise dedup for ten minutes (#347's guard). Whichever path answers below, the 3-frame fallback included. Not
+        // a remnant's frame, which opened.
+        if (remnantAt == null) reopenFrame(env.id, sender)
+        // The pqxdh contract §8, revision 16: a direct contact (accepted, verified, or a DM the user wrote) gets the at-once
+        // reset uncapped; a peer kept only through a group draws on one budget shared by all of them, taken only by a run
+        // about to seal. Past it, the 3-frame heuristic decides, and the decline is counted.
         if (budgeted && !groupOnlyResets.take(now)) {
-            metrics.onPqDowngradeResetDeclined()
+            if (remnantAt != null) {
+                val declines = (owedDowngrades.entry(sender)?.declines ?: 0) + 1
+                Log.d(TAG, "downgrade gate: remnant from $sender, kept only through a group, waits on the hour's resets")
+                return DowngradeVerdict.Deferred(PqOwedResets.declineRetryAt(now, declines), declined = true, budgeted = true)
+            }
+            if (counts) metrics.onPqDowngradeResetDeclined()
             Log.d(TAG, "downgrade gate: $sender is kept only through a group and the hour's resets are spent")
             maybeRequestReset(env, me, now)
-            return
+            return DowngradeVerdict.Settled
         }
-        sendSessionReset(sender, me, now, RatchetSessions.ResetCause.UNREADABLE)?.let {
-            // A reset that sealed nothing (qerd declined it) spends nothing of the shared budget (the stage 3 crypto review).
-            if (budgeted) groupOnlyResets.refund(now)
-            Log.d(TAG, "no post-quantum reset to $sender: $it")
+        var declined: String? = "the reset threw"
+        try {
+            declined = sendSessionReset(sender, me, now, RatchetSessions.ResetCause.UNREADABLE)
+        } finally {
+            // A reset that sealed nothing — declined, or thrown — spends nothing of the shared budget (the stage 3 reviews).
+            // Counted per frame, like the decline: only a first sight's refund is.
+            if (budgeted && declined != null) {
+                groupOnlyResets.refund(now)
+                if (counts) metrics.onPqGroupOnlyResetRefunded()
+            }
         }
+        if (declined == null) {
+            // One reset re-seals everything the sender sent us: nothing more is owed toward it, and no frame of theirs
+            // deferred before it may fire another — a replay of one past STRANDED_TAIL_MS reads as live evidence again.
+            owedDowngrades.remove(sender)
+            refusedFrames.settleAll(sender)
+            return DowngradeVerdict.Settled
+        }
+        val declines = (owedDowngrades.entry(sender)?.declines ?: 0) + 1
+        Log.d(TAG, "no post-quantum reset to $sender yet (decline $declines): $declined")
+        return DowngradeVerdict.Deferred(PqOwedResets.declineRetryAt(now, declines), declined = true, budgeted = budgeted)
+    }
+
+    /**
+     * Retries the owed downgrade resets ([onDowngradeRefused]): toward [only] when given, else toward every sender owed one,
+     * each through the same gates, uncounted (which re-read the lock first). [force] (our readiness toward [only] just
+     * began: `MeshManager.afterPqPin`) runs it whatever its retry-not-before; else only what has come due (`MeshManager`'s
+     * 60 s re-root tick). A frame another run holds right now is left to it; one another path settled is dropped. One
+     * sender's failure is logged and skips only that sender. [now] is the wall clock the ratchet's floors are stamped on,
+     * as the open path takes it.
+     */
+    internal suspend fun retryOwedDowngrades(
+        only: String? = null,
+        force: Boolean = false,
+        now: Long = downgradeClock(),
+    ) {
+        val owed = owedDowngrades.entries(only)
+        if (owed.isEmpty()) return
+        val me = identity.nodeId()
+        owed.forEach { (sender, entry) ->
+            runCatchingUnlessCancelled {
+                when (refusedFrames.claim(sender, entry.frameId, now, force)) {
+                    PqRefusedFrames.Turn.NONE -> {
+                        if (refusedFrames.settled(sender, entry.frameId)) owedDowngrades.remove(sender, entry.frameId)
+                    }
+
+                    else -> {
+                        onDowngradeRefused(entry.frame.frame, me, now, counts = false, remnantAt = entry.frame.remnantAt)
+                    }
+                }
+            }.onFailure { Log.w(TAG, "owed downgrade reset to $sender failed: ${it.message}") }
+        }
+    }
+
+    /** Whether [senderId]'s refused [frameId] is settled for good ([PqRefusedFrames.settled]): a test's view of the settle. */
+    @VisibleForTesting
+    internal fun refusedFrameSettled(
+        senderId: String,
+        frameId: String,
+    ): Boolean = refusedFrames.settled(senderId, frameId)
+
+    /** [nodeId] was blocked or removed: nothing is owed to it any more, and its refused frames are done with. */
+    internal fun forgetOwedDowngrades(nodeId: String) {
+        owedDowngrades.entry(nodeId)?.let { refusedFrames.settle(nodeId, it.frameId) }
+        owedDowngrades.remove(nodeId)
     }
 
     /**
@@ -4510,7 +4835,7 @@ class InboundPipeline(
         deliver: (suspend (RelayEnvelope) -> Unit)? = null,
     ): String? {
         val peer = peers.find(peerId) ?: return "no peer row"
-        if ((peer.capabilities ?: 0L) and Protocol.CAP_RATCHET == 0L) return "peer is not ratchet-capable"
+        if (!peer.carries(Protocol.CAP_RATCHET)) return "peer is not ratchet-capable"
         val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return "no pinned pubKey"
         val prekeyId = peer.prekeyId ?: return "no pinned prekey id"
         val prekeyPub = peer.prekeyPub?.let { runCatching { b64d(it) }.getOrNull() } ?: return "no pinned prekey pub"
@@ -4528,6 +4853,7 @@ class InboundPipeline(
                         aad = aad,
                         now = now,
                         cause = cause,
+                        pqCapable = peer.carries(Protocol.CAP_PQ),
                     )
             ) {
                 is RatchetSessions.ResetSeal.Sealed -> seal
@@ -4551,6 +4877,9 @@ class InboundPipeline(
         if (deliver != null) deliver(frame) else originate(frame)
         return null
     }
+
+    /** Whether this stored profile carries the capability [bit] (an absent set carries none). */
+    private fun PeerEntity.carries(bit: Long): Boolean = (capabilities ?: 0L) and bit != 0L
 
     /**
      * Unwraps + decrypts an [enc] envelope, gating the crypto-scheme and content-schema versions.
@@ -6126,7 +6455,8 @@ class InboundPipeline(
 
     /**
      * Files the signed tick [receiptId] for each of [ackIds], sealed under the root [rootTag] names at [now]: the DM ids
-     * it answers and no room rider, with the tag the seal itself returned (ADR 2026-10.8hn6, #300).
+     * it answers and no room rider, with the tag the seal itself returned (ADR 2026-10.8hn6, #300). The caller then asks
+     * [reHoldIfRootMoved], last and still under its claim.
      */
     internal fun recordDmReceipts(
         authorId: String,
@@ -6137,6 +6467,31 @@ class InboundPipeline(
     ) = ackIds.forEach {
         claimedReSealCauses.remove(authorId to it)?.let(metrics::onDmReSealed)
         dmReAcks.record(authorId, it, rootTag, receiptId, now)
+    }
+
+    /**
+     * A ✓✓ just recorded under [rootTag] while the root moved under it: held again for the flush (the stage 3 crypto
+     * review). A tick sealed under our own init leaves the lock before its record lands; if the peer's post-quantum init
+     * commits in between and the kind rule abandons that init, [reAckAbandonedEra] reads the ledger before this record and
+     * misses it, and the locked peer refuses the tick unread. Read after the record and under the claim, so one side
+     * always sees the other: the record before the re-ack's read, or the moved root after it. The id waits as a contested
+     * one does ([holdContestedDmAck]): our own release asks for the flush, which seals it under the root held then. Any
+     * root move re-holds — a reset adopted in the gap too — and costs one re-sealed tick at most. Called last on each seal
+     * path, after the ride and read bookkeeping, since its root read suspends.
+     *
+     * Toward a quiet, unaccepted responder row the flush that follows seals the ✓✓ as an answer (`answer = true`): sc3w's
+     * and ajfq's accepted cost of a DM ✓✓, since this re-answers a DM whose ✓✓ already went to that peer once. That is why
+     * it differs from [reAckAbandonedEra]'s quiet drop, whose ids rode an init of ours the peer never adopted. Neither path
+     * should be "fixed" toward the other.
+     */
+    internal suspend fun reHoldIfRootMoved(
+        authorId: String,
+        ackIds: Collection<String>,
+        rootTag: Long,
+    ) {
+        if (ackIds.isEmpty() || ratchet.rootTagFor(authorId) == rootTag) return
+        Log.i(TAG, "root with $authorId moved while ${ackIds.size} tick(s) were sealed under the old one: holding them again")
+        ackIds.forEach { holdContestedDmAck(authorId, it) }
     }
 
     /** Whether [authorId] could read a sealed receipt: a pinned bundle carrying `CAP_RATCHET` (the seal itself may still fail). */
@@ -6311,6 +6666,9 @@ class InboundPipeline(
         metrics.onReceiptRidden(riding.size)
         // Originated `relay = true`: every id whose bit it carries is told now, after the hand-off.
         reads.told(env.senderId, withReads.told, tagged.rootTag, riders = withReads.riders.size)
+        // Last, after the ride and read bookkeeping: its root read suspends, and a throw there must skip nothing. The claim
+        // it needs is still ours until [sealDmReceipt]'s `finally`.
+        reHoldIfRootMoved(env.senderId, listOf(env.id), tagged.rootTag)
         return ReceiptSeal.SENT
     }
 
@@ -7535,6 +7893,8 @@ class InboundPipeline(
      * adoption gate is what refuses it.
      */
     internal suspend fun onBlocked(nodeId: String) {
+        // A blocked peer is no longer locked: no owed downgrade reset goes to it (the stage 3 security review, #329's shape).
+        forgetOwedDowngrades(nodeId)
         val previous: String =
             db.withWriteTransaction {
                 val peer = peers.find(nodeId) ?: return@withWriteTransaction null
@@ -7894,6 +8254,18 @@ class InboundPipeline(
 
         /** Threshold-one resets an hour toward peers kept only through a group, all of them together (§8, revision 16). */
         internal const val GROUP_ONLY_RESETS_PER_HOUR = 4
+
+        // The downgrade refusals remembered to count once (F5): a refused frame's other copies come within custody's day.
+        // Per sender, so one locked fork's flood evicts only its own (the stage 3 security review).
+        private const val REFUSED_FRAME_SENDERS = 64
+        private const val REFUSED_FRAMES_PER_SENDER = 32
+
+        // The owed downgrade resets held at once, one per sender ([onDowngradeRefused]).
+        private const val MAX_OWED_DOWNGRADES = 64
+
+        // When a deferred downgrade reset may run again after a decline or while not ready: qerd's minute guard (the
+        // receiver's floor) and the want's first ask both settle within it.
+        internal const val DOWNGRADE_RETRY_MS = 60_000L
 
         /**
          * The v2 DM failures that feed the session-reset heuristic (ADR 023) — the ratchet outcomes that

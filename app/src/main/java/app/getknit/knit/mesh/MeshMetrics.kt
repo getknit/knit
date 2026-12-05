@@ -775,6 +775,7 @@ class MeshMetrics {
     private val pqPinRefused = AtomicLong()
     private val pqDowngradeRefused = AtomicLong()
     private val pqDowngradeResetDeclined = AtomicLong()
+    private val pqGroupOnlyResetRefunded = AtomicLong()
     private val presenceKeysSent = AtomicLong()
     private val presenceKeysStored = AtomicLong()
     private val presenceKeysReplaced = AtomicLong()
@@ -1135,6 +1136,15 @@ class MeshMetrics {
      */
     fun onPqDowngradeResetDeclined() {
         pqDowngradeResetDeclined.incrementAndGet()
+    }
+
+    /**
+     * A group-only peer's threshold-one reset that took a slot of the shared hourly budget and sealed nothing (a qerd
+     * decline, no prekey), so the slot went back (the stage 3 crypto review). Lets the lab tell a refunded slot from one
+     * never taken. Android-local.
+     */
+    fun onPqGroupOnlyResetRefunded() {
+        pqGroupOnlyResetRefunded.incrementAndGet()
     }
 
     /** A `CTL_PRESENCE_KEY` sealed to a linked direct contact and handed to its link (ADR 2026-11.xp6d). */
@@ -2564,6 +2574,7 @@ class MeshMetrics {
             pqPinRefused = pqPinRefused.get(),
             pqDowngradeRefused = pqDowngradeRefused.get(),
             pqDowngradeResetDeclined = pqDowngradeResetDeclined.get(),
+            pqGroupOnlyResetRefunded = pqGroupOnlyResetRefunded.get(),
             presenceKeysSent = presenceKeysSent.get(),
             presenceKeysStored = presenceKeysStored.get(),
             presenceKeysReplaced = presenceKeysReplaced.get(),
@@ -2930,6 +2941,8 @@ class MeshMetrics {
             val pqDowngradeRefused: Long = 0,
             // Revision 16: threshold-one resets a group-only peer's budget declined.
             val pqDowngradeResetDeclined: Long = 0,
+            // The stage 3 crypto review: a group-only reset's budget slot handed back because it sealed nothing.
+            val pqGroupOnlyResetRefunded: Long = 0,
             // ADR 2026-11.xp6d: presence keys sent and stored, eras replaced, our own rotations, a restored generation
             // clamped, and a restore's resets sent over a link.
             val presenceKeysSent: Long = 0,

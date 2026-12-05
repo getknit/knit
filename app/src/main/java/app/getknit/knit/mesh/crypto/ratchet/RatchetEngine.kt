@@ -16,7 +16,9 @@ import app.getknit.knit.mesh.crypto.pq.PqCrypto
  *   processed in any order, and a wholly-evicted epoch loses only itself.
  * - **Own send-epoch numbers are monotone across the roots a peer hands us** (both-initiate races, inbound
  *   replacements) and across our own post-quantum re-root, which numbers past every epoch we still hold
- *   ([initiate]'s `afterEpoch`), but **not across our own reset**: `RatchetSessions.sealResetDm` initiates afresh and
+ *   ([initiate]'s `afterEpoch`), and across our own reset toward a peer that carries `CAP_PQ` or is pinned (the stage 3
+ *   lab: such a peer may be locked and keep sealing on the root the reset replaced), but **not across our own reset
+ *   toward a peer that neither carries `CAP_PQ` nor is pinned**: there `RatchetSessions.sealResetDm` initiates afresh and
  *   restarts at 1, and the re-minted epoch replaces the dead era's key of the same number (ADR 027). So a
  *   peer's `se` is reused only when a session was reset, and two eras can hold the same number at once.
  * - **Receive state is keyed by the root that derived it** ([RecvEpoch.rootTag], [SkippedKey.rootTag];
@@ -355,6 +357,13 @@ class RatchetEngine(
          * and the caller asks again under the adopted root (the pqxdh contract §8, revision 10).
          */
         val abandonedOwnReset: Boolean = false,
+        /**
+         * The init of the read-only remnant this frame opened under — the race remnant (#83, revision 13; a v4 loser's
+         * too) or a locked peer's refused reset's unflagged follow-up (F4, revisions 22 and 25) — or null. Nothing of it is
+         * adopted, anchored or counted; on a classical one the caller weighs F4's owed reset (the pqxdh contract §8,
+         * revision 28).
+         */
+        val remnantInit: InitPayload? = null,
     )
 
     class Initiation(
@@ -615,6 +624,8 @@ class RatchetEngine(
          * ([reclaimsPrevRoot]): a frame that opens under it moves the session back to it ([reclaim]), on every rung.
          */
         val reclaims: Boolean = false,
+        /** A read-only remnant's init ([remnantCandidates], [lockedRemnantCandidates]): a frame that opens under it reports it. */
+        val remnantInit: InitPayload? = null,
     ) {
         /** The [RatchetCrypto.rootTag] its stored receive state carries. */
         val tag: Long = RatchetCrypto.rootTag(root)
@@ -843,18 +854,20 @@ class RatchetEngine(
             if (ctx.predatesSession && derivesPrevRoot(ctx, session, init, now)) return ResolvedSession(session, candidates)
             // The lock (contract §8): a classical init from a locked peer never races our own. Our init stays; the frame is
             // read under what we hold, and refused when nothing opens it.
-            if (downgrades(ctx, init)) return ResolvedSession(session, candidates, refusedDowngrade = true)
+            if (downgrades(ctx, init)) {
+                return ResolvedSession(session, candidates + lockedRemnantCandidates(ctx, header, init), refusedDowngrade = true)
+            }
             return resolveRace(ctx, session, init, now)
         }
         // A genuinely stale init (older than the session we already share) changes nothing.
-        if (init.at <= session.establishedAt) return ResolvedSession(session, candidates + remnantCandidates(ctx, header, init))
+        if (init.at <= session.establishedAt) return ResolvedSession(session, candidates + readOnlyCandidates(ctx, header, init))
         // The lock (contract §8), past the anchor and the staleness check: a classical init from a locked peer never
         // replaces the session. A late race loser's root is still read, read-only (it adopts nothing); otherwise the frame
         // is refused. Before the replacement floor, so a classical reset is refused for good rather than held and re-opened.
         // And from any peer, locked or not (the pqxdh contract §8, revision 10): a classical init never replaces a
         // post-quantum root. The caller counts the refusal only for a locked peer; a pinned stranger's is dropped uncounted.
         if (downgrades(ctx, init) || (init.pq == null && session.rootIsPq)) {
-            return ResolvedSession(session, candidates + remnantCandidates(ctx, header, init), refusedDowngrade = true)
+            return ResolvedSession(session, candidates + readOnlyCandidates(ctx, header, init), refusedDowngrade = true)
         }
         if (ctx.spkPrivForInit == null || !ctx.allowReplacement) {
             // A flagged init the floor alone refused is remembered for the verdict; the ladder still climbs (#251).
@@ -1035,8 +1048,47 @@ class RatchetEngine(
     ): List<RootCandidate> {
         val session = ctx.session ?: return emptyList()
         if (!isRemnantOf(ctx, session, init) || header.pe != 0 || ctx.spkPrivForInit == null) return emptyList()
-        return listOf(RootCandidate(respond(ctx, init), senderIsInitiator = true, active = false))
+        return listOf(RootCandidate(respond(ctx, init), senderIsInitiator = true, active = false, remnantInit = init))
     }
+
+    /**
+     * A locked peer's refused classical reset's **unflagged follow-ups**, read read-only (F4, the pqxdh contract §8, revisions
+     * 22, 25 and 26): the peer sealed them classically on the air itself, and refusing them loses their DMs whenever the
+     * flagged opener was refused first and our v4 reset went out. Offered at all three refusal sites — the race branch, the
+     * stale replay and the replacement — for a locked peer only ([OpenContext.peerLocked]); the race remnant
+     * ([remnantCandidates]) stays for any peer. Never the flagged opener itself, which the lock refuses; never a
+     * post-quantum init. Its own chain under its own root tag, as the race remnant's: nothing adopted, anchored, confirmed
+     * or counted, and a re-serve reads `DUPLICATE` on the row its first open stored.
+     */
+    private fun lockedRemnantCandidates(
+        ctx: OpenContext,
+        header: FrameHeader,
+        init: InitPayload,
+    ): List<RootCandidate> {
+        if (!isLockedFollowUp(ctx, header, init)) return emptyList()
+        return listOf(RootCandidate(respond(ctx, init), senderIsInitiator = true, active = false, remnantInit = init))
+    }
+
+    /**
+     * Whether [init] on [header] is F4's case: from a locked peer, classical and unflagged (a follow-up, never the reset
+     * itself), on the peer's first epoch against our signed prekey (`pe = 0`), whose private we still hold.
+     */
+    private fun isLockedFollowUp(
+        ctx: OpenContext,
+        header: FrameHeader,
+        init: InitPayload,
+    ): Boolean {
+        val unflaggedClassical = init.pq == null && !ctx.resetRequested
+        val againstOurPrekey = header.pe == 0 && ctx.spkPrivForInit != null
+        return ctx.peerLocked && unflaggedClassical && againstOurPrekey
+    }
+
+    /** The read-only remnant roots for [init]: the race remnant's for any peer, else a locked peer's F4 follow-up's. */
+    private fun readOnlyCandidates(
+        ctx: OpenContext,
+        header: FrameHeader,
+        init: InitPayload,
+    ): List<RootCandidate> = remnantCandidates(ctx, header, init).ifEmpty { lockedRemnantCandidates(ctx, header, init) }
 
     /**
      * Both sides initiated concurrently. Deterministic winner on both ends: the init whose initiator
@@ -1186,6 +1238,7 @@ class RatchetEngine(
                     adoptedPqRoot = candidate.active && resolved.adoptsPqInit,
                     abandonedOwnInitAt = resolved.abandonedOwnInitAt,
                     abandonedOwnReset = candidate.active && resolved.abandonedOwnReset,
+                    remnantInit = candidate.remnantInit,
                 ),
             )
         }

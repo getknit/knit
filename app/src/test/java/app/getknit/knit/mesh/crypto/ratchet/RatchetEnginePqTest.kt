@@ -302,15 +302,16 @@ class RatchetEnginePqTest {
         assertSame(OpenOutcome.Failed.DOWNGRADE_REFUSED, b.open(reset, T + 2 * 60_000L))
         assertArrayEquals("the post-quantum root stands", held.root, checkNotNull(b.session).root)
 
-        // Race: both hold an unanswered init of their own; Alice's classical one never races Bob's post-quantum one.
+        // Race: both hold an unanswered init of their own; Alice's classical one never races Bob's post-quantum one. Her
+        // unflagged frame is read read-only (F4, revisions 22 and 25): delivered, never adopted, the root and slot untouched.
         val (c, d) = pair()
         d.locked = true
         c.initiate(T, pq = false)
         d.initiate(T)
         val dRoot = checkNotNull(d.session).root
-        assertSame(OpenOutcome.Failed.DOWNGRADE_REFUSED, d.open(c.seal("crossing", T), T))
+        assertEquals("crossing", text(d.open(c.seal("crossing", T), T)))
         assertArrayEquals(dRoot, checkNotNull(d.session).root)
-        assertNull("no slot taken by the refused root", d.session?.prevRoot)
+        assertNull("no slot taken by the read-only root", d.session?.prevRoot)
     }
 
     /**

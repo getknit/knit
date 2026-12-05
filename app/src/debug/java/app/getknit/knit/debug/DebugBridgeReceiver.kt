@@ -1990,6 +1990,7 @@ class DebugBridgeReceiver :
             .put("pqPinRefused", snap.keys.pqPinRefused)
             .put("pqDowngradeRefused", snap.keys.pqDowngradeRefused)
             .put("pqDowngradeResetDeclined", snap.keys.pqDowngradeResetDeclined)
+            .put("pqGroupOnlyResetRefunded", snap.keys.pqGroupOnlyResetRefunded)
             // The advertiser's mark writes and those committed at synchronous=FULL (ADR 2026-11.xp6d, step 5b): a healthy
             // phone shows durable > 0 and notFull 0; restore failures leave a connection at FULL. Counts only.
             .put("presenceMarkWrites", snap.keys.presenceMarkWrites)

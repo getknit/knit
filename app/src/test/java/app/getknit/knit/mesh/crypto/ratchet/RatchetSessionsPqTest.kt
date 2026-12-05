@@ -575,6 +575,102 @@ class RatchetSessionsPqTest {
         }
 
     /**
+     * The stage 3 lab (F1): a classical reset toward a peer whose profile carries `CAP_PQ` takes the re-root's bookkeeping.
+     * Such a peer may be locked against us and refuse the reset as a downgrade, and then it keeps sealing on the root we
+     * replaced, against our old epoch 1. The reset used to restart at 1 — re-minting that very key — and purge our receive
+     * chains, so every such frame failed AEAD (`se=2 pe=1`). It now numbers past every epoch we hold and keeps the old era
+     * readable. A classical peer keeps ADR 027's restart at 1.
+     */
+    @Test
+    fun aResetTowardAPostQuantumPeerKeepsTheOldEraReadable() =
+        runTest {
+            val t = T + 10 * 60_000L
+            val (a, b) = pair()
+            assertEquals("hello", text(b.open(checkNotNull(a.seal("hello")))))
+            assertEquals("hi", text(a.open(checkNotNull(b.seal("hi")))))
+            val inFlight = checkNotNull(b.seal("in flight"))
+            assertEquals(1, checkNotNull(inFlight.r).pe)
+            val reset =
+                a.sessions.sealResetDm(
+                    b.nodeId,
+                    b.ik.pub,
+                    a.prekey(),
+                    "reset".toByteArray(),
+                    AAD,
+                    t,
+                    RatchetSessions.ResetCause.UNREADABLE,
+                    pqCapable = true,
+                )
+            assertTrue((reset as ResetSeal.Sealed).reRooted)
+            assertTrue("numbered past the old era", checkNotNull(a.store.session(b.nodeId)).sendEpoch > 1)
+            assertEquals("the refused peer's frame on the old root still opens", "in flight", text(a.open(inFlight, t)))
+
+            val (c, d) = pair()
+            assertEquals("hello", text(d.open(checkNotNull(c.seal("hello")))))
+            assertEquals("hi", text(c.open(checkNotNull(d.seal("hi")))))
+            val classical =
+                c.sessions.sealResetDm(d.nodeId, d.ik.pub, c.prekey(), "reset".toByteArray(), AAD, t, RatchetSessions.ResetCause.UNREADABLE)
+            assertTrue((classical as ResetSeal.Sealed).reRooted)
+            assertEquals("a classical peer's reset restarts at 1 (ADR 027)", 1, checkNotNull(c.store.session(d.nodeId)).sendEpoch)
+        }
+
+    /**
+     * The stage 3 crypto review: `MeshManager.afterPqPin` sends the owed v4 downgrade reset before a restore's reset, which
+     * then declines — the v4 reset already did its job — rather than marking first and flooring the owed one for 6 h.
+     */
+    @Test
+    fun aRestoresResetDeclinesAfterTheOwedPostQuantumReset() =
+        runTest {
+            val (a, b) = pair()
+            assertEquals("hello", text(b.open(checkNotNull(a.seal("hello")))))
+            assertEquals("hi", text(a.open(checkNotNull(b.seal("hi")))))
+            a.ready = true
+            val t = T + 10 * 60_000L
+            val owed =
+                a.sessions.sealResetDm(b.nodeId, b.ik.pub, a.prekey(), "reset".toByteArray(), AAD, t, RatchetSessions.ResetCause.UNREADABLE)
+            assertTrue((owed as ResetSeal.Sealed).reRooted)
+            assertTrue(checkNotNull(a.store.session(b.nodeId)).rootIsPq)
+            val restore =
+                a.sessions.sealResetDm(
+                    b.nodeId,
+                    b.ik.pub,
+                    a.prekey(),
+                    "restore".toByteArray(),
+                    AAD,
+                    t + 1,
+                    RatchetSessions.ResetCause.AFTER_WIPE,
+                )
+            assertEquals("a reset already went since the restore", (restore as ResetSeal.Declined).reason)
+        }
+
+    /**
+     * F2 (revision 26): only an abandoned **classical** init of ours re-sends the ticks that rode it. Both sides re-root at
+     * once and cross; Bob (the larger id) loses his own v4 re-root to Alice's. The crossing still re-seals his window, but
+     * names no abandoned root: Alice reads his losing v4 init's frames through the v4 remnant read.
+     */
+    @Test
+    fun aLostCrossingOverOurOwnV4ReRootNamesNoAbandonedRoot() =
+        runTest {
+            val (a, b) = pair()
+            assertEquals("hello", text(b.open(checkNotNull(a.seal("hello")))))
+            assertEquals("hi", text(a.open(checkNotNull(b.seal("hi")))))
+            a.ready = true
+            b.ready = true
+            val t = T + 10 * 60_000L
+            val ours = b.sessions.sealPqReRoot(a.nodeId, a.ik.pub, b.prekey(), "b".toByteArray(), AAD, t)
+            assertTrue(ours is ResetSeal.Sealed)
+            val theirs = a.sessions.sealPqReRoot(b.nodeId, b.ik.pub, a.prekey(), "a".toByteArray(), AAD, t) as ResetSeal.Sealed
+            val env = theirs.envelope
+            var under: RatchetSessions.OpenedUnder? = null
+            assertTrue(
+                b.sessions.commitOpen(b.nodeId, a.nodeId, a.ik.pub, checkNotNull(env.r), null, env.ct, AAD, t + 1) { under = it },
+            )
+            val opened = checkNotNull(under)
+            assertNotNull("the crossing re-seals the window", opened.abandonedOwnInitAt)
+            assertNull("but a v4 init of ours names no root to re-ack", opened.abandonedOwnRootTag)
+        }
+
+    /**
      * The pqxdh contract §8 (A): a re-root over our own pending classical reset carries the reset's ask (`CTL_SESSION_RESET`)
      * and re-seals our window; over our own pending classical first contact it carries `CTL_PQ_ROOT` and re-seals; over a
      * confirmed session it does neither.
@@ -591,8 +687,10 @@ class RatchetSessionsPqTest {
                     is ResetSeal.Sealed,
             )
             a.ready = true
+            val resetTag = a.sessions.rootTagFor(b.nodeId)
             val overReset = a.sessions.sealPqReRoot(b.nodeId, b.ik.pub, a.prekey(), pq, AAD, t) as ResetSeal.Sealed
             assertTrue(overReset.reSealsWindow)
+            assertEquals("names the init it abandoned", resetTag, overReset.abandonedRootTag)
             val asked = b.open(overReset.envelope, t) as OpenOutcome.Opened
             assertEquals(MessageContent.CTL_SESSION_RESET, MessageContent.decode(asked.plaintext)?.ctl)
 
@@ -610,6 +708,7 @@ class RatchetSessionsPqTest {
             e.ready = true
             val overConfirmed = e.sessions.sealPqReRoot(f.nodeId, f.ik.pub, e.prekey(), pq, AAD, t) as ResetSeal.Sealed
             assertFalse(overConfirmed.reSealsWindow)
+            assertNull(overConfirmed.abandonedRootTag)
             val plain = f.open(overConfirmed.envelope, t) as OpenOutcome.Opened
             assertEquals(MessageContent.CTL_PQ_ROOT, MessageContent.decode(plain.plaintext)?.ctl)
         }

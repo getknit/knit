@@ -147,12 +147,21 @@ class RatchetRepository(
      * restarts numbering at 1, and ranking numerically let a long-lived session's dead-era rows outrank
      * every live-era row — the cap then deleted each fresh epoch within one sweep cycle and the pair
      * relapsed into undecryptability on the reset floor's cadence, forever (ADR 027).
+     *
+     * While a replaced root drains (`prevRoot`, `prevRootExpiresAt` past [now]) the acked-past rule retires nothing. The
+     * peer's acks are on the new root and say nothing of the old one, whose frames custody and the spool still re-serve:
+     * a quiet pair's one epoch, minted two days before the re-root, met "48 h old and acked past" an hour after it and
+     * took the peer's last frame on the old root with it (the stage 3 lab, F3). The pause costs the live root nothing:
+     * every epoch it minted is younger than the drain (both stamps are this phone's clock), so none of its own could
+     * meet the 48 h rule yet. The 16-row cap and the 30-day TTL still apply.
      */
     private suspend fun sweepLocalEpochs(
         peerId: String,
         now: Long,
     ) {
-        val acked = dao.session(peerId)?.highestPeAcked ?: 0
+        val session = dao.session(peerId)
+        val draining = session?.prevRoot != null && session.prevRootExpiresAt > now
+        val acked = session?.highestPeAcked ?: 0
         val epochs = dao.localEpochsNewestFirst(peerId)
         val retire =
             epochs
@@ -160,7 +169,7 @@ class RatchetRepository(
                 .filterIndexed { droppedIndex, row ->
                     val overCap = KEEP_NEWEST_LOCAL_EPOCHS + droppedIndex >= MAX_LOCAL_EPOCHS
                     val hardExpired = now - row.createdAt >= LOCAL_EPOCH_HARD_TTL_MS
-                    val retired = row.epoch < acked && now - row.createdAt >= LOCAL_EPOCH_RETIRE_MS
+                    val retired = !draining && row.epoch < acked && now - row.createdAt >= LOCAL_EPOCH_RETIRE_MS
                     overCap || hardExpired || retired
                 }.map { it.epoch }
         if (retire.isNotEmpty()) dao.deleteLocalEpochs(peerId, retire)

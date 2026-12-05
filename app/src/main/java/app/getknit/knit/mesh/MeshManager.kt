@@ -634,6 +634,9 @@ class MeshManager(
     // DMs' re-seals and compact copies read back, and what the pipeline writes for a delivered one. Production hands the
     // Koin single the chat UI reads; a rig gets its own.
     internal val previewThumbs: PreviewThumbs = PreviewThumbs(),
+    // The sealed DM ✓✓ ledger (ADR 2026-10.8hn6), handed to the inbound pipeline. In memory, so the default is what
+    // production wants; a test seeds it to stage a tick that rode an init of ours.
+    dmReAcks: DmReAckLedger = DmReAckLedger(),
 ) : MeshController,
     TransferSignals,
     UpdateSignals,
@@ -1046,7 +1049,10 @@ class MeshManager(
             actedOn = { settings.blockList.actedOn.first() },
             recordActed = { settings.blockList.setActedOn(it) },
             onBlocked = { pipeline.onBlocked(it) },
-            onUnblocked = { pipeline.reapplyHeldProfile(it) },
+            onUnblocked = {
+                pipeline.reapplyHeldProfile(it)
+                releaseRestoreReset(it)
+            },
             onFailure = { Log.w(TAG, "block-list hook failed: ${it.message}") },
         )
 
@@ -1150,6 +1156,7 @@ class MeshManager(
     // stable field the deferred lambdas read at call time).
     private val pipeline: InboundPipeline =
         InboundPipeline(
+            dmReAcks = dmReAcks,
             carrierBlobBudgetBytes = carrierBlobBudgetBytes,
             transport = transport,
             messages = messages,
@@ -2608,6 +2615,8 @@ class MeshManager(
         settings.contactRequests.clear(requesters.filterTo(HashSet()) { it in newlyAdded || it in newlyBlocked })
         for (peer in newlyBlocked) introSync.cancel(peer)
         for (peer in newlyAdded) {
+            // A restore's reset held past the pin for a peer not kept then goes now that it is (the stage 3 reviews).
+            releaseRestoreReset(peer)
             // An intro of our own only for a standing request (a restore holds no session to answer on): with no request
             // and no session there is no init of theirs to answer, an import or a scan registers its own marked intro, and a
             // commons sighting accepts thirty members at once, whose urgent intros would evict the user's own adds.
@@ -3041,14 +3050,22 @@ class MeshManager(
     /**
      * A peer's `pqkeys` frame just pinned or moved ([InboundPipeline]'s `onPqKeysPinned`): everything that waited on our
      * readiness toward it goes now. The one-off want ends; DMs parked pendingKey under the lock flush ([flushPendingFor]); a
-     * restore's reset held for it goes, and dgj2's prekey trigger is asked again ([resetOnRestoredPeersPrekey], contract §8);
-     * and the smaller id's at-once re-root is tried ([reRootAtOnce]).
+     * downgrade reset owed to it since we refused one of its frames while not ready goes, whichever id is smaller and
+     * whether or not another copy of that frame ever comes ([InboundPipeline.retryOwedDowngrades], the stage 3 crypto
+     * review), through the same gates (the lock, the 6 h floor, the group-only budget, qerd) — before the restore's reset
+     * held for it, whose marker would floor it; dgj2's prekey trigger is asked again ([resetOnRestoredPeersPrekey],
+     * contract §8); and the smaller id's at-once re-root is tried ([reRootAtOnce]), which sends `CTL_PQ_ROOT` and so
+     * re-seals nothing — the owed reset, which does, goes first.
      */
     private suspend fun afterPqPin(peerId: String) {
         downgradeWantSet.remove(peerId)
         if (!pqReady(peerId)) return
         flushPendingFor(peerId)
-        if (restoreResetsAwaitingPq.remove(peerId)) {
+        // The owed downgrade reset first: a restore's marker over a confirmed classical session stamps our 6 h floor, which
+        // would defer it by six hours. The v4 reset does the restore's job (the peer's re-seal and seed flush), and the
+        // restore's own reset then declines ("a reset already went since the restore").
+        pipeline.retryOwedDowngrades(peerId, force = true)
+        if (takeRestoreResetOwed(peerId)) {
             pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
                 Log.i(TAG, "no session reset to $peerId after its post-quantum keys: $it")
             }
@@ -3066,7 +3083,35 @@ class MeshManager(
      * session, and the heuristic's reset (v4 toward a ready peer) re-roots them, as it did for every wiped peer before
      * dgj2's anchors.
      */
-    private val restoreResetsAwaitingPq: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    internal val restoreResetsAwaitingPq: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Takes [peerId]'s restore reset held for our readiness ([restoreResetsAwaitingPq]), true when it should go now: toward
+     * a co-member of a group we are in (blocked or not: seeds go to a blocked member, ADR 010, and this reset is what forces
+     * its seed flush past our stale ack — no more than main's immediate flood sent), or a peer in the keep set (the stage 3
+     * security review, #329's shape). Any other peer — blocked, or only a message request — keeps its hold: the hold can
+     * outlast the restore by days, and is released when the peer enters the keep set ([releaseRestoreReset], from an accept
+     * or an unblock), so its DMs since the backup are still re-sealed then, as main's immediate reset re-sealed them. In
+     * memory, bounded by the wiped peers.
+     */
+    internal suspend fun takeRestoreResetOwed(peerId: String): Boolean {
+        if (peerId !in restoreResetsAwaitingPq) return false
+        val coMember = groups.active().any { peerId in GroupMembersStore.decode(it.members) }
+        if (!coMember && !pqKeepSet().keeps(peerId)) return false
+        return restoreResetsAwaitingPq.remove(peerId)
+    }
+
+    /**
+     * Sends [peerId]'s held restore reset if it is owed and may go now ([takeRestoreResetOwed]) and we are ready toward it:
+     * the release on an accept or an unblock, which the pin found not kept. True when it went to the reset.
+     */
+    internal suspend fun releaseRestoreReset(peerId: String): Boolean {
+        if (peerId !in restoreResetsAwaitingPq || !pqReady(peerId) || !takeRestoreResetOwed(peerId)) return false
+        pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
+            Log.i(TAG, "no session reset to $peerId on its release: $it")
+        }
+        return true
+    }
 
     /** The at-once re-roots' pace ([PqReRootPacer], contract §9). */
     private val pqReRootPacer = PqReRootPacer(clock = { clock() })
@@ -3096,7 +3141,7 @@ class MeshManager(
         when (val sealed = ratchet.sealPqReRoot(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now)) {
             is RatchetSessions.ResetSeal.Sealed -> {
                 pqReRootPacer.started(peerId, ratchet.rootTagFor(peerId))
-                floodPqReRoot(peerId, id, me, now, sealed.envelope, "at once", sealed.reSealsWindow)
+                floodPqReRoot(peerId, id, me, now, sealed.envelope, "at once", sealed.abandonedRootTag)
             }
 
             is RatchetSessions.ResetSeal.Declined -> {
@@ -3131,6 +3176,9 @@ class MeshManager(
      */
     private suspend fun pqReRootTick() {
         if (!pqOn()) return
+        // Downgrade resets owed past a floor or a decline that has since ended, with no copy of the refused frame to wake
+        // them ([InboundPipeline.retryOwedDowngrades]).
+        pipeline.retryOwedDowngrades()
         pqReRootPacer.settle { peerId, tag ->
             val session = ratchet.sessionFor(peerId)
             session != null && !session.confirmed && session.weAreInitiator && RatchetCrypto.rootTag(session.root) == tag
@@ -3799,7 +3847,7 @@ class MeshManager(
             RatchetSessions.PqReRootFrame(
                 aad = MessageCrypto.header(reRootId, me, now, recipientId),
                 plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode(),
-                flood = { reRoot, reSeals -> floodPqReRoot(recipientId, reRootId, me, now, reRoot, "the next seal", reSeals) },
+                flood = { reRoot, abandoned -> floodPqReRoot(recipientId, reRootId, me, now, reRoot, "the next seal", abandoned) },
             )
         val sealed =
             ratchet.sealDmTagged(
@@ -3824,11 +3872,12 @@ class MeshManager(
 
     /**
      * Floods a sealed post-quantum re-root ([RatchetSessions.sealDmTagged]'s, or [reRootAtOnce]'s) to [peerId] under [id], the
-     * id its AAD was built with: an ordinary DM frame, custodied and spool-eligible like a reset. With [reSealsWindow] (it
-     * abandoned our own pending classical init, the pqxdh contract §8 (A)) our whole unacked 24 h window to the peer is
-     * re-sealed under the new root after it, off the send path that may be calling.
+     * id its AAD was built with: an ordinary DM frame, custodied and spool-eligible like a reset. With [abandonedRootTag] (it
+     * abandoned our own pending classical init under that root, the pqxdh contract §8 (A)) our whole unacked 24 h window to
+     * the peer is re-sealed under the new root after it, and the ✓✓ that rode the abandoned init are re-acked, off the send
+     * path that may be calling.
      */
-    @Suppress("LongParameterList") // the frame's own fields, why, and whether a re-seal follows
+    @Suppress("LongParameterList") // the frame's own fields, why, and the init it abandoned
     private suspend fun floodPqReRoot(
         peerId: String,
         id: String,
@@ -3836,7 +3885,7 @@ class MeshManager(
         now: Long,
         envelope: EncEnvelope,
         why: String,
-        reSealsWindow: Boolean,
+        abandonedRootTag: Long?,
     ) {
         Log.i(TAG, "re-rooting the session with $peerId post-quantum ($why)")
         originateSigned(
@@ -3849,11 +3898,14 @@ class MeshManager(
                 payload = WireCodec.encodePayload(ChatContent(enc = envelope)),
             ),
         )
-        if (reSealsWindow) {
+        if (abandonedRootTag != null) {
             sessionScope?.launch {
                 runRound(
                     { Log.w(TAG, "re-root re-seal to $peerId failed: ${it.message}") },
-                ) { resealSince(peerId, 0L) }
+                ) {
+                    resealSince(peerId, 0L)
+                    pipeline.reAckAbandonedEra(peerId, me, abandonedRootTag)
+                }
             }
         }
     }
@@ -5009,6 +5061,9 @@ class MeshManager(
         // filed in the 8hn6 ledger: a read rider is not a ✓✓ this path answers.
         readSync.giveBack(readRiders - tick.read)
         readSync.told(authorId, tick.read, tick.rootTag, riders = readRiders.size)
+        // A root that moved between the seal and the record (the stage 3 crypto review): held again for the flush, under the
+        // caller's claim, after the bookkeeping above since it suspends.
+        if (answer) pipeline.reHoldIfRootMoved(authorId, ackIds, tick.rootTag)
         // Its compact copies for the LoRa plane (ADR 2026-10.x9fa): the same ids, in one-packet ticks — the DM path only.
         // The DM ids alone: the room ticks riding the signed tick never air (ADR 2026-10.rp3s), and one past ten would cost
         // the compact ✓✓ a second packet.
@@ -5595,6 +5650,9 @@ class MeshManager(
             if (landed) return
         }
     }
+
+    /** The ✓✓ held for [authorId] now: read by tests. */
+    internal fun heldTicksFor(authorId: String): Set<String> = heldTicks[authorId]?.let { synchronized(it) { it.toSet() } }.orEmpty()
 
     /** Drops [ids] from [authorId]'s held ✓✓: a tick or a receipt covering them was just sealed and sent. */
     internal fun releaseHeldTicks(

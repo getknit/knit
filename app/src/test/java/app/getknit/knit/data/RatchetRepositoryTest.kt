@@ -256,6 +256,38 @@ class RatchetRepositoryTest : RoomDbTest() {
             assertNotNull(repo.localEpochPriv(peer, 6))
         }
 
+    /**
+     * The stage 3 lab (F3): while a replaced root drains, its epochs are not retired by the acked-past rule, whatever their
+     * mint time. The peer's acks past them are on the new root; its frames on the old one may still come from custody.
+     * Once the drain ends the rule applies again.
+     */
+    @Test
+    fun aDrainingRootsLocalEpochsSurviveTheAckedRetirement() =
+        runTest {
+            val peer = "peer0000"
+            val draining =
+                session(peer, sendEpoch = 6, highestPeAcked = 6).copy(
+                    prevRoot = ByteArray(32) { 9 },
+                    prevRootExpiresAt = NOW + 60 * 60_000L,
+                )
+            repo.upsertSession(draining)
+            db.ratchetDao().insertLocalEpoch(
+                RatchetLocalEpochEntity(peer, epoch = 1, priv = ByteArray(32), pub = ByteArray(32), createdAt = NOW - STALE),
+            )
+            (2..6).forEach { epoch ->
+                db.ratchetDao().insertLocalEpoch(
+                    RatchetLocalEpochEntity(peer, epoch = epoch, priv = ByteArray(32), pub = ByteArray(32), createdAt = NOW - 1),
+                )
+            }
+
+            repo.sweep(NOW)
+            assertNotNull("the draining root's epoch survives", repo.localEpochPriv(peer, 1))
+
+            repo.upsertSession(draining.copy(prevRootExpiresAt = NOW))
+            repo.sweep(NOW)
+            assertNull("retired once the drain ends", repo.localEpochPriv(peer, 1))
+        }
+
     @Test
     fun aNumberingRestartDoesNotLetDeadEraRowsStarveTheLiveEra() =
         runTest {

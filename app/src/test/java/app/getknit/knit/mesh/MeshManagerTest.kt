@@ -738,6 +738,7 @@ class MeshManagerTest {
                     val tap = rootChanges ?: return@let real
                     spyk(real).also { every { it.rootChanges } returns tap }
                 },
+            dmReAcks: DmReAckLedger = DmReAckLedger(),
         ): MeshManager =
             MeshManager(
                 transport = transport,
@@ -784,6 +785,7 @@ class MeshManagerTest {
                 groupCastsWired = groupCastsWired,
                 hereTicketed = hereTicketed,
                 postQuantum = postQuantum,
+                dmReAcks = dmReAcks,
             )
 
         /**
@@ -8589,7 +8591,7 @@ class MeshManagerTest {
                 )
             val ratchet = spyk(real)
             val armedAtSeal = CopyOnWriteArrayList<Map<String, Long>>()
-            coEvery { ratchet.sealResetDm(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            coEvery { ratchet.sealResetDm(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
                 armedAtSeal += anchors.all().associate { row -> row.peerId to row.armedUntil }
                 callOriginal()
             }
@@ -9744,9 +9746,12 @@ class MeshManagerTest {
 
             assertTrue(rig.floodedPqKeys().isEmpty())
             assertNull(pq.published)
-            val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(rig.custodiedProfiles().single().payload))
-            assertEquals(0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
-            assertNull(profile.pqv)
+            // Every profile custodied so far: a second can land between the await and the read.
+            rig.custodiedProfiles().forEach { custodied ->
+                val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(custodied.payload))
+                assertEquals(0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
+                assertNull(profile.pqv)
+            }
             rig.manager.stop()
         }
 
@@ -9765,14 +9770,142 @@ class MeshManagerTest {
             rig.await(1) { rig.custodiedProfiles().size }
 
             assertTrue(rig.floodedPqKeys().isEmpty())
-            val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(rig.custodiedProfiles().single().payload))
-            assertEquals("the bit rides only after a publish", 0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
-            assertNull(profile.pqv)
+            // Every profile custodied so far: a second can land between the await and the read (a stress run's flake).
+            rig.custodiedProfiles().forEach { custodied ->
+                val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(custodied.payload))
+                assertEquals("the bit rides only after a publish", 0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
+                assertNull(profile.pqv)
+            }
             // The next heal tries again.
             pq.signFails = false
             rig.healAndAwait(manager)
             assertEquals(1, rig.floodedPqKeys().size)
             manager.stop()
+        }
+
+    /**
+     * The stage 3 lab's F2, at the seal (the pqxdh contract §8 (A)): a re-root at our next seal over our own pending
+     * classical first contact re-acks the ✓✓ that rode that init. The ledger's entry under the abandoned init's root reaches
+     * the hold through `floodPqReRoot`'s re-ack, and the flush leaves it held, since the peer has not answered our new init.
+     */
+    @Test
+    fun aReRootAtTheSealOverOurClassicalInitReAcksTheTicksThatRodeIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            var ready = false
+            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                    pqPeer = { if (ready) readyPeer else RatchetSessions.PqPeer.CLASSICAL },
+                )
+            val ledger = DmReAckLedger()
+            val manager = rig.build(ratchet = ratchet, dmReAcks = ledger)
+            manager.start()
+
+            assertTrue(manager.sendChat("our classical first contact", recipientId = rig.bob.nodeId))
+            val ours = checkNotNull(ratchet.rootTagFor(rig.bob.nodeId))
+            ledger.record(rig.bob.nodeId, "bobs-dm", ours, "tick-under-our-init", rig.clockNow)
+            ready = true
+            assertTrue(manager.sendChat("the re-root's seal", recipientId = rig.bob.nodeId))
+            assertTrue("re-rooted", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
+
+            rig.await(1) { if ("bobs-dm" in manager.heldTicksFor(rig.bob.nodeId)) 1 else 0 }
+            manager.stop()
+        }
+
+    /**
+     * The stage 3 reviews (#329's shape, and main's restore re-seal kept): a restore's reset held for our readiness goes at
+     * the pin toward a kept peer or a group co-member, blocked or not (ADR 010); a peer blocked, or only a request, keeps
+     * its hold, which goes once it is unblocked or accepted.
+     */
+    @Test
+    fun aRestoreResetHeldForThePinGoesToAKeptPeerOrACoMemberAndWaitsForTheRest() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val me = rig.me.nodeId
+            val carol = "carol-accepted"
+            val dave = "dave-a-request"
+            val eve = "eve-blocked-member"
+            val blocked = MutableStateFlow(setOf(rig.bob.nodeId, eve))
+            val accepted = MutableStateFlow(setOf(rig.bob.nodeId, carol))
+            coEvery { rig.settings.blockedNodeIds } returns blocked
+            coEvery { rig.settings.acceptedConversations } returns accepted
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            val members = GroupMembersStore.encode(listOf(me, eve))
+            val group = GroupEntity(groupId = "g-1", name = "", members = members, createdBy = me, createdAt = 1L)
+            coEvery { rig.groups.active() } returns listOf(group)
+            rig.manager.restoreResetsAwaitingPq += listOf(rig.bob.nodeId, carol, dave, eve)
+
+            assertTrue("a kept contact", rig.manager.takeRestoreResetOwed(carol))
+            assertTrue("a blocked co-member still gets it (ADR 010)", rig.manager.takeRestoreResetOwed(eve))
+            assertFalse("blocked: held", rig.manager.takeRestoreResetOwed(rig.bob.nodeId))
+            assertFalse("only a request: held", rig.manager.takeRestoreResetOwed(dave))
+            assertEquals(setOf(rig.bob.nodeId, dave), rig.manager.restoreResetsAwaitingPq.toSet())
+
+            blocked.value = setOf(eve)
+            assertTrue("unblocked: it goes", rig.manager.takeRestoreResetOwed(rig.bob.nodeId))
+            accepted.value = setOf(rig.bob.nodeId, carol, dave)
+            assertTrue("accepted: it goes", rig.manager.takeRestoreResetOwed(dave))
+            assertTrue("every hold ended", rig.manager.restoreResetsAwaitingPq.isEmpty())
+        }
+
+    /**
+     * The release itself (the stage 3 reviews, the unit-test review): a restore's reset held for a peer blocked at the pin
+     * is not sent while the block stands, and goes — v4, flagged, once — when the unblock releases it
+     * ([MeshManager.releaseRestoreReset], the block-list watch's `onUnblocked`), with readiness toward the peer staged.
+     */
+    @Test
+    fun aRestoreResetHeldForABlockedPeerIsSentWhenTheUnblockReleasesIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val blocked = MutableStateFlow(setOf(rig.bob.nodeId))
+            coEvery { rig.settings.blockedNodeIds } returns blocked
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            coEvery { rig.groups.active() } returns emptyList()
+            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                    pqPeer = { readyPeer },
+                )
+            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
+            val idk = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }
+            manager.pqKeys.store(
+                nodeId = rig.bob.nodeId,
+                idkPub = idk,
+                version = rig.clockNow,
+                kemId = 1,
+                kemPub = bobKem,
+                signed = ByteArray(8),
+                sig = ByteArray(64),
+                now = 1L,
+            )
+            assertTrue("ready toward Bob", manager.pqReady(rig.bob.nodeId))
+            manager.restoreResetsAwaitingPq += rig.bob.nodeId
+
+            assertFalse("blocked: held", manager.releaseRestoreReset(rig.bob.nodeId))
+            assertTrue("nothing sent", rig.resetInitsTo(rig.bob).isEmpty())
+
+            blocked.value = emptySet()
+            assertTrue("unblocked: released", manager.releaseRestoreReset(rig.bob.nodeId))
+            assertEquals("the restore's reset, once", 1, rig.resetInitsTo(rig.bob).size)
+            assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
+            assertFalse("nothing left to release", manager.releaseRestoreReset(rig.bob.nodeId))
+            assertEquals(1, rig.resetInitsTo(rig.bob).size)
         }
 
     private fun profileCarriesPq(

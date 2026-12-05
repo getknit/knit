@@ -516,6 +516,9 @@ internal class RatchetPqNegatives(
  *   landed still opens (revision 15), and Bob's answer confirms the new root.
  * - `reRootOverOwnReset`: Alice's classical reset, which Bob (locked) refuses; then ready, she re-roots over it, and the
  *   re-root carries the reset's ask (`CTL_SESSION_RESET`) instead (revision 18 (b)), its epochs again past every one held.
+ * - `resetTowardPqPeerKeepsEras` (revision 25, F1): a classical reset toward a peer whose profile carries `CAP_PQ`
+ *   (`pqCapable`) numbers its send epochs past every one held and keeps receive state, so a frame Bob sealed on the old
+ *   root still opens, and Bob's answer confirms the reset's root.
  */
 internal class RatchetPqTranscripts(
     private val alice: VectorParty,
@@ -549,6 +552,7 @@ internal class RatchetPqTranscripts(
             add(v4Opening())
             add(reRoot())
             add(reRootOverOwnReset())
+            add(resetTowardPqPeerKeepsEras())
         }
 
     private fun TranscriptFrame.assertForm(
@@ -701,6 +705,55 @@ internal class RatchetPqTranscripts(
             open("alice", answer, t0 + 2 * MINUTE + 12 * SECOND, OPENED)
         }.json()
 
+    private suspend fun resetTowardPqPeerKeepsEras(): JsonObject =
+        transcript(
+            "resetTowardPqPeerKeepsEras",
+            "A classical session (Alice's v3 init, Bob's answer, Alice's epoch 2), neither side ready. Bob seals a frame on " +
+                "that root, still in flight when Alice sends a classical reset (ON_DEMAND, v2, FLAG_RESET) toward Bob, whose " +
+                "stored profile carries CAP_PQ (pqCapable): such a peer may be locked and keep sealing on the root the reset " +
+                "replaced, so the reset takes the re-root's bookkeeping (revisions 22 and 25, F1). Its send epoch is numbered " +
+                "past every local epoch she holds, max(sendEpoch, highest local epoch) + 1 = 3, never 1, and she keeps the old " +
+                "root's receive chains, so Bob's in-flight frame still opens. Bob adopts the reset (a replacement) and his " +
+                "answer under the new root confirms Alice.",
+            listOf(Draw.Key(301), Draw.Key(302), Draw.Key(303), Draw.Key(304), Draw.Key(305), Draw.Iv(306)),
+            listOf(Draw.Key(308), Draw.Key(309), Draw.Key(310)),
+        ).apply {
+            val first = seal("alice", "bob", "Hi Bob", t0, v3 = true).assertForm(EncEnvelope.VERSION_DM_V3, withInit = true)
+            open("bob", first, t0 + 5 * SECOND, OPENED)
+            val reply = seal("bob", "alice", "Hi Alice", t0 + 10 * SECOND, v3 = true)
+            open("alice", reply, t0 + 12 * SECOND, OPENED)
+            val next = seal("alice", "bob", "Good to hear from you", t0 + 15 * SECOND, v3 = true)
+            open("bob", next, t0 + 16 * SECOND, OPENED)
+            val inFlight = seal("bob", "alice", "Sealed before the reset", t0 + 30 * SECOND, v3 = true)
+            val held = checkNotNull(party("alice").store.localEpochsOf(bob.nodeId).maxOfOrNull { it.epoch })
+            val before = sendEpochOf("alice")
+            val reset =
+                checkNotNull(
+                    reset(
+                        "alice",
+                        "bob",
+                        t0 + 10 * MINUTE,
+                        RatchetSessions.ResetCause.ON_DEMAND,
+                        REROOT,
+                        decidedBy = "noFloor",
+                        pqCapable = true,
+                    ),
+                )
+            assertEquals("the reset numbers past every local epoch held", maxOf(before, held) + 1, checkNotNull(reset.enc.r).se)
+            open("alice", inFlight, t0 + 10 * MINUTE + 3 * SECOND, OPENED, note = "sealed on the old root before the reset landed")
+            open(
+                "bob",
+                reset,
+                t0 + 10 * MINUTE + 5 * SECOND,
+                OPENED,
+                onOpened = { assertEquals(MessageContent.CTL_SESSION_RESET, it?.ctl) },
+            )
+            val answer = seal("bob", "alice", "Under the reset's root", t0 + 10 * MINUTE + 10 * SECOND, v3 = true)
+            answer.assertForm(EncEnvelope.VERSION_DM_V3, withInit = false)
+            open("alice", answer, t0 + 10 * MINUTE + 12 * SECOND, OPENED)
+            assertTrue(checkNotNull(party("alice").store.sessionOf(bob.nodeId)).confirmed)
+        }.json()
+
     companion object {
         const val SECOND = 1_000L
         const val MINUTE = 60_000L
@@ -733,6 +786,15 @@ internal class RatchetPqTranscripts(
                                 "same, or CTL_SESSION_RESET over its own pending classical reset; its first send epoch is " +
                                 "max(sendEpoch, highest local epoch held) + 1",
                         ),
+                    )
+                }
+                putJsonObject("fields") {
+                    put(
+                        "pqCapable",
+                        "on a reset step, only where true: the peer's stored profile carries CAP_PQ (InboundPipeline." +
+                            "sendSessionReset's pqCapable), so the reset keeps eras as reRoot does: its send epochs are numbered past " +
+                            "every local epoch the actor holds, and it keeps its receive state. Absent is false: ADR 027's " +
+                            "restart at 1 and purge",
                     )
                 }
             }

@@ -655,7 +655,10 @@
       "ops": [
         "pinKem: from here actor is ready toward peer, holding kemPrekey (and has locked it)",
         "reRoot: actor re-roots its classical session with peer (RatchetSessions.sealPqReRoot): a v4 init with FLAG_RESET; plaintextOffered is CTL_PQ_ROOT and plaintextSealed what it sealed: the same, or CTL_SESSION_RESET over its own pending classical reset; its first send epoch is max(sendEpoch, highest local epoch held) + 1"
-      ]
+      ],
+      "fields": {
+        "pqCapable": "on a reset step, only where true: the peer's stored profile carries CAP_PQ (InboundPipeline.sendSessionReset's pqCapable), so the reset keeps eras as reRoot does: its send epochs are numbered past every local epoch the actor holds, and it keeps its receive state. Absent is false: ADR 027's restart at 1 and purge"
+      }
     }
   },
   "dm": [
@@ -44186,6 +44189,1138 @@
                 "epoch": 2,
                 "createdAt": 1756100015000,
                 "pub": "351ebb1aa49c8e09db7c76c1cfa5218313db1bf336bef8e52d633c34b3a0a801"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "resetTowardPqPeerKeepsEras",
+      "note": "A classical session (Alice's v3 init, Bob's answer, Alice's epoch 2), neither side ready. Bob seals a frame on that root, still in flight when Alice sends a classical reset (ON_DEMAND, v2, FLAG_RESET) toward Bob, whose stored profile carries CAP_PQ (pqCapable): such a peer may be locked and keep sealing on the root the reset replaced, so the reset takes the re-root's bookkeeping (revisions 22 and 25, F1). Its send epoch is numbered past every local epoch she holds, max(sendEpoch, highest local epoch) + 1 = 3, never 1, and she keeps the old root's receive chains, so Bob's in-flight frame still opens. Bob adopts the reset (a replacement) and his answer under the new root confirms Alice.",
+      "parties": {
+        "alice": {
+          "identity": "alice",
+          "nodeId": "4cgq2pnhh6p3j3afwsue3chrpi",
+          "holdsPrekeys": [
+            "aliceSpk1"
+          ],
+          "pins": {
+            "bob": "bobSpk1"
+          },
+          "holdsKemPrekeys": [
+            "aliceKem1"
+          ]
+        },
+        "bob": {
+          "identity": "bob",
+          "nodeId": "raunzp43s3sncyojiezgg7ulna",
+          "holdsPrekeys": [
+            "bobSpk1"
+          ],
+          "pins": {
+            "alice": "aliceSpk1"
+          },
+          "holdsKemPrekeys": [
+            "bobKem1"
+          ]
+        }
+      },
+      "draws": {
+        "alice": [
+          {
+            "index": 0,
+            "seed": 301,
+            "kind": "keyPair",
+            "priv": "2d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff06",
+            "pub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a"
+          },
+          {
+            "index": 1,
+            "seed": 302,
+            "kind": "keyPair",
+            "priv": "2e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f90007",
+            "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+          },
+          {
+            "index": 2,
+            "seed": 303,
+            "kind": "keyPair",
+            "priv": "2f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa0108",
+            "pub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05"
+          },
+          {
+            "index": 3,
+            "seed": 304,
+            "kind": "keyPair",
+            "priv": "30373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb0209",
+            "pub": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253"
+          },
+          {
+            "index": 4,
+            "seed": 305,
+            "kind": "keyPair",
+            "priv": "31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a",
+            "pub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24"
+          },
+          {
+            "index": 5,
+            "seed": 306,
+            "kind": "iv",
+            "iv": "323940474e555c636a71787f"
+          }
+        ],
+        "bob": [
+          {
+            "index": 0,
+            "seed": 308,
+            "kind": "keyPair",
+            "priv": "343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d",
+            "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+          },
+          {
+            "index": 1,
+            "seed": 309,
+            "kind": "keyPair",
+            "priv": "353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e",
+            "pub": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177"
+          },
+          {
+            "index": 2,
+            "seed": 310,
+            "kind": "keyPair",
+            "priv": "363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f",
+            "pub": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "step": 0,
+          "actor": "alice",
+          "op": "seal",
+          "peer": "bob",
+          "now": 1756100000000,
+          "peerPrekey": "bobSpk1",
+          "drawsUsed": [
+            0,
+            1
+          ],
+          "contentBody": "Hi Bob",
+          "plaintextSchema": "MessageContentV2",
+          "plaintext": "a10166486920426f62",
+          "frameId": "Veh7WFN5ABa7IXZ5q4UMwg",
+          "sentAt": 1756100000000,
+          "aadText": "Veh7WFN5ABa7IXZ5q4UMwg|4cgq2pnhh6p3j3afwsue3chrpi|1756100000000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "5665683757464e354142613749585a357134554d77677c3463677132706e68683670336a336166777375653363687270697c313735363130303030303030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 1,
+            "ek": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+            "pe": 0,
+            "n": 0,
+            "flags": 0,
+            "init": {
+              "eph": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "pkid": 1,
+              "at": 1756100000000
+            }
+          },
+          "nonce": "",
+          "ct": "99df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140",
+          "encEnvelope": "a5617603656e6f6e636540626374581999df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140646b657973806172a56273650162656b58207649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a62706500616e0064696e6974a3636570685820aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a64706b6964016261741b00000198dfb77900",
+          "wire": "a263736967584011adbd12852dc57eaee72ecf29fc24d7ad4143ea4a5c2259fce1ae4eff525fbbd2f1aadd0d1c816b7726de05eb6f593c3f1daad9876a387b0deb22a04200560a667369676e6564590131a664747970656463686174626964765665683757464e354142613749585a357134554d77676873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfb779006b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f616458a5a163656e63a5617603656e6f6e636540626374581999df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140646b657973806172a56273650162656b58207649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a62706500616e0064696e6974a3636570685820aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a64706b6964016261741b00000198dfb77900",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": false,
+              "weAreInitiator": true,
+              "establishedAt": 1756100000000,
+              "initEphPub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "3cf35a8c6b0ba57d60aeb75a84445c8655f14c5fd0f5a3943c25ecd585d19b50",
+              "peerBaseEpoch": 0,
+              "sendEpoch": 1,
+              "sendEpochPub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+              "sendChainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100000000,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": "13b0e8908b8f863368a1c033e0f2798b83e6686556206471413e10ee06879cb5",
+              "highestPeAcked": 0,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+              }
+            ]
+          }
+        },
+        {
+          "step": 1,
+          "actor": "bob",
+          "op": "open",
+          "peer": "alice",
+          "now": 1756100005000,
+          "opens": 0,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "Veh7WFN5ABa7IXZ5q4UMwg",
+          "sentAt": 1756100000000,
+          "aadText": "Veh7WFN5ABa7IXZ5q4UMwg|4cgq2pnhh6p3j3afwsue3chrpi|1756100000000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "5665683757464e354142613749585a357134554d77677c3463677132706e68683670336a336166777375653363687270697c313735363130303030303030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 1,
+            "ek": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+            "pe": 0,
+            "n": 0,
+            "flags": 0,
+            "init": {
+              "eph": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "pkid": 1,
+              "at": 1756100000000
+            }
+          },
+          "nonce": "",
+          "ct": "99df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140",
+          "encEnvelope": "a5617603656e6f6e636540626374581999df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140646b657973806172a56273650162656b58207649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a62706500616e0064696e6974a3636570685820aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a64706b6964016261741b00000198dfb77900",
+          "wire": "a263736967584011adbd12852dc57eaee72ecf29fc24d7ad4143ea4a5c2259fce1ae4eff525fbbd2f1aadd0d1c816b7726de05eb6f593c3f1daad9876a387b0deb22a04200560a667369676e6564590131a664747970656463686174626964765665683757464e354142613749585a357134554d77676873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfb779006b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f616458a5a163656e63a5617603656e6f6e636540626374581999df21d9b1925d7aec970e83ae80613bd5542ae7bb354c2140646b657973806172a56273650162656b58207649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a62706500616e0064696e6974a3636570685820aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a64706b6964016261741b00000198dfb77900",
+          "plaintext": "a10166486920426f62",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "peerBasePub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+              "peerBaseEpoch": 1,
+              "sendEpoch": 0,
+              "sendEpochPub": null,
+              "sendChainKeySha256": null,
+              "sendCount": 0,
+              "sendEpochStartedAt": 0,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": null,
+              "highestPeAcked": 0,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+                "lastUsedAt": 1756100005000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": []
+          }
+        },
+        {
+          "step": 2,
+          "actor": "bob",
+          "op": "seal",
+          "peer": "alice",
+          "now": 1756100010000,
+          "peerPrekey": "aliceSpk1",
+          "drawsUsed": [
+            0
+          ],
+          "contentBody": "Hi Alice",
+          "plaintextSchema": "MessageContentV2",
+          "plaintext": "a10168486920416c696365",
+          "frameId": "OeltjP1RCoY04PJCmVkCig",
+          "sentAt": 1756100010000,
+          "aadText": "OeltjP1RCoY04PJCmVkCig|raunzp43s3sncyojiezgg7ulna|1756100010000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "4f656c746a503152436f593034504a436d566b4369677c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303031303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 1,
+            "ek": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+            "pe": 1,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37",
+          "encEnvelope": "a5617603656e6f6e636540626374581b41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37646b657973806172a46273650162656b5820dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf7762706501616e00",
+          "wire": "a2637369675840a3e88a75e8fd603af28873a6577781805462b20dbfb0c7db74222605bb09b6b86f9203023fa7905977411c1806a01382d91494bdbe8dd450d710706426058609667369676e656458f5a664747970656463686174626964764f656c746a503152436f593034504a436d566b4369676873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfb7a0106b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645869a163656e63a5617603656e6f6e636540626374581b41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37646b657973806172a46273650162656b5820dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf7762706501616e00",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "peerBasePub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+              "peerBaseEpoch": 1,
+              "sendEpoch": 1,
+              "sendEpochPub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+              "sendChainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100010000,
+              "sendEpochBaseEpoch": 1,
+              "sendEpochExportSha256": "8caef20bdc831e57ec9571620b0d83b289042da8c4f7a4589d51323bfe5d64f0",
+              "highestPeAcked": 0,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+                "lastUsedAt": 1756100005000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 1,
+                "createdAt": 1756100010000,
+                "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+              }
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "actor": "alice",
+          "op": "open",
+          "peer": "bob",
+          "now": 1756100012000,
+          "opens": 2,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "OeltjP1RCoY04PJCmVkCig",
+          "sentAt": 1756100010000,
+          "aadText": "OeltjP1RCoY04PJCmVkCig|raunzp43s3sncyojiezgg7ulna|1756100010000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "4f656c746a503152436f593034504a436d566b4369677c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303031303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 1,
+            "ek": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+            "pe": 1,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37",
+          "encEnvelope": "a5617603656e6f6e636540626374581b41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37646b657973806172a46273650162656b5820dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf7762706501616e00",
+          "wire": "a2637369675840a3e88a75e8fd603af28873a6577781805462b20dbfb0c7db74222605bb09b6b86f9203023fa7905977411c1806a01382d91494bdbe8dd450d710706426058609667369676e656458f5a664747970656463686174626964764f656c746a503152436f593034504a436d566b4369676873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfb7a0106b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645869a163656e63a5617603656e6f6e636540626374581b41475889a6aaa7bb52ef5c2384a1a6dc999ee46d57413d3e837f37646b657973806172a46273650162656b5820dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf7762706501616e00",
+          "plaintext": "a10168486920416c696365",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": true,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+              "peerBaseEpoch": 1,
+              "sendEpoch": 1,
+              "sendEpochPub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a",
+              "sendChainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100000000,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": "13b0e8908b8f863368a1c033e0f2798b83e6686556206471413e10ee06879cb5",
+              "highestPeAcked": 1,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+                "lastUsedAt": 1756100012000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+              }
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "actor": "alice",
+          "op": "seal",
+          "peer": "bob",
+          "now": 1756100015000,
+          "peerPrekey": "bobSpk1",
+          "drawsUsed": [
+            2
+          ],
+          "contentBody": "Good to hear from you",
+          "plaintextSchema": "MessageContentV2",
+          "plaintext": "a10175476f6f6420746f20686561722066726f6d20796f75",
+          "frameId": "qNcXRFwPeqJccIG_gG2Vuw",
+          "sentAt": 1756100015000,
+          "aadText": "qNcXRFwPeqJccIG_gG2Vuw|4cgq2pnhh6p3j3afwsue3chrpi|1756100015000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "714e63585246775065714a636349475f6747325675777c3463677132706e68683670336a336166777375653363687270697c313735363130303031353030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 2,
+            "ek": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05",
+            "pe": 1,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2",
+          "encEnvelope": "a5617603656e6f6e6365406263745828902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2646b657973806172a46273650262656b5820f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a0562706501616e00",
+          "wire": "a263736967584076fb38aa81e1f6586aa74b0ac5eaceb2ddfd23dab218b80b2224e6a6ce9e57c62530622b4d877e617e72978f3283c5ab005b36545fc307270a252b122672c807667369676e6564590102a66474797065646368617462696476714e63585246775065714a636349475f6747325675776873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfb7b3986b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f61645876a163656e63a5617603656e6f6e6365406263745828902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2646b657973806172a46273650262656b5820f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a0562706501616e00",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": true,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+              "peerBaseEpoch": 1,
+              "sendEpoch": 2,
+              "sendEpochPub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05",
+              "sendChainKeySha256": "0e74b82f3cf42166f75b66c3bc6eb22677b1a3545d28ae7bc24667e4487f1c40",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100015000,
+              "sendEpochBaseEpoch": 1,
+              "sendEpochExportSha256": "46a55ccdb5996739c5c0a3b5c5af821e03ec405bbcf35b293418e2c683478c9e",
+              "highestPeAcked": 1,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+                "lastUsedAt": 1756100012000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 2,
+                "createdAt": 1756100015000,
+                "pub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+              }
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "actor": "bob",
+          "op": "open",
+          "peer": "alice",
+          "now": 1756100016000,
+          "opens": 4,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "qNcXRFwPeqJccIG_gG2Vuw",
+          "sentAt": 1756100015000,
+          "aadText": "qNcXRFwPeqJccIG_gG2Vuw|4cgq2pnhh6p3j3afwsue3chrpi|1756100015000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "714e63585246775065714a636349475f6747325675777c3463677132706e68683670336a336166777375653363687270697c313735363130303031353030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 2,
+            "ek": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05",
+            "pe": 1,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2",
+          "encEnvelope": "a5617603656e6f6e6365406263745828902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2646b657973806172a46273650262656b5820f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a0562706501616e00",
+          "wire": "a263736967584076fb38aa81e1f6586aa74b0ac5eaceb2ddfd23dab218b80b2224e6a6ce9e57c62530622b4d877e617e72978f3283c5ab005b36545fc307270a252b122672c807667369676e6564590102a66474797065646368617462696476714e63585246775065714a636349475f6747325675776873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfb7b3986b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f61645876a163656e63a5617603656e6f6e6365406263745828902323fb4ee4043e220b2d9e2a6c58429c5007376dde3f2f7ad77436c255693476a82efc88f30aa2646b657973806172a46273650262656b5820f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a0562706501616e00",
+          "plaintext": "a10175476f6f6420746f20686561722066726f6d20796f75",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "peerBasePub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05",
+              "peerBaseEpoch": 2,
+              "sendEpoch": 1,
+              "sendEpochPub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77",
+              "sendChainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100010000,
+              "sendEpochBaseEpoch": 1,
+              "sendEpochExportSha256": "8caef20bdc831e57ec9571620b0d83b289042da8c4f7a4589d51323bfe5d64f0",
+              "highestPeAcked": 1,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+                "lastUsedAt": 1756100005000
+              },
+              {
+                "epoch": 2,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "0e74b82f3cf42166f75b66c3bc6eb22677b1a3545d28ae7bc24667e4487f1c40",
+                "lastUsedAt": 1756100016000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 1,
+                "createdAt": 1756100010000,
+                "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+              }
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "actor": "bob",
+          "op": "seal",
+          "peer": "alice",
+          "now": 1756100030000,
+          "peerPrekey": "aliceSpk1",
+          "drawsUsed": [
+            1
+          ],
+          "contentBody": "Sealed before the reset",
+          "plaintextSchema": "MessageContentV2",
+          "plaintext": "a101775365616c6564206265666f726520746865207265736574",
+          "frameId": "B6bbFYE8yHqrR4R8kVuImQ",
+          "sentAt": 1756100030000,
+          "aadText": "B6bbFYE8yHqrR4R8kVuImQ|raunzp43s3sncyojiezgg7ulna|1756100030000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "423662624659453879487172523452386b5675496d517c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303033303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 2,
+            "ek": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177",
+            "pe": 2,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba",
+          "encEnvelope": "a5617603656e6f6e636540626374582a5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba646b657973806172a46273650262656b582068dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea2517762706502616e00",
+          "wire": "a2637369675840361f8146bdbd685a449a59c0c45ba02363a125541f5425811b2fef97b357d1e44943e17a19114c247d40386d333437c6b6b084ff4fc74ee4dc7be7b62dae4b0b667369676e6564590104a66474797065646368617462696476423662624659453879487172523452386b5675496d516873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfb7ee306b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645878a163656e63a5617603656e6f6e636540626374582a5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba646b657973806172a46273650262656b582068dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea2517762706502616e00",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100000000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "aebbb70885c8c08c5e45b09d97841b5a2fd64cc4c47174430d260d73b34f282a",
+              "peerBasePub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05",
+              "peerBaseEpoch": 2,
+              "sendEpoch": 2,
+              "sendEpochPub": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177",
+              "sendChainKeySha256": "7cfb2ddc7890940859444d8a8188c43dec4e6b6ba8e449fc051317a67e5c85f2",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100030000,
+              "sendEpochBaseEpoch": 2,
+              "sendEpochExportSha256": "4455c1aff39281a73551b66cfa8de87915d9e7a4a56262b15a402de91f656f0d",
+              "highestPeAcked": 1,
+              "prevRootSha256": null,
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 0,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "dce196a13027e15fa131e1deb96e03a4f8652e4471e18a689971bdfcddfea10d",
+                "lastUsedAt": 1756100005000
+              },
+              {
+                "epoch": 2,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "0e74b82f3cf42166f75b66c3bc6eb22677b1a3545d28ae7bc24667e4487f1c40",
+                "lastUsedAt": 1756100016000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 2,
+                "createdAt": 1756100030000,
+                "pub": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100010000,
+                "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+              }
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "actor": "alice",
+          "op": "reset",
+          "peer": "bob",
+          "now": 1756100600000,
+          "cause": "ON_DEMAND",
+          "pqCapable": true,
+          "peerPrekey": "bobSpk1",
+          "result": "REROOT",
+          "reason": null,
+          "decidedBy": "noFloor",
+          "drawsUsed": [
+            3,
+            4,
+            5
+          ],
+          "plaintextSchema": "MessageContent",
+          "plaintext": "a264626f6479606363746c01",
+          "frameId": "fB3ZHsXaVQmlF2ikPOMEwA",
+          "sentAt": 1756100600000,
+          "aadText": "fB3ZHsXaVQmlF2ikPOMEwA|4cgq2pnhh6p3j3afwsue3chrpi|1756100600000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "6642335a4873586156516d6c4632696b504f4d4577417c3463677132706e68683670336a336166777375653363687270697c313735363130303630303030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v2",
+          "v": 2,
+          "header": {
+            "se": 3,
+            "ek": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+            "pe": 0,
+            "n": 0,
+            "flags": 1,
+            "init": {
+              "eph": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "pkid": 1,
+              "at": 1756100600000
+            }
+          },
+          "nonce": "323940474e555c636a71787f",
+          "ct": "c08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c",
+          "encEnvelope": "a5617602656e6f6e63654c323940474e555c636a71787f626374581cc08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c646b657973806172a66273650362656b5820b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be2462706500616e0064696e6974a3636570685820b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df1325364706b6964016261741b00000198dfc0a0c065666c61677301",
+          "wire": "a26373696758402a5b318d34ae6c9611db383ef6f21af544bfeaa7c42c2b2c16d1634c02b3e83a1058734dc66a77546b498204a3bb9f85727b465d01b7142d1d5e2e6c8c161009667369676e6564590147a664747970656463686174626964766642335a4873586156516d6c4632696b504f4d4577416873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfc0a0c06b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f616458bba163656e63a5617602656e6f6e63654c323940474e555c636a71787f626374581cc08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c646b657973806172a66273650362656b5820b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be2462706500616e0064696e6974a3636570685820b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df1325364706b6964016261741b00000198dfc0a0c065666c61677301",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "9ef063d9bd3d950b623ae6b3e81b0f865f340132c08d67765cc3257a10102dd0",
+              "confirmed": false,
+              "weAreInitiator": true,
+              "establishedAt": 1756100600000,
+              "initEphPub": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "3cf35a8c6b0ba57d60aeb75a84445c8655f14c5fd0f5a3943c25ecd585d19b50",
+              "peerBaseEpoch": 0,
+              "sendEpoch": 3,
+              "sendEpochPub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+              "sendChainKeySha256": "b41447beafab98c1d62935158efe7328a65059062c9c940f038ee0d053e0f1bd",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100600000,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": "b22fb22a55a3d985d888b3212ee2640779f15b3170a6747f44968b0f37d238fb",
+              "highestPeAcked": 0,
+              "prevRootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "prevRootWeAreInitiator": true,
+              "prevRootExpiresAt": 1756273400000,
+              "lastResetSentAt": 1756100600000
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+                "lastUsedAt": 1756100012000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 3,
+                "createdAt": 1756100600000,
+                "pub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24"
+              },
+              {
+                "epoch": 2,
+                "createdAt": 1756100015000,
+                "pub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+              }
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "actor": "alice",
+          "op": "open",
+          "peer": "bob",
+          "now": 1756100603000,
+          "opens": 6,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "B6bbFYE8yHqrR4R8kVuImQ",
+          "sentAt": 1756100030000,
+          "aadText": "B6bbFYE8yHqrR4R8kVuImQ|raunzp43s3sncyojiezgg7ulna|1756100030000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "423662624659453879487172523452386b5675496d517c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303033303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 2,
+            "ek": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177",
+            "pe": 2,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba",
+          "encEnvelope": "a5617603656e6f6e636540626374582a5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba646b657973806172a46273650262656b582068dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea2517762706502616e00",
+          "wire": "a2637369675840361f8146bdbd685a449a59c0c45ba02363a125541f5425811b2fef97b357d1e44943e17a19114c247d40386d333437c6b6b084ff4fc74ee4dc7be7b62dae4b0b667369676e6564590104a66474797065646368617462696476423662624659453879487172523452386b5675496d516873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfb7ee306b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645878a163656e63a5617603656e6f6e636540626374582a5d9af2824fdc12108db3d71a5cc493583107fd1298119560b9d837975fda7cd86458c6ad9b5b5f1e30ba646b657973806172a46273650262656b582068dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea2517762706502616e00",
+          "plaintext": "a101775365616c6564206265666f726520746865207265736574",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "9ef063d9bd3d950b623ae6b3e81b0f865f340132c08d67765cc3257a10102dd0",
+              "confirmed": false,
+              "weAreInitiator": true,
+              "establishedAt": 1756100600000,
+              "initEphPub": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "3cf35a8c6b0ba57d60aeb75a84445c8655f14c5fd0f5a3943c25ecd585d19b50",
+              "peerBaseEpoch": 0,
+              "sendEpoch": 3,
+              "sendEpochPub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+              "sendChainKeySha256": "b41447beafab98c1d62935158efe7328a65059062c9c940f038ee0d053e0f1bd",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100600000,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": "b22fb22a55a3d985d888b3212ee2640779f15b3170a6747f44968b0f37d238fb",
+              "highestPeAcked": 0,
+              "prevRootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "prevRootWeAreInitiator": true,
+              "prevRootExpiresAt": 1756273400000,
+              "lastResetSentAt": 1756100600000
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+                "lastUsedAt": 1756100012000
+              },
+              {
+                "epoch": 2,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "7cfb2ddc7890940859444d8a8188c43dec4e6b6ba8e449fc051317a67e5c85f2",
+                "lastUsedAt": 1756100603000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 3,
+                "createdAt": 1756100600000,
+                "pub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24"
+              },
+              {
+                "epoch": 2,
+                "createdAt": 1756100015000,
+                "pub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
+              }
+            ]
+          },
+          "note": "sealed on the old root before the reset landed"
+        },
+        {
+          "step": 9,
+          "actor": "bob",
+          "op": "open",
+          "peer": "alice",
+          "now": 1756100605000,
+          "opens": 7,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "fB3ZHsXaVQmlF2ikPOMEwA",
+          "sentAt": 1756100600000,
+          "aadText": "fB3ZHsXaVQmlF2ikPOMEwA|4cgq2pnhh6p3j3afwsue3chrpi|1756100600000|raunzp43s3sncyojiezgg7ulna",
+          "aad": "6642335a4873586156516d6c4632696b504f4d4577417c3463677132706e68683670336a336166777375653363687270697c313735363130303630303030307c7261756e7a7034337333736e63796f6a69657a676737756c6e61",
+          "scheme": "v2",
+          "v": 2,
+          "header": {
+            "se": 3,
+            "ek": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+            "pe": 0,
+            "n": 0,
+            "flags": 1,
+            "init": {
+              "eph": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "pkid": 1,
+              "at": 1756100600000
+            }
+          },
+          "nonce": "323940474e555c636a71787f",
+          "ct": "c08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c",
+          "encEnvelope": "a5617602656e6f6e63654c323940474e555c636a71787f626374581cc08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c646b657973806172a66273650362656b5820b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be2462706500616e0064696e6974a3636570685820b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df1325364706b6964016261741b00000198dfc0a0c065666c61677301",
+          "wire": "a26373696758402a5b318d34ae6c9611db383ef6f21af544bfeaa7c42c2b2c16d1634c02b3e83a1058734dc66a77546b498204a3bb9f85727b465d01b7142d1d5e2e6c8c161009667369676e6564590147a664747970656463686174626964766642335a4873586156516d6c4632696b504f4d4577416873656e6465724964781a3463677132706e68683670336a336166777375653363687270696673656e7441741b00000198dfc0a0c06b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f616458bba163656e63a5617602656e6f6e63654c323940474e555c636a71787f626374581cc08504bf2392053d211d38e4a3f3b6a45a2f38a61e8860b6d7c48f6c646b657973806172a66273650362656b5820b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be2462706500616e0064696e6974a3636570685820b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df1325364706b6964016261741b00000198dfc0a0c065666c61677301",
+          "plaintext": "a264626f6479606363746c01",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "9ef063d9bd3d950b623ae6b3e81b0f865f340132c08d67765cc3257a10102dd0",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100600000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "peerBasePub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+              "peerBaseEpoch": 3,
+              "sendEpoch": 2,
+              "sendEpochPub": null,
+              "sendChainKeySha256": null,
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100030000,
+              "sendEpochBaseEpoch": 2,
+              "sendEpochExportSha256": null,
+              "highestPeAcked": 1,
+              "prevRootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 1756273405000,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 3,
+                "rootTag": "4630d16cf1342cb7",
+                "next": 1,
+                "chainKeySha256": "b41447beafab98c1d62935158efe7328a65059062c9c940f038ee0d053e0f1bd",
+                "lastUsedAt": 1756100605000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 2,
+                "createdAt": 1756100030000,
+                "pub": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100010000,
+                "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+              }
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "actor": "bob",
+          "op": "seal",
+          "peer": "alice",
+          "now": 1756100610000,
+          "peerPrekey": "aliceSpk1",
+          "drawsUsed": [
+            2
+          ],
+          "contentBody": "Under the reset's root",
+          "plaintextSchema": "MessageContentV2",
+          "plaintext": "a10176556e64657220746865207265736574277320726f6f74",
+          "frameId": "njQ7I0qAMJU2meVNFjDwkg",
+          "sentAt": 1756100610000,
+          "aadText": "njQ7I0qAMJU2meVNFjDwkg|raunzp43s3sncyojiezgg7ulna|1756100610000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "6e6a5137493071414d4a55326d65564e466a44776b677c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303631303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 3,
+            "ek": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70",
+            "pe": 3,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c",
+          "encEnvelope": "a5617603656e6f6e6365406263745829f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c646b657973806172a46273650362656b5820f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead7062706503616e00",
+          "wire": "a2637369675840e9fac233c36e7396cf75b6329fb6c552c6379c0525c756ef0e520530994b2998e14008dba25fa78cc3bc8c19a2c4e59c2f41a4d68090333707c12ad6b4e41306667369676e6564590103a664747970656463686174626964766e6a5137493071414d4a55326d65564e466a44776b676873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfc0c7d06b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645877a163656e63a5617603656e6f6e6365406263745829f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c646b657973806172a46273650362656b5820f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead7062706503616e00",
+          "state": {
+            "of": "bob",
+            "peer": "alice",
+            "session": {
+              "rootSha256": "9ef063d9bd3d950b623ae6b3e81b0f865f340132c08d67765cc3257a10102dd0",
+              "confirmed": true,
+              "weAreInitiator": false,
+              "establishedAt": 1756100600000,
+              "initEphPub": null,
+              "initPkid": 0,
+              "peerInitEphPub": "b90e3d77c78f09ac761970ac862699c9d58c632aea0a8b3d2e7bdd790df13253",
+              "peerBasePub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+              "peerBaseEpoch": 3,
+              "sendEpoch": 3,
+              "sendEpochPub": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70",
+              "sendChainKeySha256": "80743550b9b69b64f918f0f1e3c1ef04407bcada004b0e6a3a72a2b1f1ac09c3",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100610000,
+              "sendEpochBaseEpoch": 3,
+              "sendEpochExportSha256": "b17f1b2a523835291ef355d0725def8b5d89e257c56bb738d3a16cd583802a7f",
+              "highestPeAcked": 1,
+              "prevRootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "prevRootWeAreInitiator": false,
+              "prevRootExpiresAt": 1756273405000,
+              "lastResetSentAt": 0
+            },
+            "recvEpochs": [
+              {
+                "epoch": 3,
+                "rootTag": "4630d16cf1342cb7",
+                "next": 1,
+                "chainKeySha256": "b41447beafab98c1d62935158efe7328a65059062c9c940f038ee0d053e0f1bd",
+                "lastUsedAt": 1756100605000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 3,
+                "createdAt": 1756100610000,
+                "pub": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70"
+              },
+              {
+                "epoch": 2,
+                "createdAt": 1756100030000,
+                "pub": "68dc614e80773bd0ebe98fa3be0d20661502bd3f7887742c9bc294466ea25177"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100010000,
+                "pub": "dc2797000a3b6953bf3991d18ebcb0a06a4ec6e1d9b4ba5bd85920c68502bf77"
+              }
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "actor": "alice",
+          "op": "open",
+          "peer": "bob",
+          "now": 1756100612000,
+          "opens": 10,
+          "mutation": null,
+          "layer": "engine",
+          "expect": "OPENED",
+          "drop": null,
+          "dropNormative": true,
+          "resetTriggering": false,
+          "frameId": "njQ7I0qAMJU2meVNFjDwkg",
+          "sentAt": 1756100610000,
+          "aadText": "njQ7I0qAMJU2meVNFjDwkg|raunzp43s3sncyojiezgg7ulna|1756100610000|4cgq2pnhh6p3j3afwsue3chrpi",
+          "aad": "6e6a5137493071414d4a55326d65564e466a44776b677c7261756e7a7034337333736e63796f6a69657a676737756c6e617c313735363130303631303030307c3463677132706e68683670336a33616677737565336368727069",
+          "scheme": "v3",
+          "v": 3,
+          "header": {
+            "se": 3,
+            "ek": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70",
+            "pe": 3,
+            "n": 0,
+            "flags": 0,
+            "init": null
+          },
+          "nonce": "",
+          "ct": "f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c",
+          "encEnvelope": "a5617603656e6f6e6365406263745829f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c646b657973806172a46273650362656b5820f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead7062706503616e00",
+          "wire": "a2637369675840e9fac233c36e7396cf75b6329fb6c552c6379c0525c756ef0e520530994b2998e14008dba25fa78cc3bc8c19a2c4e59c2f41a4d68090333707c12ad6b4e41306667369676e6564590103a664747970656463686174626964766e6a5137493071414d4a55326d65564e466a44776b676873656e6465724964781a7261756e7a7034337333736e63796f6a69657a676737756c6e616673656e7441741b00000198dfc0c7d06b726563697069656e744964781a3463677132706e68683670336a33616677737565336368727069677061796c6f61645877a163656e63a5617603656e6f6e6365406263745829f3ad0e31858f850709865d5ef0bf38aa5b02de8551e33104e1e95e98c00a3f1fe33304cee48bd8f12c646b657973806172a46273650362656b5820f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead7062706503616e00",
+          "plaintext": "a10176556e64657220746865207265736574277320726f6f74",
+          "state": {
+            "of": "alice",
+            "peer": "bob",
+            "session": {
+              "rootSha256": "9ef063d9bd3d950b623ae6b3e81b0f865f340132c08d67765cc3257a10102dd0",
+              "confirmed": true,
+              "weAreInitiator": true,
+              "establishedAt": 1756100600000,
+              "initEphPub": null,
+              "initPkid": 1,
+              "peerInitEphPub": null,
+              "peerBasePub": "f408adb0a3ad9b658549666e1c22505ed8718cb29ab452bdc84d170566aead70",
+              "peerBaseEpoch": 3,
+              "sendEpoch": 3,
+              "sendEpochPub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24",
+              "sendChainKeySha256": "b41447beafab98c1d62935158efe7328a65059062c9c940f038ee0d053e0f1bd",
+              "sendCount": 1,
+              "sendEpochStartedAt": 1756100600000,
+              "sendEpochBaseEpoch": 0,
+              "sendEpochExportSha256": "b22fb22a55a3d985d888b3212ee2640779f15b3170a6747f44968b0f37d238fb",
+              "highestPeAcked": 3,
+              "prevRootSha256": "2112629fdb3fbf3275bc6f9ee2a1ebd1f92b46c18a23b7b732dedf6308d7bb33",
+              "prevRootWeAreInitiator": true,
+              "prevRootExpiresAt": 1756273400000,
+              "lastResetSentAt": 1756100600000
+            },
+            "recvEpochs": [
+              {
+                "epoch": 1,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "3c82fcccd05592b3041be852762e44d861dd3c21cbb3fccc530b3385f1759c45",
+                "lastUsedAt": 1756100012000
+              },
+              {
+                "epoch": 2,
+                "rootTag": "b3c941444d00b571",
+                "next": 1,
+                "chainKeySha256": "7cfb2ddc7890940859444d8a8188c43dec4e6b6ba8e449fc051317a67e5c85f2",
+                "lastUsedAt": 1756100603000
+              },
+              {
+                "epoch": 3,
+                "rootTag": "4630d16cf1342cb7",
+                "next": 1,
+                "chainKeySha256": "80743550b9b69b64f918f0f1e3c1ef04407bcada004b0e6a3a72a2b1f1ac09c3",
+                "lastUsedAt": 1756100612000
+              }
+            ],
+            "skippedKeyCount": 0,
+            "skippedKeys": [],
+            "localEpochs": [
+              {
+                "epoch": 3,
+                "createdAt": 1756100600000,
+                "pub": "b49ea8415fc5df13e0cfbb22e8c1c2c4459094ad393ca32c27bad8964a06be24"
+              },
+              {
+                "epoch": 2,
+                "createdAt": 1756100015000,
+                "pub": "f4c8827aa25bbeef6f56bdb5dfdff2d2f78ab1c7205bb511b4185828fb046a05"
+              },
+              {
+                "epoch": 1,
+                "createdAt": 1756100000000,
+                "pub": "7649b1c2f121719e286d2f52f47f4c30a33a1c0c0badb72e945cdad191b3d87a"
               }
             ]
           }

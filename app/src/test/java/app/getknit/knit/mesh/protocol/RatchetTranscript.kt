@@ -643,6 +643,8 @@ internal class Transcript(
         // The field (and floor) that decided the plan, for the file: a port keys its plan on the same one.
         decidedBy: String,
         note: String? = null,
+        // The peer's stored profile carries CAP_PQ (`InboundPipeline.sendSessionReset`'s `pqCapable`): the reset keeps eras.
+        pqCapable: Boolean = false,
     ): TranscriptFrame? {
         val floors = floorsBefore(actor, peer)
         val from = party(actor)
@@ -659,6 +661,7 @@ internal class Transcript(
                 aad = MessageCrypto.header(id, from.nodeId, at, to.nodeId),
                 now = at,
                 cause = cause,
+                pqCapable = pqCapable,
             )
         val result =
             when (seal) {
@@ -682,6 +685,8 @@ internal class Transcript(
                 put("peer", peer)
                 put("now", at)
                 put("cause", cause.name)
+                // Only where set, so no existing step moves.
+                if (pqCapable) put("pqCapable", true)
                 put("peerPrekey", pins[actor to peer]?.name)
                 put("result", result)
                 put("reason", (seal as? RatchetSessions.ResetSeal.Declined)?.reason)
