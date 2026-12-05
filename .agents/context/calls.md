@@ -164,7 +164,11 @@ lines.
   only its own frames, a chunk only for a member in the session no radio reaches, never while a re-mint is owed or under
   a key a leaver holds; on a ticket-gated spool a chunk needs a ticket or a member's `c` while a HERE or LEAVE goes
   regardless (the amendment of 2026-12-05, #380); a cast is relayed nowhere, and the radio copy behind a cast still
-  does a first copy's work.
+  does a first copy's work. **Before touching the call screen's relay notice — `ScopeSync.groupCastReach`,
+  `GroupCastReach`, `GroupRelayGap`, `GroupCastPolicy.relayGap`, `MeshManager.groupRelayGap`, `TalkLinks.groupRelayGap`,
+  `WalkieTalk.relayGap`, `groupRelayGaps` or `RelayGapNotice`:** READ C-3.15-21 and the f92p amendment that brought it — it names a
+  relay only when one is why a member out of range hears nothing, never while a re-mint or a leaver's key holds the
+  casts back.
   `BuildConfig.GROUP_MESH_CALLS`, on in every build since 2.14.0-alpha.0 and off with mesh calls
   (the slim APK; `-PgroupMeshCalls=`). A call is a session
   whose id its starter mints; members announce it by `gcall` beacons (HERE with the talk key, LEAVE with the kid), and

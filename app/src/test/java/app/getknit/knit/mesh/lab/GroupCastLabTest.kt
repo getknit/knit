@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.lab
 
 import app.getknit.knit.call.GroupJoin
+import app.getknit.knit.call.GroupRelayGap
 import app.getknit.knit.call.TalkChunk
 import app.getknit.knit.call.TalkWire
 import app.getknit.knit.mesh.TalkRadioPaths
@@ -182,6 +183,10 @@ class GroupCastLabTest {
         return session
     }
 
+    // What this node's call screen says of the relays (C-3.15-21), from the call layer's own flags as the app asks it.
+    private suspend fun LabNode.relayGap(groupId: String): GroupRelayGap? =
+        manager.groupRelayGap(groupId, groupCalls.castUnlocked(), groupCalls.castKeySafe())
+
     /** [speaker] beacons, a round at a time, until [listener] is offered [session]; whether it was. */
     private suspend fun offered(
         speaker: LabNode,
@@ -349,11 +354,13 @@ class GroupCastLabTest {
             val session = apart(alice, bob, carol, groupId)
             assertFalse("alice holds no ticket", alice.manager.castTicketed())
             assertFalse("nobody in alice's call has said it holds one", alice.groupCalls.castUnlocked())
+            assertEquals("alice's screen names the relay's ticket gate", GroupRelayGap.LOCKED, alice.relayGap(groupId))
 
             assertTrue("the offer never came through the gated relay\n${lab.report(members)}", offered(alice, carol, groupId, session))
             join(carol, session, groupId, members)
             keyAll(groupId, members)
             assertTrue("carol's HERE never unlocked alice's chunks", alice.groupCalls.castUnlocked())
+            assertNull("the relay carries the call now", alice.relayGap(groupId))
 
             burst(alice, session, b = 0, mark = 1)
             burst(carol, session, b = 0, mark = 2)
@@ -377,6 +384,8 @@ class GroupCastLabTest {
             val (alice, bob, carol) = trio(spool)
             val groupId = groupOf(alice, bob, carol)
             val session = apart(alice, bob, carol, groupId)
+            assertEquals(GroupRelayGap.LOCKED, alice.relayGap(groupId))
+            assertEquals(GroupRelayGap.LOCKED, bob.relayGap(groupId))
             val before = spool.casts.size
             repeat(DROPPED_BEACONS) { assertTrue(alice.sendGroupTalkKey(groupId)) }
             lab.await(before + DROPPED_BEACONS) { spool.casts.size }

@@ -340,6 +340,11 @@
     <string name="call_walkie_group_link_none">尚未与群成员建立无线连接</string>
     <string name="call_walkie_group_link_mesh">与群成员之间没有无线连接。正在经由其他手机传送</string>
     <string name="call_walkie_group_link_spool">与群成员之间没有无线连接。正在经由你的中继传送</string>
+    <string name="call_walkie_group_relay_gap">不在范围内的成员听不到这次通话</string>
+    <string name="call_walkie_group_relay_locked_title">你的中继没有传送这次通话</string>
+    <string name="call_walkie_group_relay_locked_body">不在 WLAN 和 Bluetooth 范围内的成员，要等拥有 Knit Anywhere 的人加入后才能听到，因为只有通话中有人拥有 Knit Anywhere 时，你的中继才会传送通话。进入范围的人现在就能听到。</string>
+    <string name="call_walkie_group_relay_no_casts_title">你的中继不传送通话</string>
+    <string name="call_walkie_group_relay_no_casts_body">这个群使用的中继只传送消息，不传送通话，因此不在 WLAN 和 Bluetooth 范围内的成员听不到这次通话。进入范围的人可以听到。</string>
     <string name="call_walkie_headset_note">使用 Bluetooth 耳机时，声音可能断断续续。扬声器会更清晰。</string>
     <string name="call_walkie_headset_speaker">使用扬声器</string>
     <string name="call_talk_recording">正在讲话 %1$d:%2$02d</string>

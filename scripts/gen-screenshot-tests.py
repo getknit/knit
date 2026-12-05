@@ -106,11 +106,13 @@ CUSTOM = {
 # the layout rule; `context/testing.md` the audit. A sheet or a dialog is not a screen here: the audit draws a sheet's
 # body as tall as its content and a dialog not at all, so neither can be squeezed in it.
 WORST_CASE = {
-    # The walkie's controls under a long name, the link notice and a two-line talk line; a group's participant strip;
-    # the transcript's card where they leave it no room; the caller's card against the answer buttons (GitHub #62).
+    # The walkie's controls under a long name, the link notice and a two-line talk line; a group's participant strip and
+    # its relay notice; the transcript's card where they leave it no room; the caller's card against the answer buttons
+    # (GitHub #62).
     "CallScreen": [
         "CallScreenWalkieCrowdedPreview",
         "CallScreenWalkieGroupUnlinkedPreview",
+        "CallScreenWalkieGroupRelayLockedPreview",
         "CallScreenWalkieGroupTranscriptPreview",
         "CallScreenCallerContextPreview",
     ],

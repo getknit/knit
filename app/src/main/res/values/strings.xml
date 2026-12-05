@@ -448,6 +448,14 @@
     <string name="call_walkie_group_link_none">No radio link to anyone in the group yet</string>
     <string name="call_walkie_group_link_mesh">No radio link to anyone in the group. Going through other phones</string>
     <string name="call_walkie_group_link_spool">No radio link to anyone in the group. Going through your relay</string>
+    <!-- A group mesh call's notice when its relays carry it to none of the members out of Wi-Fi and Bluetooth range
+         (docs/VOICE_CALLS.md C-3.15-21); a tap opens one of the two explanations below. Knit Anywhere is the thank-you
+         supporters get, never a product, plan or account: no "get", "buy", "upgrade" or "subscribe", no price or link. -->
+    <string name="call_walkie_group_relay_gap">Members out of range can\'t hear this call</string>
+    <string name="call_walkie_group_relay_locked_title">Your relays aren\'t carrying this call</string>
+    <string name="call_walkie_group_relay_locked_body">Members out of Wi-Fi and Bluetooth range hear it once someone with Knit Anywhere joins, since your relays carry calls only when someone in the call has it. Anyone who comes into range hears it now.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Your relays don\'t carry calls</string>
+    <string name="call_walkie_group_relay_no_casts_body">This group\'s relays carry its messages, not calls, so members out of Wi-Fi and Bluetooth range can\'t hear this one. Anyone who comes into range hears it.</string>
     <string name="call_walkie_headset_note">Audio can break up on a Bluetooth headset. The speaker is clearer.</string>
     <string name="call_walkie_headset_speaker">Use speaker</string>
     <!-- While the talk button is held: minutes, then seconds, "Talking 0:07". -->

@@ -356,6 +356,11 @@
     <string name="call_walkie_group_link_none">Aún sin enlace por radio con nadie del grupo</string>
     <string name="call_walkie_group_link_mesh">Sin enlace por radio con nadie del grupo. Va a través de otros teléfonos</string>
     <string name="call_walkie_group_link_spool">Sin enlace por radio con nadie del grupo. Va por tu retransmisor</string>
+    <string name="call_walkie_group_relay_gap">Los miembros fuera de alcance no oyen esta llamada</string>
+    <string name="call_walkie_group_relay_locked_title">Tus retransmisores no llevan esta llamada</string>
+    <string name="call_walkie_group_relay_locked_body">Los miembros fuera del alcance de Wi-Fi y Bluetooth la oirán cuando se una alguien con Knit Anywhere, porque tus retransmisores solo llevan llamadas cuando alguien en la llamada lo tiene. Quien llegue al alcance la oye de inmediato.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Tus retransmisores no llevan llamadas</string>
+    <string name="call_walkie_group_relay_no_casts_body">Los retransmisores de este grupo llevan sus mensajes, no llamadas, así que los miembros fuera del alcance de Wi-Fi y Bluetooth no pueden oír esta. Quien llegue al alcance la oye.</string>
     <string name="call_walkie_headset_note">El audio puede cortarse con auriculares Bluetooth. Por el altavoz se oye mejor.</string>
     <string name="call_walkie_headset_speaker">Usar altavoz</string>
     <string name="call_talk_recording">Hablando %1$d:%2$02d</string>

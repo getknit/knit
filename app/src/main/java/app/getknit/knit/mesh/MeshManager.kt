@@ -13,6 +13,7 @@ import app.getknit.knit.badge.sha256
 import app.getknit.knit.call.CallSignals
 import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCastPolicy
+import app.getknit.knit.call.GroupRelayGap
 import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.SessionKey
 import app.getknit.knit.call.TalkKey
@@ -152,6 +153,7 @@ import app.getknit.knit.mesh.spool.CommonsStore
 import app.getknit.knit.mesh.spool.DeviceKeyring
 import app.getknit.knit.mesh.spool.DmScopeAnchors
 import app.getknit.knit.mesh.spool.FreeKeyJournal
+import app.getknit.knit.mesh.spool.GroupCastReach
 import app.getknit.knit.mesh.spool.GroupRootPolicy
 import app.getknit.knit.mesh.spool.GroupRootStore
 import app.getknit.knit.mesh.spool.GroupScopeRoots
@@ -7640,6 +7642,31 @@ class MeshManager(
         unlocked: Boolean,
         keySafe: Boolean,
     ): Boolean = groupCastsWired && keySafe && scopeSync?.canCastGroup(groupId, unlocked) == true && !groupRemintOwed(groupId)
+
+    /**
+     * Whether the call screen says group [groupId]'s relays are why its members out of range hear nothing, and why
+     * (docs/VOICE_CALLS.md C-3.15-21, [GroupCastPolicy.relayGap]): no connected spool hosting the group's scope would carry
+     * a chunk ([ScopeSync.groupCastReach] with [unlocked]), one of them for want of a ticket or none carrying casts, while
+     * some current member has no radio path and is not on the lane. [unlocked] and [keySafe] are the call layer's
+     * ([GroupCastPolicy.Ask]). The spools are asked first, lock-free: the group's row and the re-mint are read only when
+     * one of them is the reason.
+     */
+    suspend fun groupRelayGap(
+        groupId: String,
+        unlocked: Boolean,
+        keySafe: Boolean,
+    ): GroupRelayGap? {
+        if (!groupCastsWired) return null
+        val reach = scopeSync?.groupCastReach(groupId, unlocked) ?: return null
+        if (reach == GroupCastReach.CARRIED || reach == GroupCastReach.NONE) return null
+        val group = heldGroupInfo(groupId) ?: return null
+        val onLane = groupLane?.takeIf { it.up }?.onLane.orEmpty()
+        val me = identity.nodeId()
+        val unreached = currentMembers(group).any { it != me && !groupRadioPath(it) && it !in onLane }
+        // The re-mint is a database read: asked last, only when nothing else has ruled the notice out.
+        if (!unreached || !keySafe) return null
+        return GroupCastPolicy.relayGap(reach, unreached = true, keySafe = true, remintOwed = groupRemintOwed(groupId))
+    }
 
     // A group walkie frame signed at ttl [GROUP_CALL_TTL]: its sender's neighbours relay it once (the router caps it there too).
     private fun signedOneHop(env: RelayEnvelope): WireEnvelope {

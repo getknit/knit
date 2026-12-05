@@ -340,6 +340,11 @@
     <string name="call_walkie_group_link_none">Belum ada koneksi radio ke anggota grup</string>
     <string name="call_walkie_group_link_mesh">Tidak ada koneksi radio ke anggota grup. Melalui ponsel lain</string>
     <string name="call_walkie_group_link_spool">Tidak ada koneksi radio ke anggota grup. Melalui relai Anda</string>
+    <string name="call_walkie_group_relay_gap">Anggota di luar jangkauan tidak dapat mendengar panggilan ini</string>
+    <string name="call_walkie_group_relay_locked_title">Relai Anda tidak membawa panggilan ini</string>
+    <string name="call_walkie_group_relay_locked_body">Anggota di luar jangkauan Wi-Fi dan Bluetooth akan mendengarnya setelah seseorang yang memiliki Knit Anywhere bergabung, karena relai Anda hanya membawa panggilan jika seseorang dalam panggilan memilikinya. Siapa pun yang masuk ke jangkauan langsung mendengarnya.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Relai Anda tidak membawa panggilan</string>
+    <string name="call_walkie_group_relay_no_casts_body">Relai grup ini membawa pesannya, bukan panggilan, jadi anggota di luar jangkauan Wi-Fi dan Bluetooth tidak dapat mendengar panggilan ini. Siapa pun yang masuk ke jangkauan dapat mendengarnya.</string>
     <string name="call_walkie_headset_note">Audio bisa putus-putus di headset Bluetooth. Suara speaker lebih jernih.</string>
     <string name="call_walkie_headset_speaker">Gunakan speaker</string>
     <string name="call_talk_recording">Berbicara %1$d:%2$02d</string>

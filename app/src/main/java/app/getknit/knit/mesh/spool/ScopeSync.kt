@@ -286,6 +286,15 @@ class TurnIssue(
 )
 
 /**
+ * Whether a group mesh call's chunks would cross the spools now, and if not whether a spool is the reason
+ * ([ScopeSync.groupCastReach], docs/VOICE_CALLS.md C-3.15-21). In order of precedence: some connected spool hosting the
+ * group's current scope would carry a chunk ([CARRIED]); one would, but gates casts by ticket and nobody holds one
+ * ([LOCKED]); the ones hosting it carry no casts at all ([NO_CASTS]); or none hosting it is connected and subscribed
+ * ([NONE]).
+ */
+enum class GroupCastReach { CARRIED, LOCKED, NO_CASTS, NONE }
+
+/**
  * The Internet plane: `docs/SPOOL_PROTOCOL.md`'s member half. A custody-plane sibling of
  * [app.getknit.knit.mesh.ForwardSync] — deliberately **not** a third `MeshTransport`, because that seam
  * is peer-addressed and radio-shaped while a scope has no neighbors (ADR 019).
@@ -800,6 +809,21 @@ class ScopeSync(
         if (!groupCasts) return false
         val scope = groupCastScope(groupId) ?: return false
         return workers.values.any { it.canCast(scope, unlocked || beacon) }
+    }
+
+    /**
+     * Why [groupId]'s call chunks would or would not cross the spools now, [unlocked] as [canCastGroup] takes it: the
+     * best of what each connected spool hosting the group's current scope says ([GroupCastReach]), for the call screen
+     * to say when a spool is why members out of range hear nothing (C-3.15-21). [GroupCastReach.NONE] with group casts
+     * off or no such scope. Lock-free and synchronous, like [canCastGroup].
+     */
+    fun groupCastReach(
+        groupId: String,
+        unlocked: Boolean,
+    ): GroupCastReach {
+        if (!groupCasts) return GroupCastReach.NONE
+        val scope = groupCastScope(groupId) ?: return GroupCastReach.NONE
+        return workers.values.minOfOrNull { it.castReach(scope, unlocked) } ?: GroupCastReach.NONE
     }
 
     /**
@@ -1535,6 +1559,25 @@ class ScopeSync(
         ): Boolean {
             val conn = connection ?: return false
             return scope.belongsAt(url) && spoolDigests.containsKey(scope.idHex) && conn.canCast(scope.idHex, peerTicketed)
+        }
+
+        /**
+         * What this worker's live connection says of a group call's chunk for [scope] ([groupCastReach]): nothing unless
+         * it is ready and [carries] the scope; no casts where its hello advertised none; carried where [canCast] holds
+         * with [unlocked]; else locked where its hello gates casts by ticket.
+         */
+        fun castReach(
+            scope: Scope,
+            unlocked: Boolean,
+        ): GroupCastReach {
+            val conn = connection?.takeIf { it.isReady } ?: return GroupCastReach.NONE
+            return when {
+                !carries(scope) -> GroupCastReach.NONE
+                conn.cast == null -> GroupCastReach.NO_CASTS
+                canCast(scope, unlocked) -> GroupCastReach.CARRIED
+                conn.gated(SpoolTicket.FL_CAST) -> GroupCastReach.LOCKED
+                else -> GroupCastReach.NONE
+            }
         }
 
         /** Whether this worker's live connection carries [scope]: it lives here and its SUB was answered. */

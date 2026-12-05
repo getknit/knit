@@ -33,6 +33,7 @@ import app.getknit.knit.call.GroupLaneController
 import app.getknit.knit.call.GroupLaneMesh
 import app.getknit.knit.call.GroupLaneSecurity
 import app.getknit.knit.call.GroupLaneTicket
+import app.getknit.knit.call.GroupRelayGap
 import app.getknit.knit.call.IceProbe
 import app.getknit.knit.call.LaneFitness
 import app.getknit.knit.call.OverridingTurnSource
@@ -872,6 +873,12 @@ private fun Scope.talkLinks(): TalkLinks =
             if (!GROUP_CASTS_WIRED) return false
             val calls = getOrNull<GroupCallManager>() ?: return false
             return get<MeshManager>().groupCastsNow(groupId, calls.castUnlocked(), calls.castKeySafe())
+        }
+
+        override suspend fun groupRelayGap(groupId: String): GroupRelayGap? {
+            if (!GROUP_CASTS_WIRED) return null
+            val calls = getOrNull<GroupCallManager>() ?: return null
+            return get<MeshManager>().groupRelayGap(groupId, calls.castUnlocked(), calls.castKeySafe())
         }
     }
 

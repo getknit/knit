@@ -364,6 +364,11 @@
     <string name="call_walkie_group_link_none">Радіозв’язку з учасниками групи ще немає</string>
     <string name="call_walkie_group_link_mesh">Немає радіозв’язку з учасниками групи. Передаємо через інші телефони</string>
     <string name="call_walkie_group_link_spool">Немає радіозв’язку з учасниками групи. Передаємо через ваш ретранслятор</string>
+    <string name="call_walkie_group_relay_gap">Учасники поза зоною дії не чують цей дзвінок</string>
+    <string name="call_walkie_group_relay_locked_title">Ваші ретранслятори не передають цей дзвінок</string>
+    <string name="call_walkie_group_relay_locked_body">Учасники поза зоною дії Wi-Fi і Bluetooth почують його, щойно приєднається хтось із Knit Anywhere, бо ваші ретранслятори передають дзвінки лише тоді, коли Knit Anywhere є в когось у дзвінку. Хто опиниться в зоні дії, чує його вже зараз.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Ваші ретранслятори не передають дзвінки</string>
+    <string name="call_walkie_group_relay_no_casts_body">Ретранслятори цієї групи передають її повідомлення, але не дзвінки, тому учасники поза зоною дії Wi-Fi і Bluetooth не чують цей дзвінок. Хто опиниться в зоні дії, чує його.</string>
     <string name="call_walkie_headset_note">У Bluetooth-гарнітурі звук може перериватися. Через гучномовець чути краще.</string>
     <string name="call_walkie_headset_speaker">Увімкнути гучномовець</string>
     <string name="call_talk_recording">Ви говорите %1$d:%2$02d</string>

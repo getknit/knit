@@ -356,6 +356,11 @@
     <string name="call_walkie_group_link_none">Aucune liaison radio avec les membres du groupe pour l’instant</string>
     <string name="call_walkie_group_link_mesh">Pas de liaison radio avec les membres du groupe. Passage par d’autres téléphones</string>
     <string name="call_walkie_group_link_spool">Pas de liaison radio avec les membres du groupe. Passage par votre relais</string>
+    <string name="call_walkie_group_relay_gap">Les membres hors de portée n’entendent pas cet appel</string>
+    <string name="call_walkie_group_relay_locked_title">Vos relais ne transportent pas cet appel</string>
+    <string name="call_walkie_group_relay_locked_body">Les membres hors de portée Wi-Fi et Bluetooth l’entendront dès qu’une personne disposant de Knit Anywhere le rejoindra, car vos relais ne transportent les appels que si quelqu’un dans l’appel en dispose. Toute personne qui arrive à portée l’entend dès maintenant.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Vos relais ne transportent pas les appels</string>
+    <string name="call_walkie_group_relay_no_casts_body">Les relais de ce groupe transportent ses messages, mais pas les appels : les membres hors de portée Wi-Fi et Bluetooth ne peuvent donc pas entendre celui-ci. Toute personne qui arrive à portée l’entend.</string>
     <string name="call_walkie_headset_note">Le son peut être haché avec un casque Bluetooth. Le haut-parleur est plus clair.</string>
     <string name="call_walkie_headset_speaker">Haut-parleur</string>
     <string name="call_talk_recording">Vous parlez %1$d:%2$02d</string>

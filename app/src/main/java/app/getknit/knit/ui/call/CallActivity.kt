@@ -54,7 +54,9 @@ import androidx.compose.material.icons.outlined.BluetoothAudio
 import androidx.compose.material.icons.outlined.ClosedCaption
 import androidx.compose.material.icons.outlined.ClosedCaptionDisabled
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.RecordVoiceOver
@@ -64,6 +66,7 @@ import androidx.compose.material.icons.outlined.SignalCellularAlt2Bar
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.WifiCalling3
 import androidx.compose.material.icons.outlined.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconToggleButton
@@ -135,6 +138,7 @@ import app.getknit.knit.call.Captions
 import app.getknit.knit.call.CaptureWatch
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallState
+import app.getknit.knit.call.GroupRelayGap
 import app.getknit.knit.call.SttModelState
 import app.getknit.knit.call.SystemCallSync
 import app.getknit.knit.call.TalkCue
@@ -342,6 +346,7 @@ class CallActivity :
         val talk by (walkie?.talk ?: NO_TALK).collectAsState()
         val handsFree by (walkie?.handsFree ?: NO_HANDS_FREE).collectAsState()
         val link by (walkie?.link ?: NO_LINK).collectAsState()
+        val relayGap by (walkie?.relayGap ?: NO_RELAY_GAP).collectAsState(initial = null)
         val routing by system.routing.collectAsState()
         val lines by (transcriber?.lines ?: NO_LINES).collectAsState()
         // A group session's transcript names each line's speaker as the chat does (ADR 2026-11.ry36).
@@ -387,6 +392,7 @@ class CallActivity :
             onRoute = { route -> lifecycleScope.launch { system.request(route) } },
             talk = talk,
             link = link,
+            relayGap = relayGap,
             onTalk = { lifecycleScope.launch { walkie?.press() } },
             onTalkSend = { lifecycleScope.launch { walkie?.release() } },
             onTalkCancel = { lifecycleScope.launch { walkie?.cancel() } },
@@ -497,6 +503,7 @@ private val TalkSize = 120.dp
 private val NO_TALK = MutableStateFlow<Talk>(Talk.Idle())
 private val NO_HANDS_FREE = MutableStateFlow(false)
 private val NO_LINK = MutableStateFlow<TalkLink?>(null)
+private val NO_RELAY_GAP = MutableStateFlow<GroupRelayGap?>(null)
 private val NO_SPEAKER = MutableStateFlow<String?>(null)
 private val NO_GROUP_SESSION = MutableStateFlow<GroupCallState?>(null)
 private val NO_LINES = MutableStateFlow<List<TranscriptLine>>(emptyList())
@@ -544,6 +551,8 @@ internal fun CallScreen(
     clock: () -> Long = System::currentTimeMillis,
     talk: Talk = Talk.Idle(),
     link: TalkLink? = null,
+    // Why a group session's relays reach none of its members out of range (C-3.15-21); null when they do.
+    relayGap: GroupRelayGap? = null,
     onTalk: () -> Unit = {},
     onTalkSend: () -> Unit = {},
     onTalkCancel: () -> Unit = {},
@@ -727,6 +736,7 @@ internal fun CallScreen(
                         speaking,
                         talk,
                         link,
+                        relayGap,
                         routing,
                         onHangUp,
                         onRoute,
@@ -1282,6 +1292,7 @@ private fun WalkieControls(
     speaking: String?,
     talk: Talk,
     link: TalkLink?,
+    relayGap: GroupRelayGap?,
     routing: CallRouting?,
     onHangUp: () -> Unit,
     onRoute: (CallAudioRoute) -> Unit,
@@ -1293,8 +1304,17 @@ private fun WalkieControls(
 ) {
     TalkEndHaptic(talk)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        if (link != null && link != TalkLink.DIRECT) {
+        // A group session whose relays reach nobody out of range says why (C-3.15-21); with nobody in range either, that
+        // notice stands in for "no radio link yet", which would promise a link the relays will not make.
+        val gap = relayGap.takeIf { state.group != null }
+        val nobodyInRange = link == null || link == TalkLink.NONE
+        val gapStandsIn = gap != null && nobodyInRange
+        if (link != null && link != TalkLink.DIRECT && !gapStandsIn) {
             LinkNotice(link, name, group = state.group != null)
+            Spacer(Modifier.height(12.dp))
+        }
+        if (gap != null) {
+            RelayGapNotice(gap, state.id, nobodyInRange)
             Spacer(Modifier.height(12.dp))
         }
         // Dismissed for the rest of this session: a headset kept after the note is the user's choice (#362).
@@ -1441,6 +1461,71 @@ private fun LinkNotice(
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
+    }
+}
+
+/**
+ * A group session's note that its relays reach none of its members out of range, and why (docs/VOICE_CALLS.md
+ * C-3.15-21): the relays carry calls only for ticket holders and nobody in the call holds one, or they carry no calls.
+ * A tap opens the reason, as a photo the relays will not take does in the chat. In the error colours when [nobodyInRange],
+ * since then nobody hears the call at all. The dialog stays open across a rotation, for this [session] only.
+ */
+@Composable
+private fun RelayGapNotice(
+    gap: GroupRelayGap,
+    session: String,
+    nobodyInRange: Boolean,
+) {
+    var explained by rememberSaveable(session) { mutableStateOf(false) }
+    Surface(
+        onClick = { explained = true },
+        shape = MaterialTheme.shapes.medium,
+        color = if (nobodyInRange) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = if (nobodyInRange) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.testTag("call_relay_gap"),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(Icons.Outlined.CloudOff, contentDescription = null, modifier = Modifier.size(20.dp))
+            Text(
+                stringResource(R.string.call_walkie_group_relay_gap),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(20.dp))
+        }
+    }
+    if (explained) {
+        AlertDialog(
+            onDismissRequest = { explained = false },
+            icon = { Icon(Icons.Outlined.CloudOff, contentDescription = null) },
+            title = {
+                Text(
+                    stringResource(
+                        when (gap) {
+                            GroupRelayGap.LOCKED -> R.string.call_walkie_group_relay_locked_title
+                            GroupRelayGap.NO_CASTS -> R.string.call_walkie_group_relay_no_casts_title
+                        },
+                    ),
+                )
+            },
+            text = {
+                Text(
+                    stringResource(
+                        when (gap) {
+                            GroupRelayGap.LOCKED -> R.string.call_walkie_group_relay_locked_body
+                            GroupRelayGap.NO_CASTS -> R.string.call_walkie_group_relay_no_casts_body
+                        },
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { explained = false }) { Text(stringResource(R.string.action_close)) }
+            },
+        )
     }
 }
 
@@ -1971,6 +2056,7 @@ private fun PreviewCall(
     degraded: Boolean = false,
     talk: Talk = Talk.Idle(),
     link: TalkLink? = null,
+    relayGap: GroupRelayGap? = null,
     handsFree: Boolean = false,
     walkieStats: WalkieStats? = null,
     quality: Quality? = null,
@@ -2016,6 +2102,7 @@ private fun PreviewCall(
         clock = { PREVIEW_NOW },
         talk = talk,
         link = link,
+        relayGap = relayGap,
         handsFree = handsFree,
         walkieStats = walkieStats,
         quality = quality,
@@ -2333,6 +2420,35 @@ fun CallScreenWalkieGroupMeshPreview() =
         link = TalkLink.MESH,
         group = PREVIEW_GROUP,
         participants = PREVIEW_PARTICIPANTS,
+    )
+
+// A group mesh call on relays that carry calls only for ticket holders, with nobody in it holding one and no member in
+// radio range, on a small phone: the relay notice stands in for "no radio link yet" (C-3.15-21).
+@Preview(name = "Walkie, group, relay gap, nobody in range, small", widthDp = 360, heightDp = 640)
+@Composable
+fun CallScreenWalkieGroupRelayLockedPreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Lucía & Maximiliano Fernández Castellanos",
+        walkie = true,
+        link = TalkLink.NONE,
+        relayGap = GroupRelayGap.LOCKED,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS.take(1),
+    )
+
+// The same relays with some members in radio range: the call reaches them, and the notice says the rest hear nothing.
+@Preview(name = "Walkie, group, relay gap, some in range", widthDp = 411, heightDp = 891)
+@Composable
+fun CallScreenWalkieGroupRelayGapInRangePreview() =
+    PreviewCall(
+        CallPhase.Connected,
+        name = "Trail crew",
+        walkie = true,
+        link = TalkLink.DIRECT,
+        relayGap = GroupRelayGap.LOCKED,
+        group = PREVIEW_GROUP,
+        participants = PREVIEW_PARTICIPANTS.take(3),
     )
 
 @Preview(name = "Walkie, diagnostics", widthDp = 411, heightDp = 891)

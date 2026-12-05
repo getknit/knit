@@ -1,5 +1,7 @@
 package app.getknit.knit.call
 
+import app.getknit.knit.mesh.spool.GroupCastReach
+
 /**
  * Whether one of this phone's own group mesh call frames is also cast through a spool into the group's scope (ADR
  * 2026-12.f92p): only for a member the radios cannot reach, never while the group's scope or this phone's talk key
@@ -51,7 +53,35 @@ object GroupCastPolicy {
         if (frame != Frame.LEAVE && !keySafe) return false
         return forMembers.any { it != selfId && !reachable(it) }
     }
+
+    /**
+     * Whether the call screen says the relays are why members out of range hear nothing (docs/VOICE_CALLS.md
+     * C-3.15-21), and which reason: only while some current member of the group is [unreached] (no radio path, not on
+     * the lane) and the spools' [reach] names one ([GroupCastReach.LOCKED] or [GroupCastReach.NO_CASTS]). Never while
+     * this phone owes a re-mint ([remintOwed]) or its talk key is one a leaver holds (not [keySafe]): a ticket or a
+     * relay that carries calls would not lift either.
+     */
+    fun relayGap(
+        reach: GroupCastReach,
+        unreached: Boolean,
+        keySafe: Boolean,
+        remintOwed: Boolean,
+    ): GroupRelayGap? {
+        if (!unreached || !keySafe || remintOwed) return null
+        return when (reach) {
+            GroupCastReach.LOCKED -> GroupRelayGap.LOCKED
+            GroupCastReach.NO_CASTS -> GroupRelayGap.NO_CASTS
+            GroupCastReach.CARRIED, GroupCastReach.NONE -> null
+        }
+    }
 }
+
+/**
+ * Why a group call reaches no member out of range through the relays, as the call screen says it (docs/VOICE_CALLS.md
+ * C-3.15-21): they carry calls only for ticket holders and nobody in the call holds one ([LOCKED]), or they carry no
+ * calls at all ([NO_CASTS]).
+ */
+enum class GroupRelayGap { LOCKED, NO_CASTS }
 
 /**
  * The [GroupCastPolicy.Ask] for the session this phone is in, as its group sends hand it to the mesh (ADR 2026-12.f92p);

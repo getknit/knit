@@ -4800,6 +4800,56 @@ class ScopeSyncTest {
             free.sync.stop()
         }
 
+    // C-3.15-21: what the call screen says of the relays — which reach a chunk has, and which spool is why it has none.
+    @Test
+    fun `a group's cast reach names a ticket gate and a spool without casts, and the best spool wins`() =
+        runTest {
+            val gated = FakeSpool(cast = castBounds, ent = true, entGates = SpoolTicket.FL_CAST)
+            val gatedUrl = "ws://lab.example:9480/spool/v1"
+            val bare = FakeSpool()
+            val bareUrl = "ws://bare.example:9480/spool/v1"
+            val open = FakeSpool(cast = castBounds)
+            val openUrl = "ws://open.example:9480/spool/v1"
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val tickets = SpoolTickets(SpoolTicketsTest.MemoryJournal()) { now }
+            val onGated = member(gated, alice, bob, urls = listOf(gatedUrl), tickets = tickets, groups = listOf(group), groupCasts = true)
+            val onBare = member(bare, bob, alice, urls = listOf(bareUrl), groups = listOf(group), groupCasts = true)
+            val onBoth =
+                member(
+                    bare,
+                    carol,
+                    alice,
+                    urls = listOf(bareUrl, openUrl),
+                    dialer = Relays(mapOf(bareUrl to bare, openUrl to open)),
+                    groups = listOf(group),
+                    groupCasts = true,
+                )
+            // On a gated spool and one without casts: a ticket would help, so the gate is the reason named.
+            val onGatedAndBare =
+                member(
+                    gated,
+                    carol,
+                    alice,
+                    urls = listOf(gatedUrl, bareUrl),
+                    dialer = Relays(mapOf(gatedUrl to gated, bareUrl to bare)),
+                    groups = listOf(group),
+                    groupCasts = true,
+                )
+            listOf(onGated, onBare, onBoth, onGatedAndBare).forEach { it.sync.start(backgroundScope) }
+            pump()
+
+            assertEquals(GroupCastReach.LOCKED, onGated.sync.groupCastReach(castGroupId, unlocked = false))
+            assertEquals("a member's flag", GroupCastReach.CARRIED, onGated.sync.groupCastReach(castGroupId, unlocked = true))
+            assertEquals(GroupCastReach.NO_CASTS, onBare.sync.groupCastReach(castGroupId, unlocked = true))
+            assertEquals("the spool that carries it wins", GroupCastReach.CARRIED, onBoth.sync.groupCastReach(castGroupId, false))
+            assertEquals("a ticket gate before no casts", GroupCastReach.LOCKED, onGatedAndBare.sync.groupCastReach(castGroupId, false))
+            assertEquals("no scope of that group", GroupCastReach.NONE, onGated.sync.groupCastReach("g-ffeeddccbbaa998877665544", true))
+            assertTrue(tickets.import(gatedUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_CAST).text) is SpoolTickets.Import.Held)
+            pump(2)
+            assertEquals("this phone's own ticket", GroupCastReach.CARRIED, onGated.sync.groupCastReach(castGroupId, unlocked = false))
+            listOf(onGated, onBare, onBoth, onGatedAndBare).forEach { it.sync.stop() }
+        }
+
     // #380: a call started by a member without a ticket is alone in it, so no member's HERE can unlock its beacons.
     @Test
     fun `on an ent spool a free member's beacon goes without the unlock and reaches a ticket holder, while a chunk waits for it`() =

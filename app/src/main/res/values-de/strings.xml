@@ -348,6 +348,11 @@
     <string name="call_walkie_group_link_none">Noch keine Funkverbindung zu Gruppenmitgliedern</string>
     <string name="call_walkie_group_link_mesh">Keine Funkverbindung zu Gruppenmitgliedern. Läuft über andere Smartphones</string>
     <string name="call_walkie_group_link_spool">Keine Funkverbindung zu Gruppenmitgliedern. Läuft über dein Relay</string>
+    <string name="call_walkie_group_relay_gap">Mitglieder außer Reichweite hören diesen Anruf nicht</string>
+    <string name="call_walkie_group_relay_locked_title">Deine Relays übertragen diesen Anruf nicht</string>
+    <string name="call_walkie_group_relay_locked_body">Mitglieder außerhalb der WLAN- und Bluetooth-Reichweite hören ihn, sobald jemand mit Knit Anywhere beitritt, denn deine Relays übertragen Anrufe nur, wenn jemand im Anruf Knit Anywhere hat. Wer in Reichweite kommt, hört ihn sofort.</string>
+    <string name="call_walkie_group_relay_no_casts_title">Deine Relays übertragen keine Anrufe</string>
+    <string name="call_walkie_group_relay_no_casts_body">Die Relays dieser Gruppe übertragen ihre Nachrichten, aber keine Anrufe, deshalb hören Mitglieder außerhalb der WLAN- und Bluetooth-Reichweite diesen nicht. Wer in Reichweite kommt, hört ihn.</string>
     <string name="call_walkie_headset_note">Mit einem Bluetooth-Headset kann der Ton aussetzen. Über den Lautsprecher ist er klarer.</string>
     <string name="call_walkie_headset_speaker">Lautsprecher nutzen</string>
     <string name="call_talk_recording">Du sprichst %1$d:%2$02d</string>

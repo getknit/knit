@@ -5,6 +5,7 @@ import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.CallState
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.GroupCallState
+import app.getknit.knit.call.GroupRelayGap
 import app.getknit.knit.call.HeardLedger
 import app.getknit.knit.call.HeldTime
 import app.getknit.knit.call.OpusPackets
@@ -31,6 +32,7 @@ import app.getknit.knit.fieldlog.TalkDirection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -44,6 +46,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -115,6 +118,12 @@ internal interface TalkLinks {
      * False where group casts are not wired.
      */
     suspend fun groupCasts(groupId: String): Boolean = false
+
+    /**
+     * Whether group [groupId]'s relays are why its members out of range hear nothing, and why (docs/VOICE_CALLS.md
+     * C-3.15-21, `MeshManager.groupRelayGap`): what the call screen's notice says. Null where group casts are not wired.
+     */
+    suspend fun groupRelayGap(groupId: String): GroupRelayGap? = null
 
     /**
      * The way a group frame to [peerId] goes as [pathTo] names it, judged on the group call's own radio evidence (ADR
@@ -223,6 +232,7 @@ internal data class TalkSession(
  * ([beacon]), and the members' bursts play one after another in the order each began to arrive ([SpeakerBursts]);
  * [speaking] names whose plays. It takes no reports, and its transcript names each line's speaker.
  */
+@Suppress("LargeClass") // one walkie session's pipeline, 1:1 or group: link, record, send, play, transcript, screen state
 internal class WalkieTalk(
     private val calls: CallManager,
     private val recorder: TalkRecorder,
@@ -363,6 +373,13 @@ internal class WalkieTalk(
 
     /** Where a chunk to the walkie call's peer would go now; null outside a walkie call. */
     val link: StateFlow<TalkLink?> = _link.asStateFlow()
+
+    /**
+     * Why the group session's relays reach none of its members out of range, for the call screen's notice
+     * (docs/VOICE_CALLS.md C-3.15-21); null when they do, when every member is in range, and outside a group session.
+     * Cold: it looks only while the call screen collects it ([groupRelayGaps]).
+     */
+    val relayGap: Flow<GroupRelayGap?> = groupRelayGaps(links, groups?.state)
 
     fun start() {
         scope.launch {
@@ -1102,6 +1119,34 @@ internal fun groupLinks(
             .onEach(casting)
     return combine(group.members.map { m -> mesh.linkTo(m) { false } }) { it.toList() }
         .combine(casts) { links, on -> links.map { groupLink(it, on) }.minByOrNull { it.ordinal } ?: TalkLink.NONE }
+}
+
+/**
+ * The group session's relay notice as it changes (docs/VOICE_CALLS.md C-3.15-21, [TalkLinks.groupRelayGap]): null outside
+ * a group session, else looked at again every [GROUP_CAST_LOOK_MS], since a relay's hello, a ticket, a member's flag and
+ * a member coming into range arrive on no flow this can watch. Cold, so it looks only while the call screen collects it.
+ */
+@OptIn(ExperimentalCoroutinesApi::class) // flatMapLatest is an experimental kotlinx API
+internal fun groupRelayGaps(
+    links: TalkLinks?,
+    sessions: Flow<GroupCallState?>?,
+): Flow<GroupRelayGap?> {
+    if (links == null || sessions == null) return flowOf(null)
+    return sessions
+        .map { it?.groupId }
+        .distinctUntilChanged()
+        .flatMapLatest { groupId ->
+            if (groupId == null) {
+                flowOf(null)
+            } else {
+                flow<GroupRelayGap?> {
+                    while (true) {
+                        emit(links.groupRelayGap(groupId))
+                        delay(GROUP_CAST_LOOK_MS)
+                    }
+                }
+            }
+        }.distinctUntilChanged()
 }
 
 /**

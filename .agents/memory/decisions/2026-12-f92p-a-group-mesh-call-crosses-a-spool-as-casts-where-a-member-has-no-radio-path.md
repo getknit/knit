@@ -266,3 +266,31 @@ first would leave every free member silent.
 
 **Still owed.** The device trial: on public-1, P7 with no ticket starts a call while P9, holding the ticket, is off the
 radios; P9 gets the offer and the heads-up, joins and hears P7.
+
+## Amendment 2026-12-05 — the call screen says when the relays won't carry the call
+
+**What was observed.** On a gated relay with no ticket in the call, three members apart from each other each saw "1 in
+the call" and "No radio link to anyone in the group yet". The "yet" promised a link the relays would never make, and a
+call with some members in range said nothing about the rest. The members took the call for broken.
+
+**What changed.** The maintainer chose a notice on the group call screen, "Members out of range can't hear this call",
+that opens the reason, as a photo the relays will not take opens its own (C-3.15-21). It covers two reasons: a relay
+hosting the group gates casts by ticket and nobody in the call holds one, and none of the group's relays carries casts.
+It shows while some current member has no radio path and is not on the lane, and it stands in for the "no radio link
+yet" notice when no member is in range. It never shows while a re-mint is owed or the talk key is one a leaver holds,
+which no ticket would lift, and it leaves the case of no relay connected to the existing notice.
+
+- `ScopeSync.groupCastReach` says, per connected spool hosting the group's scope, whether a chunk would cross it and,
+  if not, whether its ticket gate or its lack of casts is why; the best spool wins.
+- `GroupCastPolicy.relayGap` is the rule, pure; `MeshManager.groupRelayGap` asks the spools first, lock-free, and reads
+  the group's row and the re-mint only when a spool is the reason.
+- `WalkieTalk.relayGap` (`groupRelayGaps`) looks again every 5 s, and only while the call screen collects it; the
+  screen's `RelayGapNotice` shows it.
+- The dialog names Knit Anywhere as ADR 2026-10.fm8z allows a perk string to: no platform, price or link.
+
+**What it costs.** Five strings in every shipped locale, machine-translated and owed a native review. Members learn
+from the notice that nobody in the call holds a ticket, which each HERE's `c` already told them.
+
+**What keeps it true.** `GroupCastPolicyTest` (the rule), `ScopeSyncTest` (each reach and the best spool winning),
+`GroupCastLabTest` (the gap on a gated relay, gone once a ticket holder joins), `CallRelayGapNoticeTest` (the notice in
+place of "no radio link yet", its two reasons, never in a 1:1 call) and the `CallScreenWalkieGroupRelay*` screenshots.
