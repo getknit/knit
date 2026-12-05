@@ -49,9 +49,13 @@ class FramedLinkOutboundTest {
     // Every link a test opened: closed after it, so no reader stays blocked on its input holding an IO thread.
     private val opened = CopyOnWriteArrayList<FramedLink>()
 
+    // A piped input's writing end, which alone ends a read blocked on it.
+    private val writers = CopyOnWriteArrayList<OutputStream>()
+
     @After
     fun tearDown() {
         opened.forEach { it.close() }
+        writers.forEach { runCatching { it.close() } }
         scope.cancel()
     }
 
@@ -457,7 +461,9 @@ class FramedLinkOutboundTest {
     @Test
     fun anIncomingFileMovesByItsLastRecordRead() {
         val clock = AtomicLong(1_000L)
-        val toLink = PipedOutputStream()
+        // Closed after the test with the link: closing only the reading end, as the harness's socket does, leaves a read
+        // blocked in PipedInputStream holding an IO thread for the rest of the fork.
+        val toLink = PipedOutputStream().also { writers += it }
         val h = harness(now = clock::get, input = PipedInputStream(toLink, 1 shl 16))
         val header = FileHeaderWire(kind = "ATTACHMENT", key = "e".repeat(64), mime = "image/jpeg", size = 4_096L, offset = null)
         LinkFraming.write(toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(header))

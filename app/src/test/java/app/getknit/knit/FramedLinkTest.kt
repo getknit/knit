@@ -64,8 +64,14 @@ class FramedLinkTest {
     // the first was cut off from (#116). Kept from a single byte, so a test needs no 16 KiB stream.
     private val partials by lazy { PartialBlobs(File(tmp.root, "partials"), minBytes = 1) }
 
+    // Every link a test opened, closed after it. Cancelling the scope cannot end a read blocked in PipedInputStream, and
+    // a reader left there holds one of Dispatchers.IO's 64 threads for the rest of the fork: this class's 60 tests left
+    // 58, and GroupLaneTest's sockets, later in the same fork, starved (2026-12-04).
+    private val opened = CopyOnWriteArrayList<FramedLink>()
+
     @After
     fun tearDown() {
+        opened.forEach { it.close() }
         scope.cancel()
     }
 
@@ -126,7 +132,10 @@ class FramedLinkTest {
                 override val input = linkInput
                 override val output: OutputStream = linkOutput
 
+                // Closed as a socket closes: the writing end too, because a read blocked in PipedInputStream ends only when
+                // its writer closes; closing the reading end leaves it waiting.
                 override fun close() {
+                    runCatching { toLink.close() }
                     runCatching { linkInput.close() }
                     runCatching { linkOutput.close() }
                 }
@@ -154,6 +163,7 @@ class FramedLinkTest {
                 onFirstRecord = onFirstRecord,
                 onTagNext = onTagNext,
             )
+        opened += link
         link.start()
         return Harness(link, toLink, fromLink, callbacks)
     }
