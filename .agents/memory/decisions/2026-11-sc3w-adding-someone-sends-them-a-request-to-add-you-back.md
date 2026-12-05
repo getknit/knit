@@ -10,7 +10,7 @@ topics: [contacts, crypto]
 
 Status: Accepted (2026-11-29). Phase 1 of 2, paired with knit-ios (Android leads). Amends ADR 042 and ADR 032.
 
-**Amended 2026-12-05 (#387, draft):** "every accept path calls `onAccepted`" now covers a group's acceptance by any route.
+**Amended 2026-12-05 (#387):** "every accept path calls `onAccepted`" now covers a group's acceptance by any route.
 The accept watcher (`MeshManager.watchContactAcceptance`) also watches the groups the gate's group clause accepts: the
 user's Accept, a contact's first post, our own first write, a DM accept of someone who posted there, a row pinned into a
 group already accepted. Its rule is exactly that clause's over the same reads, equal and never wider. A group newly

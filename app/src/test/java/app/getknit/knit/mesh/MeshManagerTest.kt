@@ -5890,17 +5890,60 @@ class MeshManagerTest {
             pair.mintOurSeed(gid)
             coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
 
-            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false)
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false, pair.manager.neverSealedMembersOf(setOf(gid), pair.me))
             assertEquals("the held ack, after the answer", listOf<Int?>(2), pair.acksToBob())
             assertEquals(1L, pair.introsAnswered())
             assertEquals("our held seed went", 1, pair.seedsToBob())
 
-            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false)
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false, pair.manager.neverSealedMembersOf(setOf(gid), pair.me))
             assertEquals("a row sealed on: its ack may have gone, none again", listOf<Int?>(2), pair.acksToBob())
             assertEquals(1, pair.seedsToBob())
 
             pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = true)
             assertEquals("the user's Accept acks every member", listOf<Int?>(2, 2), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * #387's follow-up: accepting the DM of Bob, who posted in a group still a request, accepts the group in the same pass.
+     * The DM half answers Bob's held init first, which seals on his row; the group hook's never-sealed set was read before
+     * that seal, so Bob's seed, adopted with its ack held while we were quiet, is acked at once rather than at his re-send.
+     */
+    @Test
+    fun acceptingThePostersDmAcksTheirHeldSeedInTheGroupItAccepts() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(1)
+            assertEquals("held while a request", emptyList<Int?>(), pair.acksToBob())
+            assertTrue("Bob's row never sealed on", RatchetSessions.neverSealed(checkNotNull(pair.ratchet.sessionFor(pair.bob))))
+            val accepted = MutableStateFlow(emptySet<String>())
+            coEvery { pair.rig.settings.acceptedConversations } returns accepted
+            coEvery { pair.rig.groups.observeGroups() } returns flowOf(pair.rig.groups.active())
+            // Bob, a stranger, posted in the group: a request until his DM is accepted (the Message Requests rule).
+            coEvery { pair.rig.messages.observeGroupSenders(any()) } returns flowOf(mapOf(gid to setOf(pair.bob)))
+            coEvery { pair.rig.messages.sendersIn(gid) } returns listOf(pair.bob)
+            pair.manager.start()
+            // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            assertEquals("a request answers nothing", 0L, pair.introsAnswered())
+
+            accepted.value = setOf(pair.bob)
+            pair.rig.await(2) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            assertEquals("the intro answer went, once", 1L, pair.introsAnswered())
+            assertEquals("Bob's held seed ack went, once", listOf<Int?>(1), pair.acksToBob())
+            pair.manager.stop()
             pair.close()
         }
 

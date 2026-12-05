@@ -2514,6 +2514,12 @@ class MeshManager(
         val newlyAdded = added - before.added(me) - now.blocked
         val newlyBlocked = now.blocked - before.blocked
         val removed = before.added(me) - added
+        val newlyAcceptedGroups = newlyAcceptedGroups(before.acceptedGroups, now.acceptedGroups)
+        val explicit = now.accepted - before.accepted
+        // Read before anything in this pass seals (#387's follow-up): the DM half's answer to a newly added member who
+        // posted in one of these groups, or one group's hook answering a member another group shares, seals on the row,
+        // and a read after it would take the ack held while we were quiet as already sent.
+        val neverSealed = neverSealedMembersOf(newlyAcceptedGroups - explicit, me)
         settings.contactRequests.clear(requesters.filterTo(HashSet()) { it in newlyAdded || it in newlyBlocked })
         for (peer in newlyBlocked) introSync.cancel(peer)
         for (peer in newlyAdded) {
@@ -2526,11 +2532,34 @@ class MeshManager(
         flushHeldSeedsTo(added - before.added(me))
         // The user's Accept of the group in this pass acks and flushes every member, as ADR 2026-12.ajfq's revisions 6 and 7
         // did; any other way in only the members we were quiet toward ([ackSeedsOnGroupAccept]).
-        ackSeedsOnGroupsAccepted(
-            newlyAcceptedGroups(before.acceptedGroups, now.acceptedGroups),
-            me,
-            explicit = now.accepted - before.accepted,
-        )
+        ackSeedsOnGroupsAccepted(newlyAcceptedGroups, me, explicit = explicit, neverSealed = neverSealed)
+    }
+
+    /**
+     * The members of [groupIds] (us aside, departed members included) whose row we hold as a responder and have never
+     * sealed on ([RatchetSessions.neverSealed]): the members we were quiet toward while those groups were requests, so the
+     * ones whose seed acks were surely held. [onAcceptanceMoved] reads it once, before its own answers seal, and hands it to
+     * [ackSeedsOnGroupAccept] (#387's follow-up). A read that fails leaves its group or member out rather than throw: it
+     * runs ahead of the pass's DM half, which a throw here would cost, and a member left out is acked at the sender's next
+     * re-send, as before. `internal` for `MeshManagerTest`.
+     */
+    internal suspend fun neverSealedMembersOf(
+        groupIds: Set<String>,
+        me: String,
+    ): Set<String> {
+        val members = HashSet<String>()
+        for (groupId in groupIds) {
+            runRound({ Log.w(TAG, "never-sealed read of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
+                groups.find(groupId)?.takeIf { !it.left }?.let { members += GroupMembersStore.decode(it.members) }
+            }
+        }
+        val quiet = HashSet<String>()
+        for (member in members - me) {
+            runRound({ Log.w(TAG, "never-sealed read of a group member failed: ${it.message}") }) {
+                if (ratchet.sessionFor(member)?.let(RatchetSessions::neverSealed) == true) quiet += member
+            }
+        }
+        return quiet
     }
 
     /**
@@ -2581,7 +2610,8 @@ class MeshManager(
      * ack, which the accept now opens (a member blocked or not: the gate has no block clause). Nothing records which acks
      * were held: the user's Accept ([explicit]) acks every member, and a member whose ack already went gets the same epoch
      * again, which its outbox takes as a no-op and which moves no floor; any other accept acks only the members we were
-     * quiet toward ([ackSeedsOnGroupAccept]). Run from the acceptance watcher's later passes only, never its first
+     * quiet toward ([ackSeedsOnGroupAccept]), [neverSealed] as [neverSealedMembersOf] read it before the pass sealed
+     * anything. Run from the acceptance watcher's later passes only, never its first
      * snapshot: an accept made while the mesh was stopped is acked by the next re-send instead. After each member's ack,
      * the seed DMs we held toward them while quiet are flushed ([flushPendingGroupKeysFor], revision 7): floored as ever,
      * and they send only what is owed.
@@ -2590,8 +2620,9 @@ class MeshManager(
         groupIds: Set<String>,
         me: String,
         explicit: Set<String>,
+        neverSealed: Set<String>,
     ) {
-        for (groupId in groupIds) ackSeedsOnGroupAccept(groupId, me, ackEvery = groupId in explicit)
+        for (groupId in groupIds) ackSeedsOnGroupAccept(groupId, me, ackEvery = groupId in explicit, neverSealed = neverSealed)
     }
 
     /**
@@ -2603,24 +2634,28 @@ class MeshManager(
      * [ackEvery] is the user's own Accept of the group (contract revisions 6 and 7): every member's newest seed is acked, a
      * duplicate of an ack that already went included, and every member flushed, as before. Any other accept (a contact's
      * post, our own write, a DM accept of someone who posted there, a row pinned into a group already accepted, #387) acks
-     * and flushes only a member whose row we have never sealed on, read before the answer seals it
-     * ([RatchetSessions.neverSealed]). Only toward such a row were we quiet, so only there was the ack surely held (an ack
+     * and flushes only a member in [neverSealed]: the rows we had never sealed on ([RatchetSessions.neverSealed]) when the
+     * caller read them ([neverSealedMembersOf]), before its pass sealed anything. Read here instead, after the DM half of
+     * the same pass had answered a newly added member who posted in the group, it found the row sealed and left the held
+     * ack to the member's re-send, up to 8 h (#387's follow-up); a member two newly accepted groups share was lost the same
+     * way to the first group's answer. Only toward such a row were we quiet, so only there was the ack surely held (an ack
      * is a seal) and the flush owed. Toward a row we have sealed on, the ack went at adoption in the common case, a
      * contact's new group, and our seed went with our own write: acking or flushing again cost every member a sealed DM
      * per sender, and a creator a second seed copy per member on its first post. A member whose ack was held before a
-     * later seal (a DM ✓✓) waits for the sender's re-send, as before. One member's failure costs that member alone.
-     * `internal` for `MeshManagerTest`.
+     * seal that came ahead of the pass (a DM ✓✓, our own first post) waits for the sender's re-send, as before. One
+     * member's failure costs that member alone. `internal` for `MeshManagerTest`.
      */
     internal suspend fun ackSeedsOnGroupAccept(
         groupId: String,
         me: String,
         ackEvery: Boolean = true,
+        neverSealed: Set<String> = emptySet(),
     ) {
         val group = groups.find(groupId)?.takeIf { !it.left } ?: return
         val departed = GroupMembersStore.decode(group.departed).toSet()
         val now = clock()
         GroupMembersStore.decode(group.members).filter { it != me }.forEach { member ->
-            val heldWhileQuiet = ackEvery || ratchet.sessionFor(member)?.let(RatchetSessions::neverSealed) == true
+            val heldWhileQuiet = ackEvery || member in neverSealed
             // Its own round: a failed answer must not cost the member its ack and flush.
             runRound({ Log.w(TAG, "group accept answer to a member of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
                 introSync.onAccepted(member, mayRegister = false)

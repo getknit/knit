@@ -132,7 +132,7 @@ sends no ack, and sends that sender none of the seed DMs it would send by itself
 correction, a reset's forced flush; a distribution the user's own post, reaction or walkie key starts still goes).
 They go once it stops being quiet. The user's Accept of the group acks the newest seed held from each member at once; a
 group accepted another way (a known sender's post, our own write, the DM accept of someone who posted in it) acks at once
-only the members we were still quiet toward. The sender's re-sends carry the seed meanwhile (ADR 2026-12.ajfq, 2026-12-05
+only the members we were quiet toward when it was accepted, judged before the accept's own answers seal. The sender's re-sends carry the seed meanwhile (ADR 2026-12.ajfq, 2026-12-05
 amendment).
 Re-send triggers: an inbound key-request (§7), the
 member's profile/prekey arriving (`flushPendingGroupKeysFor`, the `flushPendingFor` analogue), a

@@ -346,7 +346,8 @@ LoRa plane (2026-09.ggq4).
   trigger is the answer gate's group clause over the same reads (active rows, kind-0 senders unfiltered for blocking, the
   accepted, verified and authored sets), equal and never wider: a wider one spends a group's only firing on a refusal
   (#387). A group newly accepted answers each member's held init first (`IntroSync.onAccepted`). The user's own Accept
-  then acks and flushes every member; any other accept only the members whose row was never sealed on. The first snapshot
+  then acks and flushes every member; any other accept only the members whose row was never sealed on, read once
+  (`neverSealedMembersOf`) before the pass's own answers seal. The first snapshot
   answers but never acks. Regression: `MeshManagerTest`'s accept-hook cases, `GroupAcceptAnswerLabTest`,
   `OneSidedAddLabTest`, `CustodyLabTest`, `MaliciousForkLabTest`.
 - **When touching `RatchetEngine.SessionState.prevRootOwnInitAt`, `RatchetEngine.reclaim` / `reclaimsPrevRoot`,
