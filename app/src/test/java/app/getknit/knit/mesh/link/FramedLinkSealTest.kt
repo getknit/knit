@@ -30,6 +30,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -45,8 +46,14 @@ class FramedLinkSealTest {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // The writing end of every pipe a link reads, closed after each test: cancelling the scope cannot end a read blocked in
+    // PipedInputStream, nor can closing its reading end, and a reader left there holds one of Dispatchers.IO's 64
+    // threads for the rest of the fork (FramedLinkTest's leak starved GroupLaneTest, 2026-12-04).
+    private val writers = CopyOnWriteArrayList<OutputStream>()
+
     @After
     fun tearDown() {
+        writers.forEach { runCatching { it.close() } }
         scope.cancel()
     }
 
@@ -91,7 +98,7 @@ class FramedLinkSealTest {
     )
 
     private fun start(sealed: Boolean): Harness {
-        val toLink = PipedOutputStream()
+        val toLink = PipedOutputStream().also { writers += it }
         val linkInput = PipedInputStream(toLink, 1 shl 18)
         val raw = RawLink(linkInput, ByteArrayOutputStream())
         val failures = AtomicInteger()
