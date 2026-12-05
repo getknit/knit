@@ -107,6 +107,14 @@ data class PeerEntity(
      * USB-control reply: it ties this node id to a radio identity whose adverts flood publicly.
      */
     val meshcoreKey: String? = null,
+    /**
+     * The version of the peer's newest `pqkeys` frame as its pinned profile names it (`ProfileContent.pqv`, ADR
+     * 2026-11.d97g): present exactly when that profile carries `CAP_PQ`. Written by the cleartext profile writer under the
+     * presentation watermark ([updatedAt]) beside [capabilities]; the sealed writer never names it. The want set reads it
+     * (a held frame older than it is asked for); a missing one reads as 0. Raw, never clamped: a `pqv` past our clock's
+     * skew window wants nothing until the clock passes it.
+     */
+    val pqv: Long? = null,
 ) {
     /**
      * The generated form with [meshcoreKey] said only as set or unset: a row printed anywhere — a test failure, a log line
@@ -118,5 +126,5 @@ data class PeerEntity(
             "prekeyId=$prekeyId, prekeyPub=$prekeyPub, prekeySig=$prekeySig, prekeyProfileAt=$prekeyProfileAt, " +
             "openToChat=$openToChat, loraNode=$loraNode, loraKey=$loraKey, lastSeenAt=$lastSeenAt, " +
             "advertisedAvatar=$advertisedAvatar, advertisedKnown=$advertisedKnown, " +
-            "meshcoreKey=${if (meshcoreKey != null) "set" else "unset"})"
+            "meshcoreKey=${if (meshcoreKey != null) "set" else "unset"}, pqv=$pqv)"
 }

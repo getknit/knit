@@ -87,6 +87,7 @@ import app.getknit.knit.location.LocationSource
 import app.getknit.knit.mesh.CarryLedger
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.crypto.MessageCrypto
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetStore
 import app.getknit.knit.mesh.crypto.ratchet.RatchetStore
 import app.getknit.knit.mesh.lora.LoraStatusRepository
@@ -119,6 +120,7 @@ import app.getknit.knit.ui.theme.ThemePreferences
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.update.PeerUpdates
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.dsl.module
 
@@ -183,7 +185,25 @@ val appModule =
         single {
             IdentityKeyStore(
                 KeystoreSecret(androidContext(), IdentityKeyStore.KEYSTORE_ALIAS, IdentityKeyStore.FILE_NAME, cipher = get()),
+                // Nothing post-quantum is minted while the switch is off (ADR 2026-11.d97g); read at each call.
+                pqOn = { get<PostQuantumSwitch>().isOn() },
             )
+        }
+        // The post-quantum switch (ADR 2026-11.d97g, the pqxdh contract §2): the build's default, a debug build's bridge
+        // override (collected below), and on for good once this identity published or pinned. One instance, read by
+        // the key store above, MeshManager, the pipeline and KeyExchange alike.
+        single {
+            PostQuantumSwitch(
+                buildDefault = BuildConfig.POST_QUANTUM,
+                published = { get<IdentityKeyStore>().lastPublishedPqKeys() != null },
+                log = { line -> Log.i("PostQuantum", line) },
+            ).also { switch ->
+                // A debug build's persisted override, live (a release build's flow is always null).
+                if (BuildConfig.DEBUG) {
+                    val settings = get<SettingsStore>()
+                    get<CoroutineScope>().launch { settings.debugPostQuantum.collect { stored -> switch.override = stored } }
+                }
+            }
         }
         // nodeId is derived from the keypair's public bundle; the device id only feeds the block tag.
         single { Identity(get(), get()) }

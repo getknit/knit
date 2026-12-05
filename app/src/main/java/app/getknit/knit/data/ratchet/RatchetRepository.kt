@@ -189,6 +189,11 @@ class RatchetRepository(
             sendEpochExport = sendEpochExport,
             highestPeAcked = highestPeAcked,
             lastResetSentAt = lastResetSentAt,
+            rootIsPq = rootIsPq,
+            prevRootIsPq = prevRootIsPq,
+            initKpkid = initKpkid,
+            initKct = initKct,
+            lastUnreadableResetAt = lastUnreadableResetAt,
         )
 
     private fun RatchetEngine.SessionState.toEntity(now: Long): RatchetSessionEntity =
@@ -217,6 +222,11 @@ class RatchetRepository(
             highestPeAcked = highestPeAcked,
             lastResetSentAt = lastResetSentAt,
             updatedAt = now,
+            rootIsPq = rootIsPq,
+            prevRootIsPq = prevRootIsPq,
+            initKpkid = initKpkid,
+            initKct = initKct,
+            lastUnreadableResetAt = lastUnreadableResetAt,
         )
 
     companion object {

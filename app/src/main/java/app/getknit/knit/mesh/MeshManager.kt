@@ -30,10 +30,12 @@ import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageReceiptRepository
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.PinRepository
 import app.getknit.knit.data.QuoteVerifier
 import app.getknit.knit.data.ReactionRepository
+import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMembersStore
@@ -86,6 +88,8 @@ import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
@@ -128,6 +132,10 @@ import app.getknit.knit.mesh.protocol.GroupSeed
 import app.getknit.knit.mesh.protocol.GroupTalkKeyPayload
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
+import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqKeysContent
+import app.getknit.knit.mesh.protocol.PqPrekey
+import app.getknit.knit.mesh.protocol.PqWant
 import app.getknit.knit.mesh.protocol.PrekeyInfo
 import app.getknit.knit.mesh.protocol.PresenceKeyPayload
 import app.getknit.knit.mesh.protocol.ProfileContent
@@ -533,6 +541,10 @@ class MeshManager(
     // Bits of [Protocol.LOCAL_CAPABILITIES] this build leaves out of its profile: none in the app. The mesh lab models a
     // build from before a bit shipped with it (`LabLimits.blindAdvert` off withholds [Protocol.CAP_BLIND_ADVERT]).
     private val withheldCapabilities: Long = 0L,
+    // Whether post-quantum is on (ADR 2026-11.d97g, the pqxdh contract §2): the app's one switch (di/MeshModule), shared
+    // with `IdentityKeyStore`. Null — every rig — builds one that stays off whatever the identity holds (a rig's identity
+    // is often a relaxed mock); a rig that runs post-quantum hands its own, built over the same withheld bits.
+    postQuantum: PostQuantumSwitch? = null,
     // One plaintext, one identity (ADR 2026-10.mptm): handed to the inbound pipeline, which records each sealed
     // attachment's plaintext name and makes a room copy from a sealed one this phone holds. Stateless over [messages]
     // and [blobs], so the default is what every test wants; production hands in the Koin single.
@@ -845,6 +857,13 @@ class MeshManager(
             storedProfile = { peers.profileFrame(it) },
             // The profile cap (#234): a stored proof longer than the door would take is never cached or served.
             maxProfileSignedBytes = forwardStore.maxProfileSignedBytes,
+            // Post-quantum keys (ADR 2026-11.d97g, the pqxdh contract §5): the switch, the want set re-read each pass, who
+            // may be asked, what this phone holds to answer with (our own frame for our own id), and the keep set.
+            pqOn = ::pqOn,
+            pqWants = ::pqWants,
+            pqCapable = { nodeId -> (peers.find(nodeId)?.capabilities ?: 0L) and Protocol.CAP_PQ != 0L },
+            storedPqKeys = ::storedPqKeys,
+            acceptsPeer = { nodeId -> pqKeepSet().keeps(nodeId) },
         )
 
     // The same-identity clone watch (ADR 2026-09.ypcc): a `profile` under our own node id whose stamp this
@@ -1098,6 +1117,16 @@ class MeshManager(
     private val presenceKeyStore = PresenceKeyRepository(db)
 
     /**
+     * The post-quantum pins and frames (ADR 2026-11.d97g): written by the pipeline's `pqkeys` arm, read by the want set,
+     * the key answers and (stage 3) readiness. Declared ahead of [pipeline], which takes it.
+     */
+    internal val pqKeys = PeerPqRepository(db)
+
+    /** The post-quantum switch every reader here shares ([pqOn]); see the constructor's `postQuantum`. */
+    internal val postQuantum: PostQuantumSwitch =
+        postQuantum ?: PostQuantumSwitch(buildDefault = false, withheldCapabilities = withheldCapabilities)
+
+    /**
      * Each DM peer's scope anchor (spec C-3.1-6, ADR 2026-11.dgj2, #324): kept from confirmed sessions by
      * [watchScopeAnchors], carried by a backup, armed by [finishRestore] until the peer answers, for at most
      * [DmScopeAnchors.ARM_WINDOW_MS], its reset re-sent meanwhile by [resendRestoreResets].
@@ -1207,6 +1236,10 @@ class MeshManager(
             reads = readSync,
             contactRequests = settings.contactRequests,
             previewThumbs = previewThumbs,
+            pqKeys = pqKeys,
+            pqOn = ::pqOn,
+            pqKeepSet = ::pqKeepSet,
+            onPqKeysPinned = { _, _, _ -> this.postQuantum.notePinned() },
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -2809,9 +2842,133 @@ class MeshManager(
      * re-floods and replaces the custodied profile frame on every peer.
      */
     private suspend fun rotatePrekeyIfDue() {
-        if (!identity.rotatePrekeyIfDue(clock())) return
-        broadcastProfile()
+        val rotated = identity.rotatePrekeyIfDue(clock())
+        // A KEM mint or rotation (the same write, or the first mint) publishes `pqkeys` and then the profile itself.
+        if (publishPqKeysIfOwed()) return
+        if (rotated) broadcastProfile()
     }
+
+    /**
+     * Publishes our `pqkeys` frame when one is owed (ADR 2026-11.d97g, the pqxdh contract §4 "When a phone publishes"):
+     * on the first mint and on each KEM rotation — a restore's included — and at no other time (no 12 h republish),
+     * while post-quantum is on. Mints the first KEM prekey if none is held. Builds `PqKeysContent` at `max(now, last +
+     * 1)`, signs the ML-DSA bytes ([RatchetCrypto.pqkeysSigningBytes], our own node id and bundle) through the hedged
+     * seam, wraps it in a frame with a canonical id, `sentAt = now` and `relay = true` signed with Ed25519 under
+     * [profileLock] (the profile's own lock), records it in `identity.key` before it goes out, and floods it now if a
+     * neighbour is linked, or else at the session's first link-up ([floodOwnPqKeysIfOwed], revision 9). Never custodied
+     * (`pqkeys` is not custodial). Then republishes the profile, which now carries `CAP_PQ` and `pqv`. Returns whether
+     * it published.
+     *
+     * [IdentityKeyStore.pqPublishOwed] reads the file, so a process that died between a mint and this publishes after the
+     * restart; a publish that throws (the Keystore refused the write) leaves it owed for the next heal.
+     */
+    @Suppress("TooGenericExceptionCaught") // a Keystore or signing failure: owed, and the next heal tries again
+    private suspend fun publishPqKeysIfOwed(): Boolean {
+        if (!pqOn()) return false
+        val now = clock()
+        try {
+            profileLock.withLock {
+                val prekey = identity.currentPqPrekey(now) ?: return false
+                if (!identity.pqPublishOwed()) return false
+                val me = identity.nodeId()
+                val bundle = checkNotNull(PublicKeyBundle.decode(identity.publicKeyBundle()))
+                val version = identity.nextPqKeysVersion(now)
+                val signedBytes =
+                    RatchetCrypto.pqkeysSigningBytes(me, bundle.sigPublicKey(), bundle.dhPublicKey(), version, prekey.id, prekey.pub)
+                val content =
+                    PqKeysContent(
+                        version = version,
+                        kem = PqPrekey(prekey.id, prekey.pub, prekey.sig),
+                        idk = PqIdentity(identity.pqIdentityPublicKey(), identity.pqSign(signedBytes)),
+                    )
+                val env =
+                    RelayEnvelope(
+                        type = FrameType.PQKEYS,
+                        id = FrameId.new(),
+                        senderId = me,
+                        sentAt = now,
+                        payload = WireCodec.encodePayload(content),
+                    )
+                val wire = sign(env)
+                identity.recordPublishedPqKeys(PublishedPqKeys(version, prekey.id, wire.sig, wire.signed))
+                Log.i(TAG, "published post-quantum keys at version $version (kem prekey ${prekey.id})")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "post-quantum keys not published; trying again at the next heal", e)
+            return false
+        }
+        floodOwnPqKeysIfOwed()
+        broadcastProfile()
+        return true
+    }
+
+    /**
+     * Floods our recorded `pqkeys` frame if it still owes its one flood and a neighbour is linked (the pqxdh contract §4,
+     * revision 9): at the publish, or else at the session's first link-up ([neighborPass]), as the same frame under the
+     * same id. A start-up publish with nothing linked would otherwise go nowhere, and `pqkeys` is never custodied, so no
+     * digest would carry it either. The flag lives in `identity.key`, so a restart before the link-up floods at the next
+     * session's. Never a republish: the bytes are the recorded ones.
+     */
+    private suspend fun floodOwnPqKeysIfOwed() {
+        if (transport.neighbors.value.isEmpty() || !identity.pqFloodOwed()) return
+        val own = identity.lastPublishedPqKeys() ?: return
+        val id = WireCodec.decodeEnvelope(own.signed)?.id ?: return
+        router.originate(WireEnvelope(relay = true, sig = own.sig, signed = own.signed), id)
+        identity.markPqKeysFlooded(own.version)
+        Log.i(TAG, "flooded post-quantum keys at version ${own.version}")
+    }
+
+    /** Whether this build's post-quantum is on now ([PostQuantumSwitch.isOn]). */
+    internal fun pqOn(): Boolean = postQuantum.isOn()
+
+    /**
+     * The post-quantum keep set over one read of acceptance and the block list ([PqKeepSet]): the predicate the `pqkeys`
+     * store's bounds, the want set, the key answers and (stage 3) the at-once re-root gate share.
+     */
+    internal suspend fun pqKeepSet(): PqKeepSet = PqKeepSet.of(settings.blockedNodeIds.first(), acceptance()) { groups.active() }
+
+    /**
+     * The want set ([PqReadiness.wants], the pqxdh contract §5): `KeyExchange`'s `pqWants`, re-read at link-up, heal and the
+     * 60 s tick. Each wanted id's dropped `pqkeys` frame is reopened at the router first, so the answer, which reuses its
+     * id, is not taken for a duplicate ([InboundPipeline.reopenPqKeysFor]).
+     */
+    internal suspend fun pqWants(): List<PqWant> {
+        if (!pqOn()) return emptyList()
+        val keepSet = pqKeepSet()
+        val wants = PqReadiness.wants(on = true, rows = pqKeys.wantRows(), me = identity.nodeId(), now = clock(), keeps = keepSet::keeps)
+        wants.forEach { pipeline.reopenPqKeysFor(it.n) }
+        return wants
+    }
+
+    /**
+     * The `pqkeys` frame this phone answers an ask for [nodeId] with: our own published frame for our own id (the author is
+     * the one certain holder, contract §5), else the frame kept for [nodeId]; each with its raw version, wrapped point to
+     * point. Served whether post-quantum is on or off (a build may serve what it keeps); off, it keeps nothing.
+     */
+    internal suspend fun storedPqKeys(nodeId: String): StoredPqKeys? {
+        if (nodeId == identity.nodeId()) {
+            val own = identity.lastPublishedPqKeys() ?: return null
+            return StoredPqKeys(WireEnvelope(relay = false, sig = own.sig, signed = own.signed), own.version)
+        }
+        val held = pqKeys.keys(nodeId) ?: return null
+        return StoredPqKeys(WireEnvelope(relay = false, sig = held.sig, signed = held.signed), held.version)
+    }
+
+    /**
+     * Whether this phone is ready toward [nodeId] (the pqxdh contract §7): post-quantum on and a verified KEM prekey held
+     * from a `pqkeys` frame no older than [PqReadiness.PQ_PREKEY_MAX_AGE_MS]. Stage 3's seal gate.
+     */
+    internal suspend fun pqReady(nodeId: String): Boolean = PqReadiness.ready(pqOn(), pqKeys.keys(nodeId)?.version, clock())
+
+    /**
+     * Whether [nodeId] is locked: its ML-DSA key is pinned (contract §8). Stage 3's downgrade gate. **Every send-side lock
+     * check reads this (`peer_pq_pins`), never the profile row's bits**: the full-row `peers` writers (`ContactImporter`,
+     * `AddContactViewModel`) read and write outside a transaction and can put back a row from before a profile landed,
+     * so the row's `CAP_PQ` and ratchet bits are a hint, while the pin table only ever gains a pin (the security review).
+     */
+    internal suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId)
 
     /**
      * The first mesh start after a backup restore (`SettingsStore.restorePending`, set into the settings
@@ -2865,7 +3022,9 @@ class MeshManager(
                 Log.i(TAG, "no session reset to $peer: $it")
             }
         }
-        broadcastProfile()
+        // The restore minted a KEM prekey beside the X25519 one, so `pqkeys` is owed (the pqxdh contract §4): it goes
+        // first and republishes the profile itself; otherwise the bump below does.
+        if (!publishPqKeysIfOwed()) broadcastProfile()
         settings.clearRestorePending()
         // The reconcile the pending restore held back (a peer that answered meanwhile moves its anchor on now).
         runRound({ Log.w(TAG, "scope anchors failed: ${it.message}") }) { reconcileScopeAnchors() }
@@ -5790,6 +5949,12 @@ class MeshManager(
         messages.sweepRetention(now, protectedIds, knownSenders = accepted + verified + authored + me)
         // A pin evicted takes its cached proof of key with it (#234), or the cache would serve what the store dropped.
         keyExchange.forget(peers.sweepCap(protectedIds + requesters))
+        // The post-quantum pins and frames keep their own bounds (ADR 2026-11.d97g): never swept with `peers`, whose eviction
+        // would reopen first-pin for a forger. Acceptance moves, so they are re-judged here as well as on each pin.
+        // The evicted frames' ids are remembered, so an answer under one of them is not taken for a duplicate.
+        pqKeepSet().let { keepSet ->
+            pipeline.notePqEvicted(pqKeys.boundPins(keepSet::keeps) + pqKeys.boundPool(keepSet::keeps))
+        }
         // Bytes only an unaccepted request names, no frame carrying them any more: carrier bytes, dropped as such (#282).
         dropRequestOnlyBlobs()
         // A proof of key stored before the profile cap (#234) is still served to every key request; the door would refuse
@@ -5882,6 +6047,8 @@ class MeshManager(
         resealSecondPass()
         // Clock-driven too, and outside the link-set guards: a held reset re-opens from its own bytes (ADR 2026-11.sfms).
         reopenFlooredResets()
+        // The post-quantum asks' own tick (ADR 2026-11.d97g): the want set is re-read and what is due is asked.
+        runRound({ Log.w(TAG, "post-quantum asks failed: ${it.message}") }) { keyExchange.onPqTick() }
         val neighbors = transport.neighbors.value
         // Before the blob re-ask below, so a want the 30-min sweep reclaimed is back in the memo it
         // reads from; skipped with nobody linked, where a want has nowhere to go anyway.
@@ -6037,8 +6204,8 @@ class MeshManager(
             // of those was answered, and pushed every frame the peer had not kept a second time each link-up (#235).
             if (newcomers.isNotEmpty()) rewantMissingBlobs()
             // Blobs we still need take their next step of asks, which reaches a newcomer at once in a round
-            // already widened (ADR 2026-10.f7gg). Ahead of the per-newcomer hooks, so the digest stays the
-            // batch's last send — the step `mesh/lab` waits on.
+            // already widened (ADR 2026-10.f7gg). Ahead of the per-newcomer hooks, so the digest stays the last send
+            // after the blob steps — the step `mesh/lab` waits on (an owed `pqkeys` flood may still follow it).
             if (newcomers.isNotEmpty()) blobExchange.reask()
             newcomers.forEach {
                 pushProfileTo(it)
@@ -6047,6 +6214,12 @@ class MeshManager(
                 ackSync.onNeighborAdded(it) // re-send any broadcast/group delivery tick we owe it, over the link
                 if (readLinked(it.nodeId)) readSync.onLinked(it.nodeId) // owed reads go on the linked deadline (ADR 2026-11.z6jw)
                 flushPendingGroupKeysFor(it.nodeId) // re-send unacked group epoch seeds (partition merge)
+            }
+            // A `pqkeys` publish that found nothing linked floods now, once (revision 9): after the newcomers' hooks, so
+            // they hold our profile first, and in its own round, so a Keystore refusing the flag's write costs this step
+            // alone. The flag then stays set and the next link-up floods the same id again, which a holder dedups.
+            if (newcomers.isNotEmpty()) {
+                runRound({ Log.w(TAG, "post-quantum keys flood failed: ${it.message}") }) { floodOwnPqKeysIfOwed() }
             }
             if (newcomers.isNotEmpty()) reconcilePresenceKeysAfterLinkUp()
             knownLinks = currentIds
@@ -6097,6 +6270,9 @@ class MeshManager(
             if (peers.forgetSelf(me)) Log.w(TAG, "dropped the peer row this device had pinned for itself")
             if (ratchet.forget(me)) Log.w(TAG, "dropped the ratchet session this device held with itself")
             groups.forgetSelf(me).takeIf { it > 0 }?.let { Log.w(TAG, "dropped $it group seed-outbox rows addressed to ourselves") }
+            // The post-quantum switch's one input a plain read can't give it (ADR 2026-11.d97g): whether any pin exists
+            // ("can't turn off once pinned"), before the rotation reads it. A debug override is primed by di/AppModule.
+            if (pqKeys.anyPinned()) postQuantum.notePinned()
             // Rotation check BEFORE seeding, so a due prekey mints now and the seeded frame (and any
             // first-contact push) already carries it; also the startup ratchet retention sweep.
             rotatePrekeyIfDue()
@@ -6298,7 +6474,9 @@ class MeshManager(
                 // A build that gained or lost a capability bit (CAP_CALL) reuses the held frame for the current stamp,
                 // so peers would not see the change until an edit or the 12 h republish. So does a switch that moved
                 // CAP_LORA_DIRECT while the mesh was stopped.
-                held.capabilities != capabilitiesWith(live.lora.direct)
+                held.capabilities != capabilitiesWith(live.lora.direct) ||
+                // A `pqkeys` rotation moves the pointer beside the bit (ADR 2026-11.d97g): the profile must follow it.
+                held.pqv != pqPublishedVersion()
         return if (differs) ProfileRepublishCause.PRESENTATION_CHANGED else null
     }
 
@@ -6328,9 +6506,19 @@ class MeshManager(
     private suspend fun currentLora(): OwnLora =
         ownLora(settings.loraBoard.first(), settings.loraEnabled.first(), settings.loraDmEnabled.first())
 
-    /** Our profile's capability bits: the build's, the wired extras, and the compact door when [direct]. */
-    private fun capabilitiesWith(direct: Boolean): Long =
-        (Protocol.LOCAL_CAPABILITIES and withheldCapabilities.inv()) or extraCapabilities or (if (direct) Protocol.CAP_LORA_DIRECT else 0L)
+    /**
+     * Our profile's capability bits: the build's, the wired extras, the compact door when [direct], and [Protocol.CAP_PQ]
+     * exactly while post-quantum is on and a `pqkeys` frame has been published (the pqxdh contract §5: profile-only, never
+     * a HELLO, an advert or an SSI, and never in [Protocol.LOCAL_CAPABILITIES]).
+     */
+    private fun capabilitiesWith(direct: Boolean): Long {
+        val pq = if (pqPublishedVersion() != null) Protocol.CAP_PQ else 0L
+        return (Protocol.LOCAL_CAPABILITIES and withheldCapabilities.inv()) or extraCapabilities or
+            (if (direct) Protocol.CAP_LORA_DIRECT else 0L) or pq
+    }
+
+    /** The version our profile names in `pqv` beside [Protocol.CAP_PQ]: the last `pqkeys` published, while post-quantum is on. */
+    private fun pqPublishedVersion(): Long? = if (pqOn()) identity.lastPublishedPqKeys()?.version else null
 
     private fun watchIncomingFiles(session: CoroutineScope) {
         session.launch {
@@ -8179,6 +8367,8 @@ class MeshManager(
                 // and, on a board that signs, the key that lets it verify the post is ours.
                 loraNode = board?.node,
                 loraKey = board?.key,
+                // Exactly when the bits above carry CAP_PQ: the newest `pqkeys` version (the pqxdh contract §5).
+                pqv = pqPublishedVersion(),
             )
         return RelayEnvelope(
             type = FrameType.PROFILE,

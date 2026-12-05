@@ -89,6 +89,17 @@ lines.
   relay-only contact. A restore file is hostile input: rows of the wrong length, or armed past the 30-day window and
   its 24 h clock slack, are skipped and dropped, and while `restorePending` no reconcile runs (it would delete the carried rows before
   `finishRestore` arms them) and no row reaches the scope table (`MeshManager.restoredDmRoots`). Never log a row.
+- **When touching `peer_pq_pins` / `peer_pq_keys` (`data/peer/PeerPqEntities.kt`, `PeerPqDao`, `data/PeerPqRepository`,
+  DB v42), `peers.pqv`, or the `ratchet_sessions` post-quantum columns (`rootIsPq`, `prevRootIsPq`, `initKpkid`, `initKct`,
+  `lastUnreadableResetAt`):** READ ADR 2026-11.d97g and the pqxdh contract's §4, §5, §8 and §9
+  (`knit-pair/orders/pqxdh/contract.md`), and `.agents/context/crypto.md`'s post-quantum entries. Both tables are
+  `BackupTables.CARRIED` with the peer data (a pin is the downgrade lock: a restore must never reopen first-pin), tables
+  of their own rather than `peers` columns (`SELECT *` and the full-replace upsert), and **never swept with `peers`**:
+  `PeerRepository.sweepCap` evicting a stranger's row must leave its pin, and `peer_pq_pins.versionFloor` (the highest
+  version ever accepted) must outlive a frame the pool evicted. Each has its own bound
+  (`PeerPqRepository.boundPins`, `boundPool`) over the keep set (`mesh/PqKeepSet`), run on each pin and in
+  `MeshManager.sweepLocalStorage`. `MIGRATION_41_42` backfills `lastUnreadableResetAt = lastResetSentAt` (contract §9,
+  revision 3; iOS's v33 does the same). Never log a row's bytes.
 - **When touching the `lora_direct_seen` table (`data/ratchet/LoraDirectSeen.kt`, DB v28):** READ ADR 2026-10.x9fa and
   `.agents/context/crypto.md`'s compact-door entry. It is ratchet state — which DMs a compact LoRa copy delivered and
   whether the signed copy's ratchet step has run — so it is `BackupTables.TRANSIENT`, never carried, and swept 48 h after

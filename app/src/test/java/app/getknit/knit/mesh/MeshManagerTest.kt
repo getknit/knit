@@ -19,6 +19,9 @@ import app.getknit.knit.data.ReactionRepository
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.blob.RequestOnlyBlob
 import app.getknit.knit.data.crypto.IdentityKeyStore
+import app.getknit.knit.data.crypto.KeystoreUnavailableException
+import app.getknit.knit.data.crypto.PqSignedPrekey
+import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.data.crypto.SignedPrekey
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.group.GroupEntity
@@ -59,6 +62,8 @@ import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.b64
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -93,6 +98,7 @@ import app.getknit.knit.mesh.protocol.LinkCand
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
+import app.getknit.knit.mesh.protocol.PqKeysContent
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RatchetHeader
@@ -722,6 +728,7 @@ class MeshManagerTest {
             extraCapabilities: Long = 0L,
             groupCastsWired: Boolean = false,
             hereTicketed: (() -> Boolean)? = null,
+            postQuantum: PostQuantumSwitch? = null,
             ratchet: RatchetSessions =
                 RatchetSessions(
                     store = RatchetRepository(db.ratchetDao(), clock = { now }),
@@ -776,6 +783,7 @@ class MeshManagerTest {
                 meshcoreClaims = meshcoreClaims,
                 groupCastsWired = groupCastsWired,
                 hereTicketed = hereTicketed,
+                postQuantum = postQuantum,
             )
 
         /**
@@ -900,6 +908,61 @@ class MeshManagerTest {
 
         /** Every PROFILE frame that reached custody, oldest first — what a late joiner would be re-served. */
         fun custodiedProfiles(): List<RelayEnvelope> = forwardStore.frames().map { it.envelope }.filter { it.type == FrameType.PROFILE }
+
+        /** The `pqkeys` frames the manager flooded, with their wire (copies collapsed by id). */
+        fun floodedPqKeys(): List<Pair<WireEnvelope, RelayEnvelope>> =
+            transport.sent
+                .mapNotNull { (wire, _) -> WireCodec.decodeEnvelope(wire.signed)?.let { wire to it } }
+                .filter { it.second.type == FrameType.PQKEYS }
+                .distinctBy { it.second.id }
+
+        /**
+         * Backs [identity]'s post-quantum members with a fake store: a KEM prekey [kemId] (its id moved by a test to
+         * rotate), an ML-DSA key, and the publication it records — what `IdentityKeyStore` answers with post-quantum on.
+         * [signFails] makes the signing seam throw, as a Keystore refusal would.
+         */
+        inner class PqKeysFake {
+            val xi = ByteArray(PqCrypto.MLDSA_SEED_BYTES) { it.toByte() }
+            val idkPub: ByteArray = PqCrypto.mlDsaPublicKey(xi)
+            private val kemPubs = HashMap<Int, ByteArray>()
+
+            // Read by the test and written on the manager's Default-dispatcher threads.
+            @Volatile var kemId = 1
+
+            @Volatile var published: PublishedPqKeys? = null
+
+            @Volatile var floodOwed = false
+
+            @Volatile var signFails = false
+
+            @Volatile var markFails = false
+
+            fun kemPub(id: Int): ByteArray = kemPubs.getOrPut(id) { PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed()) }
+
+            init {
+                coEvery { identity.currentPqPrekey(any()) } answers {
+                    val pub = kemPub(kemId)
+                    PqSignedPrekey(kemId, pub, me.crypto.signRaw(RatchetCrypto.pqspkSigningBytes(kemId, pub)), now)
+                }
+                coEvery { identity.pqPublishOwed() } answers { published?.kpkid != kemId }
+                coEvery { identity.nextPqKeysVersion(any()) } answers { maxOf(firstArg<Long>(), (published?.version ?: 0L) + 1) }
+                coEvery { identity.pqIdentityPublicKey() } returns idkPub
+                coEvery { identity.pqSign(any()) } answers {
+                    check(!signFails) { "the Keystore refused" }
+                    PqCrypto.mlDsaSign(xi, firstArg())
+                }
+                coEvery { identity.recordPublishedPqKeys(any()) } answers {
+                    published = firstArg()
+                    floodOwed = true
+                }
+                coEvery { identity.pqFloodOwed() } answers { floodOwed }
+                coEvery { identity.markPqKeysFlooded(any()) } answers {
+                    if (markFails) throw KeystoreUnavailableException("the pqkeys flag", null)
+                    if (published?.version == firstArg<Long>()) floodOwed = false
+                }
+                coEvery { identity.lastPublishedPqKeys() } answers { published }
+            }
+        }
 
         /** The PROFILE frames the manager actually put on the wire (flood copies collapsed by id). */
         fun floodedProfiles(): List<RelayEnvelope> =
@@ -9525,6 +9588,200 @@ class MeshManagerTest {
                 WireCodec.decodePayload<ProfileContent>(flooded.payload)!!.openToChat,
             )
         }
+
+    /**
+     * Publishing our `pqkeys` (ADR 2026-11.d97g, the pqxdh contract §4 "When a phone publishes"): with post-quantum on, the
+     * first start mints, signs and floods the frame — a canonical id, `relay = true`, never custodied — records it, and
+     * then republishes the profile, which carries `CAP_PQ` and `pqv` = the frame's version. A rotation publishes again at
+     * a higher version; nothing else does.
+     */
+    @Test
+    fun withPostQuantumOnTheFirstMintPublishesPqkeysThenAProfileCarryingTheBitAndPqv() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            val pq = rig.PqKeysFake()
+            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true))
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+
+            manager.start()
+            rig.await(1) { rig.floodedPqKeys().size }
+
+            val (wire, env) = rig.floodedPqKeys().single()
+            assertTrue("a canonical id, or every shipped build drops it", FrameId.admits(env))
+            assertTrue(wire.relay)
+            assertTrue(MessageCrypto.verify(rig.me.bundle, wire.sig, wire.signed))
+            val content = checkNotNull(WireCodec.decodePayload<PqKeysContent>(env.payload))
+            val recorded = checkNotNull(pq.published)
+            assertEquals(recorded.version, content.version)
+            assertArrayEquals("the author serves its frame byte for byte", recorded.signed, wire.signed)
+            assertEquals(1, content.kem.id)
+            assertTrue(MessageCrypto.verify(rig.me.bundle, content.kem.sig, RatchetCrypto.pqspkSigningBytes(1, content.kem.pub)))
+            val signedBytes =
+                RatchetCrypto.pqkeysSigningBytes(
+                    rig.me.nodeId,
+                    rig.me.bundle.sigPublicKey(),
+                    rig.me.bundle.dhPublicKey(),
+                    content.version,
+                    content.kem.id,
+                    content.kem.pub,
+                )
+            assertTrue(PqCrypto.mlDsaVerify(content.idk.pub, signedBytes, content.idk.sig))
+            rig.await(1) { rig.floodedProfiles().count { p -> profileCarriesPq(p, content.version) } }
+            // After that barrier: the publish and the profile behind it are done, and neither custodied the frame.
+            assertTrue("pqkeys is not custodial", rig.forwardStore.frames().none { it.envelope.type == FrameType.PQKEYS })
+
+            // A rotation (the X25519 prekey's week): published again, at a higher version, and the profile follows.
+            pq.kemId = 2
+            rig.healAndAwait(manager)
+            assertEquals(2, rig.floodedPqKeys().size)
+            val rotated =
+                checkNotNull(
+                    WireCodec.decodePayload<PqKeysContent>(
+                        rig
+                            .floodedPqKeys()
+                            .last()
+                            .second.payload,
+                    ),
+                )
+            assertEquals(2, rotated.kem.id)
+            assertTrue(rotated.version > content.version)
+            rig.await(1) { rig.floodedProfiles().count { p -> profileCarriesPq(p, rotated.version) } }
+
+            // A heal with nothing rotated publishes nothing.
+            rig.healAndAwait(manager)
+            assertEquals(2, rig.floodedPqKeys().size)
+            manager.stop()
+        }
+
+    /**
+     * The start-up publish with nothing linked (the pqxdh contract §4, revision 9): recorded at once, flooded once at the
+     * session's first link-up as the same frame under the same id; and a restart before that link-up floods at the next
+     * session's. A later link-up floods nothing more.
+     */
+    @Test
+    fun aPublishWithNothingLinkedFloodsOnceAtTheFirstLinkUpEvenAcrossARestart() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            val pq = rig.PqKeysFake()
+            val first = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true))
+
+            first.start()
+            rig.await(1) { rig.custodiedProfiles().size }
+            val recorded = checkNotNull(pq.published)
+            assertTrue("nothing linked: nothing flooded yet", rig.floodedPqKeys().isEmpty())
+            assertTrue(pq.floodOwed)
+            first.stop()
+
+            // A restart before any link-up: the next session floods at its first.
+            val second = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true))
+            second.start()
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+            rig.await(1) { rig.floodedPqKeys().size }
+
+            val (wire, _) = rig.floodedPqKeys().single()
+            assertArrayEquals("the recorded frame, byte for byte", recorded.signed, wire.signed)
+            // The mark follows the originate on another thread: awaited, never read as implied by the frame.
+            rig.await(1) { if (pq.floodOwed) 0 else 1 }
+            val copies = rig.transport.sent.size
+            val both = setOf(Peer(rig.bob.nodeId), Peer("carol"))
+            rig.transport.nearby.value = both
+            rig.await(1) { if (rig.transport.everyCollectorHandled(both)) 1 else 0 }
+            assertEquals("one publish, one frame id", 1, rig.floodedPqKeys().size)
+            assertEquals(
+                "no second flood of it",
+                rig.transport.sent
+                    .take(copies)
+                    .count { WireCodec.decodeEnvelope(it.first.signed)?.type == FrameType.PQKEYS },
+                rig.transport.sent.count { WireCodec.decodeEnvelope(it.first.signed)?.type == FrameType.PQKEYS },
+            )
+            assertEquals("never a republish", recorded.version, pq.published?.version)
+            second.stop()
+        }
+
+    /**
+     * The deferred flood runs in its own round after the newcomers' hooks: a Keystore refusing the flag's write leaves the
+     * frame flooded (originate goes first), the flag owed, and every newcomer hook run — our profile reached the newcomer.
+     */
+    @Test
+    fun aFloodWhoseFlagWriteThrowsStillRunsEveryNewcomerHook() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            val pq = rig.PqKeysFake()
+            pq.markFails = true
+            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true))
+            manager.start()
+            rig.await(1) { rig.custodiedProfiles().size }
+            assertTrue(rig.floodedPqKeys().isEmpty())
+
+            val bob = Peer(rig.bob.nodeId)
+            rig.transport.nearby.value = setOf(bob)
+            rig.await(1) { rig.floodedPqKeys().size }
+            rig.await(1) { if (rig.transport.everyCollectorHandled(setOf(bob))) 1 else 0 }
+
+            assertTrue("the flag stays owed", pq.floodOwed)
+            assertTrue(
+                "the newcomer was handed our profile",
+                rig.transport.sent.any { (wire, to) -> to == bob && WireCodec.decodeEnvelope(wire.signed)?.type == FrameType.PROFILE },
+            )
+            manager.stop()
+        }
+
+    @Test
+    fun withPostQuantumOffNothingIsPublishedAndTheProfileCarriesNoBit() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            val pq = rig.PqKeysFake()
+
+            rig.manager.start()
+            rig.await(1) { rig.custodiedProfiles().size }
+
+            assertTrue(rig.floodedPqKeys().isEmpty())
+            assertNull(pq.published)
+            val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(rig.custodiedProfiles().single().payload))
+            assertEquals(0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
+            assertNull(profile.pqv)
+            rig.manager.stop()
+        }
+
+    @Test
+    fun aPublishThatFailsLeavesTheBitOffTheProfileAndStaysOwed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            val pq = rig.PqKeysFake()
+            pq.signFails = true
+            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true))
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+
+            manager.start()
+            rig.await(1) { rig.custodiedProfiles().size }
+
+            assertTrue(rig.floodedPqKeys().isEmpty())
+            val profile = checkNotNull(WireCodec.decodePayload<ProfileContent>(rig.custodiedProfiles().single().payload))
+            assertEquals("the bit rides only after a publish", 0L, (profile.capabilities ?: 0L) and Protocol.CAP_PQ)
+            assertNull(profile.pqv)
+            // The next heal tries again.
+            pq.signFails = false
+            rig.healAndAwait(manager)
+            assertEquals(1, rig.floodedPqKeys().size)
+            manager.stop()
+        }
+
+    private fun profileCarriesPq(
+        env: RelayEnvelope,
+        version: Long,
+    ): Boolean {
+        val content = WireCodec.decodePayload<ProfileContent>(env.payload) ?: return false
+        return (content.capabilities ?: 0L) and Protocol.CAP_PQ != 0L && content.pqv == version
+    }
 }
 
 /** One compact copy the manager offered the LoRa plane ([LoraDirectSink.offer]). */

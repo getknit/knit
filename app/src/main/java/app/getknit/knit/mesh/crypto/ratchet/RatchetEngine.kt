@@ -75,6 +75,19 @@ class RatchetEngine(
         val sendEpochExport: ByteArray? = null,
         val highestPeAcked: Int = 0,
         val lastResetSentAt: Long = 0L,
+        /**
+         * Post-quantum (ADR 2026-11.d97g, the pqxdh contract §6 and §9; persisted from DB v42, read and written by the
+         * engine's v4 paths). [rootIsPq] / [prevRootIsPq]: [root] / [prevRoot] came from a v4 init. [initKpkid] / [initKct]:
+         * the KEM half of our own init while it is unconfirmed, beside [initEphPub] / [initPkid], since the init is rebuilt
+         * from the row on every seal. [lastUnreadableResetAt]: the last reset that starts our own 6 h undecryptable floor —
+         * every reset cause but a re-root writes it beside [lastResetSentAt]. Defaulted so a classical row and every
+         * existing caller read as before; none of them enters a vector's state digest.
+         */
+        val rootIsPq: Boolean = false,
+        val prevRootIsPq: Boolean = false,
+        val initKpkid: Int? = null,
+        val initKct: ByteArray? = null,
+        val lastUnreadableResetAt: Long = 0L,
     )
 
     /** One of our own epoch keypairs (mirrors a `ratchet_local_epochs` row); peers DH against [pub]. */

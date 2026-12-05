@@ -70,6 +70,21 @@ class PublishedPqKeys(
 }
 
 /**
+ * The one spool wrapper of this identity's current `pqkeys` frame (the pqxdh contract §5, revisions 3 and 5): the
+ * published content byte for byte in a fresh frame — a new canonical id, [sentAt] our clock at the wrap, a new Ed25519
+ * frame signature [sig] over [signed]. Shared by every DM and pair scope and persisted beside the published frame, so a
+ * restart or a second scope never mints another id. The spool round re-wraps it once [sentAt] is half the scope's
+ * retention old, and stores the new one before it pushes. Key answers and the flood serve the published frame, never this.
+ */
+class PqSpoolWrapper(
+    val signed: ByteArray,
+    val sig: ByteArray,
+    val sentAt: Long,
+) {
+    override fun toString(): String = "PqSpoolWrapper(sentAt=$sentAt, ${signed.size} B)"
+}
+
+/**
  * Generates and persists this device's long-term end-to-end identity keypairs — a Tink **hybrid**
  * keypair (HPKE/X25519 — wraps v1 per-message content keys to us; its X25519 half doubles as the v2
  * ratchet DH identity, see [dhIdentityPrivate]) and an **Ed25519** keypair (signs our outbound
@@ -253,8 +268,47 @@ class IdentityKeyStore(
         val state = loaded()
         val last = state.stored.pqPublished?.version
         require(last == null || published.version > last) { "a pqkeys version only climbs" }
-        val record = StoredPqPublished(published.version, published.kpkid, published.sig.copyOf(), published.signed.copyOf())
-        store(state, state.stored.copy(pqPublished = record))
+        val record =
+            StoredPqPublished(published.version, published.kpkid, published.sig.copyOf(), published.signed.copyOf(), floodOwed = true)
+        // The old frame's spool wrapper goes with it: the next spool round wraps this one (contract §5, revision 5).
+        store(state, state.stored.copy(pqPublished = record, pqSpoolWrap = null))
+    }
+
+    /**
+     * Whether the recorded `pqkeys` frame still owes its one flood (the pqxdh contract §4, revision 9): set by
+     * [recordPublishedPqKeys], cleared by [markPqKeysFlooded] once it went out to a linked neighbour. Read from the file,
+     * so a restart before the first link-up floods at the next session's.
+     */
+    @Synchronized
+    fun pqFloodOwed(): Boolean = loaded().stored.pqPublished?.floodOwed == true
+
+    /** The recorded frame at [version] went out on the flood: its flag clears. A no-op for any other version. */
+    @Synchronized
+    fun markPqKeysFlooded(version: Long) {
+        val state = loaded()
+        val record = state.stored.pqPublished?.takeIf { it.version == version && it.floodOwed } ?: return
+        store(state, state.stored.copy(pqPublished = record.copy(floodOwed = false)))
+    }
+
+    /**
+     * The spool wrapper of the current `pqkeys` frame ([PqSpoolWrapper]), or null before the first wrap of it: a publish
+     * ([recordPublishedPqKeys]) drops the old one, so the next spool round wraps the new frame.
+     */
+    @Synchronized
+    fun pqSpoolWrapper(): PqSpoolWrapper? =
+        loaded().stored.pqSpoolWrap?.let { PqSpoolWrapper(it.signed.copyOf(), it.sig.copyOf(), it.sentAt) }
+
+    /**
+     * Keeps [wrapper] as the one spool wrapper, in the same wrapped file as the published frame, before the caller pushes
+     * it. Only with a publication on record, since a wrapper wraps it: the caller wraps [lastPublishedPqKeys]'s content
+     * and nothing else. A wrap of an older publication can't land here after a newer publish, as both run under the
+     * caller's own lock (the profile's).
+     */
+    @Synchronized
+    fun recordPqSpoolWrapper(wrapper: PqSpoolWrapper) {
+        val state = loaded()
+        requireNotNull(state.stored.pqPublished) { "a spool wrapper wraps a published pqkeys frame" }
+        store(state, state.stored.copy(pqSpoolWrap = StoredPqWrap(wrapper.signed.copyOf(), wrapper.sig.copyOf(), wrapper.sentAt)))
     }
 
     /**
@@ -499,6 +553,8 @@ class IdentityKeyStore(
         // re-upgrade re-mints and re-publishes.
         val pqPrekeys: List<StoredPqPrekey>? = null,
         val pqPublished: StoredPqPublished? = null,
+        // The spool wrapper of [pqPublished] (contract §5, revision 5), additive the same way; null until the first wrap.
+        val pqSpoolWrap: StoredPqWrap? = null,
     )
 
     @Serializable
@@ -516,13 +572,25 @@ class IdentityKeyStore(
         val createdAt: Long,
     )
 
-    /** [PublishedPqKeys] as stored. */
+    /**
+     * [PublishedPqKeys] as stored, with [floodOwed]: recorded but not yet flooded (revision 9). Additive: a record without
+     * it reads as flooded.
+     */
     @Serializable
-    private class StoredPqPublished(
+    private data class StoredPqPublished(
         val version: Long,
         val kpkid: Int,
         val sig: ByteArray,
         val signed: ByteArray,
+        val floodOwed: Boolean = false,
+    )
+
+    /** [PqSpoolWrapper] as stored. */
+    @Serializable
+    private class StoredPqWrap(
+        val signed: ByteArray,
+        val sig: ByteArray,
+        val sentAt: Long,
     )
 
     companion object {
@@ -538,7 +606,8 @@ class IdentityKeyStore(
                 Stored.serializer().descriptor.elementNames +
                     StoredPrekey.serializer().descriptor.elementNames +
                     StoredPqPrekey.serializer().descriptor.elementNames +
-                    StoredPqPublished.serializer().descriptor.elementNames
+                    StoredPqPublished.serializer().descriptor.elementNames +
+                    StoredPqWrap.serializer().descriptor.elementNames
             ).toSet()
 
         /**

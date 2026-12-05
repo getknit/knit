@@ -228,7 +228,9 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   backs off to the heal period. A holder answers only at or above the wanted version, the author for its own id; it
   never forwards an ask and keeps no wanters. Each asker has its own byte budget, and askers outside the keep set
   also draw on an overall bucket, so a crowd of fresh keys can't starve a kept peer. The serve memo stays under the
-  asker's first cooldown. Unit: `KeyExchangePqTest`.
+  asker's first cooldown. Wired in `MeshManager` (`pqWants`, `storedPqKeys`, `pqKeepSet`, `onPqTick` on the 60 s re-offer)
+  and the pipeline's `keyreq` arm (`pq` read up to 32); an answer reuses its flood's id, so `pqWants` reopens a `pqkeys` id
+  the pipeline dropped unread (`InboundPipeline.reopenPqKeysFor`). Unit: `KeyExchangePqTest`.
 - **When touching `ForwardRepository`'s quotas or TTLs (`DEFAULT_MAX_ROWS` / `_PER_SENDER` / `_PER_GROUP` /
   `_BROADCAST`, `DEFAULT_MAX_SIGNED_BYTES`, `DEFAULT_TTL_MS`, `DEFAULT_BROADCAST_TTL_MS`), its eviction order (`insertAndTrim`,
   `ForwardDao.largestBucketRows` with `CapEviction`, `evictOldestBy*`), its group gate (`ForwardRepository.carriesGroup`), `StoreDigest`,

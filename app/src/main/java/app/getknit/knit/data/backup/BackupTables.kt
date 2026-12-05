@@ -27,6 +27,11 @@ object BackupTables {
             "peers",
             "peer_profiles",
             "peer_badges",
+            // The post-quantum pins and frames (ADR 2026-11.d97g; the pqxdh contract §8): the lock is trust behind a
+            // peer, carried with the peer data, so a restore never reopens first-pin; the frame beside it is what a
+            // restored phone is ready on until the peer's next publish.
+            "peer_pq_pins",
+            "peer_pq_keys",
             "met_peers",
             "groups",
             "group_member_clocks",

@@ -699,7 +699,13 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     replies with counts only: `wordsAloneUnsure`, `resolvedBy` (`text`, `author`, `chat`, `unsure`), `changedByHint`
     (a confident read the hint flipped) and the same for lines of up to 20 characters (`short`).
 - `…debug.RATCHET` — dumps the **DM ratchet's per-peer state** and, with `--es reset <peerNodeId>`, forces a
-  session reset past the heuristic that guards it. Exists because every gate in the recovery path returns
+  session reset past the heuristic that guards it. `--es pq on|off|default` sets this debug build's **post-quantum
+  switch** (ADR 2026-11.d97g; persisted as `SettingsStore.debugPostQuantum`, live at once; `default` reads
+  `BuildConfig.POST_QUANTUM`, off on `feat/pqxdh` until the flip), and every reply carries `pq: {on, wanted, override,
+  buildDefault}`: `wanted:false` with `on:true` is the switch's "can't turn off" rule (this identity published its
+  `pqkeys` or pinned a peer's). The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
+  `pqPinRefused` / `pqDowngradeRefused`; logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
+  `published post-quantum keys at version <v>` (MeshManager) are the oracle lines. Exists because every gate in the recovery path returns
   *silently*: a peer we hold no prekey for (`peerPrekeyPinned:false` — a reset from this side is impossible
   until their profile lands), one inside its 6 h floor (`lastResetSentAt` recent), and one whose heuristic
   has not yet counted three **distinct** undecryptable frames all present identically from outside, as a

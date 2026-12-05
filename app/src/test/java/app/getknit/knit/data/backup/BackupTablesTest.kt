@@ -47,4 +47,12 @@ class BackupTablesTest {
         assertTrue("meshcore_setup" in BackupTables.DEVICE_LOCAL)
         assertFalse("meshcore_setup" in BackupTables.CARRIED)
     }
+
+    @Test
+    fun thePostQuantumPinsAndFramesRideABackupAfterThePeersTheyBelongTo() {
+        // The pqxdh contract §8: pins and locks are backed up with the peer data, so a restore never reopens first-pin.
+        val carried = BackupTables.CARRIED
+        assertTrue("peer_pq_pins" in carried && "peer_pq_keys" in carried)
+        assertTrue(carried.indexOf("peers") < carried.indexOf("peer_pq_pins"))
+    }
 }

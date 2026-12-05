@@ -19,6 +19,7 @@ import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageReceiptRepository
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.QuoteVerifier
 import app.getknit.knit.data.ReactionRepository
@@ -44,6 +45,7 @@ import app.getknit.knit.data.message.withReply
 import app.getknit.knit.data.message.withVideo
 import app.getknit.knit.data.message.writtenBy
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.peer.PqEvictedFrame
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.ratchet.LoraDirectSeenRepository
 import app.getknit.knit.data.reaction.ReactionEntity
@@ -77,6 +79,8 @@ import app.getknit.knit.mesh.crypto.XeddsaVerify
 import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -111,6 +115,7 @@ import app.getknit.knit.mesh.protocol.KeyReqContent
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
+import app.getknit.knit.mesh.protocol.PqKeysContent
 import app.getknit.knit.mesh.protocol.PresenceKeyPayload
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.ProfilePayload
@@ -150,6 +155,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -429,6 +435,14 @@ class InboundPipeline(
     // The ThumbHashes delivered messages carried (ADR 2026-11.sv25), keyed by sender and id, written only after the row
     // they decorate is committed as that sender's ([keepThumb]). MeshManager hands the app's one store; a rig's own.
     private val previewThumbs: PreviewThumbs = PreviewThumbs(),
+    // Post-quantum (ADR 2026-11.d97g, the pqxdh contract §4 and §8): the pins and frames a `pqkeys` frame writes, over [db]
+    // by default like [scopeConfigs]; whether this build's post-quantum is on (`PostQuantumSwitch.isOn`, false in every
+    // rig, which then keeps and pins nothing); the keep set (contract §5, revision 4: accepted and not blocked, never
+    // `mayAnswer`); and a hook told each pin after its commit (the switch's "can't turn off" rule).
+    private val pqKeys: PeerPqRepository = PeerPqRepository(db),
+    private val pqOn: () -> Boolean = { false },
+    private val pqKeepSet: suspend () -> PqKeepSet = { PqKeepSet.NONE },
+    private val onPqKeysPinned: (nodeId: String, version: Long, firstPin: Boolean) -> Unit = { _, _, _ -> },
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -626,8 +640,8 @@ class InboundPipeline(
                 handleBlobFrame(env, fromNodeId, plane)
             }
 
-            FrameType.KEY_REQ -> {
-                decodeCounted<KeyReqContent>(env.payload)?.let { keyExchange.onRequest(it.nodeIds, fromNodeId) }
+            FrameType.KEY_REQ, FrameType.PQKEYS -> {
+                handleKeyFrame(env, wire, fromNodeId)
             }
 
             FrameType.TYPING -> {
@@ -645,6 +659,21 @@ class InboundPipeline(
             }
 
             else -> {}
+        }
+    }
+
+    /**
+     * The key exchange's two frames: a neighbour's `keyreq`, whose post-quantum wants (the pqxdh contract §5) are read up to
+     * [KeyReqContent.MAX_PQ_WANTS] whatever was written, and a `pqkeys` frame ([handlePqKeys]).
+     */
+    private suspend fun handleKeyFrame(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+        fromNodeId: String,
+    ) {
+        if (env.type == FrameType.PQKEYS) return handlePqKeys(env, wire)
+        decodeCounted<KeyReqContent>(env.payload)?.let {
+            keyExchange.onRequest(it.nodeIds, it.pq?.take(KeyReqContent.MAX_PQ_WANTS), fromNodeId)
         }
     }
 
@@ -1581,14 +1610,7 @@ class InboundPipeline(
             // [maxProfileSignedBytes] is never decoded, verified, custodied, pinned, cached or applied, wherever it came
             // from (a link, a key answer, the spool). No honest build comes near it, so it wants no key and parks
             // nothing, and it is not a missing key. The router still relays it, as it does any frame refused here.
-            if (env.type == FrameType.PROFILE && wire.signed.size > maxProfileSignedBytes) {
-                metrics.onProfileOversizeRefused()
-                Log.w(
-                    TAG,
-                    "drop profile ${env.id.take(ID_CHARS)}: ${wire.signed.size} signed bytes over the cap of $maxProfileSignedBytes",
-                )
-                return false
-            }
+            if (oversize(env, wire)) return false
             if (FrameType.isUnsignedPointToPoint(env.type)) return admitsBlobControl(env, wire, fromNodeId, onLink)
             // A self frame — one of OUR own frames looping back, after a neighbor carried it and (once our SeenSet
             // window lapsed) re-served it — is authenticated like any other via [verifierBundle], which resolves
@@ -1615,6 +1637,9 @@ class InboundPipeline(
                     // being lost — the inbound complement of the outbound pendingKey/flushPendingFor retransmit.
                     if (FrameType.isReplayable(env.type)) pendingInbound.hold(wire, env, fromNodeId, kind)
                 }
+                // An unpinned sender's `pqkeys` asks for no key (contract §4 step 1) and is never parked, but its id is
+                // remembered: the answer to a later ask reuses it ([reopenPqKeysFor]).
+                if (env.type == FrameType.PQKEYS) pqDropped.note(env.senderId, env.id, wire.signed.size, clock())
                 Log.w(TAG, "drop ${env.type} ${env.id} from ${env.senderId}: no key to verify it")
                 return false
             }
@@ -1646,8 +1671,30 @@ class InboundPipeline(
         }
 
     /**
-     * Whether [wire] is a DM to us signed by its [RelayEnvelope.senderId]: the router's check on a copy of an id under a
-     * reopen guard (`MeshRouter.handleGuarded`, #347), run before the copy is delivered. [verifyInbound]'s signature check
+     * The size caps ahead of everything that reads a payload, counted. A profile over [maxProfileSignedBytes] (#234), and a
+     * `pqkeys` frame over [PqKeysContent.MAX_SIGNED_BYTES] (ADR 2026-11.d97g, the pqxdh contract §4, the profile's rule for
+     * the same reason): never decoded, verified or kept past it. No honest build comes near either.
+     */
+    private fun oversize(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ): Boolean {
+        if (env.type == FrameType.PROFILE && wire.signed.size > maxProfileSignedBytes) {
+            metrics.onProfileOversizeRefused()
+            Log.w(TAG, "drop profile ${env.id.take(ID_CHARS)}: ${wire.signed.size} signed bytes over the cap of $maxProfileSignedBytes")
+            return true
+        }
+        if (env.type == FrameType.PQKEYS && wire.signed.size > PqKeysContent.MAX_SIGNED_BYTES) {
+            metrics.onDropped(DropReason.PQKEYS_OVERSIZE)
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Whether [wire] is a DM to us, or a `pqkeys` frame ([reopenPqKeysFor]), signed by its [RelayEnvelope.senderId]: the
+     * router's check on a copy of an id under a reopen guard (`MeshRouter.handleGuarded`, #347), run before the copy is
+     * delivered. [verifyInbound]'s signature check
      * without its side effects: it counts no metric, asks for no key and parks nothing, so a copy it refuses costs one
      * verify and nothing else. Never throws; only the caller's cancellation is rethrown.
      */
@@ -1656,7 +1703,14 @@ class InboundPipeline(
         env: RelayEnvelope,
     ): Boolean =
         runCatchingUnlessCancelled {
-            if (env.type != FrameType.CHAT || env.group != null || env.recipientId != identity.nodeId()) return false
+            // A `pqkeys` frame is the other reopened shape ([reopenPqKeysFor]): signed by its sender, addressed to nobody.
+            val addressee =
+                when (env.type) {
+                    FrameType.CHAT -> identity.nodeId()
+                    FrameType.PQKEYS -> null
+                    else -> return false
+                }
+            if (env.group != null || env.recipientId != addressee) return false
             if (wire.sig.isEmpty()) return false
             val bundle = verifierBundle(env, countDecode = false) ?: return false
             NodeId.fromPublicKeyBundle(bundle.encoded) == env.senderId && MessageCrypto.verify(bundle, wire.sig, wire.signed)
@@ -6516,6 +6570,180 @@ class InboundPipeline(
         }
     }
 
+    /**
+     * A `pqkeys` frame (ADR 2026-11.d97g): the pqxdh contract §4's steps, in revision 1's order, cheap checks first, so a
+     * replay never reaches an ML-DSA verify. Runs only with post-quantum on; off, nothing is kept or pinned (the router
+     * still relayed it), and its id is remembered for [reopenPqKeysFor]. Every refusal is a named [DropReason], none
+     * reset-triggering and none asking for a key. A peer's bad bytes answer false or null in [PqCrypto], never a throw.
+     *
+     * 1. The sender is pinned ([verifyInbound] found its key, or this never ran: an unpinned sender's frame was dropped
+     *    there, asking for no key) and isn't us: our own frame looping back is skipped and never pinned.
+     * 2. The Ed25519 frame signature: [verifyInbound]'s, not run again; an unsigned frame never got here, checked anyway.
+     * 3. Lengths, and `kem.id` of 1 or more. 4. A `version` past our clock's skew window, or older than
+     *    `PqReadiness.PQ_PREKEY_MAX_AGE_MS` (revision 8), is refused, never clamped or stored; one at or below the pin's
+     *    version floor or the frame held is ignored. Then a sender outside the keep set whose last frame reached the verifies
+     *    within the hour is refused locally ([PqSenderFloor], the security review), before any verify.
+     * 5. `kem.sig` under the pinned Ed25519 key. 6. FIPS 203 §7.2's check of `kem.pub`. 7. The pin: another ML-DSA key
+     *    than the pinned one is refused (`pqPinRefused`). 8. `idk.sig` over the
+     *    signed bytes rebuilt from the **pinned** bundle and node id, never the frame's. 9. Pin, prekey, version and frame
+     *    in one write ([PeerPqRepository.store]); a first pin counts `pqKeysPinned`.
+     *
+     * Kept for the keep set, and in the bounded pool for anyone else ([PeerPqRepository.boundPool]). Every pin, flood,
+     * answer or spool alike, then ends the matching asks ([KeyExchange.onPqKeysPinned]). No line here logs a key.
+     */
+    @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // the contract's nine steps, one refusal each
+    private suspend fun handlePqKeys(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ) {
+        val sender = env.senderId
+        if (sender == identity.nodeId()) return
+        val now = clock()
+        if (!pqOn()) {
+            pqDropped.note(sender, env.id, wire.signed.size, now)
+            return
+        }
+        if (wire.sig.isEmpty()) return
+        // Settled from here whatever the verdict: a reopened id ([reopenPqKeysFor]) is answered once, and its later copies dedup.
+        settleReopened(env.id, sender)
+        pqDropped.forget(sender, env.id)
+        val content = decodeCounted<PqKeysContent>(env.payload) ?: return
+        val bundle = peers.find(sender)?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return
+        val kem = content.kem
+        val idk = content.idk
+        if (!pqKeysWellFormed(content)) return refusePqKeys(env, DropReason.PQKEYS_MALFORMED, "bad lengths or kem id")
+        // Step 4's clock window (revisions 1 and 8): refused, never clamped and never stored, and the id kept so a later
+        // answer under it is not taken for a duplicate.
+        val clockRefusal =
+            when {
+                content.version > now + Protocol.MAX_FUTURE_SKEW_MS -> DropReason.PQKEYS_FUTURE
+                PqReadiness.aged(content.version, now) -> DropReason.PQKEYS_AGED
+                else -> null
+            }
+        if (clockRefusal != null) {
+            pqDropped.note(sender, env.id, wire.signed.size, now)
+            return refusePqKeys(env, clockRefusal, "version ${content.version} is outside our clock's window")
+        }
+        // Step 4's order: the pin's version floor, which outlives an evicted frame, or the frame held.
+        val pinned = pqKeys.pin(sender)
+        val floor = maxOf(pinned?.versionFloor ?: Long.MIN_VALUE, pqKeys.keys(sender)?.version ?: Long.MIN_VALUE)
+        if (content.version <= floor) {
+            metrics.onDropped(DropReason.PQKEYS_STALE)
+            return
+        }
+        // A sender outside the keep set gets one verify attempt an hour (the security reviews), checked before the
+        // verifies. The keep set is built once per frame, and only when the floor would refuse or the pool needs it. The
+        // id is noted, so an answer under it after the user accepts the sender is not deduped.
+        var keepSet: PqKeepSet? = null
+        val keepSetOnce: suspend () -> PqKeepSet = { keepSet ?: pqKeepSet().also { keepSet = it } }
+        if (pqSenderFloor.floored(sender, now) && !keepSetOnce().keeps(sender)) {
+            pqDropped.note(sender, env.id, wire.signed.size, now)
+            return refusePqKeys(env, DropReason.PQKEYS_SENDER_FLOOR, "a newer frame inside the hour from outside the keep set")
+        }
+        // Ticked before the verifies, whatever their verdict: a bad `kem.sig`, a bad key, another ML-DSA key or a bad
+        // `idk.sig` spends the hour as an accept does, so a pinned stranger can't buy one ML-DSA verify per frame. Only the
+        // sender's own signed frames reach here (step 2), and replays of its old ones stopped at the floor above. A kept
+        // peer is ticked too and never floored.
+        pqSenderFloor.onVerified(sender, now)
+        if (!MessageCrypto.verify(bundle, kem.sig, RatchetCrypto.pqspkSigningBytes(kem.id, kem.pub))) {
+            return refusePqKeys(env, DropReason.PQKEYS_KEM_SIG_INVALID, "kem signature does not verify")
+        }
+        if (!PqCrypto.acceptsEncapsulationKey(kem.pub)) {
+            return refusePqKeys(env, DropReason.PQKEYS_KEM_INVALID, "kem key fails the modulus check")
+        }
+        if (pinned != null && !MessageDigest.isEqual(pinned.idkHash, PeerPqRepository.idkHash(idk.pub))) {
+            metrics.onPqPinRefused()
+            return refusePqKeys(env, DropReason.PQKEYS_PIN_REFUSED, "another identity key than the one pinned")
+        }
+        // Rebuilt from the pin: [verifyInbound] proved the node id is this bundle's hash, so the widths hold; a throw here
+        // would be a bug, and a refusal is all it may cost.
+        val signedBytes =
+            runCatching {
+                RatchetCrypto.pqkeysSigningBytes(sender, bundle.sigPublicKey(), bundle.dhPublicKey(), content.version, kem.id, kem.pub)
+            }.getOrNull()
+        if (signedBytes == null || !PqCrypto.mlDsaVerify(idk.pub, signedBytes, idk.sig)) {
+            return refusePqKeys(env, DropReason.PQKEYS_IDK_SIG_INVALID, "identity signature does not verify")
+        }
+        val stored = pqKeys.store(sender, idk.pub, content.version, kem.id, kem.pub, wire.signed, wire.sig, now)
+        when (stored) {
+            PeerPqRepository.Stored.PIN_REFUSED -> {
+                metrics.onPqPinRefused()
+                return refusePqKeys(env, DropReason.PQKEYS_PIN_REFUSED, "another identity key was pinned meanwhile")
+            }
+
+            PeerPqRepository.Stored.STALE -> {
+                metrics.onDropped(DropReason.PQKEYS_STALE)
+                return
+            }
+
+            PeerPqRepository.Stored.FIRST_PIN -> {
+                metrics.onPqKeysPinned()
+                Log.i(TAG, "pinned post-quantum keys of $sender at version ${content.version}")
+            }
+
+            PeerPqRepository.Stored.UPDATED -> {
+                Log.i(TAG, "post-quantum keys of $sender now at version ${content.version}")
+            }
+        }
+        val first = stored == PeerPqRepository.Stored.FIRST_PIN
+        val keeps: suspend (String) -> Boolean = { keepSetOnce().keeps(it) }
+        val bytes = (wire.signed.size + wire.sig.size).toLong()
+        if (!keeps(sender)) notePqEvicted(pqKeys.boundPoolIfOver(bytes, keeps), now)
+        if (first) notePqEvicted(pqKeys.boundPins(keeps), now)
+        keyExchange.onPqKeysPinned(sender, content.version)
+        onPqKeysPinned(sender, content.version, first)
+    }
+
+    /**
+     * Remembers the ids of `pqkeys` frames a bound just evicted (the blobs review): a later answer under one of them is
+     * then reopened rather than taken for a duplicate. `MeshManager`'s storage sweep hands its evictions here too.
+     */
+    internal fun notePqEvicted(
+        evicted: List<PqEvictedFrame>,
+        now: Long = clock(),
+    ) {
+        for (frame in evicted) {
+            val id = WireCodec.decodeEnvelope(frame.signed)?.id ?: continue
+            pqDropped.note(frame.nodeId, id, frame.signed.size, now)
+        }
+    }
+
+    /** Step 3 of contract §4: every key and signature at its exact length, and a `kem.id` of 1 or more. */
+    private fun pqKeysWellFormed(content: PqKeysContent): Boolean =
+        content.kem.id >= 1 &&
+            listOf(
+                content.kem.pub.size to PqCrypto.MLKEM_EK_BYTES,
+                content.kem.sig.size to ED25519_SIG_BYTES,
+                content.idk.pub.size to PqCrypto.MLDSA_PK_BYTES,
+                content.idk.sig.size to PqCrypto.MLDSA_SIG_BYTES,
+            ).all { (size, want) -> size == want }
+
+    /** Counts [reason] for a `pqkeys` frame refused at one of the contract's steps, and logs [why]: never a key. */
+    private fun refusePqKeys(
+        env: RelayEnvelope,
+        reason: DropReason,
+        why: String,
+    ) {
+        metrics.onDropped(reason)
+        Log.w(TAG, "drop pqkeys ${env.id.take(ID_CHARS)} from ${env.senderId}: $why")
+    }
+
+    /**
+     * Reopens, at the router, the id of a `pqkeys` frame of [nodeId]'s this phone dropped before reading it — its sender
+     * unpinned then, or post-quantum off — so the answer to an ask for [nodeId] gets through (the blobs review's wiring
+     * finding). An answer reuses the flood's id ([KeyExchange]'s serve), and the router marked it seen at the first copy,
+     * so for the `SeenSet` window it would drop as a duplicate. The reopen guard (#347) delivers only the sender's own
+     * signed copy ([signedBySender]) and [handlePqKeys] settles it. Called with each want ([MeshManager]'s `pqWants`);
+     * a no-op for an id nothing remembers, or one already out of the dedup window.
+     */
+    fun reopenPqKeysFor(nodeId: String) {
+        pqDropped.take(nodeId).forEach { reopenFrame(it, nodeId) }
+    }
+
+    private val pqDropped = PqDropped()
+
+    private val pqSenderFloor = PqSenderFloor()
+
     /** What [storeProfileRow] did with a cleartext profile, for the follow-ups [handleProfile] runs after commit. */
     private sealed interface StoredProfile {
         /** Older than the row on both watermarks: nothing moved. */
@@ -6588,7 +6816,14 @@ class InboundPipeline(
         // The pinned key is guaranteed unchanged here (a differing key was refused above), so carrying
         // the prior [verified] state through the upsert is safe.
         val base = existing ?: PeerEntity(senderId)
-        val capabilities = if (stalePresentation) base.capabilities else content.capabilities ?: existing?.capabilities
+        // The post-quantum lock (ADR 2026-11.d97g, the pqxdh contract §8): a peer whose ML-DSA key is pinned. Read inside
+        // this transaction, so a pin landing beside it is seen by one of the two.
+        val locked = pqKeys.locked(senderId)
+        val announced = if (stalePresentation) base.capabilities else content.capabilities ?: existing?.capabilities
+        val capabilities = lockedCapabilities(announced, existing?.capabilities, locked)
+        // A locked peer's prekey pin is never cleared: this reverses FSR §2.1's "a null prekey clears the pin" for it
+        // (contract §8), so no profile can strand our DMs to it on v1, which the lock refuses. A new prekey still replaces.
+        val keepPrekey = stalePrekey || (locked && prekey == null)
         val name = TextLimits.cleanReceived(content.name, TextLimits.DISPLAY_NAME)
         // A blocked person's presentation is held like a stale one (ADR 2026-11.nsbf): nothing of their advertised photo
         // is adopted, screened or released here, and a row this profile creates starts as any first row does.
@@ -6619,10 +6854,10 @@ class InboundPipeline(
                 updatedAt = maxOf(base.updatedAt, version),
                 // The ratchet prekey rides its OWN watermark: adopt a verified one, and CLEAR the pin when
                 // this (prekey-newer) profile carries none — the peer downgraded, and keeping a stale prekey
-                // would black-hole v2 sends they can no longer open.
-                prekeyId = if (stalePrekey) base.prekeyId else prekey?.id,
-                prekeyPub = if (stalePrekey) base.prekeyPub else prekey?.let { b64(it.pub) },
-                prekeySig = if (stalePrekey) base.prekeySig else prekey?.let { b64(it.sig) },
+                // would black-hole v2 sends they can no longer open. Never for a locked peer ([keepPrekey]).
+                prekeyId = if (keepPrekey) base.prekeyId else prekey?.id,
+                prekeyPub = if (keepPrekey) base.prekeyPub else prekey?.let { b64(it.pub) },
+                prekeySig = if (keepPrekey) base.prekeySig else prekey?.let { b64(it.sig) },
                 // Advances even when this profile carried NO prekey — the downgrade case this column was
                 // always documented to cover. Leaving it null there would reopen the ordering hole the split
                 // exposed: a re-served older profile would look prekey-newer than the clear and re-pin a key
@@ -6643,9 +6878,37 @@ class InboundPipeline(
                 // the block (ADR 2026-11.4ckq). No photo advertised clears it.
                 advertisedAvatar = if (stalePresentation) base.advertisedAvatar else advertised,
                 advertisedKnown = if (stalePresentation) base.advertisedKnown else true,
+                // The newest `pqkeys` version the peer names (contract §5), beside the bit it rides with, under the
+                // presentation watermark; only climbs, as the bit is sticky.
+                pqv = if (stalePresentation) base.pqv else newestPqv(base.pqv, content),
             ),
         )
         return StoredProfile.Applied(existing, haveAvatar, held, capabilities)
+    }
+
+    /**
+     * The capabilities a profile row keeps (ADR 2026-11.d97g, the pqxdh contract §8): [announced] (the profile's, or the
+     * row's when the profile is stale), with `CAP_PQ` kept once the row held it, and, for a [locked] peer, the ratchet bits
+     * kept too. No later profile clears them: a peer that published post-quantum keys stays post-quantum here, and one this
+     * phone has locked can never be downgraded to v1 by a profile without the bits.
+     */
+    private fun lockedCapabilities(
+        announced: Long?,
+        held: Long?,
+        locked: Boolean,
+    ): Long? {
+        val heldBits = held ?: 0L
+        val sticky = (heldBits and Protocol.CAP_PQ) or if (locked) heldBits and LOCKED_BITS else 0L
+        return if (sticky == 0L) announced else (announced ?: 0L) or sticky
+    }
+
+    /** [content]'s `pqv` when it carries `CAP_PQ`, never below the row's [held] one; null while neither names one. */
+    private fun newestPqv(
+        held: Long?,
+        content: ProfileContent,
+    ): Long? {
+        val named = content.pqv?.takeIf { (content.capabilities ?: 0L) and Protocol.CAP_PQ != 0L }
+        return if (held == null || named == null) held ?: named else maxOf(held, named)
     }
 
     /**
@@ -7276,10 +7539,20 @@ class InboundPipeline(
         /** How many of our own queued MeshCore reactions' keys [noteOwnMeshcoreReaction] keeps: hours of the 30 s floor. */
         private const val OWN_MESHCORE_REACTIONS_MAX = 64
 
+        /** An Ed25519 signature's length: a `pqkeys` frame's `kem.sig` (the pqxdh contract §4, step 3). */
+        private const val ED25519_SIG_BYTES = 64
+
+        /** The bits a locked peer's row keeps whatever a later profile says: the ratchet's (contract §8). */
+        private const val LOCKED_BITS = Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3
+
         /** Types a missing sender key never spends a key request on — see the comment in `verifyInbound`. */
+
         private val NO_KEY_REQUEST_TYPES =
             setOf(
                 FrameType.KEY_REQ,
+                // An unpinned sender's `pqkeys` asks for no key (ADR 2026-11.d97g, the pqxdh contract §4 step 1): strangers
+                // get the flood alone, and a 9 kB frame must not buy a key request.
+                FrameType.PQKEYS,
                 FrameType.PROFILE,
                 FrameType.TYPING,
                 FrameType.COMMONS,

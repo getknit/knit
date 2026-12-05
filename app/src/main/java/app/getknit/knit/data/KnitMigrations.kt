@@ -900,6 +900,34 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v41 → v42 (ADR 2026-11.d97g): the post-quantum pins and frames, the pinned profile's `pqv`, and the session row's
+     * post-quantum fields for the engine. Every existing session's `lastUnreadableResetAt` takes its `lastResetSentAt`:
+     * before this every reset was a real one, so a 6 h undecryptable floor already running carries over (contract §9,
+     * revision 3). The SQL must stay byte-equivalent to what Room generates for `app/schemas/**/42.json`.
+     */
+    val MIGRATION_41_42 =
+        object : Migration(41, 42) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `peer_pq_pins` (`nodeId` TEXT NOT NULL, `idkHash` BLOB NOT NULL, " +
+                        "`pinnedAt` INTEGER NOT NULL, `versionFloor` INTEGER NOT NULL, PRIMARY KEY(`nodeId`))",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `peer_pq_keys` (`nodeId` TEXT NOT NULL, `version` INTEGER NOT NULL, " +
+                        "`kemId` INTEGER NOT NULL, `kemPub` BLOB NOT NULL, `signed` BLOB NOT NULL, `sig` BLOB NOT NULL, " +
+                        "`storedAt` INTEGER NOT NULL, PRIMARY KEY(`nodeId`))",
+                )
+                connection.execSQL("ALTER TABLE `peers` ADD COLUMN `pqv` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `ratchet_sessions` ADD COLUMN `rootIsPq` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `ratchet_sessions` ADD COLUMN `prevRootIsPq` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `ratchet_sessions` ADD COLUMN `initKpkid` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `ratchet_sessions` ADD COLUMN `initKct` BLOB DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `ratchet_sessions` ADD COLUMN `lastUnreadableResetAt` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("UPDATE `ratchet_sessions` SET `lastUnreadableResetAt` = `lastResetSentAt`")
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -943,5 +971,6 @@ object KnitMigrations {
             MIGRATION_38_39,
             MIGRATION_39_40,
             MIGRATION_40_41,
+            MIGRATION_41_42,
         )
 }

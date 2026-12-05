@@ -404,6 +404,53 @@ enum class DropReason {
      * opened.
      */
     ONE_HOP_UNVERIFIED,
+
+    /**
+     * A `pqkeys` frame (ADR 2026-11.d97g, the pqxdh contract §4) whose `signed` is longer than `PqKeysContent.MAX_SIGNED_BYTES`,
+     * dropped at the door before decode, as an oversized profile is. The router still relays it. Never reset-triggering:
+     * no ratchet takes part in any `PQKEYS_*` refusal, and none asks for a key.
+     */
+    PQKEYS_OVERSIZE,
+
+    /**
+     * A `pqkeys` frame whose keys or signatures are not the contract's lengths (1,568, 64, 2,592, 4,627), or whose `kem.id` is
+     * below 1 (step 3).
+     */
+    PQKEYS_MALFORMED,
+
+    /** A `pqkeys` frame whose `version` is more than `Protocol.MAX_FUTURE_SKEW_MS` past our clock: refused, never clamped (step 4). */
+    PQKEYS_FUTURE,
+
+    /**
+     * A `pqkeys` frame whose `version` is older than `PQ_PREKEY_MAX_AGE` (28 days) before our clock (step 4, revision 8):
+     * never pinned or stored, so a peer whose clock runs a month slow is never locked here while it could never be ready.
+     */
+    PQKEYS_AGED,
+
+    /**
+     * A newer `pqkeys` frame from a sender outside the keep set within an hour of the last one this phone accepted from it
+     * (the security review): a local refusal ahead of the verifies, so a stranger's re-publishing costs no ML-DSA verify or
+     * 9 kB write. The router still relays it.
+     */
+    PQKEYS_SENDER_FLOOR,
+
+    /**
+     * A `pqkeys` frame no newer than the one held (step 4): ignored, not refused. The common case is a spool's re-wrap or a
+     * key answer of a frame this phone already pinned.
+     */
+    PQKEYS_STALE,
+
+    /** A `pqkeys` frame whose `kem.sig` does not verify under the sender's pinned Ed25519 key (step 5). */
+    PQKEYS_KEM_SIG_INVALID,
+
+    /** A `pqkeys` frame whose `kem.pub` fails FIPS 203 §7.2's modulus check (step 6). */
+    PQKEYS_KEM_INVALID,
+
+    /** A `pqkeys` frame naming another ML-DSA key than the one pinned for its sender (step 7); `pqPinRefused` counts it too. */
+    PQKEYS_PIN_REFUSED,
+
+    /** A `pqkeys` frame whose `idk.sig` does not verify over the signed bytes rebuilt from the pinned bundle (step 8). */
+    PQKEYS_IDK_SIG_INVALID,
 }
 
 /**

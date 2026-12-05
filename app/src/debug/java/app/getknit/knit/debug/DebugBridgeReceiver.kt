@@ -131,6 +131,7 @@ import app.getknit.knit.mesh.bluetooth.TunePriority
 import app.getknit.knit.mesh.bluetooth.wear.WearStatusServer
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64d
+import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.scope.SpoolPow
 import app.getknit.knit.mesh.indirectPeers
@@ -321,7 +322,9 @@ import java.util.Locale
  *   same from outside; the dump says which, and the force unwedges a pair that broke before a fix shipped.
  *   The force never passes the peer's one-minute replacement floor (ADR 2026-09.qerd and its 2026-11-01
  *   amendment): inside it, after our own reset or an answer the peer took as a replacement, it is declined
- *   and `declined` says why; force again after the minute.
+ *   and `declined` says why; force again after the minute. `--es pq on|off|default` sets this debug build's
+ *   post-quantum switch (ADR 2026-11.d97g, persisted; `default` reads `BuildConfig.POST_QUANTUM`), and every reply
+ *   carries `pq` — whether it is on, and what the switch alone asks for.
  * - [ACTION_NANFAIL] — arms `--ei count N` Wi-Fi Aware attaches to take their failure path without ever
  *   reaching `mgr.attach` (0 disarms). The lab stand-in for a chipset that cannot produce a NAN interface;
  *   see `NanFaultInjector` for what it does and does not reproduce.
@@ -505,6 +508,7 @@ class DebugBridgeReceiver :
     private val startGate: MeshStartGate by inject()
     private val identity: Identity by inject()
     private val settings: SettingsStore by inject()
+    private val postQuantum: PostQuantumSwitch by inject()
     private val presenceKeys: PresenceKeyRepository by inject()
     private val directContacts: DirectContacts by inject()
     private val lowPower: LowPowerSource by inject()
@@ -2417,6 +2421,22 @@ class DebugBridgeReceiver :
     private suspend fun handleRatchet(intent: Intent): JSONObject {
         val forced = intent.getStringExtra(EXTRA_RESET_PEER)?.takeIf { it.isNotBlank() }?.trim()
         val reply = reply("ok", if (forced == null) "ratchet state" else "reset requested for $forced")
+        // The post-quantum switch (ADR 2026-11.d97g, the pqxdh contract §2): persisted, and live at once. It can't turn
+        // off once this identity published or pinned, which `on` beside `wanted` shows.
+        when (intent.getStringExtra(EXTRA_PQ)?.trim()) {
+            "on" -> settings.setDebugPostQuantum(true).also { postQuantum.override = true }
+            "off" -> settings.setDebugPostQuantum(false).also { postQuantum.override = false }
+            "default" -> settings.setDebugPostQuantum(null).also { postQuantum.override = null }
+            else -> Unit
+        }
+        reply.put(
+            "pq",
+            JSONObject()
+                .put("on", postQuantum.isOn())
+                .put("wanted", postQuantum.wanted())
+                .put("override", postQuantum.override ?: JSONObject.NULL)
+                .put("buildDefault", BuildConfig.POST_QUANTUM),
+        )
         if (forced != null) {
             val declined = mesh.forceRatchetReset(forced)
             reply.put("forcedReset", forced).put("declined", declined ?: JSONObject.NULL)
@@ -5804,6 +5824,7 @@ class DebugBridgeReceiver :
         const val EXTRA_MINE = "mine"
         const val EXTRA_FIT = "fit"
         const val EXTRA_RESET_PEER = "reset"
+        const val EXTRA_PQ = "pq"
         const val EXTRA_OP = "op"
         const val EXTRA_PLAIN = "plain"
         const val EXTRA_PEER = "peer"

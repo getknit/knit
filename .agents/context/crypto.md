@@ -635,6 +635,38 @@ LoRa plane (2026-09.ggq4).
   space and rotates with the X25519 one in the same write, newest `SPK_KEEP` kept; nothing post-quantum is minted
   while `pqOn` answers false; `Stored` is rebuilt only by `copy` (the old three-argument rebuild dropped new fields).
   Regression: `PqCryptoTest`, `BouncyCastlePqTest`, `RatchetCryptoTest`'s v4 cases, `IdentityKeyStorePqTest`.
+- **When touching the post-quantum switch (`PostQuantumSwitch`, `BuildConfig.POST_QUANTUM`, `SettingsStore.debugPostQuantum`,
+  `MeshManager.pqOn` / `postQuantum`), the publish (`MeshManager.publishPqKeysIfOwed`, `capabilitiesWith`'s `CAP_PQ`,
+  `ProfileContent.pqv` in `currentProfileEnvelope`), the flood (`floodOwnPqKeysIfOwed`, `IdentityKeyStore.pqFloodOwed` /
+  `markPqKeysFlooded`), the spool wrapper (`IdentityKeyStore.pqSpoolWrapper` /
+  `recordPqSpoolWrapper`), or readiness and the want set (`PqReadiness`, `PqKeepSet`, `MeshManager.pqWants` / `pqReady` /
+  `pqLocked` / `storedPqKeys` / `pqKeepSet`):** READ ADR 2026-11.d97g and the pqxdh contract's §2, §4, §5 and §7. One
+  switch for every reader: on with the build default or a debug override, off while the profile withholds `CAP_PQ` or a
+  ratchet bit, and on for good once this identity published or pinned (it logs one line). `CAP_PQ` and `pqv` ride the
+  profile only, and only after a publish. A publish happens on the first KEM mint and each rotation (a restore's
+  included), never on a timer: signed under `profileLock`, recorded in `identity.key` with a flood-owed flag, never
+  custodied, then the profile republishes. The flood goes at once if a neighbour is linked, else once at the session's
+  first link-up as the same frame and id; the flag survives a restart (contract §4, revision 9). Every send-side lock
+  check reads `pqLocked` (`peer_pq_pins`), never the profile row's bits, which the full-row writers can race. The keep set is acceptance alone (`AcceptanceSnapshot.acceptsPeer`, not blocked), never
+  `mayAnswer`. Readiness and wants are judged by the frame's raw `version` against 28 days; a `pqv` past the skew window
+  wants nothing yet; a held frame past 28 days is asked for at `max(pqv, held + 1)`. Regression: `PostQuantumSwitchTest`,
+  `PqReadinessTest`, `MeshManagerTest`'s `withPostQuantum…` / `aPublishThatFails…`, `IdentityKeyStorePqTest`.
+- **When touching the inbound `pqkeys` path (`InboundPipeline.handlePqKeys`, `refusePqKeys`, `reopenPqKeysFor`,
+  `notePqEvicted`, `PqDropped`, `PqSenderFloor`, the `PQKEYS_*` drop reasons, `PQKEYS` in `NO_KEY_REQUEST_TYPES`, `signedBySender`'s `pqkeys` shape), the
+  lock in `storeProfileRow` (`lockedCapabilities`, `newestPqv`, `keepPrekey`), or `PeerPqRepository`:** READ ADR
+  2026-11.d97g and the pqxdh contract's §4 and §8. The door caps `signed` at `PqKeysContent.MAX_SIGNED_BYTES` before
+  decode; an unpinned sender's frame asks no key and is never parked; our own is skipped; the nine steps run in revision
+  1's order, cheap ones first, so a replay never reaches an ML-DSA verify; step 4 refuses a version past the skew window
+  or older than 28 days (revision 8) and ignores one at or below the pin's `versionFloor` (which outlives a pool-evicted
+  frame); a sender outside the keep set gets one newer frame an hour (`PQKEYS_SENDER_FLOOR`) before any verify; the signed
+  bytes are rebuilt from the **pinned** bundle; the pin and frame land in one write that re-reads the pin. The pin cap
+  evicts pins with no `peers` row first, never a kept one; the pool scans only when its running total passes the cap. No `PQKEYS_*` refusal is reset-triggering. The lock
+  keeps `CAP_PQ` sticky for anyone and, for a pinned peer, the ratchet bits and the X25519 prekey pin (reversing FSR §2.1
+  for it). An answer reuses its flood's id, so a `pqkeys` id dropped unread (sender unpinned, post-quantum off) is reopened
+  at the router when its sender is wanted (so are the ids of clock-refused and evicted frames). `PqDropped` notes only
+  frames of `pqkeys` size, keeps a sender's first four ids within the `SeenSet` window, and never evicts a live entry for
+  a new sender. Regression: `PqKeysInboundTest`, `InboundPipelineTest`'s `…Pqkeys…` and
+  `aLockedPeersProfile…` cases, `PeerPqRepositoryTest`.
 
 ## Adding an entry
 

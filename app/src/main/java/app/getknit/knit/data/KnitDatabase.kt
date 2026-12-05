@@ -36,6 +36,9 @@ import app.getknit.knit.data.peer.MetPeerEntity
 import app.getknit.knit.data.peer.PeerBadgeEntity
 import app.getknit.knit.data.peer.PeerDao
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.peer.PeerPqDao
+import app.getknit.knit.data.peer.PeerPqKeysEntity
+import app.getknit.knit.data.peer.PeerPqPinEntity
 import app.getknit.knit.data.peer.PeerProfileEntity
 import app.getknit.knit.data.pin.PinDao
 import app.getknit.knit.data.pin.PinEntity
@@ -83,7 +86,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 41
+internal const val KNIT_DB_SCHEMA_VERSION = 42
 
 @Database(
     entities = [
@@ -101,7 +104,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 41
         PinEntity::class, LoraDirectSeenEntity::class, PhotoRefusalEntity::class,
         OwnPresenceKeyEntity::class, PeerPresenceKeyEntity::class, LinkOwedResetEntity::class,
         DmScopeAnchorEntity::class, SpoolUploadEntity::class, SpoolAccountedEntity::class, ReadMarkEntity::class,
-        MeshcoreSetupEntity::class, StickerEntity::class,
+        MeshcoreSetupEntity::class, StickerEntity::class, PeerPqPinEntity::class, PeerPqKeysEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -334,6 +337,15 @@ internal const val KNIT_DB_SCHEMA_VERSION = 41
     //     restart stops re-pulling and re-delivering the 24–48 h band (ADR 2026-11.p76f). Local only, never in a backup;
     //     empty on arrival. Its own version because lab phones run v40; fold v33–v41 into the next release's single bump.
     //     Migrated by KnitMigrations.MIGRATION_40_41.
+    // v42: post-quantum DM roots and identities (ADR 2026-11.d97g, the pqxdh contract §4, §6, §8 and §9), the change's one
+    //     bump. Two tables beside `peers`, never columns on it (its `SELECT *` feeds every directory emission and its
+    //     upsert is a full replace): `peer_pq_pins`, each peer's pinned ML-DSA key hash and our clock at the first pin
+    //     (the downgrade lock), with its own cap and never swept with `peers`; and `peer_pq_keys`, each peer's newest
+    //     verified `pqkeys` frame, its KEM prekey and raw version, bounded to the keep set plus a byte-capped pool. Both
+    //     carried in a backup with the peer data (contract §8). `peers.pqv`, the pinned profile's `pqkeys` version. And
+    //     `ratchet_sessions` gains `rootIsPq`, `prevRootIsPq`, `initKpkid`, `initKct` and `lastUnreadableResetAt`, backfilled
+    //     from `lastResetSentAt` (every reset before this was a real one, §9; iOS does the same in its v33). Empty or
+    //     false on arrival otherwise. Migrated by KnitMigrations.MIGRATION_41_42.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -399,6 +411,8 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun meshcoreSetupDao(): MeshcoreSetupDao
 
     abstract fun stickerDao(): StickerDao
+
+    abstract fun peerPqDao(): PeerPqDao
 
     companion object {
         /** The schema version the annotation above declares, for code that must compare against it. */

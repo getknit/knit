@@ -1,6 +1,9 @@
 package app.getknit.knit.identity
 
 import app.getknit.knit.data.crypto.IdentityKeyStore
+import app.getknit.knit.data.crypto.PqSignedPrekey
+import app.getknit.knit.data.crypto.PqSpoolWrapper
+import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.data.crypto.SignedPrekey
 
 /**
@@ -49,4 +52,39 @@ class Identity(
 
     /** Rotates the signed prekey now, due or not (the first start after a restore); the caller bumps the version. */
     fun rotatePrekey(now: Long) = keyStore.rotatePrekey(now)
+
+    // Post-quantum (ADR 2026-11.d97g): the key store's own members, for `MeshManager`'s publish and the key answers.
+
+    /** The newest KEM prekey in publishable form, minting the first while post-quantum is on; null when off and none. */
+    fun currentPqPrekey(now: Long): PqSignedPrekey? = keyStore.currentPqPrekey(now)
+
+    /** Whether a `pqkeys` frame is owed (a first mint, a rotation, a restore): `IdentityKeyStore.pqPublishOwed`. */
+    fun pqPublishOwed(): Boolean = keyStore.pqPublishOwed()
+
+    /** The version the next `pqkeys` frame carries: `max(now, last published + 1)`. */
+    fun nextPqKeysVersion(now: Long): Long = keyStore.nextPqKeysVersion(now)
+
+    /** Records our own published `pqkeys` frame (and drops its spool wrapper). */
+    fun recordPublishedPqKeys(published: PublishedPqKeys) = keyStore.recordPublishedPqKeys(published)
+
+    /** Whether the recorded `pqkeys` frame still owes its one flood (revision 9). */
+    fun pqFloodOwed(): Boolean = keyStore.pqFloodOwed()
+
+    /** The recorded `pqkeys` frame at [version] went out on the flood. */
+    fun markPqKeysFlooded(version: Long) = keyStore.markPqKeysFlooded(version)
+
+    /** What this identity last published as its `pqkeys` frame, or null before its first. */
+    fun lastPublishedPqKeys(): PublishedPqKeys? = keyStore.lastPublishedPqKeys()
+
+    /** This identity's ML-DSA-87 public key, derived from the Ed25519 seed. */
+    fun pqIdentityPublicKey(): ByteArray = keyStore.pqIdentityPublicKey()
+
+    /** This identity's ML-DSA-87 signature over [message] (hedged). */
+    fun pqSign(message: ByteArray): ByteArray = keyStore.pqSign(message)
+
+    /** The spool wrapper of the current `pqkeys` frame, or null before its first wrap (the spool's to make). */
+    fun pqSpoolWrapper(): PqSpoolWrapper? = keyStore.pqSpoolWrapper()
+
+    /** Keeps [wrapper] as the one spool wrapper, before the spool pushes it. */
+    fun recordPqSpoolWrapper(wrapper: PqSpoolWrapper) = keyStore.recordPqSpoolWrapper(wrapper)
 }

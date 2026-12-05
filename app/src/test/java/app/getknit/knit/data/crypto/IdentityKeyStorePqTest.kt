@@ -4,10 +4,15 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.crypto.cryptoCbor
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
 import app.getknit.knit.mesh.crypto.pq.deterministicPqSigner
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import com.google.crypto.tink.PublicKeyVerify
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromByteArray
+import kotlinx.serialization.encodeToByteArray
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -175,6 +180,83 @@ class IdentityKeyStorePqTest {
         assertFalse(store.pqPublishOwed())
         assertThrows(IllegalArgumentException::class.java) { store.recordPublishedPqKeys(published(version = NOW, kpkid = kem.id)) }
     }
+
+    /**
+     * The one spool wrapper (the pqxdh contract §5, revision 5): persisted in the identity file, so a restart reads the
+     * same id back, and dropped by the next publish, so the spool's next round wraps the new frame. Nothing to wrap
+     * before a publication.
+     */
+    @Test
+    fun theSpoolWrapperIsPersistedAndANewPublishDropsIt() {
+        val store = store()
+        val kem = checkNotNull(store.currentPqPrekey(NOW))
+        val wrapper = PqSpoolWrapper(signed = ByteArray(9000) { 3 }, sig = ByteArray(64) { 4 }, sentAt = NOW + 5)
+        assertThrows(IllegalArgumentException::class.java) { store.recordPqSpoolWrapper(wrapper) }
+        store.recordPublishedPqKeys(published(version = NOW, kpkid = kem.id))
+        assertNull(store.pqSpoolWrapper())
+
+        store.recordPqSpoolWrapper(wrapper)
+
+        val reread = checkNotNull(store().pqSpoolWrapper())
+        assertArrayEquals(wrapper.signed, reread.signed)
+        assertArrayEquals(wrapper.sig, reread.sig)
+        assertEquals(NOW + 5, reread.sentAt)
+        store.recordPublishedPqKeys(published(version = NOW + 10, kpkid = kem.id))
+        assertNull("a publish drops the old frame's wrapper", store().pqSpoolWrapper())
+    }
+
+    /**
+     * The flood-owed flag (the pqxdh contract §4, revision 9) lives in the identity file: every read here is a fresh store
+     * over the file, so a restart before the first link-up still floods. Only the recorded version's mark clears it, a
+     * newer publish owes again, and a record from before the flag reads as flooded.
+     */
+    @Test
+    fun theFloodOwedFlagIsPersistedClearedOnlyByItsOwnVersionAndOwedAgainByANewerPublish() {
+        val kem = checkNotNull(store().currentPqPrekey(NOW))
+        store().recordPublishedPqKeys(published(version = NOW, kpkid = kem.id))
+        assertTrue("recorded, not yet flooded", store().pqFloodOwed())
+
+        store().markPqKeysFlooded(NOW - 1)
+        assertTrue("another version's mark clears nothing", store().pqFloodOwed())
+
+        store().markPqKeysFlooded(NOW)
+        assertFalse(store().pqFloodOwed())
+
+        store().recordPublishedPqKeys(published(version = NOW + 10, kpkid = kem.id))
+        assertTrue("a newer publish owes its flood", store().pqFloodOwed())
+    }
+
+    @Test
+    @OptIn(ExperimentalSerializationApi::class)
+    fun aPublicationRecordedBeforeTheFlagReadsAsFlooded() {
+        val kem = checkNotNull(store().currentPqPrekey(NOW))
+        store().recordPublishedPqKeys(published(version = NOW, kpkid = kem.id))
+        // Rewrite the file as a build before the flag wrote it: its identity keys and publication record (stripped of
+        // the prekeys), with no `floodOwed` key.
+        val plain = (secret.read() as Unwrapped.Present).bytes
+        val old = cryptoCbor.decodeFromByteArray<BeforeTheFlag>(plain)
+        secret.store(cryptoCbor.encodeToByteArray(old))
+
+        val reread = store()
+        assertEquals(NOW, reread.lastPublishedPqKeys()?.version)
+        assertFalse(reread.pqFloodOwed())
+    }
+
+    /** The identity file as a build before the flood flag wrote it (unknown keys are ignored on the way in). */
+    @Serializable
+    private class BeforeTheFlag(
+        val hybridPriv: ByteArray,
+        val sigPriv: ByteArray,
+        val pqPublished: PublishedBeforeTheFlag? = null,
+    )
+
+    @Serializable
+    private class PublishedBeforeTheFlag(
+        val version: Long,
+        val kpkid: Int,
+        val sig: ByteArray,
+        val signed: ByteArray,
+    )
 
     /** Crypto review N3: a published identity stays on in the store; a restore mints and owes whatever the switch says. */
     @Test

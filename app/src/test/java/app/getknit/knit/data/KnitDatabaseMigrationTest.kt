@@ -1472,12 +1472,74 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 41 to 42 keeps every session with its floor carried over and adds the empty post-quantum tables`() =
+        runTest {
+            helper.createDatabase(41).use { c ->
+                c.execSQL(
+                    "INSERT INTO ratchet_sessions (peerId, confirmed, weAreInitiator, root, prevRoot, prevRootWeAreInitiator, " +
+                        "prevRootExpiresAt, establishedAt, initEphPub, initPkid, peerInitEphPub, peerBasePub, peerBaseEpoch, " +
+                        "sendEpoch, sendEpochPub, sendChainKey, sendCount, sendEpochStartedAt, sendEpochBaseEpoch, sendEpochExport, " +
+                        "highestPeAcked, lastResetSentAt, updatedAt) " +
+                        "VALUES ('peer-1',1,0,x'01',x'02',1,500,100,NULL,1,x'03',NULL,0,2,NULL,NULL,0,0,0,NULL,0,4242,7), " +
+                        "('peer-2',0,1,x'04',NULL,0,0,100,x'05',2,NULL,NULL,0,0,NULL,NULL,0,0,0,NULL,0,0,7)",
+                )
+                c.execSQL(
+                    "INSERT INTO peers (nodeId, name, status, verified, updatedAt, openToChat, lastSeenAt, advertisedKnown) " +
+                        "VALUES ('peer-1','Ann','',0,7,0,9,0)",
+                )
+            }
+            helper.runMigrationsAndValidate(42, listOf(KnitMigrations.MIGRATION_41_42)).use { c ->
+                c
+                    .prepare(
+                        "SELECT peerId, lastResetSentAt, lastUnreadableResetAt, rootIsPq, prevRootIsPq, initKpkid, initKct " +
+                            "FROM ratchet_sessions ORDER BY peerId",
+                    ).use { s ->
+                        // The pqxdh contract §9, revision 3: before this every reset was a real one, so the floor carries over.
+                        assertTrue(s.step())
+                        assertEquals("peer-1", s.getText(0))
+                        assertEquals(4242L, s.getLong(1))
+                        assertEquals(4242L, s.getLong(2))
+                        assertEquals("no root before this was post-quantum", 0L, s.getLong(3))
+                        assertEquals(0L, s.getLong(4))
+                        assertTrue(s.isNull(5))
+                        assertTrue(s.isNull(6))
+                        assertTrue(s.step())
+                        assertEquals("peer-2", s.getText(0))
+                        assertEquals(0L, s.getLong(2))
+                        assertFalse(s.step())
+                    }
+                c.prepare("SELECT name, pqv FROM peers").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("Ann", s.getText(0))
+                    assertTrue("no profile before this carried a pqv", s.isNull(1))
+                }
+                for (table in listOf("peer_pq_pins", "peer_pq_keys")) {
+                    c.prepare("SELECT COUNT(*) FROM $table").use { s ->
+                        assertTrue(s.step())
+                        assertEquals("no build before this kept one", 0L, s.getLong(0))
+                    }
+                }
+                // Rows of the writers' shape (ADR 2026-11.d97g); `PeerPqRepositoryTest` runs the writers' own SQL.
+                c.execSQL("INSERT INTO peer_pq_pins (nodeId, idkHash, pinnedAt, versionFloor) VALUES ('peer-1', x'aa', 5, 9)")
+                c.execSQL(
+                    "INSERT INTO peer_pq_keys (nodeId, version, kemId, kemPub, signed, sig, storedAt) " +
+                        "VALUES ('peer-1', 9, 1, x'bb', x'cc', x'dd', 6)",
+                )
+                c.prepare("SELECT k.version, p.pinnedAt FROM peer_pq_keys k JOIN peer_pq_pins p USING (nodeId)").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(9L, s.getLong(0))
+                    assertEquals(5L, s.getLong(1))
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 41
+        const val CURRENT_VERSION = 42
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

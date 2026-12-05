@@ -41,6 +41,17 @@ data class RatchetSessionEntity(
     val highestPeAcked: Int,
     val lastResetSentAt: Long,
     val updatedAt: Long,
+    /**
+     * The post-quantum fields (ADR 2026-11.d97g, the pqxdh contract §6 and §9), added by `MIGRATION_41_42` and so last
+     * here as in a migrated table: whether [root] and [prevRoot] came from a v4 init, the KEM prekey id and ciphertext of
+     * our own unconfirmed v4 init (the init is rebuilt from the row on every seal), and the stamp of the last reset that
+     * starts the 6 h undecryptable floor (a re-root stamps [lastResetSentAt] only). See `RatchetEngine.SessionState`.
+     */
+    val rootIsPq: Boolean = false,
+    val prevRootIsPq: Boolean = false,
+    val initKpkid: Int? = null,
+    val initKct: ByteArray? = null,
+    val lastUnreadableResetAt: Long = 0L,
 )
 
 /**

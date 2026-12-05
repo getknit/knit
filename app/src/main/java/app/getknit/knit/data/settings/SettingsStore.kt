@@ -677,6 +677,16 @@ class SettingsStore(
         dataStore.data.map { prefs -> !BuildConfig.DEBUG || (prefs[KEY_DEBUG_BLE_BLIND_ADVERT] ?: DEBUG_BLIND_ADVERT_DEFAULT) }
 
     /**
+     * A debug build's post-quantum override (ADR 2026-11.d97g, the pqxdh contract §2): true or false sets the switch,
+     * null leaves `BuildConfig.POST_QUANTUM`. Set by the debug bridge's `RATCHET --es pq on|off|default`; collected into
+     * `PostQuantumSwitch.override` by di/AppModule. A release build reads null whatever a debug install left behind (it
+     * has no switch); the `debug_` prefix keeps it out of a backup. It can't turn post-quantum off once this identity has
+     * published or pinned (the switch's own rule).
+     */
+    val debugPostQuantum: Flow<Boolean?> =
+        dataStore.data.map { prefs -> if (BuildConfig.DEBUG) prefs[KEY_DEBUG_POST_QUANTUM] else null }
+
+    /**
      * What a debug install stored for [debugBleBlindAdvert], or null while the default stands: the bridge reports it, so a
      * switch a harness left off is visible apart from the default.
      */
@@ -1127,6 +1137,12 @@ class SettingsStore(
             if (on == null) it.remove(KEY_DEBUG_BLE_BLIND_ADVERT) else it[KEY_DEBUG_BLE_BLIND_ADVERT] = on
         }
 
+    /** Sets [debugPostQuantum]; null clears it back to the build's default. */
+    suspend fun setDebugPostQuantum(on: Boolean?) =
+        dataStore.edit {
+            if (on == null) it.remove(KEY_DEBUG_POST_QUANTUM) else it[KEY_DEBUG_POST_QUANTUM] = on
+        }
+
     /** Sets [debugBlePhyMode]. */
     suspend fun setDebugBlePhyMode(mode: CodedPhyMode) = dataStore.edit { it[KEY_DEBUG_BLE_PHY_MODE] = mode.wire }
 
@@ -1452,6 +1468,7 @@ class SettingsStore(
         /** What [debugBleBlindAdvert] reads in a debug build with nothing stored: on since step 6's bridge action. */
         const val DEBUG_BLIND_ADVERT_DEFAULT = true
         val KEY_DEBUG_NAN_OFF = booleanPreferencesKey("debug_nan_off")
+        val KEY_DEBUG_POST_QUANTUM = booleanPreferencesKey("debug_post_quantum")
         val KEY_DEBUG_DIRECT_CALLS_OFF = booleanPreferencesKey("debug_direct_calls_off")
         val KEY_DEBUG_WALKIE_CLIPS = booleanPreferencesKey("debug_walkie_clips")
         val KEY_DEBUG_DEV_VIEW = booleanPreferencesKey("debug_dev_view")

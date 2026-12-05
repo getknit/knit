@@ -17,6 +17,7 @@ import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageReceiptRepository
 import app.getknit.knit.data.MessageRepository
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.ReactionRepository
 import app.getknit.knit.data.VoiceAudio
@@ -74,6 +75,8 @@ import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.XeddsaVerify
 import app.getknit.knit.mesh.crypto.b64
+import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -108,6 +111,9 @@ import app.getknit.knit.mesh.protocol.LinkCand
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.LinkSignal
 import app.getknit.knit.mesh.protocol.Mention
+import app.getknit.knit.mesh.protocol.PqIdentity
+import app.getknit.knit.mesh.protocol.PqKeysContent
+import app.getknit.knit.mesh.protocol.PqPrekey
 import app.getknit.knit.mesh.protocol.PrekeyInfo
 import app.getknit.knit.mesh.protocol.PresenceKeyPayload
 import app.getknit.knit.mesh.protocol.ProfileContent
@@ -343,7 +349,20 @@ class InboundPipelineTest {
         reAckCap: Int = ForwardRepository.DEFAULT_MAX_ROWS,
         // Whether the build runs the group walkie (`GROUP_WALKIE_WIRED`); only the `gcall` and `gtalk` frames read it.
         groupWalkie: Boolean = true,
+        // Whether post-quantum is on (ADR 2026-11.d97g): off, as in every build before the flip, unless a test says.
+        pq: Boolean = false,
     ) {
+        /** The post-quantum switch the pipeline reads, live; and the keep set ([PqKeepSet]) it reads. */
+        @Volatile
+        var pqOn = pq
+        val pqKept: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        /** Every pin the pipeline reported after its commit: (node id, version, first pin). */
+        val pqPinned = mutableListOf<Triple<String, Long, Boolean>>()
+
+        /** The ids the pipeline reopened at the router (`MeshRouter.reopen`): (frame id, sender). */
+        val reopened = mutableListOf<Pair<String, String>>()
+
         /**
          * The facade's one-minute reset floor, read on every use. The open path stamps the floor on the wall clock, so a
          * test that needs it to end (the floored reset's re-open, ADR 2026-11.sfms) holds the full minute while a reset is
@@ -391,6 +410,9 @@ class InboundPipelineTest {
                 .inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), KnitDatabase::class.java)
                 .allowMainThreadQueries()
                 .build()
+
+        /** The post-quantum pins and frames (ADR 2026-11.d97g), over the rig's real database. */
+        val pqKeys = PeerPqRepository(db)
         val notifier = mockk<Notifier>(relaxed = true)
         val settings = FakeSettings()
         val blockList = MemoryBlockListState()
@@ -809,6 +831,11 @@ class InboundPipelineTest {
                     linkClaims = linkClaims,
                     contactRequests = contactRequests,
                     previewThumbs = previewThumbs,
+                    pqKeys = pqKeys,
+                    pqOn = { pqOn },
+                    pqKeepSet = { PqKeepSet { it in pqKept } },
+                    onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
+                    reopenFrame = { id, sender -> reopened += id to sender },
                 )
         }
 
@@ -13275,6 +13302,392 @@ class InboundPipelineTest {
             assertEquals(sent, rig.originated.size)
         }
 
+    // --- post-quantum keys (ADR 2026-11.d97g, the pqxdh contract §4 and §8) ---
+
+    /** A party's post-quantum keys for a test: a random ML-DSA-87 seed ξ and ML-KEM-1024 seed. */
+    private class PqParty(
+        val xi: ByteArray = ByteArray(PqCrypto.MLDSA_SEED_BYTES).also { java.security.SecureRandom().nextBytes(it) },
+        kemSeed: ByteArray = PqCrypto.mlKemNewSeed(),
+    ) {
+        val idkPub: ByteArray = PqCrypto.mlDsaPublicKey(xi)
+        val kemPub: ByteArray = PqCrypto.mlKemPublicKey(kemSeed)
+    }
+
+    /**
+     * [author]'s `pqkeys` frame at [version] carrying [keys], signed as a publisher signs it: `kem.sig` by the Ed25519
+     * identity, `idk.sig` by ML-DSA over the bytes built from [author]'s node id and bundle. [kemPub] / [signedVersion] /
+     * [kemSig] / [idkSig] override one part to break one step.
+     */
+    @Suppress("LongParameterList") // one override per step a test breaks
+    private fun pqKeysFrame(
+        author: Party,
+        keys: PqParty,
+        version: Long,
+        kemId: Int = 1,
+        kemPub: ByteArray = keys.kemPub,
+        signedVersion: Long = version,
+        kemSig: ByteArray? = null,
+        idkSig: ByteArray? = null,
+        id: String = FrameId.new(),
+        // The `kem.pub` the frame carries, when it is not the one signed (a short key: nothing can sign over it).
+        wireKemPub: ByteArray = kemPub,
+    ): RelayEnvelope {
+        val signedBytes =
+            RatchetCrypto.pqkeysSigningBytes(
+                author.nodeId,
+                author.bundle.sigPublicKey(),
+                author.bundle.dhPublicKey(),
+                signedVersion,
+                kemId,
+                kemPub,
+            )
+        val content =
+            PqKeysContent(
+                version = version,
+                kem = PqPrekey(kemId, wireKemPub, kemSig ?: author.crypto.signRaw(RatchetCrypto.pqspkSigningBytes(kemId, kemPub))),
+                idk = PqIdentity(keys.idkPub, idkSig ?: PqCrypto.mlDsaSign(keys.xi, signedBytes)),
+            )
+        return RelayEnvelope(
+            type = FrameType.PQKEYS,
+            id = id,
+            senderId = author.nodeId,
+            sentAt = version,
+            payload = WireCodec.encodePayload(content),
+        )
+    }
+
+    @Test
+    fun aPqkeysFramePinsItsSenderAndANewerOneReplacesThePrekeyButNeverThePin() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.pqKept += alice.nodeId
+            val keys = PqParty()
+            rig.nowMs = 10_000L
+
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L))
+
+            val pin = checkNotNull(rig.pqKeys.pin(alice.nodeId))
+            assertArrayEquals(PeerPqRepository.idkHash(keys.idkPub), pin.idkHash)
+            assertEquals("pinnedAt is our clock", 10_000L, pin.pinnedAt)
+            assertEquals(9_000L, rig.pqKeys.keys(alice.nodeId)?.version)
+            assertEquals(1L, rig.metrics.keys().pqKeysPinned)
+            assertEquals(listOf(Triple(alice.nodeId, 9_000L, true)), rig.pqPinned)
+
+            // A rotation: the same identity key, a new KEM prekey and a newer version.
+            val rotated = PqParty(xi = keys.xi)
+            rig.nowMs = 20_000L
+            rig.deliver(alice, pqKeysFrame(alice, rotated, version = 19_000L, kemId = 2))
+
+            val held = checkNotNull(rig.pqKeys.keys(alice.nodeId))
+            assertEquals(19_000L, held.version)
+            assertEquals(2, held.kemId)
+            assertArrayEquals(rotated.kemPub, held.kemPub)
+            assertEquals("the pin is the first one's", 10_000L, rig.pqKeys.pin(alice.nodeId)?.pinnedAt)
+            assertEquals("a replacement is no first pin", 1L, rig.metrics.keys().pqKeysPinned)
+            assertEquals(Triple(alice.nodeId, 19_000L, false), rig.pqPinned.last())
+        }
+
+    @Test
+    fun aPqkeysFrameNoNewerThanTheOneHeldIsIgnoredBeforeAnySignatureIsChecked() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            val keys = PqParty()
+            rig.nowMs = 10_000L
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L))
+
+            // The same version again (a spool's re-wrap), and an older one whose ML-DSA signature is junk: neither moves the
+            // row, and the junk one is never verified, so it counts as stale rather than as a bad signature.
+            rig.deliver(alice, pqKeysFrame(alice, PqParty(xi = keys.xi), version = 9_000L, kemId = 2))
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 8_000L, idkSig = ByteArray(PqCrypto.MLDSA_SIG_BYTES)))
+
+            assertEquals(2L, rig.drops(DropReason.PQKEYS_STALE))
+            assertEquals(0L, rig.drops(DropReason.PQKEYS_IDK_SIG_INVALID))
+            assertEquals(1, rig.pqKeys.keys(alice.nodeId)?.kemId)
+            assertEquals(1, rig.pqPinned.size)
+        }
+
+    @Test
+    fun aPqkeysFrameFromTheFutureIsRefusedNeverClamped() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.nowMs = 10_000L
+
+            rig.deliver(alice, pqKeysFrame(alice, PqParty(), version = 10_000L + Protocol.MAX_FUTURE_SKEW_MS + 1))
+
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_FUTURE))
+            assertNull(rig.pqKeys.pin(alice.nodeId))
+            assertNull(rig.pqKeys.keys(alice.nodeId))
+        }
+
+    /**
+     * Revision 8: a frame older than 28 days is refused at step 4 like a far-future one, never pinned or stored, and its id
+     * kept so a later answer under it is reopened. One exactly at the edge is taken.
+     */
+    @Test
+    fun aPqkeysFrameOlderThanTwentyEightDaysIsRefusedAndOneAtTheEdgeIsTaken() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.nowMs = 100L * 24 * 60 * 60_000
+            val edge = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS
+            val aged = pqKeysFrame(alice, PqParty(), version = edge - 1)
+
+            rig.deliver(alice, aged)
+
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_AGED))
+            assertNull(rig.pqKeys.pin(alice.nodeId))
+            assertNull(rig.pqKeys.keys(alice.nodeId))
+            rig.pipeline.reopenPqKeysFor(alice.nodeId)
+            assertEquals("its id is kept for a later answer", listOf(aged.id to alice.nodeId), rig.reopened)
+
+            rig.deliver(alice, pqKeysFrame(alice, PqParty(), version = edge))
+            assertEquals(edge, rig.pqKeys.keys(alice.nodeId)?.version)
+        }
+
+    @Test
+    fun aStrangersNewerPqkeysInsideTheHourIsRefusedLocallyAndAKeptPeersIsNot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val stranger = party()
+            val contact = party()
+            rig.pin(stranger)
+            rig.pin(contact)
+            rig.pqKept += contact.nodeId
+            rig.nowMs = 10_000_000L
+            val strangerKeys = PqParty()
+            val contactKeys = PqParty()
+            rig.deliver(stranger, pqKeysFrame(stranger, strangerKeys, version = 9_000_000L))
+            rig.deliver(contact, pqKeysFrame(contact, contactKeys, version = 9_000_000L))
+
+            rig.nowMs += 30 * 60_000L
+            rig.deliver(stranger, pqKeysFrame(stranger, strangerKeys, version = 9_500_000L, kemId = 2))
+            rig.deliver(contact, pqKeysFrame(contact, contactKeys, version = 9_500_000L, kemId = 2))
+
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+            assertEquals(9_000_000L, rig.pqKeys.keys(stranger.nodeId)?.version)
+            assertEquals(9_500_000L, rig.pqKeys.keys(contact.nodeId)?.version)
+            // An hour on, the stranger's next frame is taken.
+            rig.nowMs += 31 * 60_000L
+            rig.deliver(stranger, pqKeysFrame(stranger, strangerKeys, version = 9_600_000L, kemId = 3))
+            assertEquals(9_600_000L, rig.pqKeys.keys(stranger.nodeId)?.version)
+        }
+
+    /**
+     * The floor ticks on every verify attempt, not only an accept (the security review): a pinned stranger's second bad
+     * frame inside the hour is refused before any verify, its id noted for a later answer, and a kept peer is never floored.
+     */
+    @Test
+    fun aStrangersSecondBadPqkeysInsideTheHourIsFlooredBeforeAnyVerifyAndAKeptPeersIsNot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val stranger = party()
+            val contact = party()
+            rig.pin(stranger)
+            rig.pin(contact)
+            rig.pqKept += contact.nodeId
+            rig.nowMs = 10_000_000L
+            val junk = ByteArray(PqCrypto.MLDSA_SIG_BYTES)
+            for (p in listOf(stranger, contact)) {
+                rig.deliver(p, pqKeysFrame(p, PqParty(), version = 9_000_000L, idkSig = junk))
+            }
+            assertEquals(2L, rig.drops(DropReason.PQKEYS_IDK_SIG_INVALID))
+
+            val second = pqKeysFrame(stranger, PqParty(), version = 9_100_000L, idkSig = junk)
+            rig.deliver(stranger, second)
+            rig.deliver(contact, pqKeysFrame(contact, PqParty(), version = 9_100_000L, idkSig = junk))
+
+            assertEquals("the stranger's second attempt never reached a verify", 1L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+            assertEquals("the contact's did", 3L, rig.drops(DropReason.PQKEYS_IDK_SIG_INVALID))
+            rig.pipeline.reopenPqKeysFor(stranger.nodeId)
+            assertEquals(listOf(second.id to stranger.nodeId), rig.reopened)
+        }
+
+    @Test
+    fun aPqkeysFrameWithAnotherIdentityKeyIsRefusedAndCounted() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.pqKept += alice.nodeId // past the hourly floor a stranger's second frame would meet first
+            val keys = PqParty()
+            rig.nowMs = 10_000L
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L))
+
+            // Validly signed by another ML-DSA key, newer: the lock holds.
+            rig.deliver(alice, pqKeysFrame(alice, PqParty(), version = 9_500L, kemId = 2))
+
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_PIN_REFUSED))
+            assertEquals(1L, rig.metrics.keys().pqPinRefused)
+            assertArrayEquals(PeerPqRepository.idkHash(keys.idkPub), rig.pqKeys.pin(alice.nodeId)?.idkHash)
+            assertEquals(9_000L, rig.pqKeys.keys(alice.nodeId)?.version)
+        }
+
+    @Test
+    fun eachBrokenStepOfAPqkeysFrameIsRefusedUnderItsOwnReasonAndPinsNothing() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            rig.pqKept += alice.nodeId // kept: a stranger's second attempt inside the hour would meet the floor first
+            val keys = PqParty()
+            rig.nowMs = 10_000L
+            // Step 3: a KEM id below 1.
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L, kemId = 0))
+            // Step 3: a short key.
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L, wireKemPub = keys.kemPub.copyOf(100)))
+            // Step 5: kem.sig by someone else.
+            val mallory = party()
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L, kemSig = mallory.crypto.signRaw(byteArrayOf(1))))
+            // Step 6: an encapsulation key with a coefficient past q, signed in full, so only the modulus check refuses it.
+            val badKem =
+                keys.kemPub.copyOf().also {
+                    it[0] = 0xFF.toByte()
+                    it[1] = (it[1].toInt() or 0x0F).toByte()
+                }
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L, kemPub = badKem))
+            // Step 8: an ML-DSA signature over other bytes (another version than the frame's).
+            rig.deliver(alice, pqKeysFrame(alice, keys, version = 9_000L, signedVersion = 8_000L))
+
+            assertEquals(2L, rig.drops(DropReason.PQKEYS_MALFORMED))
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_KEM_SIG_INVALID))
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_KEM_INVALID))
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_IDK_SIG_INVALID))
+            assertNull(rig.pqKeys.pin(alice.nodeId))
+            assertNull(rig.pqKeys.keys(alice.nodeId))
+            assertEquals(0L, rig.metrics.keys().pqKeysPinned)
+            assertTrue(rig.pqPinned.isEmpty())
+        }
+
+    @Test
+    fun ourOwnPqkeysFrameLoopingBackIsSkippedAndNeverPinned() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            rig.nowMs = 10_000L
+            // Pinned as a peer would be, so only the self-skip, not a missing bundle, keeps it from pinning.
+            rig.pin(rig.self)
+
+            rig.deliver(rig.self, pqKeysFrame(rig.self, PqParty(), version = 9_000L))
+
+            assertNull(rig.pqKeys.pin(rig.self.nodeId))
+            assertNull(rig.pqKeys.keys(rig.self.nodeId))
+            assertEquals(
+                0L,
+                rig.metrics
+                    .frames()
+                    .dropsByReason
+                    .filterKeys { it.name.startsWith("PQKEYS_") }
+                    .values
+                    .sum(),
+            )
+        }
+
+    @Test
+    fun anUnpinnedSendersPqkeysAsksNoKeyParksNothingAndIsReopenedWhenWanted() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val neighbour = FakeLoopTransport(party().nodeId)
+            rig.transport.connect(neighbour)
+            val alice = party() // not pinned
+            val env = pqKeysFrame(alice, PqParty(), version = 9_000L)
+            rig.nowMs = 10_000L
+
+            rig.deliver(alice, env)
+
+            assertEquals(1L, rig.drops(DropReason.NO_SENDER_KEY))
+            assertEquals("no key request for a pqkeys frame", 0L, rig.metrics.keys().keyRequestsSent)
+            assertTrue("never parked", rig.pendingInbound.release(alice.nodeId).isEmpty())
+            // An ask for alice's keys later reopens that id at the router, once, so the answer under it gets through.
+            rig.pipeline.reopenPqKeysFor(alice.nodeId)
+            rig.pipeline.reopenPqKeysFor(alice.nodeId)
+            assertEquals(listOf(env.id to alice.nodeId), rig.reopened)
+            // Alice is wanted once her profile pinned her; the router's check on a reopened copy then takes her own signed
+            // pqkeys frame, and nobody else's under her name.
+            rig.pin(alice)
+            assertTrue(rig.pipeline.signedBySender(alice.sign(env), env))
+            assertFalse(rig.pipeline.signedBySender(party().sign(env), env))
+        }
+
+    @Test
+    fun withPostQuantumOffAPqkeysFrameIsKeptNowhereAndPinsNothing() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = false)
+            val alice = party()
+            rig.pin(alice)
+            rig.nowMs = 10_000L
+            val env = pqKeysFrame(alice, PqParty(), version = 9_000L)
+
+            rig.deliver(alice, env)
+
+            assertNull(rig.pqKeys.pin(alice.nodeId))
+            assertNull(rig.pqKeys.keys(alice.nodeId))
+            assertTrue(rig.pqPinned.isEmpty())
+            assertTrue("not custodial", rig.forwardStore.liveIds(rig.nowMs).isEmpty())
+            // Turned on later, an ask for alice's keys reopens the id this phone saw while off.
+            rig.pipeline.reopenPqKeysFor(alice.nodeId)
+            assertEquals(listOf(env.id to alice.nodeId), rig.reopened)
+        }
+
+    @Test
+    fun aPqkeysFrameOverTheCapIsDroppedAtTheDoorBeforeDecode() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pin(alice)
+            val env =
+                RelayEnvelope(
+                    type = FrameType.PQKEYS,
+                    id = FrameId.new(),
+                    senderId = alice.nodeId,
+                    sentAt = 9_000L,
+                    payload = ByteArray(PqKeysContent.MAX_SIGNED_BYTES),
+                )
+
+            rig.deliver(alice, env)
+
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_OVERSIZE))
+            assertEquals("never decoded", 0L, rig.drops(DropReason.PAYLOAD_DECODE_FAILED))
+        }
+
+    @Test
+    fun aLockedPeersProfileCanClearNeitherItsBitsNorItsPrekeyAndAnUnlockedOnesPqBitStaysToo() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val bob = party()
+            val spk = RatchetCrypto.generateKeyPair()
+            val bits = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ
+            rig.nowMs = 10_000L
+            for (p in listOf(alice, bob)) {
+                val prekey = PrekeyInfo(id = 3, pub = spk.pub, sig = p.crypto.signRaw(RatchetCrypto.spkSigningBytes(3, spk.pub)))
+                rig.deliver(p, rig.profileWithPrekey(p, sentAt = 100L, prekey = prekey, version = 100L, capabilities = bits, pqv = 9_000L))
+            }
+            assertEquals(9_000L, rig.peerMap[alice.nodeId]?.pqv)
+            // Alice is locked: her ML-DSA key is pinned. Bob is not.
+            rig.deliver(alice, pqKeysFrame(alice, PqParty(), version = 9_000L))
+            assertNotNull(rig.pqKeys.pin(alice.nodeId))
+
+            // A newer profile from each with no bits, no prekey and no pqv: a downgraded build, or a forged downgrade.
+            for (p in listOf(alice, bob)) {
+                rig.deliver(p, rig.profileWithPrekey(p, sentAt = 200L, prekey = null, version = 200L, capabilities = 0L))
+            }
+
+            val locked = checkNotNull(rig.peerMap[alice.nodeId])
+            val lockedBits = Protocol.CAP_PQ or Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3
+            assertEquals(lockedBits, (locked.capabilities ?: 0L) and lockedBits)
+            assertEquals("a locked peer's prekey pin stays", 3, locked.prekeyId)
+            assertEquals("pqv only climbs", 9_000L, locked.pqv)
+            val unlocked = checkNotNull(rig.peerMap[bob.nodeId])
+            assertEquals("CAP_PQ is sticky for anyone", Protocol.CAP_PQ, unlocked.capabilities)
+            assertNull("FSR §2.1 still clears an unlocked peer's prekey", unlocked.prekeyId)
+        }
+
     // --- profile prekey pinning ---
 
     private fun Rig.profileWithPrekey(
@@ -13284,6 +13697,7 @@ class InboundPipelineTest {
         version: Long? = null,
         name: String = "Ann",
         capabilities: Long? = null,
+        pqv: Long? = null,
     ): RelayEnvelope =
         RelayEnvelope(
             type = FrameType.PROFILE,
@@ -13299,6 +13713,7 @@ class InboundPipelineTest {
                         prekey = prekey,
                         version = version,
                         capabilities = capabilities,
+                        pqv = pqv,
                     ),
                 ),
         )

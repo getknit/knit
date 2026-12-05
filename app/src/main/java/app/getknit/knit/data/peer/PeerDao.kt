@@ -253,6 +253,7 @@ interface PeerDao {
             advertisedAvatar = peer.advertisedAvatar,
             advertisedKnown = peer.advertisedKnown,
             meshcoreKey = peer.meshcoreKey,
+            pqv = peer.pqv,
         )
 
     /** The statement [upsert] actually runs, flattened — see its doc comment for why. */
@@ -260,10 +261,10 @@ interface PeerDao {
     @Query(
         "INSERT INTO peers (nodeId, name, status, avatarHash, pubKey, verified, deviceTag, protoVersion, " +
             "capabilities, updatedAt, prekeyId, prekeyPub, prekeySig, prekeyProfileAt, openToChat, loraNode, loraKey, " +
-            "lastSeenAt, advertisedAvatar, advertisedKnown, meshcoreKey) " +
+            "lastSeenAt, advertisedAvatar, advertisedKnown, meshcoreKey, pqv) " +
             "VALUES (:nodeId, :name, :status, :avatarHash, :pubKey, :verified, :deviceTag, :protoVersion, " +
             ":capabilities, :updatedAt, :prekeyId, :prekeyPub, :prekeySig, :prekeyProfileAt, :openToChat, " +
-            ":loraNode, :loraKey, :lastSeenAt, :advertisedAvatar, :advertisedKnown, :meshcoreKey) " +
+            ":loraNode, :loraKey, :lastSeenAt, :advertisedAvatar, :advertisedKnown, :meshcoreKey, :pqv) " +
             "ON CONFLICT(nodeId) DO UPDATE SET " +
             "name = excluded.name, status = excluded.status, avatarHash = excluded.avatarHash, " +
             "pubKey = excluded.pubKey, verified = excluded.verified, deviceTag = excluded.deviceTag, " +
@@ -273,7 +274,7 @@ interface PeerDao {
             "openToChat = excluded.openToChat, loraNode = excluded.loraNode, loraKey = excluded.loraKey, " +
             "lastSeenAt = MAX(peers.lastSeenAt, excluded.lastSeenAt), " +
             "advertisedAvatar = excluded.advertisedAvatar, advertisedKnown = excluded.advertisedKnown, " +
-            "meshcoreKey = excluded.meshcoreKey",
+            "meshcoreKey = excluded.meshcoreKey, pqv = excluded.pqv",
     )
     suspend fun upsertRow(
         nodeId: String,
@@ -297,5 +298,6 @@ interface PeerDao {
         advertisedAvatar: String?,
         advertisedKnown: Boolean,
         meshcoreKey: String?,
+        pqv: Long?,
     )
 }
