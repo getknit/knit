@@ -340,6 +340,15 @@ LoRa plane (2026-09.ggq4).
   every accept path calls `onAccepted`, so a racing open and accept answer exactly once. A responder we never sealed on
   (`sendEpoch == 0`, never the per-root send chain: a re-root nulls that) exports no scope for an unaccepted peer.
   Regression: `IntroSyncAnswerGateTest`, `RatchetSessionsExportTest`, `OneSidedAddLabTest`.
+- **When touching `MeshManager.watchContactAcceptance` / `AcceptanceInputs` / `onAcceptanceMoved` / `ackSeedsOnGroupAccept`,
+  `acceptedGroupsOf` / `newlyAcceptedGroups`, `InboundPipeline.ackGroupSeed`, or the quiet test of a tick, a seed ack, a key
+  request or a seed DM:** READ ADR 2026-12.ajfq with its 2026-12-05 amendment, and ADR 2026-11.sc3w. The watcher's group
+  trigger is the answer gate's group clause over the same reads (active rows, kind-0 senders unfiltered for blocking, the
+  accepted, verified and authored sets), equal and never wider: a wider one spends a group's only firing on a refusal
+  (#387). A group newly accepted answers each member's held init first (`IntroSync.onAccepted`). The user's own Accept
+  then acks and flushes every member; any other accept only the members whose row was never sealed on. The first snapshot
+  answers but never acks. Regression: `MeshManagerTest`'s accept-hook cases, `GroupAcceptAnswerLabTest`,
+  `OneSidedAddLabTest`, `CustodyLabTest`, `MaliciousForkLabTest`.
 - **When touching `RatchetEngine.SessionState.prevRootOwnInitAt`, `RatchetEngine.reclaim` / `reclaimsPrevRoot`,
   `OpenContext.sealedSinceLostRace`, `RatchetSessions.sealedSinceLostRace`, `OpenDelta.keepRecvTag` / `reclaimed`, the
   `ratchet_sessions.prevRootOwnInitAt` column, any write of `SessionState.prevRoot`, or `MeshMetrics.onRatchetReclaimed`

@@ -115,7 +115,9 @@ lines.
   `data/settings/ContactRequestStore` (`ContactRequests`, `ContactRequestBook`), the accept watcher in `MeshManager`,
   `RatchetSessions.exports`' never-sealed rule, or the "added you" rows in `ui/requests/`:** READ ADR 2026-11.sc3w. An
   intro sent because the user added the peer (link or scan) is marked; an init is answered only once the sender, not
-  blocked, is DM-accepted, shares a group we accept, or has been sealed to before, and every accept path answers at once; a marked intro opened under the active root from
+  blocked, is DM-accepted, shares a group we accept, or has been sealed to before, and every accept path answers at once (a
+  group's acceptance by any route too: the user's Accept, a contact's post, our own write; ADR 2026-12.ajfq's 2026-12-05
+  amendment, #387); a marked intro opened under the active root from
   an unaccepted sender records a request (32 standing, 32 dismissed, no rate); a responder we never sealed on exports no
   scope for an unaccepted peer (#290 for intros); a sealed profile from an unaccepted sender keeps the row's photo. A
   stranger's DM still confirms through the sealed ✓✓. Paired with knit-ios. Regression: `IntroSyncTest`,

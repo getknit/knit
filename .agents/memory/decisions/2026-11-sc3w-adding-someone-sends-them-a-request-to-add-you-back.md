@@ -10,6 +10,15 @@ topics: [contacts, crypto]
 
 Status: Accepted (2026-11-29). Phase 1 of 2, paired with knit-ios (Android leads). Amends ADR 042 and ADR 032.
 
+**Amended 2026-12-05 (#387, draft):** "every accept path calls `onAccepted`" now covers a group's acceptance by any route.
+The accept watcher (`MeshManager.watchContactAcceptance`) also watches the groups the gate's group clause accepts: the
+user's Accept, a contact's first post, our own first write, a DM accept of someone who posted there, a row pinned into a
+group already accepted. Its rule is exactly that clause's over the same reads, equal and never wider. A group newly
+accepted hands each of its members, departed included, to `onAccepted(member, mayRegister = false)` before anything else
+seals on the row. The first snapshot hands over each member of an accepted group whose row we hold as an unanswered
+responder. That closes the cost below that a co-member's init opened before the group was accepted waited for their next
+frame. The mechanism is in ADR 2026-12.ajfq's amendment of the same date.
+
 **Amended by ADR 2026-12.ajfq (2026-12-04):** "the answer waits for the user" now also holds for three seals B's phone made by itself under the responder row A's intro built. While B is quiet toward A (a responder row B has never sealed on, and A not accepted by this gate's acceptance half), a delivery tick for A's room or group post goes as the cleartext receipt, and an ack of A's seed and a group key request to A wait. The DM ✓✓ and B's own resets still answer (below).
 
 **What was observed.** When A imported B's contact link, B's phone showed nothing until A wrote. Over the radio it
@@ -127,7 +136,7 @@ must not do is speak. The held answer and the narrowed export are what keep A fr
   seed acks, key requests and seed DMs); the DM ✓✓ stays open.
 - **One recovery path still answers an unaccepted sender.** A session reset this phone seals by itself is not gated by
   acceptance, and it confirms the sender like an answer would. Open on both platforms, tracked privately.
-- **A co-member's init that opens before the group is accepted waits for their next frame.** The accept watcher reads DM
+- **(Closed by the 2026-12-05 amendment, #387.) A co-member's init that opens before the group is accepted waits for their next frame.** The accept watcher reads DM
   ids only, so a group becoming accepted later (the user's Accept, or a known peer's first post) answers no held init
   of its members. The debt is paid when that member next seals anything to us or its profile re-pins. That is a delay,
   not a strand: over a relay alone their seeds wait for it. Follow-up: answer the members of a group whose acceptance

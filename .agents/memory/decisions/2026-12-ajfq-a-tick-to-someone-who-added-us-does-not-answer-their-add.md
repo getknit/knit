@@ -11,6 +11,10 @@ topics: [crypto, receipts, contacts, privacy, groups]
 Status: Accepted (2026-12-04). Paired with knit-ios (contract `quiet-ticks`, Android leads). Amends ADR 2026-11.sc3w,
 ADR 018, ADR 017 (and its spec, `docs/GROUP_FORWARD_SECRECY.md`), ADR 033, ADR 053, ADR 2026-09.aa27, ADR 2026-09.y5f3 and ADR 2026-10.x9fa. Issue #377.
 
+**Amended 2026-12-05 (#387, draft):** the accept hook fires for every way a group becomes accepted, not only the user's
+Accept, and answers each member's held init first. Its trigger is the answer gate's group rule, equal and never wider. An
+accept other than the user's own acks and flushes only the members whose row was never sealed on. See the amendment below.
+
 **What was observed.** ADR 2026-11.sc3w holds B's answer to A's add until B's user adds A. Some seals B's phone made
 by itself, under the session A's intro built, ended that hold without B's user acting (#377).
 
@@ -154,6 +158,82 @@ Regression:
 - `BlePairQuietTickTest` (instrumented, two emulators over real Bluetooth): a tick for the adder's Nearby post goes
   clear and answers nothing until the user adds back.
 - `IntroSyncAnswerGateTest` and `RatchetSessionsExportTest` pass unchanged.
+
+## Amendment 2026-12-05 — every way a group becomes accepted runs the accept hook (#387, draft)
+
+**What was observed.** The hook above ran only for a group id newly in the user's accepted set. A group accepted another
+way ran nothing: a contact's first post in it, our own first write there, a DM accept of someone who had posted there, or
+a group already accepted whose row was pinned later. The answer gate's group clause (ADR 2026-11.sc3w) reads all of those,
+but nothing asked it again. The chaos sweep found the strand (`LinkBesideRadioLabTest`, seed 47491938832, 2 of 20 runs):
+Alice creates a group with Bob and Carol and posts. Bob adopts her root and echoes it to Carol, a stranger to him, so his
+root gossip seals an X3DH init. That echo reaches Carol before anything of Alice's, so Carol pins the group from its roster
+with no message in it, and the gate holds her answer to Bob. Alice's post then accepts the group through its sender, and
+Bob stays an unconfirmed initiator. On a link the 60 s re-offer heals it. Over a relay only a later seal of either, or Bob's
+profile pinning again, heals it, and until then the pair has no DM scope there.
+
+**What changed.**
+
+- **The trigger is the gate's group rule.** `MeshManager.watchContactAcceptance` keeps `AcceptanceInputs.acceptedGroups`.
+  It holds the active (not left) groups that `Conversations.isAccepted` accepts (`acceptedGroupsOf`), read over the
+  accepted set, the verified peers, the conversations the user wrote in and each group's kind-0 senders. Blocked senders
+  are included, as `MessageDao.sendersIn` includes them. That is `AcceptanceSnapshot.isAcceptedGroupMember`'s rule over the
+  same reads, equal and never wider: a trigger that counted a group before the gate did would spend its one firing on a
+  refusal, and the held answer would strand exactly as before (the crypto design pass). A group newly in that set runs
+  the hook. It replaces "a group id newly in the accepted set". The inputs keep only the derived set, never the rows, so a
+  message, a photo or a roster clock that moves no group's acceptance runs no pass.
+- **The answer goes first.** For every member but us, departed members included because the gate counts them, the hook
+  first calls `IntroSync.onAccepted(member, mayRegister = false)`. An owed init is then answered as the open path would
+  have answered it, before the ack and the flush seal on the row (ADR 2026-11.sc3w's amendment of the same date).
+- **Who is acked and flushed.** The user's own Accept of the group in this pass acks and flushes every member not
+  departed, as revisions 6 and 7 did, a duplicate ack included. Any other way in acks and flushes only a member whose row we
+  have never sealed on (`RatchetSessions.neverSealed`), read before the answer seals it. Only toward such a row were we
+  quiet, so only there the ack was surely held (an ack is a seal) and the flush owed. Toward a row we have sealed on, the
+  ack most often went at adoption: in a contact's new group every member that isn't quiet toward the sender acks there.
+  Our own write sends our seed itself. Acking or flushing again would cost every member a sealed DM per sender for every
+  contact's group, and a creator a second seed copy per member on its first post (`MaliciousForkLabTest`'s seed counts).
+- **The first snapshot answers too.** `start` delivers backlog before the watcher's first emission, a group accepted
+  while the mesh was stopped is no change either, and IntroSync's debts live in memory. So the first snapshot hands each
+  member of an accepted group whose row we hold as an unanswered responder (`!weAreInitiator && sendChainKey == null`, the
+  DM half's own guard) to `onAccepted`. It still acks and flushes nothing.
+- **One member's failure costs that member alone.** The answer, and the ack with the flush, each run in their own
+  `runRound`: the watcher has already moved its snapshot on, so a throw that dropped the rest of the pass would never be
+  retried.
+
+**What it costs.**
+
+- **Three more always-on Room flows** under the watcher, for the life of the mesh session: the group rows mapped to the
+  active ids; every group's senders (`observeGroupSenders`, an index-only `GLOB` range over `(conversationId, kind,
+  senderId)`); and the conversations we wrote in (`observeConversationsIAuthoredIn`, which `loraBoardMap` already holds open
+  while a board is set, and which reads rows). Each re-runs on a write to its table. `distinctUntilChanged` on each input
+  and on the derived set keeps a write that moves no group's acceptance from running a pass.
+- **A held ack behind a later seal still waits.** A member whose ack was held while we were quiet, and to whom we sealed
+  since (a DM ✓✓ to their DM), is not acked by an accept other than the user's: their ack follows the sender's next
+  re-send, as it did before this amendment. A DM accept of someone who posted in a request group is one such seal: the
+  pass's DM half answers them before the group half reads the row, so the group's accept answers them at once but leaves
+  their own held ack to their re-send.
+- **Our own first write in a request group answers but acks nothing.** It fires the hook, but the write's own seed
+  distribution has already sealed every member's row. So it acks and flushes nothing, and it answers a held init with an
+  intro beside the seed that already confirmed the member: one sealed profile per such member, once.
+- **The known waits above narrow.** A group accepted by a known sender's post, by our own write or by a DM accept of a
+  poster no longer waits on a watcher that cannot see it for its held answers. A group accepted while the mesh was stopped still waits for the
+  sender's next re-send for its ack; its held answers go on the first snapshot.
+- **Android only.** No wire byte moves and the `quiet-ticks` contract is unchanged. knit-ios has its own accept watcher;
+  whether it misses the same paths is a follow-up there, not part of this change.
+
+Regression:
+
+- `MeshManagerTest`: `theAcceptedGroupsAreTheAnswerGatesGroupRuleOverEveryWayAGroupIsAccepted`,
+  `aGroupAcceptedByAContactsPostAnswersAMembersHeldInit`, `anExplicitGroupAcceptAnswersAMembersHeldInitWithNothingElseDue`,
+  `anAcceptOtherThanTheUsersAcksAndFlushesOnlyAMemberWhoseRowWasNeverSealed`,
+  `theFirstSnapshotAnswersAMembersHeldInitInAGroupAlreadyAccepted`, and
+  `theAcceptanceWatchersFirstSnapshotAcksNothingAndALaterGroupAcceptAcks` (its group row now observed).
+- `GroupAcceptAnswerLabTest` (each failed before the change, at the pair's confirmation):
+  `aCoMembersInitOpenedWhileTheGroupIsARequestIsAnsweredWhenAContactsPostAcceptsIt` (the medic's forced order),
+  `aCoMemberNeverLinkedToUsIsAnsweredWhenAContactsPostAcceptsTheGroup` (Bob and Carol never linked, so no re-offer between
+  them can pay it) and `aCoMembersInitOpenedBeforeARestartIsAnsweredWhenTheBacklogAcceptsTheGroup`.
+- `CustodyLabTest.aDmSentAfterASeedAckFromACardOnlyContactShowsNoTickFromItsReceipt` and `MaliciousForkLabTest`'s seed
+  counts pass unchanged: a row pinned into a group already accepted, and a creator's own first post, send no second ack
+  or seed.
 
 ## Companion change for knit-ios
 

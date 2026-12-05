@@ -2396,12 +2396,16 @@ class MeshManager(
 
     /**
      * The inputs that decide who counts as added here (ADR 2026-11.sc3w): the accepted set, the verified peers and the
-     * block list. [watchContactAcceptance] diffs one against the next.
+     * block list, and the active groups the Message Requests rule accepts ([acceptedGroupsOf], #387).
+     * [watchContactAcceptance] diffs one against the next. Only the derived group set is kept, never the group rows,
+     * senders or authored conversations it is read from, so a message, a photo or a roster clock that moves no group's
+     * acceptance runs no pass.
      */
     private data class AcceptanceInputs(
         val accepted: Set<String>,
         val verified: Set<String>,
         val blocked: Set<String>,
+        val acceptedGroups: Set<String>,
     ) {
         /** The DM peers the user has added: accepted or verified, never a group, a room or us. */
         fun added(me: String): Set<String> =
@@ -2410,6 +2414,13 @@ class MeshManager(
                     Conversations.kindFor(it) == ConversationKind.DM
             }
     }
+
+    /** What [AcceptanceInputs.acceptedGroups] is judged on beside the accepted and verified sets: the database's half. */
+    private data class GroupAcceptanceReads(
+        val active: Set<String>,
+        val senders: Map<String, Set<String>>,
+        val authored: Set<String>,
+    )
 
     /**
      * Answers someone the moment the user adds them back, by any path (ADR 2026-11.sc3w): Add on their request,
@@ -2422,16 +2433,47 @@ class MeshManager(
      * stopped and answers those senders, and answers any added peer whose session we hold as a responder with nothing
      * sealed under its root (IntroSync's debts are in memory and did not survive the stop). The first DM we write is
      * [onAuthoredDm]'s, since the authored set is the database's.
+     *
+     * A group is watched by every way it becomes accepted, not only the accepted set (#387, ADR 2026-12.ajfq's and ADR
+     * 2026-11.sc3w's 2026-12-05 amendments): the user's Accept, a known peer's first post in it, our own first write there,
+     * and a DM accept of someone who already posted in it. Each moves [AcceptanceInputs.acceptedGroups], read by exactly
+     * the answer gate's rule ([acceptedGroupsOf]), and a group newly in it runs [ackSeedsOnGroupAccept], which first
+     * answers each member's held init. Before, a group a contact's post accepted ran nothing, and a co-member whose init
+     * opened while the group was a request stayed an unconfirmed initiator until a later trigger.
      */
     private fun watchContactAcceptance(session: CoroutineScope) {
         session.launch {
+            val me = identity.nodeId()
             var last: AcceptanceInputs? = null
+            // The gate's own reads (`AcceptanceSnapshot.of`): every group row not left (`GroupRepository.active`), each
+            // group's kind-0 senders with no block filter (`MessageDao.sendersIn`'s rule), and every conversation we wrote
+            // in. Never narrower or wider than the gate: a trigger that accepted a group before the gate did would spend
+            // its one firing on a refusal (the crypto design pass of #387).
+            val groupReads =
+                combine(
+                    groups
+                        .observeGroups()
+                        .map { rows -> rows.filterNot { it.left }.mapTo(HashSet()) { it.groupId } }
+                        .distinctUntilChanged(),
+                    messages.observeGroupSenders(emptySet()).distinctUntilChanged(),
+                    messages
+                        .observeConversationsIAuthoredIn(me)
+                        .map { it.toSet() }
+                        .distinctUntilChanged(),
+                ) { active, senders, authored -> GroupAcceptanceReads(active, senders, authored) }
             combine(
                 settings.acceptedConversations,
                 peers.observeVerifiedNodeIds().map { it.toSet() },
                 settings.blockedNodeIds,
-            ) { accepted, verified, blocked -> AcceptanceInputs(accepted, verified, blocked) }
-                .distinctUntilChanged()
+                groupReads,
+            ) { accepted, verified, blocked, reads ->
+                AcceptanceInputs(
+                    accepted = accepted,
+                    verified = verified,
+                    blocked = blocked,
+                    acceptedGroups = acceptedGroupsOf(reads.active, accepted, verified, reads.authored, reads.senders),
+                )
+            }.distinctUntilChanged()
                 .collect { now ->
                     val before = last
                     last = now
@@ -2466,6 +2508,7 @@ class MeshManager(
                 val session = ratchet.sessionFor(peer) ?: continue
                 if (!session.weAreInitiator && session.sendChainKey == null) introSync.onAccepted(peer, mayRegister = false)
             }
+            answerHeldCoMembersAtStart(now.acceptedGroups, me, skip = added + settled)
             return
         }
         val newlyAdded = added - before.added(me) - now.blocked
@@ -2481,7 +2524,42 @@ class MeshManager(
         }
         for (peer in newlyAdded + removed) ratchet.exportPolicyChanged(peer)
         flushHeldSeedsTo(added - before.added(me))
-        ackSeedsOnGroupsAccepted(newlyAcceptedGroups(before.accepted, now.accepted), me)
+        // The user's Accept of the group in this pass acks and flushes every member, as ADR 2026-12.ajfq's revisions 6 and 7
+        // did; any other way in only the members we were quiet toward ([ackSeedsOnGroupAccept]).
+        ackSeedsOnGroupsAccepted(
+            newlyAcceptedGroups(before.acceptedGroups, now.acceptedGroups),
+            me,
+            explicit = now.accepted - before.accepted,
+        )
+    }
+
+    /**
+     * The first snapshot's group half (#387, the crypto design pass's revision 2): `start` delivers backlog before the
+     * watcher's first emission, and a group accepted while the mesh was stopped is no change either, so a co-member whose
+     * init opened while its group was a request would wait for their next seal. Each member of a group [acceptedGroups]
+     * names whose session we hold as a responder with nothing sealed under its root is handed to [IntroSync.onAccepted],
+     * which re-reads the gate and answers once. Never an ack or a flush here (ADR 2026-12.ajfq: an accept made while
+     * stopped is acked by the next re-send). [skip] are the peers the DM half of the snapshot already handled.
+     */
+    private suspend fun answerHeldCoMembersAtStart(
+        acceptedGroups: Set<String>,
+        me: String,
+        skip: Set<String>,
+    ) {
+        if (acceptedGroups.isEmpty()) return
+        val members =
+            groups
+                .active()
+                .filter { it.groupId in acceptedGroups }
+                .flatMapTo(HashSet()) { GroupMembersStore.decode(it.members) }
+        for (member in members - skip - me) {
+            runRound({ Log.w(TAG, "co-member answer at start failed: ${it.message}") }) {
+                val session = ratchet.sessionFor(member)
+                if (session != null && !session.weAreInitiator && session.sendChainKey == null) {
+                    introSync.onAccepted(member, mayRegister = false)
+                }
+            }
+        }
     }
 
     /**
@@ -2495,35 +2573,64 @@ class MeshManager(
     }
 
     /**
-     * Acks, once, the newest seed this phone holds from each member of each group in [groupIds], which the user has just
-     * accepted (ADR 2026-12.ajfq, contract revision 6). While the group was a request we were quiet toward its members, so
-     * their seeds were adopted and their acks held ([InboundPipeline.ackGroupSeed]); left to the members' re-sends, the ack
-     * would wait behind each sender's back-off, up to 8 h. Through the same builder and gate as every ack, which the
-     * accept now opens (a member blocked or not: the gate has no block clause). Nothing records which acks were held: a member whose ack
-     * already went gets the same epoch again, which its outbox takes as a no-op and which moves no floor. Run from the
-     * acceptance watcher's later passes only, never its first snapshot: an accept made while the mesh was stopped is
-     * acked by the next re-send instead. After each member's ack, the seed DMs we held toward them while quiet are flushed
-     * ([flushPendingGroupKeysFor], revision 7): floored as ever, and they send only what is owed.
+     * Acks, once, the newest seed this phone holds from the members of each group in [groupIds], which has just become
+     * accepted (ADR 2026-12.ajfq, contract revision 6): by the user's Accept, a known peer's first post, our own first
+     * write, or a DM accept of someone who posted there (#387). While the group was a request we were quiet toward its
+     * members, so their seeds were adopted and their acks held ([InboundPipeline.ackGroupSeed]); left to the members'
+     * re-sends, the ack would wait behind each sender's back-off, up to 8 h. Through the same builder and gate as every
+     * ack, which the accept now opens (a member blocked or not: the gate has no block clause). Nothing records which acks
+     * were held: the user's Accept ([explicit]) acks every member, and a member whose ack already went gets the same epoch
+     * again, which its outbox takes as a no-op and which moves no floor; any other accept acks only the members we were
+     * quiet toward ([ackSeedsOnGroupAccept]). Run from the acceptance watcher's later passes only, never its first
+     * snapshot: an accept made while the mesh was stopped is acked by the next re-send instead. After each member's ack,
+     * the seed DMs we held toward them while quiet are flushed ([flushPendingGroupKeysFor], revision 7): floored as ever,
+     * and they send only what is owed.
      */
     private suspend fun ackSeedsOnGroupsAccepted(
         groupIds: Set<String>,
         me: String,
+        explicit: Set<String>,
     ) {
-        for (groupId in groupIds) ackSeedsOnGroupAccept(groupId, me)
+        for (groupId in groupIds) ackSeedsOnGroupAccept(groupId, me, ackEvery = groupId in explicit)
     }
 
-    /** [ackSeedsOnGroupsAccepted] for one group. `internal` for `MeshManagerTest`. */
+    /**
+     * [ackSeedsOnGroupsAccepted] for one group. Each member's init held while the group was a request is answered first
+     * ([IntroSync.onAccepted], ADR 2026-11.sc3w's "every accept path", #387), departed members included since the gate's
+     * group clause counts them, so the answer goes as the open path would have sent it and a root gossip sealed after it
+     * does not leave the debt to be paid a second time. Then the ack and the flush, for members not departed.
+     *
+     * [ackEvery] is the user's own Accept of the group (contract revisions 6 and 7): every member's newest seed is acked, a
+     * duplicate of an ack that already went included, and every member flushed, as before. Any other accept (a contact's
+     * post, our own write, a DM accept of someone who posted there, a row pinned into a group already accepted, #387) acks
+     * and flushes only a member whose row we have never sealed on, read before the answer seals it
+     * ([RatchetSessions.neverSealed]). Only toward such a row were we quiet, so only there was the ack surely held (an ack
+     * is a seal) and the flush owed. Toward a row we have sealed on, the ack went at adoption in the common case, a
+     * contact's new group, and our seed went with our own write: acking or flushing again cost every member a sealed DM
+     * per sender, and a creator a second seed copy per member on its first post. A member whose ack was held before a
+     * later seal (a DM ✓✓) waits for the sender's re-send, as before. One member's failure costs that member alone.
+     * `internal` for `MeshManagerTest`.
+     */
     internal suspend fun ackSeedsOnGroupAccept(
         groupId: String,
         me: String,
+        ackEvery: Boolean = true,
     ) {
         val group = groups.find(groupId)?.takeIf { !it.left } ?: return
         val departed = GroupMembersStore.decode(group.departed).toSet()
         val now = clock()
-        GroupMembersStore.decode(group.members).filter { it != me && it !in departed }.forEach { member ->
-            groupRatchet.newestAdoptedEpoch(groupId, member)?.let { epoch -> pipeline.ackGroupSeed(member, groupId, epoch, me, now) }
-            // What we held toward them while quiet (our seed, the root gossip) goes now, not at the next trigger (revision 7).
-            flushPendingGroupKeysFor(member)
+        GroupMembersStore.decode(group.members).filter { it != me }.forEach { member ->
+            val heldWhileQuiet = ackEvery || ratchet.sessionFor(member)?.let(RatchetSessions::neverSealed) == true
+            // Its own round: a failed answer must not cost the member its ack and flush.
+            runRound({ Log.w(TAG, "group accept answer to a member of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
+                introSync.onAccepted(member, mayRegister = false)
+            }
+            if (member in departed || !heldWhileQuiet) return@forEach
+            runRound({ Log.w(TAG, "group accept pass for a member of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
+                groupRatchet.newestAdoptedEpoch(groupId, member)?.let { epoch -> pipeline.ackGroupSeed(member, groupId, epoch, me, now) }
+                // What we held toward them while quiet (our seed, the root gossip) goes now, not at the next trigger (revision 7).
+                flushPendingGroupKeysFor(member)
+            }
         }
     }
 
@@ -9345,12 +9452,29 @@ internal object ResetReseal {
 
 /**
  * The groups in [now] that [before] did not accept: `MeshManager.ackSeedsOnGroupAccept`'s trigger (ADR 2026-12.ajfq, contract
- * revision 6). A DM accept is never one; the acceptance watcher's first snapshot has no `before` and is never asked.
+ * revision 6). Both sets are [acceptedGroupsOf]'s (#387). A DM id is never one; the acceptance watcher's first snapshot has no
+ * `before` and is never asked.
  */
 internal fun newlyAcceptedGroups(
     before: Set<String>,
     now: Set<String>,
 ): Set<String> = (now - before).filterTo(HashSet()) { Conversations.kindFor(it) == ConversationKind.GROUP }
+
+/**
+ * The groups among [activeGroupIds] (rows held and not left, `GroupRepository.active`) that the Message Requests rule
+ * accepts: [Conversations.isAccepted] over the user's [accepted] set, the [verified] peers, the conversations the user
+ * [authored] in, and each group's kind-0 [senders], blocked senders included. Exactly the rule the intro answer gate's
+ * group clause reads through `AcceptanceSnapshot.isAcceptedGroupMember`, so the acceptance watcher's trigger is equal to
+ * the gate, never wider (#387, the crypto design pass): a group the trigger counted first would spend its one firing on a
+ * refusal and strand the held answer exactly as before.
+ */
+internal fun acceptedGroupsOf(
+    activeGroupIds: Collection<String>,
+    accepted: Set<String>,
+    verified: Set<String>,
+    authored: Set<String>,
+    senders: Map<String, Set<String>>,
+): Set<String> = activeGroupIds.filterTo(HashSet()) { Conversations.isAccepted(it, accepted, verified, authored, senders[it].orEmpty()) }
 
 /** A sealed profile version recorded for a peer, and when the copy it holds was sealed, on our wall clock. */
 private class SealedRecord(

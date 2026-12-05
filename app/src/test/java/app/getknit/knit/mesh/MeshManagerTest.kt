@@ -690,6 +690,11 @@ class MeshManagerTest {
             // The acceptance collector's other input (#282): a relaxed mock's flow would end without a value, and no
             // acceptance would ever re-arm.
             coEvery { peers.observeVerifiedNodeIds() } returns flowOf(emptyList())
+            // And its group half (#387): the group rows, each group's senders and the conversations we wrote in. A relaxed
+            // mock's flow would end without a value, and the watcher would never pass at all.
+            coEvery { groups.observeGroups() } returns flowOf(emptyList())
+            coEvery { messages.observeGroupSenders(any()) } returns flowOf(emptyMap())
+            coEvery { messages.observeConversationsIAuthoredIn(any()) } returns flowOf(emptyList())
             // Every database re-arm reads the owed faces, and the block-list watch its last-acted list, with `.first()`.
             coEvery { settings.blockList } returns blockState
             // And the filter its peer-photo pass reads (ADR 2026-11.4ckq); a test that moves it stubs its own.
@@ -5522,6 +5527,9 @@ class MeshManagerTest {
 
     /** A group of this phone and Bob, held, with Bob's seeds for [epochs] adopted: what a quiet member holds unacked. */
     private suspend fun LinkPair.groupWithBobsSeeds(vararg epochs: Int): String {
+        // The accept now answers Bob's held init first (#387), which reads the own-profile settings: live, not a relaxed
+        // mock's empty flow. It stubs the accepted set too, so the callers set theirs after.
+        rig.stubProfileState(MutableStateFlow(0L))
         val gid = Conversations.groupIdFor(listOf(me, bob))
         val row =
             GroupEntity(groupId = gid, name = "G", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = bob, createdAt = 0L)
@@ -5758,6 +5766,173 @@ class MeshManagerTest {
     }
 
     /**
+     * #387: the watcher's group trigger is the answer gate's group rule, read over the same inputs. An explicit accept, a
+     * post by a contact (accepted or verified), and our own write accept a group; a stranger's post alone does not, until
+     * the stranger's DM is accepted; a group not held (left, or never pinned) never counts. Each answer equals
+     * [AcceptanceSnapshot.isAccepted] over the same reads, so the trigger is never wider than the gate.
+     */
+    @Test
+    fun theAcceptedGroupsAreTheAnswerGatesGroupRuleOverEveryWayAGroupIsAccepted() =
+        runTest {
+            fun gid(third: String) = Conversations.groupIdFor(listOf("me", "bob", third))
+            val explicit = gid("x1")
+            val byContactsPost = gid("x2")
+            val byVerifiedsPost = gid("x3")
+            val byOurWrite = gid("x4")
+            val byStrangersPost = gid("x5")
+            val accepted = setOf(explicit, "carol")
+            val verified = setOf("vic")
+            val authored = setOf(byOurWrite)
+            val senders =
+                mapOf(byContactsPost to setOf("carol"), byVerifiedsPost to setOf("vic"), byStrangersPost to setOf("stranger"))
+            val active = listOf(explicit, byContactsPost, byVerifiedsPost, byOurWrite, byStrangersPost)
+
+            val groups = acceptedGroupsOf(active, accepted, verified, authored, senders)
+            assertEquals(setOf(explicit, byContactsPost, byVerifiedsPost, byOurWrite), groups)
+            val gate = AcceptanceSnapshot({ accepted }, { verified }, { authored }, { senders[it].orEmpty() })
+            for (g in active) assertEquals("the gate's own answer for $g", gate.isAccepted(g), g in groups)
+
+            assertEquals(
+                "a group not held is never one",
+                emptySet<String>(),
+                acceptedGroupsOf(emptyList(), accepted, verified, authored, senders),
+            )
+            assertEquals(
+                "accepting the stranger's DM accepts the group they posted in",
+                setOf(byStrangersPost),
+                newlyAcceptedGroups(groups, acceptedGroupsOf(active, accepted + "stranger", verified, authored, senders)),
+            )
+        }
+
+    /** A group of this phone, Bob and Carol, held, with Bob's session the unanswered responder row his init left. */
+    private suspend fun LinkPair.trioWithBobsInitOpened(carol: String): GroupEntity {
+        // First: it stubs the accepted set too, which Carol's contact standing below replaces.
+        rig.stubProfileState(MutableStateFlow(0L))
+        pinBob()
+        confirm()
+        val gid = Conversations.groupIdFor(listOf(me, bob, carol))
+        val row = GroupEntity(gid, "G", GroupMembersStore.encode(listOf(me, bob, carol)), carol, 0L)
+        coEvery { rig.groups.find(gid) } returns row
+        coEvery { rig.groups.active() } returns listOf(row)
+        coEvery { rig.groups.observeGroups() } returns flowOf(listOf(row))
+        // Carol is a contact: her post in the group accepts it (the Message Requests rule), and Bob is a stranger.
+        coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(carol))
+        return row
+    }
+
+    private fun LinkPair.introsAnswered(): Long = rig.metrics.keys().introsAnswered
+
+    /**
+     * #387, the issue's case: Bob's init opened while the group was a request, so his answer was held. A contact's post then
+     * accepts the group through its sender, which moves none of the accepted, verified or blocked sets: the watcher sees the
+     * group's acceptance itself, and the group's accept answers Bob at once rather than at his next seal.
+     */
+    @Test
+    fun aGroupAcceptedByAContactsPostAnswersAMembersHeldInit() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val carol = "carol-node"
+            val row = pair.trioWithBobsInitOpened(carol)
+            val senders = MutableStateFlow(emptyMap<String, Set<String>>())
+            coEvery { pair.rig.messages.observeGroupSenders(any()) } returns senders
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            assertEquals("a request answers nothing", 0L, pair.introsAnswered())
+
+            coEvery { pair.rig.messages.sendersIn(row.groupId) } returns listOf(carol)
+            senders.value = mapOf(row.groupId to setOf(carol))
+            awaitTrue("the contact's post accepting the group answered Bob's held init") { pair.introsAnswered() >= 1 }
+            assertEquals(1L, pair.introsAnswered())
+            assertTrue("the answer is sealed on Bob's row", pair.sendEpoch() > 0)
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
+     * #387's guard: an explicit group accept answers a member's held init too, though nothing else is due toward them (no
+     * root held to gossip, no seed of ours), so it never rides on a root gossip happening to be owed.
+     */
+    @Test
+    fun anExplicitGroupAcceptAnswersAMembersHeldInitWithNothingElseDue() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val row = pair.trioWithBobsInitOpened("carol-node")
+            pair.manager.ackSeedsOnGroupAccept(row.groupId, pair.me)
+            assertEquals("still a request: the gate holds it", 0L, pair.introsAnswered())
+
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(row.groupId))
+            pair.manager.ackSeedsOnGroupAccept(row.groupId, pair.me)
+            assertEquals(1L, pair.introsAnswered())
+            assertEquals("nothing else was due", 0, pair.seedsToBob())
+            pair.close()
+        }
+
+    /**
+     * #387: an accept that is not the user's Accept of the group (a contact's post, our own write, a row pinned into a group
+     * already accepted) acks and flushes only a member whose row we have never sealed on, the one case where we were quiet
+     * toward them. Bob's row is never sealed: his seed is acked once, after the answer, and our own seed held toward him
+     * goes. A second such accept finds the row sealed and sends nothing, where the user's own Accept still acks every member,
+     * duplicate included, as ADR 2026-12.ajfq's revision 6 does: a contact's new group would otherwise cost every member a
+     * second sealed ack per sender, and a creator a second seed copy per member.
+     */
+    @Test
+    fun anAcceptOtherThanTheUsersAcksAndFlushesOnlyAMemberWhoseRowWasNeverSealed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            pair.mintOurSeed(gid)
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false)
+            assertEquals("the held ack, after the answer", listOf<Int?>(2), pair.acksToBob())
+            assertEquals(1L, pair.introsAnswered())
+            assertEquals("our held seed went", 1, pair.seedsToBob())
+
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false)
+            assertEquals("a row sealed on: its ack may have gone, none again", listOf<Int?>(2), pair.acksToBob())
+            assertEquals(1, pair.seedsToBob())
+
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = true)
+            assertEquals("the user's Accept acks every member", listOf<Int?>(2, 2), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * #387, the design pass's revision 2: a group accepted before the watcher's first snapshot (a post in the start's
+     * backlog, or an accept made while the mesh was stopped, after a restart dropped IntroSync's debts) answers the
+     * member's unanswered responder row on that first snapshot, and acks nothing (ADR 2026-12.ajfq).
+     */
+    @Test
+    fun theFirstSnapshotAnswersAMembersHeldInitInAGroupAlreadyAccepted() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val carol = "carol-node"
+            val row = pair.trioWithBobsInitOpened(carol)
+            pair.rig.groupRatchet.adoptSeeds(row.groupId, pair.bob, listOf(GroupSeed(1, ByteArray(32) { 1 }, 1L)), pair.rig.now)
+            coEvery { pair.rig.messages.observeGroupSenders(any()) } returns flowOf(mapOf(row.groupId to setOf(carol)))
+            coEvery { pair.rig.messages.sendersIn(row.groupId) } returns listOf(carol)
+            pair.manager.start()
+            awaitTrue("the first snapshot answered Bob's held init") { pair.introsAnswered() >= 1 }
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            assertEquals(1L, pair.introsAnswered())
+            assertEquals("the first snapshot acks nothing", emptyList<Int?>(), pair.acksToBob())
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
      * The acceptance watcher acks on a later pass, never on its first snapshot: a group already accepted when the mesh
      * starts draws nothing (its next re-send is acked), and one accepted while it runs is acked at once.
      */
@@ -5771,7 +5946,8 @@ class MeshManagerTest {
                 val gid = pair.groupWithBobsSeeds(2)
                 accepted.value = accepted.value.map { if (it == "GROUP") gid else it }.toSet()
                 pair.rig.stubProfileState(MutableStateFlow(0L))
-                coEvery { pair.rig.groups.observeGroups() } returns flowOf(emptyList())
+                // The group's row, which the watcher reads as the gate does: a group with no active row is never accepted (#387).
+                coEvery { pair.rig.groups.observeGroups() } returns flowOf(pair.rig.groups.active())
                 coEvery { pair.rig.settings.acceptedConversations } returns accepted
                 pair.manager.start()
                 // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
