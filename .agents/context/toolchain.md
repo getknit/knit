@@ -249,7 +249,9 @@ codegen; it hooks `testDebugUnitTest` *post-compile* and only adds Java-only age
 test-scope configs, so it never touches `:app`'s Kotlin-2.4 compile/runtime classpath (verified:
 `assembleDebug` + `lint` unaffected). Note: **Kover 0.9.1 applied but silently failed to detect AGP 9.2.1's
 build variants** (no per-variant tasks, empty report) — **0.9.8+** fixes it, so don't downgrade below it.
-Coverage is measured from the debug unit tests (`koverHtmlReportDebug` / `koverXmlReportDebug` — the
+The agent rides only a run that asks for coverage, a `kover*` task on the command line or `-Pknit.coverage=true`
+(`kover { currentProject { instrumentation { disabledForAll } } }`): applied, Kover attaches it to every test JVM,
+which cost a plain run ~12% of its class time (2026-12-04). Coverage is measured from the debug unit tests (`koverHtmlReportDebug` / `koverXmlReportDebug` — the
 per-*variant* tasks; the un-suffixed `koverHtmlReport` aggregates all variants). Only *generated* code is
 excluded (Room `*_Impl`, Compose `ComposableSingletons`, `BuildConfig`) via `kover { reports { filters } }`
 in `app/build.gradle.kts` — everything hand-written stays measured. **In Kover class globs `*` does NOT

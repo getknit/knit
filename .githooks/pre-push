@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# pre-push: run the JVM unit suite (`:app:testDebugUnitTest`, CI's "JVM unit tests" step) on each commit a push
-# would publish, then hand off to Git LFS's own pre-push hook.
+# pre-push: run the JVM unit suite (`:app:unitTests`: testDebugUnitTest's classes in shards balanced by duration, the
+# classes CI's "JVM unit tests" step runs) on each commit a push would publish, then hand off to Git LFS's own pre-push
+# hook. `--continue` lets every shard finish, so one failing shard does not hide another's failures.
 #
 # Why here: no Stop hook runs the unit suite (0ff5ca2ff dropped it, since CI runs it), and the review gate reads only
 # uncommitted work, so a commit landed in a turn skips it. Work on main is committed locally and pushed in batches, so
@@ -81,8 +82,8 @@ for entry in "${owed[@]}"; do
   fi
 
   log="$gitdir/knit-push-tests.log"
-  echo "pre-push: running :app:testDebugUnitTest on $short (log: $log; KNIT_PUSH_TESTS=0 skips)" >&2
-  "$top/scripts/gradle-turn.sh" ./gradlew :app:testDebugUnitTest --console=plain >"$log" 2>&1
+  echo "pre-push: running :app:unitTests on $short (log: $log; KNIT_PUSH_TESTS=0 skips)" >&2
+  "$top/scripts/gradle-turn.sh" ./gradlew :app:unitTests --continue --console=plain >"$log" 2>&1
   status=$?
   if [ "$status" -eq 75 ]; then
     echo "pre-push: Gradle stayed busy past the turn's wait, so the tests did not run. Push again later." >&2
@@ -90,7 +91,7 @@ for entry in "${owed[@]}"; do
   fi
   if [ "$status" -ne 0 ]; then
     {
-      echo "pre-push: \`./gradlew :app:testDebugUnitTest\` failed on $short (exit $status); nothing was pushed."
+      echo "pre-push: \`./gradlew :app:unitTests\` failed on $short (exit $status); nothing was pushed."
       echo
       grep -E 'FAILED|tests completed|failing tests|See the report at|What went wrong' "$log" || tail -n 30 "$log"
       echo

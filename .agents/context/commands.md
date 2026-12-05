@@ -8,6 +8,7 @@ plugins), see `context/toolchain.md`.
 ./gradlew :app:assembleDebug        # build (assembleDebug does NOT compile test sources)
 ./gradlew :app:compileDebugKotlin   # fast compile check of main sources
 ./gradlew :app:testDebugUnitTest    # JVM unit tests — run these after touching mesh/protocol/data
+./gradlew :app:unitTests            # the same suite in shards balanced by duration: the fastest full run (pre-push runs it); `--tests` stays on testDebugUnitTest
 ./gradlew installDebug              # install on a connected device
 ./gradlew detekt                    # static analysis, type-resolved over every source folder (= detektAll; reports in app/build/reports/detekt/)
 scripts/detekt-sweep.sh [--wear]    # ...and tally its findings by rule and source folder (--wear: :wear too)

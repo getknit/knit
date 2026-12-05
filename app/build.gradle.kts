@@ -362,6 +362,22 @@ val labClassesNotBoardReady =
         "StrangerBacklogLabTest",
     )
 
+// Unit-test JVMs side by side (#346): one fork ran the ~10,400 tests in about 13 minutes on the 24-core workstation.
+// Locally a fork per 6 cores, at most 4 (~2.5 GB each: testDebugUnitTest's heap plus Robolectric's Metaspace); CI keeps
+// one, its runners being one to four vCPUs, unless the job passes `-Pknit.testForks=<n>`. testDebugUnitTest takes this
+// many forks and `unitTests` (below) this many shards of one fork each. `org.gradle.workers.max` still caps it, and
+// scripts/gradle-turn.sh budgets the memory beside other builds.
+val unitTestForks =
+    providers
+        .gradleProperty("knit.testForks")
+        .map(String::toInt)
+        .orElse(
+            providers.environmentVariable("CI").map { 1 }.orElse(
+                (Runtime.getRuntime().availableProcessors() / 6).coerceIn(1, 4),
+            ),
+        ).get()
+        .coerceAtLeast(1)
+
 android {
     namespace = "app.getknit.knit"
     // Turns on the `screenshotTest` source set for the Compose Preview Screenshot Testing plugin (the
@@ -855,22 +871,11 @@ android {
                 // OutOfMemoryError in its last classes (CI run 41250619065); at 150 the fork holding the mesh lab
                 // still peaked at 876 MB live.
                 test.forkEvery = 100
-                // Test JVMs side by side (#346): one fork ran the ~10,400 tests in about 13 minutes on the 24-core workstation.
-                // Gradle splits the classes across the forks, so only a host resource shared between classes (a fixed port,
-                // a fixed file) could collide; scripts/lab-chaos.sh and unit-stress.sh already run the suite's classes in
-                // parallel JVMs. Locally a fork per 6 cores, at most 4 (~2.5 GB each: the heap above plus Robolectric's
-                // Metaspace); CI keeps one, its runners being one to four vCPUs, unless the job passes `-Pknit.testForks=<n>`.
-                // `org.gradle.workers.max` still caps it, and scripts/gradle-turn.sh budgets the memory beside other builds.
-                test.maxParallelForks =
-                    providers
-                        .gradleProperty("knit.testForks")
-                        .map(String::toInt)
-                        .orElse(
-                            providers.environmentVariable("CI").map { 1 }.orElse(
-                                (Runtime.getRuntime().availableProcessors() / 6).coerceIn(1, 4),
-                            ),
-                        ).get()
-                        .coerceAtLeast(1)
+                // Test JVMs side by side ([unitTestForks]). Gradle splits the classes across the forks, so only a host resource
+                // shared between classes (a fixed port, a fixed file) could collide; scripts/lab-chaos.sh and unit-stress.sh
+                // already run the suite's classes in parallel JVMs. Gradle deals the classes out in turn, whatever each takes,
+                // so one fork can run alone for minutes at the end: `unitTests` (below) balances a full run by duration.
+                test.maxParallelForks = unitTestForks
                 // `-Pknit.meshSim=<seed>` runs the mobility simulator's outings (app/src/test/.../mesh/sim/*SimTest):
                 // each takes the minutes of wall clock it simulates and reports what the mesh did (FieldSimTest, the
                 // walk and radio alone, takes seconds), so it is a measurement and no check, and every other run leaves
@@ -1428,6 +1433,95 @@ if (unitStressShards > 0) {
     }
 }
 
+// The whole JVM suite, balanced by duration: `./gradlew :app:unitTests`, what .githooks/pre-push runs. testDebugUnitTest's
+// forks get its classes dealt out in turn, whatever each takes, so the fork that drew the long mesh-lab and simulator
+// classes ran alone for 256 of a 621-s run (2026-12-04, 4 forks, ~1,600 s of classes). Here each of [unitTestForks]
+// shards is a copy of testDebugUnitTest with one fork. The classes in app/unit-test-timings.tsv (those that took 2 s or
+// more) go heaviest first to the lightest shard, and every other class to the shard its name hashes to; with the
+// configuration cache on the shards run side by side, so the memory is testDebugUnitTest's. Each writes
+// build/test-results/unitTestShard<i>/. A class missing from the file still runs, only unbalanced: refresh the file
+// with `python3 scripts/unit-timings.py` after a full run when a long class is added. A `--tests` run stays on
+// testDebugUnitTest; CI runs that too (one fork there, so nothing to balance).
+class UnitShardExclude(
+    private val index: Int,
+    private val count: Int,
+    private val placed: Map<String, Int>,
+) : Spec<FileTreeElement> {
+    // True for a class file another shard runs. Directories always pass, or Gradle would not walk into them.
+    override fun isSatisfiedBy(element: FileTreeElement): Boolean {
+        if (element.isDirectory || !element.name.endsWith(".class")) return false
+        val cls =
+            element.relativePath.pathString
+                .removeSuffix(".class")
+                .substringBefore('$')
+                .replace('/', '.')
+        return (placed[cls] ?: Math.floorMod(cls.hashCode(), count)) != index
+    }
+}
+
+val unitTestTimings = layout.projectDirectory.file("unit-test-timings.tsv")
+val unitShardOf: Map<String, Int> =
+    run {
+        val timed =
+            providers
+                .fileContents(unitTestTimings)
+                .asText
+                .orElse("")
+                .get()
+                .lineSequence()
+                .map(String::trim)
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .map { line ->
+                    val (seconds, cls) = line.split('\t', limit = 2)
+                    cls to seconds.toDouble()
+                }.sortedWith(compareByDescending<Pair<String, Double>> { it.second }.thenBy { it.first })
+        val loads = DoubleArray(unitTestForks)
+        timed.associate { (cls, seconds) ->
+            val lightest = loads.indices.minBy { loads[it] }
+            loads[lightest] += seconds
+            cls to lightest
+        }
+    }
+val unitTestShards =
+    (0 until unitTestForks).map { i ->
+        tasks.register<Test>("unitTestShard$i") {
+            description = "Shard $i of $unitTestForks of the JVM unit suite, balanced by app/unit-test-timings.tsv (`unitTests`)."
+            group = "verification"
+            // AGP registers the unit-test task once the variants exist; this action runs later, when the shard is
+            // realized, and copies what `testOptions.unitTests.all` gave it.
+            val base = tasks.named<Test>("testDebugUnitTest").get()
+            testClassesDirs = base.testClassesDirs
+            classpath = base.classpath
+            javaLauncher.set(base.javaLauncher)
+            jvmArgs(base.jvmArgs)
+            maxHeapSize = base.maxHeapSize
+            forkEvery = base.forkEvery
+            maxParallelForks = 1
+            systemProperties(base.systemProperties)
+            // The inputs and the boards variable testOptions gives testDebugUnitTest, for the same reasons.
+            base.environment["KNIT_LAB_BOARDS"]?.let {
+                environment("KNIT_LAB_BOARDS", it)
+                inputs.property("knitLabBoards", true)
+            }
+            inputs.property("knitWriteVectors", providers.environmentVariable("KNIT_WRITE_VECTORS").orElse(""))
+            inputs
+                .dir(rootProject.layout.projectDirectory.dir("vectors"))
+                .withPropertyName("wireVectors")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
+            useJUnit()
+            filter {
+                base.filter.includePatterns.forEach(::includeTestsMatching)
+                base.filter.excludePatterns.forEach(::excludeTestsMatching)
+            }
+            exclude(UnitShardExclude(i, unitTestForks, unitShardOf))
+        }
+    }
+tasks.register("unitTests") {
+    description = "The whole JVM unit suite in $unitTestForks shards balanced by duration (app/unit-test-timings.tsv)."
+    group = "verification"
+    dependsOn(unitTestShards)
+}
+
 // `room3`, not `room`: the Room 3 Gradle plugin (id "androidx.room3") registers its extension under that
 // name. Same DSL, same output layout.
 room3 {
@@ -1463,6 +1557,18 @@ kotlin {
 }
 
 kover {
+    // The coverage agent rides only a run that asks for coverage: a Kover task on the command line (the coverage CI job's
+    // koverXmlReportDebug and friends) or `-Pknit.coverage=true`. Applied, Kover attaches it to every test JVM of every run;
+    // it cost a plain run ~12% of its class time (~20% on the CPU-bound classes, 2026-12-04), and its probes hold memory
+    // in each fork. The requested tasks are part of the configuration cache's key, so a coverage run is configured anew.
+    val coverage =
+        providers.gradleProperty("knit.coverage").map(String::toBoolean).getOrElse(false) ||
+            gradle.startParameter.taskNames.any { it.substringAfterLast(':').startsWith("kover", ignoreCase = true) }
+    currentProject {
+        instrumentation {
+            disabledForAll.set(!coverage)
+        }
+    }
     // Coverage is measured from the DEBUG unit tests (`:app:testDebugUnitTest` — the JVM mesh/protocol/data +
     // Robolectric Room/Compose suites), so the per-variant report tasks to run are the *Debug ones:
     //   ./gradlew :app:koverHtmlReportDebug   → app/build/reports/kover/htmlDebug/index.html
