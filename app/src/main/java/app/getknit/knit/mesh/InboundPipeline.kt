@@ -2872,6 +2872,13 @@ class InboundPipeline(
      * decline, retried at the pin and on the tick. The peer adopts that reset over its own pending classical init by the
      * kind rule, and its `CTL_SESSION_RESET` arm re-seals the peer's 24 h under the post-quantum root.
      *
+     * The stamp (revisions 30 and 31, the maintainer's choice) is compared raw ([remnantPostdates]: as responder both sides
+     * of the comparison are the peer's own stamps, so a peer whose clock runs ahead is still newer) and stored clamped to
+     * `max(now, establishedAt) + MAX_FUTURE_SKEW_MS`, so a forged far-future stamp cannot outlive a session move: the
+     * retries re-read it against the session held then. Every remnant that passes the gate refreshes the sender's owed
+     * entry's day ([PqOwedResets.refresh], revision 31), raised or floored: a re-raise needs a new ephemeral past the 6 h
+     * floor, and a still-stuck peer's debt must not expire in between. A re-raise keeps the entry's declines.
+     *
      * At most once per remnant ephemeral and once per peer per 6 h ([PqRemnantResets], in memory). The frame is claimed in
      * [refusedFrames] only so the settle and defer bookkeeping holds; it is no refusal, so `pqDowngradeRefused`, the declined
      * counter and the refusal log line never move for it. A frame another run already holds ([PqRefusedFrames.Turn.NONE])
@@ -2886,21 +2893,24 @@ class InboundPipeline(
         val peerId = env.senderId
         if (!pqLocked(peerId)) return
         val session = ratchet.sessionFor(peerId) ?: return
+        // Compared raw (revision 31): clamped to our clock first, a responder's peer running more than the skew ahead would
+        // fall at or below its own `establishedAt`, and its direction would stay dark.
+        if (!remnantPostdates(session, at)) return
         val now = downgradeClock()
-        // The peer's stamp, clamped to our clock plus the skew (revision 30): a far-future `at` would otherwise read as newer
-        // than every session we move to, and keep its owed entry passing the gate on each retry after the root moved.
-        val clampedAt = minOf(at, now + Protocol.MAX_FUTURE_SKEW_MS)
-        if (!remnantPostdates(session, clampedAt)) return
+        owedDowngrades.refresh(peerId, now)
+        // Stored clamped past the session held now (revision 31): a far-future `at` cannot keep the entry passing the gate on
+        // each retry once the root has moved past it.
+        val storedAt = minOf(at, maxOf(now, session.establishedAt) + Protocol.MAX_FUTURE_SKEW_MS)
         if (!remnantResets.take(peerId, eph, now)) return
         if (refusedFrames.claim(peerId, env.id, now) == PqRefusedFrames.Turn.NONE) return
         Log.i(TAG, "a classical remnant from $peerId is newer than our post-quantum session: our reset is owed")
-        onDowngradeRefused(env, me, now, counts = false, remnantAt = clampedAt)
+        onDowngradeRefused(env, me, now, counts = false, remnantAt = storedAt)
     }
 
     /**
      * Whether a classical remnant whose init is stamped [at] (the peer's clock) is newer than [session], which must be
      * post-quantum and confirmed (the pqxdh contract §8, Q4's clock rule): as that root's responder `establishedAt` is the
-     * peer's own `init.at`, compared as-is; as its initiator it is our clock, so the peer's stamp gets
+     * peer's own `init.at`, compared as-is against the raw stamp (revision 31); as its initiator it is our clock, so the peer's stamp gets
      * [Protocol.MAX_FUTURE_SKEW_MS]. Judged on the remnant's init, never the frame's `sentAt`: a DM that waited for a key
      * is flushed under the init with its older stamp, and [isLiveEvidence]'s `sentAt` read would settle it as pre-era.
      */
@@ -4511,10 +4521,11 @@ class InboundPipeline(
      *
      * A remnant's run ([remnantAt], F4's owed reset, the pqxdh contract §8, revisions 28 and 29) swaps three gates, since its
      * frame opened and is no refusal:
-     * - **The era:** [remnantPostdates] on the remnant's (clamped) init stamp in place of [isLiveEvidence] on the frame's
-     *   `sentAt` (the contract's Q4 rule; the two disagree on a follow-up flushed with an older stamp than its init). The
-     *   session must still be post-quantum and confirmed — so [meetsOwnInit], an unconfirmed init's gate, never holds — and
-     *   a retry after the root moved (the peer's reset adopted, our own reset sealed) settles.
+     * - **The era:** [remnantPostdates] on the remnant's stored init stamp (clamped past the session it was read under) in
+     *   place of [isLiveEvidence] on the frame's `sentAt` (the contract's Q4 rule; the two disagree on a follow-up flushed
+     *   with an older stamp than its init). The session must still be post-quantum and confirmed — so [meetsOwnInit], an
+     *   unconfirmed init's gate, never holds — and a retry after the root moved (the peer's reset adopted, our own reset
+     *   sealed) settles.
      * - **No reopen** of its id at the router: the frame opened, and its re-served copies read `DUPLICATE`, so a guard
      *   would never clear.
      * - **Past the group-only budget**, it is deferred as a decline (backed off), never handed to the 3-frame heuristic,

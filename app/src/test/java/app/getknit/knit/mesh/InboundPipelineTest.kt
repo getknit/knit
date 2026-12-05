@@ -10709,9 +10709,10 @@ class InboundPipelineTest {
         }
 
     /**
-     * Revision 30's clamp: a remnant whose init is stamped a month ahead is judged — and remembered — at our clock plus the
-     * skew. Owed while we are not ready; then Alice's own v4 reset moves our session past that clamped stamp (her clock a
-     * little ahead), so the readiness retry settles it, where the raw stamp would still read as newer and send a reset.
+     * The far-future guard (revisions 30 and 31): a remnant whose init is stamped a month ahead is owed, but remembered
+     * clamped to `max(now, establishedAt)` plus the skew. Owed while we are not ready; then Alice's own v4 reset moves our
+     * session past that clamped stamp (her clock a little ahead), so the readiness retry settles it, where the raw stamp
+     * would still read as newer and send a reset.
      */
     @Test
     fun aFarFutureRemnantStampIsClampedSoASessionMoveSettlesIt() =
@@ -10740,6 +10741,65 @@ class InboundPipelineTest {
             rig.pinPq(alice, kemPub = kemPub)
             rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
             assertTrue("clamped below the moved session: settled, nothing sealed", rig.resetFramesTo(alice).isEmpty())
+        }
+
+    /**
+     * The pqxdh contract §8, revision 31: as the responder to a peer whose clock runs an hour ahead (our `establishedAt` is
+     * her own stamp), her newer remnant is compared raw against it, so our reset is owed and sent — where revision 30's
+     * clamp to our clock plus the skew put her stamp below her own `establishedAt` and owed nothing.
+     */
+    @Test
+    fun aRemnantFromAPeerWhoseClockRunsAheadStillMakesOurResetOwed() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice)
+            val t = System.currentTimeMillis()
+            rig.wallMs = t
+            val ahead = t + HOUR_MS
+            rig.deliver(alice, V2Author(alice, rig, at = ahead, kem = rig.selfKem()).dm("pq-open", "hello", sentAt = ahead))
+            assertEquals(ahead, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
+            rig.originated.clear()
+
+            val later = ahead + 60_000L
+            rig.deliver(alice, V2Author(alice, rig, at = later).dm("follow", "read me", sentAt = later))
+            assertEquals("read me", rig.msgMap["follow"]?.body)
+            assertEquals("owed and sent", 1, rig.resetFramesTo(alice).size)
+        }
+
+    /**
+     * Revision 31's refresh: a remnant that passes the gate but is floored (a second frame of the same remnant init)
+     * restarts the owed entry's day. Owed at T while we are not ready; the same init's next frame at T + 20 h is floored and
+     * raises nothing, yet keeps the debt; at T + 30 h, ready at last, the reset goes — where the entry anchored at T would
+     * have expired at T + 24 h and been settled.
+     */
+    @Test
+    fun aFlooredRemnantRefreshesTheOwedEntrysDay() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            val t = System.currentTimeMillis()
+            rig.wallMs = t
+            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
+            val postWipe = V2Author(alice, rig, at = 1_000L)
+            rig.deliver(alice, postWipe.dm("follow-1", "first", sentAt = t))
+            assertEquals("owed: one want", 1, rig.downgradeWants.size)
+
+            rig.wallMs = t + 20 * HOUR_MS
+            rig.deliver(alice, postWipe.dm("follow-2", "still stuck", sentAt = t + 20 * HOUR_MS))
+            assertEquals("still stuck", rig.msgMap["follow-2"]?.body)
+            assertEquals("floored: raised nothing", 1, rig.downgradeWants.size)
+            rig.originated.clear()
+
+            rig.pinPq(alice, kemPub = kemPub)
+            val at30h = t + 30 * HOUR_MS
+            rig.wallMs = at30h
+            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = at30h)
+            assertEquals("the debt outlived the first day", 1, rig.resetFramesTo(alice).size)
         }
 
     /**

@@ -18,6 +18,27 @@ class PqOwedResetsTest {
     }
 
     /**
+     * `refresh` (the pqxdh contract §8, revision 31): a gated remnant restarts the entry's day and moves nothing else; a
+     * clock stepped back keeps the later anchor; a sender with no entry gets none.
+     */
+    @Test
+    fun aRefreshRestartsTheDayAndNothingElse() {
+        val owed = PqOwedResets<String>(max = 4)
+        owed.owe("alice", "f1", "f1", signedAt = T, now = T, budgeted = true, declined = true)
+        owed.refresh("alice", T + 20 * HOUR)
+        val entry = checkNotNull(owed.entry("alice"))
+        assertEquals(T + 20 * HOUR, entry.refusedAt)
+        assertEquals("f1", entry.frameId)
+        assertEquals(1, entry.declines)
+        assertTrue(entry.budgeted)
+        assertFalse("still owed past the first day", owed.expired(entry, T + 30 * HOUR))
+        owed.refresh("alice", T)
+        assertEquals("a clock stepped back keeps the later anchor", T + 20 * HOUR, checkNotNull(owed.entry("alice")).refusedAt)
+        owed.refresh("bob", T)
+        assertNull(owed.entry("bob"))
+    }
+
+    /**
      * `takeOver` (the pqxdh contract §8, revision 30, F4's remnant): a frame signed earlier takes the entry over anyway and
      * re-anchors its expiry, keeping the declines; without it, the earlier-signed frame leaves the entry as it was.
      */

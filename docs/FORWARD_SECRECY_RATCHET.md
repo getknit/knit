@@ -311,16 +311,18 @@ skipped-key path absorbs.
   a lost crossing), it also re-sends under the root it now holds the delivery receipts it sealed under that init, which
   a locked peer refused unread (a v4 init of ours re-sends none: the peer reads its frames through the v4 remnant
   read); a v4 loser's frames still open read-only by decapsulating its `kct`.
-- **A locked peer's refused reset's follow-ups are read** (F4, revisions 22 and 25–29). Its unflagged classical
+- **A locked peer's refused reset's follow-ups are read** (F4, revisions 22 and 25–31). Its unflagged classical
   frames (an init on `pe = 0`, no `FLAG_RESET`) are read read-only at each refusal site — the race, a stale replay, the
   replacement — on their own chain under their own root tag: never adopted, anchored, confirmed or counted, and a
   re-serve reads `DUPLICATE`. The race remnant stays for any peer. A side whose session is post-quantum and confirmed,
-  reading a signed classical remnant (F4's or the race remnant's) newer than that session (as its responder
-  `init.at > establishedAt`; as its initiator `init.at + MAX_FUTURE_SKEW_MS > establishedAt`, judged on the remnant's
-  init, not the frame's `sentAt`), makes its own v4 `UNREADABLE` reset owed, never counted as a refusal: once per
+  reading a signed classical remnant (F4's or the race remnant's) newer than that session (as its responder the raw
+  `init.at > establishedAt`, both the peer's stamps; as its initiator `init.at + MAX_FUTURE_SKEW_MS > establishedAt`,
+  judged on the remnant's init, not the frame's `sentAt`), makes its own v4 `UNREADABLE` reset owed, never counted as a refusal: once per
   remnant init ephemeral and at most once per peer per 6 h, then through the downgrade reset's gates below (the lock
   re-check, the 6 h floor, the group-only budget, qerd's decline), retried at the pin and on the tick (iOS: its heal
-  pass) for at most 24 h. Each retry re-runs the remnant's own gate — locked, our session post-quantum and confirmed,
+  pass) for 24 h after the newest remnant that passed the gate, raised or not (revision 31; a re-raise keeps the
+  entry's declines). The owed entry stores the stamp clamped to `max(now, establishedAt) + MAX_FUTURE_SKEW_MS`
+  (revision 31), so a forged far-future stamp settles once the root moves. Each retry re-runs the remnant's own gate — locked, our session post-quantum and confirmed,
   the remnant newer — in place of the live-evidence and own-init gates, so a session that has moved since settles it.
   Past the group-only budget it stays owed, deferred until a slot frees, never handed to the 3-frame heuristic, which
   never counts a frame that opened (revision 29). The peer adopts that reset over its own

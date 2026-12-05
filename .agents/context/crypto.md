@@ -704,7 +704,7 @@ LoRa plane (2026-09.ggq4).
   (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
   before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
   group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
-  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`). F4 (revisions 22, 25–30): a locked peer's unflagged
+  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`). F4 (revisions 22, 25–31): a locked peer's unflagged
   classical follow-up is read read-only at all three refusal sites (`RatchetEngine.lockedRemnantCandidates`,
   `isLockedFollowUp`; the race remnant stays for any peer), its own chain under its own tag, never adopted or counted,
   reported as `OpenDelta.remnantInit` (`OpenedUnder.remnantInitClassical`); a locked side with a confirmed post-quantum
@@ -715,8 +715,10 @@ LoRa plane (2026-09.ggq4).
   reset only answers with more classical re-seals. `InboundPipeline.meetsOwnInit` settles a refusal only while our own
   post-quantum init is unconfirmed (revision 30); a confirmed root we initiated goes through `isLiveEvidence`, so a wiped
   peer's flagged classical reset with no follow-up still gets our v4 reset. The remnant's run swaps `isLiveEvidence` for
-  Q4 on the remnant's init stamp, clamped to our clock plus the skew (revision 30) and re-checked with the lock on every
-  retry (revision 29: a moved session settles it; the owed entry expires after 24 h). It never reopens the id; past the
+  Q4 on the remnant's raw init stamp (revision 31: revision 30's clamp before the comparison darkened a responder whose
+  peer runs ahead), stored in the owed entry clamped to `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` and re-checked with
+  the lock on every retry (revision 29: a moved session settles it). The entry expires 24 h after the newest remnant that
+  passed the gate, floored or raised (`PqOwedResets.refresh`, revision 31), and a re-raise keeps its declines. It never reopens the id; past the
   group-only budget it stays owed, deferred as a decline, rather than feeding the 3-frame heuristic (revision 29); it
   takes the sender's owed entry over whatever its signed time (`PqOwedResets.owe`'s `takeOver`, revision 30: its copies
   read DUPLICATE, so the entry is its only retry); and it never moves `pqDowngradeRefused` or the declined counter.

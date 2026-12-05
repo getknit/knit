@@ -9,7 +9,9 @@ package app.getknit.knit.mesh.crypto.pq
  *   DMs on a reset, so a reset owed for nothing newer than that brings nothing back. Anchored on the newest frame by
  *   signed time, never the first, nor the latest to arrive: a locked peer that keeps writing while we stay not ready for
  *   more than a day is still owed its last 24 h at the pin, and a re-served old frame can neither plant an early anchor
- *   nor, replayed in turn with another, keep a late one alive (the stage 3 reviews).
+ *   nor, replayed in turn with another, keep a late one alive (the stage 3 reviews). A remnant the caller's gate passed
+ *   restarts the day too ([refresh], the pqxdh contract §8, revision 31): F4's remnants are read, not refused, and only
+ *   the gate (not the replay-prone refusal) vouches for them.
  * - A decline **backs off** ([declineRetryAt]): 60 s doubling per decline, capped at the 6 h floor, so a sender whose reset
  *   keeps being declined costs one attempt per backoff step, not one a minute for a day.
  * - **Bounded** at [max] senders. Past it a budgeted (group-only) sender's entry goes first, oldest first, and a direct
@@ -74,6 +76,21 @@ class PqOwedResets<T>(
             val out = entries.entries.firstOrNull { it.value.budgeted }?.key ?: entries.keys.first()
             entries.remove(out)
         }
+    }
+
+    /**
+     * Restarts [senderId]'s entry's day at [now], whatever frame it carries (the pqxdh contract §8, revision 31): a gated
+     * remnant from a still-stuck peer keeps its debt owed, though only a new ephemeral past the floor may raise it again.
+     * Nothing else of the entry moves; a clock stepped back keeps the later anchor. No entry, nothing.
+     */
+    @Synchronized
+    fun refresh(
+        senderId: String,
+        now: Long,
+    ) {
+        val e = entries[senderId] ?: return
+        if (now <= e.refusedAt) return
+        entries[senderId] = Entry(e.frame, e.frameId, e.signedAt, now, e.declines, e.budgeted)
     }
 
     /** The entry for [senderId], or null. */
