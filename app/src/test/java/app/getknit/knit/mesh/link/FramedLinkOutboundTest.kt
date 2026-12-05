@@ -52,8 +52,13 @@ class FramedLinkOutboundTest {
     // A piped input's writing end, which alone ends a read blocked on it.
     private val writers = CopyOnWriteArrayList<OutputStream>()
 
+    // Every socket output a test made. A test that failed while one held a flush never reached its own open(), and
+    // cancelling the writer cannot end a Semaphore.acquire: opened first, so no writer stays parked on an IO thread.
+    private val outputs = CopyOnWriteArrayList<HeldOutput>()
+
     @After
     fun tearDown() {
+        outputs.forEach { it.open() }
         opened.forEach { it.close() }
         writers.forEach { runCatching { it.close() } }
         scope.cancel()
@@ -137,7 +142,7 @@ class FramedLinkOutboundTest {
         // What the peer writes to the link; silent unless a test streams a file in.
         input: InputStream = SilentInput(),
     ): Harness {
-        val out = HeldOutput()
+        val out = HeldOutput().also { outputs += it }
         val drained = AtomicInteger()
         val socket =
             object : LinkSocket {
