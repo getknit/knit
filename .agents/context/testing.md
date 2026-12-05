@@ -292,6 +292,14 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   one) — so a link-only room scenario that ends in the full oracle still needs a triangle, not a line, or its
   tick check waits forever; and the sweep runs at boot and on the 10-min loop, so a scenario calls
   `node.sweepLocalStorage()` itself.
+- **Post-quantum is off on every lab node unless `LabLimits.postQuantum` turns it on** (ADR 2026-11.d97g): one
+  `PostQuantumSwitch` per boot, handed to that node's `IdentityKeyStore` and `MeshManager`, and `LabNode.postQuantum`
+  flips it across a restart as `blindAdvert` does. The primitives are the real ML-KEM-1024 and ML-DSA-87, so a crowd of
+  signed frames costs real time (the sweep calls the 120-Sybil pool case `slow`). `PqKeysLabTest` holds the honest
+  `pqkeys` paths (publish, the author-then-neighbour ask, the reopened answer, strangers, the spool wrapper, an aged
+  frame) and `PqKeysForkLabTest` the forks and the proven-link rule. `LabPqKeys.awaitFlooded` waits for a holder's own
+  first-link flood before its next link, or that flood names the newer link too; ask timing reads
+  `PqAskPlanner.FIRST_COOLDOWN_MS`, never a copy of it.
 - **`MaliciousForkLabTest` is the modified-client set** (the malicious-fork review): one frame no build sends per case,
   and what the mesh must not do with it. A fork's identities are `LabSybil`s (fresh keys, a self-certifying profile,
   frames they sign themselves), flooded by a real node with `LabNode.flood`; `LabNode.floodSigned` sends a frame the
