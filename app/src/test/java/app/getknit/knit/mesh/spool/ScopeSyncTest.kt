@@ -4800,6 +4800,45 @@ class ScopeSyncTest {
             free.sync.stop()
         }
 
+    // #380: a call started by a member without a ticket is alone in it, so no member's HERE can unlock its beacons.
+    @Test
+    fun `on an ent spool a free member's beacon goes without the unlock and reaches a ticket holder, while a chunk waits for it`() =
+        runTest {
+            val lab = FakeSpool(cast = castBounds, ent = true, entGates = SpoolTicket.FL_CAST or SpoolTicket.FL_FILES)
+            val labUrl = "ws://lab.example:9480/spool/v1"
+            // A files ticket alone, as the field's P8 held: free for casts.
+            val filesOnly = SpoolTickets(SpoolTicketsTest.MemoryJournal()) { now }
+            assertTrue(filesOnly.import(labUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES).text) is SpoolTickets.Import.Held)
+            val payerTickets = SpoolTickets(SpoolTicketsTest.MemoryJournal()) { now }
+            val group = GroupScopeRoots(castGroupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val free = member(lab, bob, alice, urls = listOf(labUrl), tickets = filesOnly, groups = listOf(group), groupCasts = true)
+            val payer = member(lab, alice, bob, urls = listOf(labUrl), tickets = payerTickets, groups = listOf(group), groupCasts = true)
+            free.sync.start(backgroundScope)
+            payer.sync.start(backgroundScope)
+            pump(2)
+
+            assertFalse("a files ticket unlocks no cast", free.sync.castTicketed())
+            assertTrue("a beacon passes the gate", free.sync.canCastGroup(castGroupId, unlocked = false, beacon = true))
+            assertFalse("a chunk does not", free.sync.canCastGroup(castGroupId, unlocked = false))
+            assertEquals(0, free.castGroupFrame(groupCallFrame(id = fid("chunk0"), from = bob)))
+            // Nobody subscribed holds a cast ticket: the spool drops the beacon silently.
+            val castsBefore = lab.casts.size
+            assertEquals(1, free.castGroupFrame(groupCallFrame(id = fid("here0"), from = bob, type = FrameType.GROUP_CALL)))
+            pump(1)
+            assertEquals(castsBefore + 1, lab.casts.size)
+            assertTrue("dropped at the spool", payer.delivered.isEmpty())
+
+            assertTrue(payerTickets.import(labUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_CAST).text) is SpoolTickets.Import.Held)
+            pump(2)
+            assertTrue(payer.sync.castTicketed())
+            assertEquals(1, free.castGroupFrame(groupCallFrame(id = fid("here1"), from = bob, type = FrameType.GROUP_CALL)))
+            assertEquals("a chunk still needs a member's flag", 0, free.castGroupFrame(groupCallFrame(id = fid("chunk1"), from = bob)))
+            pump(1)
+            assertEquals(listOf(fid("here1")), payer.delivered.map { it.id })
+            free.sync.stop()
+            payer.sync.stop()
+        }
+
     // ---- sigs (§7.8): the signal lane typing rides, open to every phone ----
 
     private val sigBounds = SpoolSigInfo(maxBytes = 8_192, rate = 2)

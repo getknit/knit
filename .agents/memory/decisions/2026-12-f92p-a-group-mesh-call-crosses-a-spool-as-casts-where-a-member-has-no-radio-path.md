@@ -201,3 +201,68 @@ own `gtalk`, HERE and LEAVE into the group's scope as C-3.15-20 says, and takes 
 cast first at the relay while a radio relay reaches an offline member; a lane host taking the cast first. And the two
 follow-ups the trial filed: #380, a call started by a member without a ticket is never offered to a remote ticket
 holder on a gated relay; #381, a cast a member's ticket unlocks goes out on every relay the phone is on.
+
+## Amendment 2026-12-05 — a beacon goes to a gated relay without the unlock (#380)
+
+**What was observed.** A member who starts a call is alone in it, so no member's HERE has said it holds a cast ticket.
+On a relay that gates casts by ticket, the HERE of a starter without one was never cast. A member online but out of
+range who held a ticket, and was subscribed to the group's scope on that relay, got no offer and no heads-up, though
+the relay would have carried the cast: knit-spool unlocks a scope for every caster while any live subscriber of it
+holds a cast ticket (S-7.7-6). The trial of 2026-12-03 showed it: P7, with no ticket, started a call and P9, holding the
+ticket and off the radios, had no offer for 60 s, while with P9 starting the others had it within 4 s. The field showed
+it on 2026-12-04: P8, holding a files-only ticket, started a call, and P9 got nothing until it started its own. A call
+reached a remote supporter only when that supporter started it.
+
+**What changed.** A `gcall` HERE or LEAVE goes to a relay that gates casts by ticket whether or not this phone or a
+member of its session holds one. A `gtalk` chunk keeps the rule. The relay carries the beacon while some subscriber of
+the scope holds a ticket there and drops it silently otherwise: it never answers or strikes a dropped cast, and it
+checks the ticket before its rate buckets, so a dropped beacon spends none of their tokens (knit-spool
+`SpoolServer.castRefusal`, S-7.7-7). The remote supporter gets the offer and joins, and its HERE carries `c`, which
+unlocks the chunks as before.
+
+- `ScopeSync.canCastGroup` takes `beacon`, which `MeshManager.groupCasts` sets for a HERE or LEAVE.
+  `ScopeSync.castGroup` reads it off the frame's type, since the cast set's group arm admits a `gcall` only as one of
+  the two.
+- Every other gate on a beacon holds: the re-mint (`remintDueAt`), a key a leaver holds (`castKeySafe`, on a HERE), and
+  a member out of radio range to cast for.
+- `MeshManager.groupCastsNow`, which labels a member's path on the call screen, keeps the chunk rule: it says whether
+  voices cross.
+- C-7.7-9 and C-3.15-20 say so. No wire change, no field, nothing on the spool.
+
+The other ways out were weighed and set aside:
+
+- Keeping each member's last `c` and unlocking beacons while some member is known to hold a ticket: the record goes
+  stale as tickets lapse, and a missing one keeps the gap.
+- Having the relay say a scope is unlocked: a knit-spool and wire change, and it tells every subscriber whether one of
+  them holds a ticket.
+- Keeping the rule as a documented limit: in a group with one supporter, a call another member starts would never reach
+  that supporter while away.
+
+Unlocking by evidence stays rejected for chunks, for its own second reason: a supporter who is online yet never casts
+first would leave every free member silent.
+
+**What it costs.**
+
+- While no supporter of the group is subscribed, one dropped beacon per relay every 20 s, a few hundred bytes, from
+  each member casting beacons, for the length of the call. A phone on several relays pays it on each (#381's shape). A
+  LEAVE seal can go unheard.
+- A relay that gates casts now sees every call in a group whose scope it hosts whenever a member is beyond the radios
+  and the lane, whatever anyone's tickets: its start, its cadence and its end, and which connections and addresses
+  cast into it, as a relay that gates nothing always did. Before, it saw a call only when the caster, or a member in
+  the session, held a ticket, and most phones hold none. It sees this whether it carries the beacons or drops them; it
+  counts the drops by reason (`CastDrop.TICKET`), logs nothing about a cast, and sees nothing sealed inside one. Every
+  gated relay the phone is on that hosts the scope learns it, not one (#381's shape), and an observer on the network
+  path sees a few hundred bytes to the relay every 20 s for the length of the call.
+- No receiver opens more than before. The relay's rule decides what fans out, as it already did for a client that
+  ignored the client-side gate.
+
+**What keeps it true.**
+
+- `ScopeSyncTest`: on a gated spool, a member holding only a files ticket casts a beacon without the unlock and no
+  chunk; the spool drops the beacon while no subscriber holds a cast ticket and carries it once one does.
+- `GroupCastLabTest`: a call started by a member without a ticket reaches a remote ticket holder through a gated relay,
+  who joins, unlocks the chunks, hears and is heard; with no ticket holder, the beacons go up and are dropped and nobody
+  remote is offered the call.
+
+**Still owed.** The device trial: on public-1, P7 with no ticket starts a call while P9, holding the ticket, is off the
+radios; P9 gets the offer and the heads-up, joins and hears P7.

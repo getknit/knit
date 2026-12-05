@@ -9,7 +9,8 @@ object GroupCastPolicy {
     /**
      * What the call layer knows that a cast needs (ADR 2026-12.f92p), handed to the mesh's group sends: the call's
      * [groupId]; who is in its session ([inCall], this phone left out), whom a chunk is cast for; whether a member of the
-     * session said in its HERE that it holds a cast ticket ([unlocked], `GroupCallManager.castUnlocked`); and whether this
+     * session said in its HERE that it holds a cast ticket ([unlocked], `GroupCallManager.castUnlocked`), which a chunk
+     * needs on a spool that gates casts by ticket and a beacon does not (#380); and whether this
      * phone's talk key is one no leaver holds ([keySafe], `GroupCallManager.castKeySafe`). A beacon is cast for the
      * group's members, which the mesh reads from the group itself.
      */
@@ -30,7 +31,8 @@ object GroupCastPolicy {
      *   scope still opens for a member who left: nothing is cast until the re-mint lands.
      * - [keySafe]: this phone's talk key was minted for a roster nobody has since left (`GroupCallManager.castKeySafe`).
      *   A chunk or a HERE under a key a leaver holds is never cast; a LEAVE carries no key.
-     * - [castable]: a connected spool would carry the cast (`ScopeSync.canCastGroup`).
+     * - [castable]: a connected spool would carry the cast (`ScopeSync.canCastGroup`, whose ticket gate a beacon passes
+     *   without [Ask.unlocked]).
      * - [forMembers]: who the frame is for — the members in the session for a chunk, the group's members for a beacon,
      *   whose offer reaches the members online. One of them other than [selfId] that is not [reachable] (a radio path,
      *   or this phone's lane) is the reason to cast.
