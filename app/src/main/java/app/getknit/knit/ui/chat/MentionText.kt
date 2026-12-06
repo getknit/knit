@@ -379,7 +379,7 @@ data class UrlSpan(
 // the unit tests run on and ICU's `[\t\n\f\r\p{Z}]` on ART, so both end a link at the same characters. The prefix is
 // spelled in both ASCII cases rather than under `(?i)`, which on ICU also folds letters such as U+017F (long s) to `s`.
 private val URL_PATTERN =
-    Regex("""(?:[hH][tT][tT][pP][sS]?://|[wW][wW][wW]\.)[^\p{Cc}\p{Z}\p{Cf}ᅟᅠㅤﾠ⠀<>]+""")
+    Regex("""(?:[hH][tT][tT][pP][sS]?://|[wW][wW][wW]\.)[^\p{Cc}\p{Z}\p{Cf}\u115F\u1160\u3164\uFFA0\u2800<>]+""")
 
 /** The printable ASCII range a link's authority must stay in ([readsAsItOpens]). */
 private const val FIRST_PRINTABLE = '!'
@@ -389,10 +389,10 @@ private const val LAST_PRINTABLE = '~'
 private val AUTHORITY_ENDS = charArrayOf('/', '?', '#')
 
 /** The explicit directional embeddings, overrides and their pop (LRE, RLE, PDF, LRO, RLO). */
-private val BIDI_EMBEDDINGS = '‪'..'‮'
+private val BIDI_EMBEDDINGS = '\u202A'..'\u202E'
 
 /** The directional isolates and their pop (LRI, RLI, FSI, PDI). */
-private val BIDI_ISOLATES = '⁦'..'⁩'
+private val BIDI_ISOLATES = '\u2066'..'\u2069'
 
 /**
  * What ends the paragraph Android lays out, and with it every embedding, override and isolate: a line feed only.

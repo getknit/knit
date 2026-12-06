@@ -264,17 +264,17 @@ class MentionTextTest {
         // With no '@' at all: the browser reads the backslash as '/', so this opens evil.example.
         assertTrue(findUrls("https://evil.example\\.getknit.app").isEmpty())
         // A lookalike host (Cyrillic a) and a right-to-left letter in the host.
-        assertTrue(findUrls("https://pаypal.com").isEmpty())
-        assertTrue(findUrls("https://aא.example").isEmpty())
+        assertTrue(findUrls("https://p\u0430ypal.com").isEmpty())
+        assertTrue(findUrls("https://a\u05D0.example").isEmpty())
     }
 
     @Test
     fun aLinkAfterADirectionalControlInItsParagraphStaysPlain() {
         // An override can change the order the link is drawn in.
-        assertTrue(findUrls("‮https://a.example/b").isEmpty())
-        assertTrue(findUrls("look ‮ here https://a.example").isEmpty())
+        assertTrue(findUrls("\u202Ehttps://a.example/b").isEmpty())
+        assertTrue(findUrls("look \u202E here https://a.example").isEmpty())
         // Embeddings, isolates and their pops count too, closed or not.
-        for (control in listOf('‪', '‫', '‬', '‭', '⁦', '⁧', '⁨', '⁩')) {
+        for (control in listOf('\u202A', '\u202B', '\u202C', '\u202D', '\u2066', '\u2067', '\u2068', '\u2069')) {
             assertTrue(findUrls("${control}x https://a.example").isEmpty())
         }
     }
@@ -311,8 +311,8 @@ class MentionTextTest {
     @Test
     fun anAtOrNonAsciiLetterAfterTheHostKeepsTheLink() {
         assertEquals(
-            listOf("https://a.example/@ana", "https://b.example/café", "https://c.example?to=x@y.example"),
-            findUrls("https://a.example/@ana https://b.example/café https://c.example?to=x@y.example").map { it.url },
+            listOf("https://a.example/@ana", "https://b.example/caf\u00E9", "https://c.example?to=x@y.example"),
+            findUrls("https://a.example/@ana https://b.example/caf\u00E9 https://c.example?to=x@y.example").map { it.url },
         )
     }
 
@@ -321,8 +321,8 @@ class MentionTextTest {
         // Spaces and separators, the invisible separators, a bidi override, VT (which ICU's \s leaves out) and the
         // letters that draw as blank.
         val separators =
-            listOf(' ', ' ', '　', ' ', '​', '⁠', '﻿', '‮', '\u000B') +
-                listOf('ᅟ', 'ᅠ', 'ㅤ', 'ﾠ', '⠀')
+            listOf('\u00A0', '\u2002', '\u3000', '\u2028', '\u200B', '\u2060', '\uFEFF', '\u202E', '\u000B') +
+                listOf('\u115F', '\u1160', '\u3164', '\uFFA0', '\u2800')
         for (sep in separators) {
             val text = "https://a.example${sep}official site"
             val span = findUrls(text).single()
@@ -335,7 +335,7 @@ class MentionTextTest {
 
     @Test
     fun trailingPunctuationBeforeAUnicodeSpaceIsTrimmed() {
-        assertEquals("https://a.example", findUrls("see https://a.example.　ok").single().url)
+        assertEquals("https://a.example", findUrls("see https://a.example.\u3000ok").single().url)
     }
 
     // --- annotateMessageBody ---
@@ -364,7 +364,7 @@ class MentionTextTest {
         val spoofed = annotateMessageBody("https://getknit.app@evil.example", emptyList(), style, style)
         assertTrue(spoofed.getLinkAnnotations(0, spoofed.length).isEmpty())
 
-        val body = "https://evil.example​(getknit.app official)"
+        val body = "https://evil.example\u200B(getknit.app official)"
         val out = annotateMessageBody(body, emptyList(), style, style)
         val link = out.getLinkAnnotations(0, out.length).single()
         assertEquals("https://evil.example", body.substring(link.start, link.end))
