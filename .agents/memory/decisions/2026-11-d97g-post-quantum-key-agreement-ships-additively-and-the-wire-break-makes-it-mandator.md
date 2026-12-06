@@ -11,7 +11,8 @@ topics: [crypto, wire, security, pfs, identity, interop]
 Status: Accepted for Phase 1a and 1e (2026-12-04, by the maintainer, as the pqxdh contract amends them; the last
 amendment records them as built). Phases 1b, 1c, 1d, 2 and 3 stay Proposed. Proposed 2026-11-30, when it recorded
 research and a design only; amended 2026-12-04 twice: ML-KEM-1024 and ML-DSA-87 after NSA's PP-26-4956, then Phase 1a
-and 1e as built. Discussion: getknit/knit#68, with its knit-ios twin knit-ios #70; the companion decision is knit-ios
+and 1e as built; amended 2026-12-05 for the OpenAI and Anthropic statement (context and open question 10 only, no
+design change). Discussion: getknit/knit#68, with its knit-ios twin knit-ios #70; the companion decision is knit-ios
 ADR 2026-12.w2fp. It amends ADR 059's 2026-08-29 amendment ("Rejected on the mesh's terms: post-quantum KEM material")
 and the matching "Rejected outright for the mesh" line in `.agents/memory/roadmap.md`, both amended with it. Phases 1
 and 3 below are additive under `docs/WIRE_COMPAT.md`; Phase 2 is parked as item 17 of `docs/NEXT_WIRE_BREAK.md`. The
@@ -326,6 +327,8 @@ Checked 2026-11-30:
 7. Whether the break re-mints the node id (this ADR recommends not).
 8. Whether to widen the 96-bit group id if group ids re-mint for any other reason.
 9. What Phase 2 does if a classical attack on Ed25519 or X25519 is confirmed before the break.
+10. Whether a v4 init toward a locked peer must carry an ML-DSA-87 signature by the initiator's pinned key (added
+    2026-12-05; the last amendment).
 
 ## Kept true by
 
@@ -358,6 +361,11 @@ Nothing yet: these are the guards the implementation owes, named so the review c
 - The joint ONCD, NSA and CISA statement, as reported: <https://thehackernews.com/2026/12/nsa-urges-immediate-post-quantum.html>
 - Reviews of the lattice papers (the Cryptography Incident Review Group, Cloudflare's estimate), as summarised:
   <https://labs.cloudsecurityalliance.org/research/csa-research-note-nsa-immediate-pqc-directive-private-disclo/>
+- The joint ONCD, NSA and CISA statement (2026-12-02):
+  <https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities>
+- OpenAI and Anthropic, "Joint statement on recent advances in cryptography" (2026-12-05):
+  <https://openai.com/index/joint-statement-recent-advances-cryptography/>
+- Anthropic's lattice papers and their Lean formalisation: <https://github.com/anthropics/formal-math/tree/main/lattices>
 
 ## Amendment 2026-12-04 — ML-KEM-1024, ML-DSA-87 and NSA's advisory
 
@@ -705,6 +713,36 @@ From the contract's §11 (revisions 1 and 8):
   carrying v4 between two new ones; a restore, then a re-root; a missed rotation fetched on `pqv`; and the
   malicious-fork cases. Device trials T1 to T3 follow the flip.
 
+### Parity with knit-ios (contract revisions 37 to 41, 2026-12-06)
+
+A read of both ports against the contract settled where they differed, and each rule below is now law on both:
+
+- **The lock binds the keep set only.** A pinned stranger's profile is stored unlocked: its prekey and ratchet bits can
+  clear, while `CAP_PQ` stays sticky. A reset keeps its eras toward any peer whose stored profile carries `CAP_PQ` or
+  whose ML-DSA key is pinned, read from the raw pin, kept or not (F1).
+- **Only a first send or a flush re-roots.** A re-seal of DMs already sent (a reset's 24 h window, its second pass,
+  a kind loss) never carries a re-root.
+- **A walkie chunk waits for a confirmed session.** It goes unsigned on the radio, so it never carries an init.
+- **A pending init of ours is judged in order** (§7): a superseded prekey (`pkid`, or `kpkid` while ready) re-roots it;
+  over our own pending classical reset still inside its 60 s floor, a reset toward a ready peer waits; a classical init
+  toward a ready peer is re-rooted, never marked. The restore's re-mark and resend follow the order except the first
+  rule, which waits for the restore re-root's own floor and cap (dgj2).
+- **A counted refusal whose reset doesn't go stays owed** (§8), and so does a remnant: retried at the pin, on each
+  periodic pass and before a held restore reset; declines back off from 60 s to 6 h; an entry expires 24 h after its
+  newest refusal; a refresh raises the remnant's stamp to the newest clamped one; a full table gives up a roster-only
+  debt for a direct contact's. A held restore reset declined for a reason that will clear stays held and retries the
+  same way; one declined because a reset already went is done.
+- **The `pqkeys` serve pool has three tiers** (§5): a direct contact's frame (accepted, verified or written to) is
+  never evicted; a frame kept only through a group roster sits in its own 2 MiB tier, oldest first; every other
+  peer's goes in the pool, strangers before linked peers. Rosters aren't bounded by acceptance, so the roster tier
+  needs its own cap. Pins of rostered peers stay unbounded at about 100 B each; evicting one would reopen first-pin.
+- **A race** re-seals our last 24 h on a win only while no peer init is anchored, and on a loss whenever the abandoned
+  init was our own re-root or a pending classical reset (`lastResetSentAt > 0` and at or after `establishedAt`,
+  a restore's mark included).
+- **`pqDowngradeRefused` counts once per sender and frame id**, before the gates; how many copies of a refused frame
+  arrive depends on the paths, not the peer. The pin-time rule applies to a v1 DM only.
+- **The KEM prekey rotates on its own 7-day age**, in the X25519 rotation's write when both are due, never younger.
+
 ### Follow-ups for the maintainer
 
 - `KeyExchange` computes its `kept` exemption eagerly, from a link id the asker only claimed. It should come from a
@@ -715,3 +753,47 @@ From the contract's §11 (revisions 1 and 8):
 - `ContactImporter` and `AddContactViewModel` write pins outside a transaction (the #98 class), as they did before.
 - `SpoolPqKeys.current` re-wraps the wrapper `identity.key` holds without checking that its payload is the published
   frame's; a defence-in-depth check is owed, and so is a floor on the TTL a round hands it.
+
+## Amendment 2026-12-05 — the private findings are classical, and the lattice papers are not them
+
+OpenAI and Anthropic said on 2026-12-05 that the discoveries behind the ONCD, NSA and CISA statement are theirs, found
+separately while testing unreleased models. Three of its sentences correct this ADR's context:
+
+- The weaknesses are "in the underlying mathematics and have always existed": cryptanalysis, not quantum hardware.
+- "These findings do not affect NIST's post-quantum standards", whose math does "not share the same weaknesses". What
+  is weakened is therefore in the classical public-key families: factoring and discrete logarithms, RSA, (EC)DH, ECDSA,
+  EdDSA. No scheme or curve is named, the methods are not published, and the statement repeats "not an immediate
+  threat".
+- "These weaknesses are also unrelated to Anthropic's recent papers on lattice cryptography." The 2026-12-04 context
+  paragraph sets the two side by side, and its lattice source is a note titled after the private disclosures; they are
+  separate tracks. The papers' result is asymptotic, and their README says it is "not practical for the parameter sets
+  of ML-KEM and ML-DSA".
+
+What that changes:
+
+- **Nothing in the choice of sets.** ML-KEM-1024 and ML-DSA-87 stand on CNSA 2.0 and the lattice reviewers' margin
+  advice, as before, and the statement removes the worry that the private findings reach lattices. Question 3 stays
+  settled; the only new argument for SLH-DSA, mathematical diversity, is a commentator's, not the statement's.
+- **The hybrid is the right shape.** If X25519 is the weakened math, the v4 root's `ss_kem` keeps every v4 session's
+  confidentiality against a recorder. The classical sessions, v1 DMs, the LoRa compact DM, `LoraDirectSeal`, the spool
+  pair scope and group seeds minted before a re-root keep only X25519, as "Accepted consequences" lists.
+- **ξ's derivation is load-bearing.** A discrete-log attack on Curve25519 yields the clamped scalar, not the RFC 8032
+  seed behind it (SHA-512 is not inverted), so the ML-DSA key derived from the seed survives the classical break that
+  the statement makes plausible. Any change that derives ξ, or any post-quantum secret, from material a public key
+  determines would give that up; knit-ios's derivation must stay the same.
+- **The classical forger moves from hypothesis to plausible.** The first-pin race (the forger section) favours whoever
+  publishes first, so every honest pin made before such an attack is practical is one a forger can no longer take: an
+  argument for fielding 1a and 1e in the next release rather than at stable. Question 9 is still open, and the
+  statement does not confirm Ed25519 or X25519 specifically.
+- **A v4 init's authentication is classical.** The lock refuses classical inits, but a v4 init, a reset and the re-root
+  included, is authenticated by the frame's Ed25519 signature and DH1 over the X25519 identity. A forger who can
+  recover both scalars from the public keys can encapsulate to the victim's pinned KEM prekey itself and seal a v4
+  `FLAG_RESET` init as the peer. The victim replaces the session, and what it sends next is under a root the forger
+  holds, until a reset (6 h floor) repairs it; the ML-DSA pin authenticates only the responder's prekey. This is
+  PQXDH's stated limit, and the statement turns it from a quantum forger's into a possible classical one. Open
+  question 10 asks whether a locked peer should accept a v4 init only with an ML-DSA-87 signature by the initiator's
+  pinned key over its binding. Against it: 4,627 B on every frame that carries the init until it confirms (about
+  6.2 kB with `kct`), on links, custody and spool; the LoRa plane carries no DM init. Phase 3's generations heal only if
+  their KEMs go to the peer's ML-DSA-signed prekeys, and a forged reset would return them to generation 0, so the reset
+  path needs the signature either way. While v4 is unfielded on both platforms, adding it costs a contract revision and
+  new vectors, not a wire version.
