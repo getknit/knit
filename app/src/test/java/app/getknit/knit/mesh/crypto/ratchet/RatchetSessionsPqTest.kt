@@ -60,6 +60,9 @@ class RatchetSessionsPqTest {
 
         /** Whether our KEM prekey 1 is still held: false models its rotation out of the five kept. */
         var kemHeld = true
+
+        /** The ids our one X25519 prekey answers to: a second id models a rotation the peer pinned while we keep the old. */
+        var spkIds = setOf(1)
         val logged = mutableListOf<String>()
         lateinit var peer: Side
 
@@ -67,7 +70,7 @@ class RatchetSessionsPqTest {
             RatchetSessions(
                 store = store,
                 dhIdentityPriv = { ik.priv },
-                spkPrivFor = { if (it == 1) spk.priv else null },
+                spkPrivFor = { if (it in spkIds) spk.priv else null },
                 log = { logged += it },
                 kemSeedFor = { if (it == 1 && kemHeld) kemSeed.copyOf() else null },
                 pqPeer = { _ ->
@@ -512,6 +515,47 @@ class RatchetSessionsPqTest {
             again as ResetSeal.Sealed
             assertTrue("a superseded kpkid re-roots at once", again.reRooted)
             assertEquals(2, checkNotNull(checkNotNull(again.envelope.r).init?.pq).kpkid)
+        }
+
+    /**
+     * The pqxdh contract §7, revision 42: a re-root takes the floor rule first. A restore's marked first contact (the
+     * after-wipe marker over our own pending classical init: stamped past `establishedAt`, no previous root) whose `pkid`
+     * the peer has since superseded, toward a peer we have since become ready toward: the re-root is declined FLOORED
+     * inside the 60 s replacement floor, since the peer may have adopted the marked init, and past it re-roots, carrying
+     * `CTL_SESSION_RESET` (§9's pending classical reset). Before the fix the floor check read [RatchetSessions.pendingResetInit],
+     * which needs a previous root and an unmarked stamp, and the superseded prekey re-rooted at once, inside the floor.
+     */
+    @Test
+    fun aReRootOverAMarkedFirstContactUnderASupersededPrekeyWaitsOutTheFloorThenAsks() =
+        runTest {
+            val floor = RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+            val (a, b) = pair()
+            assertNotNull(a.seal("first contact"))
+            val marked = reset(a, T + 1, RatchetSessions.ResetCause.AFTER_WIPE)
+            marked as ResetSeal.Sealed
+            assertFalse("not ready: a classical marker", marked.reRooted)
+            val row = checkNotNull(a.store.session(b.nodeId))
+            assertTrue("marked: stamped past its init", row.lastResetSentAt > row.establishedAt)
+            assertNull("a first contact holds no previous root", row.prevRoot)
+
+            a.ready = true
+            b.spkIds = setOf(1, 2)
+            val rotated = RatchetEngine.PeerPrekey(id = 2, pub = b.spk.pub)
+            val inside = a.sessions.sealPqReRoot(b.nodeId, b.ik.pub, rotated, "pq".toByteArray(), AAD, T + 2)
+            assertTrue("inside the floor: $inside", inside is ResetSeal.Declined)
+            assertEquals(RatchetSessions.DeclineKind.FLOORED, (inside as ResetSeal.Declined).kind)
+
+            val past = a.sessions.sealPqReRoot(b.nodeId, b.ik.pub, rotated, "pq".toByteArray(), AAD, T + 1 + floor)
+            past as ResetSeal.Sealed
+            assertTrue("past the floor: re-rooted", past.reRooted)
+            assertEquals(EncEnvelope.VERSION_DM_PQ, past.envelope.v)
+            assertEquals("under the peer's pinned prekey", 2, checkNotNull(past.envelope.r?.init).pkid)
+            val opened = b.open(past.envelope, T + 1 + floor) as OpenOutcome.Opened
+            assertEquals(
+                "over the pending reset: the reset's ask",
+                MessageContent.CTL_SESSION_RESET,
+                MessageContent.decode(opened.plaintext)?.ctl,
+            )
         }
 
     /**

@@ -18,6 +18,20 @@ class PqOwedResetsTest {
     }
 
     /**
+     * The pqxdh contract §5, revision 42: `owe` names the senders a full table gave up, so their one-off wants end with
+     * their debts — an older roster-only debt for a new one, or the new roster-only debt itself over a table of contacts.
+     */
+    @Test
+    fun aFullTableNamesTheDebtsItGaveUp() {
+        val owed = PqOwedResets<String>(max = 2)
+        assertTrue(owed.owe("rostered", "f", "f1", signedAt = T, now = T, budgeted = true, declined = false).isEmpty())
+        assertTrue(owed.owe("alice", "f", "f2", signedAt = T, now = T, budgeted = false, declined = false).isEmpty())
+        assertEquals("a contact's debt gives the roster-only one up", listOf("rostered"), owed.owe("bob", "f", "f3", T, T, false, false))
+        assertEquals("a new roster-only debt over contacts drops itself", listOf("ivy"), owed.owe("ivy", "f", "f4", T, T, true, false))
+        assertEquals(listOf("alice", "bob"), owed.entries().map { it.first })
+    }
+
+    /**
      * `refresh` (the pqxdh contract §8, revision 31): a gated remnant restarts the entry's day and moves nothing else; a
      * clock stepped back keeps the later anchor; a sender with no entry gets none.
      */

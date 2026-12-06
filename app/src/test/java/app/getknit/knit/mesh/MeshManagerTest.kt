@@ -10245,6 +10245,204 @@ class MeshManagerTest {
             assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
         }
 
+    /**
+     * The pqxdh contract §8, revision 42: a sealed re-ask ends the restore hold. Our reset's ask went again under a root we
+     * adopted (the pipeline's `onResetAskedAgain`, wired to [MeshManager.endRestoreHold]): the peer runs the same reset arm, so the
+     * held reset ends with its declined-retry state, and the periodic pass past the floor sends nothing. (A re-ask that
+     * fails to seal never calls it: `InboundPipelineTest.aReAskThatFailsToSealKeepsTheRestoreHold`.)
+     */
+    @Test
+    fun aSealedReAskEndsTheRestoreHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope))
+            h.ready = false
+            assertNull("our classical reset goes", h.manager.forceRatchetReset(h.bob))
+            h.ready = true
+            h.pinBob()
+            h.manager.restoreResetsAwaitingPq += h.bob
+            assertTrue(h.manager.releaseRestoreReset(h.bob))
+            assertTrue("declined inside the floor: held", h.bob in h.manager.restoreResetsAwaitingPq)
+            assertNotNull(h.manager.restoreResetRetryAt(h.bob))
+
+            // Through the pipeline's own hook, as `askResetAgain` fires it once the ask sealed and went: the wiring is under test.
+            pipelineHook(h.manager, "onResetAskedAgain")(h.bob)
+            assertTrue("the hold ended", h.manager.restoreResetsAwaitingPq.isEmpty())
+            assertNull("and its retry", h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow += RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+            h.manager.pqReRootTick()
+            assertEquals("only our own classical reset ever went", 1, h.rig.resetInitsTo(h.rig.bob).size)
+        }
+
+    /**
+     * The pqxdh contract §8, revision 42: at a DM accept (or verify, or an unblock) the owed downgrade retry toward that
+     * peer runs forced, past its back-off, whether or not a restore hold exists. Bob is kept only through a group roster
+     * and locked; his v1 DM is refused while we are ready, and the v4 reset declines (no X25519 prekey pinned yet), so it
+     * is owed, backed off a minute. His prekey lands, and the user accepts Bob's DM: the reset goes at once, inside the
+     * back-off, with no restore hold anywhere. Before the fix the accept ran the retry only inside a restore hold's release.
+     */
+    @Test
+    fun aDmAcceptRunsTheOwedDowngradeRetryForcedWithNoRestoreHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val me = rig.me.nodeId
+            val bob = rig.bob.nodeId
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            coEvery { rig.groups.observeGroups() } returns flowOf(emptyList())
+            // Kept only through an accepted group (roster-only), with no X25519 prekey pinned: a reset to him declines.
+            coEvery { rig.peers.find(bob) } returns
+                PeerEntity(
+                    nodeId = bob,
+                    pubKey = rig.bob.bundle.encoded,
+                    capabilities = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ,
+                    updatedAt = 1L,
+                )
+            val group =
+                GroupEntity(groupId = "g-1", name = "", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = me, createdAt = 1L)
+            coEvery { rig.groups.active() } returns listOf(group)
+            val accepted = MutableStateFlow(setOf(group.groupId))
+            coEvery { rig.settings.acceptedConversations } returns accepted
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            val (manager, pipeline) = readyTowardBob(rig)
+
+            deliverBobsV1(rig, pipeline)
+            assertTrue("owed, backed off", pipeline.owesDowngradeReset(bob))
+            assertTrue("declined: nothing sent", rig.resetInitsTo(rig.bob).isEmpty())
+            assertTrue("no restore hold", manager.restoreResetsAwaitingPq.isEmpty())
+
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
+            manager.start()
+            // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            accepted.value = setOf(group.groupId, bob)
+            // The settle is the run's last write, after the reset's `originate`, on the session scope's thread: wait on it,
+            // never on the frame, which can be on the wire while the entry is still held.
+            rig.await(1) { if (pipeline.owesDowngradeReset(bob)) 0 else 1 }
+            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(rig.bob).single().payload)?.enc)
+            assertEquals("the v4 reset, at once", EncEnvelope.VERSION_DM_PQ, reset.v)
+            manager.stop()
+        }
+
+    /**
+     * The pqxdh contract §5, revision 42: the want lives with its debt, MeshManager's half. Bob is locked and we are not
+     * ready toward him (his frame aged out); his v1 DM is refused and the reset owed. A want raised for him then survives
+     * its own ask (owed), and ends when the pipeline's `onDowngradeWantEnded` fires for him: the hook is taken from the
+     * pipeline, not called on the manager, so the wiring is under test.
+     */
+    @Test
+    fun thePipelinesWantEndedHookEndsTheManagersWant() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            coEvery { rig.groups.active() } returns emptyList()
+            val bob = rig.bob.nodeId
+            val (manager, pipeline) = towardBob(rig, version = rig.clockNow - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            assertFalse("not ready toward Bob", manager.pqReady(bob))
+            deliverBobsV1(rig, pipeline)
+            assertTrue("owed", pipeline.owesDowngradeReset(bob))
+
+            manager.raiseDowngradeWant(bob)
+            assertEquals("owed: the want survives its own ask", listOf(bob), manager.downgradeWantPeers())
+            pipelineHook(manager, "onDowngradeWantEnded")(bob)
+            assertTrue("the want ended with its debt", manager.downgradeWantPeers().isEmpty())
+        }
+
+    /**
+     * The pqxdh contract §5, revision 42: a want whose peer is owed nothing is dropped when the want set is read, whatever
+     * raced its raise. Bob is kept and not ready, so only the owed check ends it, at the ask the raise itself starts.
+     * [thePipelinesWantEndedHookEndsTheManagersWant] is the control: owed, the same raise keeps its want.
+     */
+    @Test
+    fun aWantWithNoOwedResetIsDroppedWhenTheWantsAreRead() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope))
+            assertFalse("not ready toward Bob", h.manager.pqReady(h.bob))
+            assertTrue("kept", h.manager.pqKeepSet().keeps(h.bob))
+
+            h.manager.raiseDowngradeWant(h.bob)
+            assertTrue("nothing owed: dropped at the read", h.manager.downgradeWantPeers().isEmpty())
+            assertTrue("and never asked", h.manager.pqWants().none { it.n == h.bob })
+        }
+
+    /** [manager]'s pipeline's one-argument hook [name] (a constructor lambda), as MeshManager wired it. */
+    @Suppress("UNCHECKED_CAST") // the hook's declared type, `(nodeId: String) -> Unit`
+    private fun pipelineHook(
+        manager: MeshManager,
+        name: String,
+    ): (String) -> Unit {
+        val pipeline =
+            MeshManager::class.java
+                .getDeclaredField("pipeline")
+                .apply { isAccessible = true }
+                .get(manager) as InboundPipeline
+        return InboundPipeline::class.java
+            .getDeclaredField(name)
+            .apply { isAccessible = true }
+            .get(pipeline) as (String) -> Unit
+    }
+
+    /**
+     * A post-quantum manager over [rig] whose ratchet is ready toward Bob, Bob's `pqkeys` pinned (locked) at the rig's
+     * clock, and its pipeline.
+     */
+    private suspend fun readyTowardBob(rig: Rig): Pair<MeshManager, InboundPipeline> =
+        towardBob(rig, rig.clockNow).also { assertTrue("ready toward Bob", it.first.pqReady(rig.bob.nodeId)) }
+
+    /** [readyTowardBob]'s manager with Bob's `pqkeys` pinned at [version]: older than 28 days, Bob is locked and not ready. */
+    private suspend fun towardBob(
+        rig: Rig,
+        version: Long,
+    ): Pair<MeshManager, InboundPipeline> {
+        val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+        val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+        val ratchet =
+            RatchetSessions(
+                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+                pqPeer = { readyPeer },
+            )
+        val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
+        val pipeline =
+            MeshManager::class.java
+                .getDeclaredField("pipeline")
+                .apply { isAccessible = true }
+                .get(manager) as InboundPipeline
+        val idk = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }
+        manager.pqKeys.store(rig.bob.nodeId, idk, version, 1, bobKem, ByteArray(8), ByteArray(64), now = 1L)
+        return manager to pipeline
+    }
+
+    /** Bob's signed v1 DM to us, sealed and signed on the wall clock, delivered through [pipeline]. */
+    private suspend fun deliverBobsV1(
+        rig: Rig,
+        pipeline: InboundPipeline,
+    ) {
+        val sentAt = System.currentTimeMillis()
+        val header = MessageCrypto.header("bobs-v1", rig.bob.nodeId, sentAt, rig.me.nodeId)
+        val enc = checkNotNull(rig.bob.crypto.seal(MessageContent(body = "v1").encode(), header, mapOf(rig.me.nodeId to rig.me.bundle)))
+        val dm =
+            RelayEnvelope(
+                type = FrameType.CHAT,
+                id = "bobs-v1",
+                senderId = rig.bob.nodeId,
+                sentAt = sentAt,
+                recipientId = rig.me.nodeId,
+                payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+            )
+        val signed = WireCodec.encodeEnvelope(dm)
+        pipeline.onDeliver(WireEnvelope(sig = rig.bob.crypto.signRaw(signed), signed = signed), dm, rig.bob.nodeId)
+    }
+
     private fun profileCarriesPq(
         env: RelayEnvelope,
         version: Long,

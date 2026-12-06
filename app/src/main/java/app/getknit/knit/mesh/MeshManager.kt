@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh
 
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.annotation.WorkerThread
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.TextLimits
@@ -1052,7 +1053,7 @@ class MeshManager(
             onBlocked = { pipeline.onBlocked(it) },
             onUnblocked = {
                 pipeline.reapplyHeldProfile(it)
-                releaseRestoreReset(it)
+                afterKeptByUser(it)
             },
             onFailure = { Log.w(TAG, "block-list hook failed: ${it.message}") },
         )
@@ -1257,6 +1258,9 @@ class MeshManager(
                 sessionScope?.launch { runRound({ Log.w(TAG, "after a post-quantum pin: ${it.message}") }) { afterPqPin(nodeId) } }
             },
             onDowngradeWant = ::noteDowngradeWant,
+            // The want lives with its debt (the pqxdh contract §5, revision 42): settled, expired or given up, it ends.
+            onDowngradeWantEnded = { downgradeWantSet.remove(it) },
+            onResetAskedAgain = ::endRestoreHold,
             resealSince = ::resealSince,
         )
 
@@ -2616,8 +2620,9 @@ class MeshManager(
         settings.contactRequests.clear(requesters.filterTo(HashSet()) { it in newlyAdded || it in newlyBlocked })
         for (peer in newlyBlocked) introSync.cancel(peer)
         for (peer in newlyAdded) {
-            // A restore's reset held past the pin for a peer not kept then goes now that it is (the stage 3 reviews).
-            releaseRestoreReset(peer)
+            // A downgrade reset owed to the peer goes now, forced, and then a restore's reset held past the pin for a peer
+            // not kept then (the stage 3 reviews; the pqxdh contract §8, revision 42).
+            afterKeptByUser(peer)
             // An intro of our own only for a standing request (a restore holds no session to answer on): with no request
             // and no session there is no init of theirs to answer, an import or a scan registers its own marked intro, and a
             // commons sighting accepts thirty members at once, whose urgent intros would evict the user's own adds.
@@ -3009,12 +3014,14 @@ class MeshManager(
     }
 
     /**
-     * The one-off wants (the pqxdh contract §5, revisions 8 and 37): a locked peer whose classical init we refused while
+     * The one-off wants (the pqxdh contract §5, revisions 8, 37 and 42): a locked peer whose classical init we refused while
      * not ready toward it, asked for once its `pqkeys` while it is in the keep set (the entry stays outside it, and asking
      * resumes on its return): past the frame held when one is (aged out), else at the pin's
      * `versionFloor`, the frame a pool eviction took; the threshold-one reset can follow once it is pinned. Bounded
-     * ([MAX_DOWNGRADE_WANTS], [PqOneOffWants]: strangers out first) and in memory; cleared on the pin ([afterPqPin]) and
-     * for a peer we are ready toward again. [already] are the peers the ordinary want set asks for.
+     * ([MAX_DOWNGRADE_WANTS], [PqOneOffWants]: strangers out first) and in memory. A want lives while a downgrade reset is
+     * owed to its peer (revision 42, in place of an expiry): each not-ready retry raises it again, and it ends when the debt
+     * settles or expires (the pipeline's `onDowngradeWantEnded`, and here for an entry past its day or a hook that lost a
+     * race with the raise), at the pin ([afterPqPin]), or at readiness. [already] are the peers the ordinary want set asks for.
      */
     private suspend fun downgradeWants(
         already: Set<String>,
@@ -3025,7 +3032,8 @@ class MeshManager(
             if (peerId in already) return@mapNotNull null
             // Raised only for a locked peer, which is in the keep set (revision 10); one blocked or dropped since is not asked.
             if (!keepSet.keeps(peerId)) return@mapNotNull null
-            if (pqReady(peerId)) {
+            // Ready again, or nothing owed any more (settled or past its day): the want ends with its debt (revision 42).
+            if (pqReady(peerId) || !pipeline.owesDowngradeReset(peerId)) {
                 downgradeWantSet.remove(peerId)
                 return@mapNotNull null
             }
@@ -3042,12 +3050,20 @@ class MeshManager(
     /** [InboundPipeline]'s refusal hook: a locked peer we are not ready toward refused a classical init of ours to read. */
     private fun noteDowngradeWant(peerId: String) {
         sessionScope?.launch {
-            runRound({ Log.w(TAG, "post-quantum ask failed: ${it.message}") }) {
-                // Strangers are evicted first (the stage 3 security review): the keep set is read once, here.
-                if (downgradeWantSet.add(peerId, kept = pqKeepSet().keeps(peerId))) keyExchange.onPqTick()
-            }
+            runRound({ Log.w(TAG, "post-quantum ask failed: ${it.message}") }) { raiseDowngradeWant(peerId) }
         }
     }
+
+    /** [noteDowngradeWant]'s body, off the session scope: raises [peerId]'s one-off want and asks at once when it is new. */
+    @VisibleForTesting
+    internal suspend fun raiseDowngradeWant(peerId: String) {
+        // Strangers are evicted first (the stage 3 security review): the keep set is read once, here.
+        if (downgradeWantSet.add(peerId, kept = pqKeepSet().keeps(peerId))) keyExchange.onPqTick()
+    }
+
+    /** The peers [downgradeWants] holds a one-off want for now, oldest first: a test's view of [downgradeWantSet]. */
+    @VisibleForTesting
+    internal fun downgradeWantPeers(): List<String> = downgradeWantSet.peers()
 
     /**
      * A peer's `pqkeys` frame just pinned or moved ([InboundPipeline]'s `onPqKeysPinned`): everything that waited on our
@@ -3103,6 +3119,18 @@ class MeshManager(
     }
 
     /**
+     * A DM accept or verify ([onAcceptanceMoved]'s newly added peers) or an unblock ([blockListWatch]) of [peerId] (the
+     * pqxdh contract §8, revision 42): the owed downgrade retry toward it runs forced, past its back-off, whether or not a
+     * restore hold exists, so a roster-only debt deferred on the shared group-only budget goes once the user accepts its
+     * sender (who is then a direct contact, never budgeted). Then the held restore reset is released, after the retry as
+     * revision 34 orders it, without running the retry a second time ([releaseRestoreReset]'s `owedRetried`).
+     */
+    internal suspend fun afterKeptByUser(peerId: String) {
+        pipeline.retryOwedDowngrades(peerId, force = true)
+        releaseRestoreReset(peerId, owedRetried = true)
+    }
+
+    /**
      * Sends [peerId]'s held restore reset if it is owed and may go now ([takeRestoreResetOwed]) and we are ready toward it:
      * the release on an accept or an unblock, which the pin found not kept. True when it went to the reset.
      *
@@ -3113,10 +3141,14 @@ class MeshManager(
      * budget for a peer kept only through a group, qerd — and only when the hold is about to be released, so at most once
      * per hold; a frame another run holds right now (the pin's own retry, the 60 s tick) is left to that run. The v4 reset
      * does the restore's job, and the restore's reset then declines ("a reset already went since the restore").
+     * [owedRetried]: the caller ([afterKeptByUser]) has just run that forced retry, so it doesn't run twice.
      */
-    internal suspend fun releaseRestoreReset(peerId: String): Boolean {
+    internal suspend fun releaseRestoreReset(
+        peerId: String,
+        owedRetried: Boolean = false,
+    ): Boolean {
         if (!restoreResetMayGo(peerId) || !pqReady(peerId)) return false
-        pipeline.retryOwedDowngrades(peerId, force = true)
+        if (!owedRetried) pipeline.retryOwedDowngrades(peerId, force = true)
         if (!takeRestoreResetOwed(peerId)) return false
         sendTakenRestoreReset(peerId, "on its release")
         return true
@@ -3140,6 +3172,18 @@ class MeshManager(
 
     /** When the periodic pass may next retry [peerId]'s declined restore reset, or null when none is ([restoreResetRetries]). */
     internal fun restoreResetRetryAt(peerId: String): Long? = restoreResetRetries[peerId]?.notBefore
+
+    /**
+     * Ends [peerId]'s held restore reset and its declined-retry state (the pqxdh contract §8, revision 42): our reset's ask
+     * was just sealed again under a post-quantum root we adopted ([InboundPipeline]'s re-ask), so the peer runs the same
+     * reset arm the held reset would start — its re-seal and its seed flush — and the held reset would only floor ours.
+     * Called only for an ask that sealed and went; one that failed to seal keeps the hold.
+     */
+    internal fun endRestoreHold(peerId: String) {
+        val held = restoreResetsAwaitingPq.remove(peerId)
+        restoreResetRetries.remove(peerId)
+        if (held) Log.i(TAG, "restore reset to $peerId ends: our reset's ask went again under its post-quantum root")
+    }
 
     /**
      * Sends the restore reset whose hold a trigger just took ([takeRestoreResetOwed]): the pin ([afterPqPin]) or a release

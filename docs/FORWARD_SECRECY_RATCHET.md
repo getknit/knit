@@ -77,7 +77,9 @@ identity key — is "cannot seal", never an error: the sender takes the same fal
 
 **Not for a locked peer** (ADR 2026-11.d97g, Phase 1e). Once a peer's post-quantum identity key is pinned from
 its first verified `pqkeys` frame, the peer is *locked*: a newer profile carrying `prekey = null`, or without
-`CAP_RATCHET` / `CAP_CRYPTO_V3`, clears neither the prekey pin nor the ratchet bits, and nothing falls back to v1.
+`CAP_RATCHET` / `CAP_CRYPTO_V3` / `CAP_INLINE_ACK`, clears neither the prekey pin nor those bits, and nothing falls
+back to v1 (inline acks are locked since pqxdh revision 42: every build that can pin a post-quantum key reads them, and
+clearing the bit would only move the delivered tick onto an extra sealed frame).
 A DM to a locked peer is sealed post-quantum, or on a classical root already held until it re-roots, or it waits.
 The lock is what keeps a forger from talking a pinned peer back to a classical scheme; its receive half is §7.
 
@@ -336,7 +338,9 @@ skipped-key path absorbs.
   own reset by another path while the peer's clock runs ahead, and when the peer's own v4 reset lands within the skew of
   the stored stamp. The heuristic already accepts that cost (ADR 026).
   Past the group-only budget it stays owed, deferred until a slot frees, never handed to the 3-frame heuristic, which
-  never counts a frame that opened (revision 29). The peer adopts that reset over its own
+  never counts a frame that opened (revision 29). A DM accept or verify, or an unblock, of its sender retries it at
+  once, forced past its back-off, whether or not a restore reset is held for that peer (revision 42): the sender is
+  then a direct contact, uncapped. The peer adopts that reset over its own
   pending classical init by the kind rule, and its `CTL_SESSION_RESET` re-seals its 24 h under the post-quantum root. A
   reset's ask sealed under the post-quantum root (revision 22) can't do this: a peer that wiped its state can't open it.
 - **The downgrade lock** (ADR 2026-11.d97g, Phase 1e). From a peer whose post-quantum identity key is pinned (§2.1),
@@ -471,7 +475,11 @@ skipped-key path absorbs.
   has superseded (its `pkid`, or a post-quantum init's `kpkid`) is re-rooted at once; over its own pending classical
   reset still inside the minute, a reset of any cause, the re-root's included, is declined until the minute passes;
   and any other classical init is re-rooted v4, never marked, so a restore's marker never goes under a classical init
-  toward a ready peer. When the heuristic asks, over its own init **confirmed under a minute ago**
+  toward a ready peer. **A re-root of §7's own cause takes the floor rule first** (revision 42): over its own pending
+  classical reset as the race rule above defines it (`lastResetSentAt > 0` and `≥ establishedAt`, whatever the
+  previous-root slot holds, so a restore's marked first contact too), the re-root is declined inside the minute before
+  the superseded-prekey rule is read, since the peer may have adopted the marked init and a re-root is never urgent;
+  past the minute a superseded prekey re-roots, carrying `CTL_SESSION_RESET`. When the heuristic asks, over its own init **confirmed under a minute ago**
   it declines: the unreadable frames prove the peer held another session, so taking the init was a
   replacement that started its floor, no later than it sealed the answer (a reset asked for on demand goes
   out — on first contact the peer established, which starts no floor). The first start after a **backup restore**, whose

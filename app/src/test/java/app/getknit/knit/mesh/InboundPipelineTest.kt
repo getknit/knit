@@ -362,6 +362,9 @@ class InboundPipelineTest {
         var pqOn = pq
         val pqKept: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        /** Peers in the keep set only through a group roster: kept, never direct ([PqKeepSet.direct], revision 16's split). */
+        val pqRostered: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
         /** How many keep sets the pipeline built: each one costs DataStore and table reads in production. */
         @Volatile var keepSetsBuilt = 0
 
@@ -522,7 +525,7 @@ class InboundPipelineTest {
                 resetFloorMs = { floorMs },
                 // As `di/MeshModule` wires it: our KEM seeds, and the lock and readiness off the rig's real pin table.
                 kemSeedFor = { if (it == 1) selfKemSeed.copyOf() else null },
-                pqKept = { it in pqKept },
+                pqKept = { it in pqKept || it in pqRostered },
                 pqPeer = { id ->
                     val locked = pqKeys.locked(id)
                     PqReadiness.ratchetPeer(pqOn, locked, if (locked) pqKeys.keys(id) else null, nowMs)
@@ -532,6 +535,13 @@ class InboundPipelineTest {
         /** The peers a refused downgrade raised a one-off post-quantum want for, and the kind rule's re-seals (peer, since). */
         val downgradeWants = mutableListOf<String>()
         val resealedSince = mutableListOf<Pair<String, Long>>()
+
+        /** Whether each raised want's debt was already written when the want was raised (revision 42's order). */
+        val downgradeWantOwed = mutableListOf<Boolean>()
+
+        /** The peers whose one-off want the pipeline ended with their debt, and those our reset's ask went to again. */
+        val downgradeWantsEnded = mutableListOf<String>()
+        val resetAskedAgain = mutableListOf<String>()
 
         /** The KEM prekey our [self] publishes, as a peer's [RatchetEngine.initiate] takes it. */
         fun selfKem() = RatchetEngine.PeerKemPrekey(1, PqCrypto.mlKemPublicKey(selfKemSeed))
@@ -878,11 +888,20 @@ class InboundPipelineTest {
                     pqOn = { pqOn },
                     pqKeepSet = {
                         keepSetsBuilt++
-                        PqKeepSet { it in pqKept }
+                        object : PqKeepSet {
+                            override suspend fun keeps(nodeId: String) = nodeId in pqKept || nodeId in pqRostered
+
+                            override suspend fun direct(nodeId: String) = nodeId in pqKept
+                        }
                     },
                     onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
                     reopenFrame = { id, sender -> reopened += id to sender },
-                    onDowngradeWant = { downgradeWants += it },
+                    onDowngradeWant = {
+                        downgradeWants += it
+                        downgradeWantOwed += pipeline.owesDowngradeReset(it)
+                    },
+                    onDowngradeWantEnded = { downgradeWantsEnded += it },
+                    onResetAskedAgain = { resetAskedAgain += it },
                     resealSince = { peer, since -> resealedSince += peer to since },
                 )
         }
@@ -10122,7 +10141,54 @@ class InboundPipelineTest {
             assertNull("as responder: no init", enc.r?.init)
             assertEquals(0, checkNotNull(enc.r).flags)
             assertEquals("and the peer reads our reset's ask", MessageContent.CTL_SESSION_RESET, author.openFrom(ask).ctl)
+            assertEquals("a held restore reset for her ends (revision 42)", listOf(alice.nodeId), rig.resetAskedAgain)
         }
+
+    /**
+     * The pqxdh contract §8, revision 42: a re-ask that fails to seal keeps MeshManager's restore hold. As above, but the
+     * seal under the adopted root answers null: nothing goes, and the hold is not ended.
+     */
+    @Test
+    fun aReAskThatFailsToSealKeepsTheRestoreHold() =
+        runTest {
+            // The seal answers null, or throws (the ask's `onFailure` path): either way the hold is kept.
+            for (throws in listOf(false, true)) reAskFails(Rig(backgroundScope, pq = true, spyRatchet = true), throws)
+        }
+
+    /** [aReAskThatFailsToSealKeepsTheRestoreHold] on [rig], whose re-ask seal answers null or, with [throws], throws. */
+    private suspend fun reAskFails(
+        rig: Rig,
+        throws: Boolean,
+    ) {
+        val alice = party()
+        val spk = rig.pinRatchetPeer(alice)
+        rig.pqKept += alice.nodeId
+        val ours =
+            rig.ratchet.sealResetDm(
+                alice.nodeId,
+                alice.bundle.dhPublicKey(),
+                spk,
+                MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
+                AAD_PQ,
+                1_000L,
+                RatchetSessions.ResetCause.AFTER_WIPE,
+            )
+        assertTrue((ours as RatchetSessions.ResetSeal.Sealed).reRooted)
+        rig.originated.clear()
+        val stub = coEvery { rig.ratchet.sealDm(alice.nodeId, any(), any(), any(), any(), any(), any(), true, any(), any(), any()) }
+        if (throws) stub throws IllegalStateException("seal failed") else stub returns null
+
+        val author = V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
+        rig.deliver(
+            alice,
+            author.dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
+        )
+        assertTrue("adopted", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
+        // The re-ask was attempted, and its seal is what failed: without this the test would pass with no re-ask at all.
+        coVerify { rig.ratchet.sealDm(alice.nodeId, any(), any(), any(), any(), any(), any(), true, any(), any(), any()) }
+        assertTrue("no ask went (throws=$throws)", rig.originated.none { it.recipientId == alice.nodeId && it.type == FrameType.CHAT })
+        assertTrue("the hold is kept (throws=$throws)", rig.resetAskedAgain.isEmpty())
+    }
 
     /**
      * Security (revision 10): no reset goes to a stranger. A stranger that draws our classical reset and answers with a v4
@@ -10264,6 +10330,7 @@ class InboundPipelineTest {
             rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
             rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
             assertEquals(listOf(alice.nodeId), rig.downgradeWants)
+            assertEquals("the want is raised after its debt is written", listOf(true), rig.downgradeWantOwed)
             assertTrue("not ready: nothing sent", rig.sentTo(alice).isEmpty())
 
             rig.pinPq(alice)
@@ -10273,6 +10340,60 @@ class InboundPipelineTest {
             assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
             rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
             assertEquals("settled: never a second", 1, rig.sentTo(alice).size)
+        }
+
+    /**
+     * The pqxdh contract §5, revision 42: the one-off want lives with its debt. A refusal while not ready raises the want
+     * and owes the reset; each not-ready retry raises it again; once the pin's retry seals the reset, the debt settles and
+     * the want ends ([InboundPipeline]'s `onDowngradeWantEnded`).
+     */
+    @Test
+    fun theOneOffWantEndsWhenItsDebtSettles() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            val wall = System.currentTimeMillis()
+            rig.wallMs = wall
+            rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
+            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
+            assertTrue(rig.pipeline.owesDowngradeReset(alice.nodeId))
+
+            rig.pipeline.retryOwedDowngrades(now = wall + InboundPipeline.DOWNGRADE_RETRY_MS + 1)
+            assertEquals("a not-ready retry raises it again", 2, rig.downgradeWants.size)
+            assertTrue("still owed: the want lives", rig.downgradeWantsEnded.isEmpty())
+
+            rig.pinPq(alice)
+            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = wall + 2 * InboundPipeline.DOWNGRADE_RETRY_MS)
+            assertEquals("the reset", 1, rig.sentTo(alice).size)
+            assertFalse(rig.pipeline.owesDowngradeReset(alice.nodeId))
+            assertEquals("settled: the want ends", listOf(alice.nodeId), rig.downgradeWantsEnded)
+        }
+
+    /**
+     * The pqxdh contract §5, revision 42: a debt that expires ends its want too. Owed while not ready, never ready within
+     * the day: past it the entry reads as owed no more at once, and the next retry settles it and ends the want.
+     */
+    @Test
+    fun theOneOffWantEndsWhenItsDebtExpires() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            val wall = System.currentTimeMillis()
+            rig.wallMs = wall
+            rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
+            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
+
+            val past = wall + PqOwedResets.DEFAULT_TTL_MS
+            rig.wallMs = past
+            assertFalse("past its day: owed no more", rig.pipeline.owesDowngradeReset(alice.nodeId))
+            rig.pipeline.retryOwedDowngrades(now = past)
+            assertEquals("expired: the want ends", listOf(alice.nodeId), rig.downgradeWantsEnded)
+            assertEquals("and no retry raised it again", 1, rig.downgradeWants.size)
+            assertTrue("nothing sent", rig.sentTo(alice).isEmpty())
         }
 
     /**
@@ -15406,6 +15527,77 @@ class InboundPipelineTest {
         }
 
     /**
+     * The pqxdh contract §4, revision 42: only a direct contact skips the hour. A peer kept only through a group roster
+     * meets [PqSenderFloor] too, since one hostile contact can roster many identities, each buying a verify and a 9 kB write
+     * per version; its second newer frame inside the hour is refused before any verify. A direct contact's is pinned.
+     */
+    @Test
+    fun aRosterOnlyPeersSecondPqkeysInsideTheHourIsFlooredAndADirectContactsIsNot() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val rostered = party()
+            val contact = party()
+            rig.pin(rostered)
+            rig.pin(contact)
+            rig.pqRostered += rostered.nodeId
+            rig.pqKept += contact.nodeId
+            rig.nowMs = 10_000_000L
+            val rosteredKeys = PqParty()
+            val contactKeys = PqParty()
+            rig.deliver(rostered, pqKeysFrame(rostered, rosteredKeys, version = 9_000_000L))
+            rig.deliver(contact, pqKeysFrame(contact, contactKeys, version = 9_000_000L))
+            assertEquals(9_000_000L, rig.pqKeys.keys(rostered.nodeId)?.version)
+
+            rig.nowMs += 30 * 60_000L
+            rig.deliver(rostered, pqKeysFrame(rostered, rosteredKeys, version = 9_500_000L, kemId = 2))
+            rig.deliver(contact, pqKeysFrame(contact, contactKeys, version = 9_500_000L, kemId = 2))
+
+            assertEquals("the roster-only peer's second version is floored", 1L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+            assertEquals(9_000_000L, rig.pqKeys.keys(rostered.nodeId)?.version)
+            assertEquals("the direct contact's is pinned", 9_500_000L, rig.pqKeys.keys(contact.nodeId)?.version)
+        }
+
+    /**
+     * The pqxdh contract §4, revision 42: senders outside the keep set share one bucket ([PqStrangerBucket]) before the
+     * verifies, so a swarm of pinned strangers, each inside its own hour, can't buy verifies without bound. Each stranger
+     * here sends its first frame (no per-sender floor applies): the bucket's [PqStrangerBucket.CAPACITY] pin, the next is
+     * refused with its id noted for a later answer, and a kept peer's frame never draws on it. A refill lets one more through.
+     */
+    @Test
+    fun theStrangersSharedBucketDrainsThenRefusesAndAKeptPeerNeverDrawsOnIt() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            rig.nowMs = 10_000_000L
+            val strangers = List(PqStrangerBucket.CAPACITY + 1) { party() }
+            val contact = party()
+            val rostered = party()
+            (strangers + contact + rostered).forEach { rig.pin(it) }
+            rig.pqKept += contact.nodeId
+            rig.pqRostered += rostered.nodeId
+            strangers.take(PqStrangerBucket.CAPACITY).forEach { rig.deliver(it, pqKeysFrame(it, PqParty(), version = 9_000_000L)) }
+            assertEquals("the bucket's worth pinned", 0L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+            assertTrue(strangers.take(PqStrangerBucket.CAPACITY).all { rig.pqKeys.keys(it.nodeId) != null })
+
+            val late = strangers.last()
+            val refused = pqKeysFrame(late, PqParty(), version = 9_000_000L)
+            rig.deliver(late, refused)
+            assertEquals("drained: the next stranger is refused", 1L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+            assertNull(rig.pqKeys.keys(late.nodeId))
+            rig.pipeline.reopenPqKeysFor(late.nodeId)
+            assertEquals("its id noted, as the floor notes one", listOf(refused.id to late.nodeId), rig.reopened)
+
+            rig.deliver(contact, pqKeysFrame(contact, PqParty(), version = 9_000_000L))
+            rig.deliver(rostered, pqKeysFrame(rostered, PqParty(), version = 9_000_000L))
+            assertNotNull("a direct contact never draws on it", rig.pqKeys.keys(contact.nodeId))
+            assertNotNull("nor a roster-only peer", rig.pqKeys.keys(rostered.nodeId))
+            assertEquals(1L, rig.drops(DropReason.PQKEYS_SENDER_FLOOR))
+
+            rig.nowMs += PqStrangerBucket.REFILL_MS
+            rig.deliver(late, pqKeysFrame(late, PqParty(), version = 9_000_001L))
+            assertNotNull("a refilled token lets it through", rig.pqKeys.keys(late.nodeId))
+        }
+
+    /**
      * The floor ticks on every verify attempt, not only an accept (the security review): a pinned stranger's second bad
      * frame inside the hour is refused before any verify, its id noted for a later answer, and a kept peer is never floored.
      */
@@ -15606,8 +15798,10 @@ class InboundPipelineTest {
             }
 
             val locked = checkNotNull(rig.peerMap[alice.nodeId])
-            val lockedBits = Protocol.CAP_PQ or Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3
+            val lockedBits = Protocol.CAP_PQ or Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3 or Protocol.CAP_INLINE_ACK
             assertEquals(lockedBits, (locked.capabilities ?: 0L) and lockedBits)
+            // Revision 42: inline acks are locked too, since every build that can pin a post-quantum key reads them.
+            assertTrue("inlineAck stays", (locked.capabilities ?: 0L) and Protocol.CAP_INLINE_ACK != 0L)
             assertEquals("a locked peer's prekey pin stays", 3, locked.prekeyId)
             assertEquals("pqv only climbs", 9_000L, locked.pqv)
             val unlocked = checkNotNull(rig.peerMap[bob.nodeId])

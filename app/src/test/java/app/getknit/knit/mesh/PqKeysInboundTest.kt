@@ -5,7 +5,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** [PqDropped] and [PqSenderFloor] (ADR 2026-11.d97g; the stage 2 reviews): bounds a forger can't turn on the honest. */
+/**
+ * [PqDropped], [PqSenderFloor] and [PqStrangerBucket] (ADR 2026-11.d97g; the stage 2 reviews; the pqxdh contract §4,
+ * revision 42): bounds a forger can't turn on the honest.
+ */
 class PqKeysInboundTest {
     private val real = 9_000
 
@@ -53,5 +56,39 @@ class PqKeysInboundTest {
         floor.onVerified("s", 10)
         assertTrue(floor.floored("s", 3_600_009))
         assertFalse(floor.floored("s", 3_600_010))
+    }
+
+    @Test
+    fun theStrangersBucketDrainsThenRefillsOneTokenPerStep() {
+        val bucket = PqStrangerBucket(capacity = 3, refillMs = 10_000)
+        repeat(3) { assertTrue("token $it", bucket.take(1_000)) }
+        assertFalse("drained", bucket.take(1_000))
+        assertFalse("not a whole step yet", bucket.take(10_999))
+        assertTrue("one step: one token", bucket.take(11_000))
+        assertFalse(bucket.take(11_000))
+        // A long quiet refills to the capacity, never past it.
+        repeat(3) { assertTrue(bucket.take(1_000_000)) }
+        assertFalse(bucket.take(1_000_000))
+    }
+
+    @Test
+    fun theStrangersBucketKeepsPartialStepsAndIgnoresAClockSteppedBack() {
+        val bucket = PqStrangerBucket(capacity = 2, refillMs = 10_000)
+        assertTrue(bucket.take(0))
+        assertTrue(bucket.take(0))
+        // 15 s on: one token, and the half step left counts toward the next.
+        assertTrue(bucket.take(15_000))
+        assertTrue("the half step carried", bucket.take(20_000))
+        assertFalse(bucket.take(20_000))
+        assertFalse("a clock stepped back refills nothing", bucket.take(5_000))
+        // The stamp stays 20 000: 25 000 is half a step past it (a stamp moved back to 5 000 would refill two here).
+        assertFalse("the later stamp kept", bucket.take(25_000))
+        assertTrue("a whole step past it", bucket.take(30_000))
+    }
+
+    @Test
+    fun theBucketsProductionNumbersAreIos() {
+        assertEquals(32, PqStrangerBucket.CAPACITY)
+        assertEquals(10_000L, PqStrangerBucket.REFILL_MS)
     }
 }

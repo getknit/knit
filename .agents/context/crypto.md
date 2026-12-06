@@ -652,14 +652,18 @@ LoRa plane (2026-09.ggq4).
   wants nothing yet; a held frame past 28 days is asked for at `max(pqv, held + 1)`. Regression: `PostQuantumSwitchTest`,
   `PqReadinessTest`, `MeshManagerTest`'s `withPostQuantum…` / `aPublishThatFails…`, `IdentityKeyStorePqTest`.
 - **When touching the inbound `pqkeys` path (`InboundPipeline.handlePqKeys`, `refusePqKeys`, `reopenPqKeysFor`,
-  `notePqEvicted`, `PqDropped`, `PqSenderFloor`, the `PQKEYS_*` drop reasons, `PQKEYS` in `NO_KEY_REQUEST_TYPES`, `signedBySender`'s `pqkeys` shape), the
+  `notePqEvicted`, `PqDropped`, `PqSenderFloor`, `PqStrangerBucket`, the `PQKEYS_*` drop reasons, `PQKEYS` in `NO_KEY_REQUEST_TYPES`, `signedBySender`'s `pqkeys` shape), the
   lock in `storeProfileRow` (`lockedCapabilities`, `newestPqv`, `keepPrekey`), or `PeerPqRepository`:** READ ADR
   2026-11.d97g and the pqxdh contract's §4 and §8. The door caps `signed` at `PqKeysContent.MAX_SIGNED_BYTES` before
   decode; an unpinned sender's frame asks no key and is never parked; our own is skipped; the nine steps run in revision
   1's order, cheap ones first, so a replay never reaches an ML-DSA verify; step 4 refuses a version past the skew window
   or older than 28 days (revision 8) and ignores one at or below the frame held, or below the pin's `versionFloor`
   (which outlives a pool-evicted frame; with none held the floor's own version is that frame re-served, and re-pins:
-  `PeerPqRepository.staleFor`, shared law since revision 10); a sender outside the keep set gets one newer frame an hour (`PQKEYS_SENDER_FLOOR`) before any verify; the signed
+  `PeerPqRepository.staleFor`, shared law since revision 10); a sender other than a direct contact (`PqKeepSet.direct`;
+a roster-only peer too since revision 42, as one hostile contact can roster many identities) gets one newer frame an
+hour (`PqSenderFloor`), and a sender outside the keep set also takes a token from the one bucket all such senders share
+(`PqStrangerBucket`: 32, one back per 10 s, iOS's numbers; revision 42) — both refused as `PQKEYS_SENDER_FLOOR` before
+any verify, the id noted in `PqDropped`, and a bucket refusal starts no hour; the signed
   bytes are rebuilt from the **pinned** bundle; the pin and frame land in one write that re-reads the pin. The pin cap
   evicts pins with no `peers` row first, never a kept one (pins stay untiered). The serve frames sit in three tiers
   (revision 39, `PeerPqRepository.ServeTier`, from `PqKeepSet.serveTier`): a direct contact's (`PqKeepSet.direct`, the
@@ -669,7 +673,7 @@ LoRa plane (2026-09.ggq4).
   independent, and each tier scans only when its own running total passes its cap. A full owed table
   (`PqOwedResets`) gives a roster-only debt up to a direct contact's (§8, revision 39). No `PQKEYS_*` refusal is reset-triggering. The lock
   keeps `CAP_PQ` sticky for anyone and, for a pinned peer in the keep set (revision 10; read before the row's transaction
-  and handed to `storeProfileRow` as `kept`), the ratchet bits and the X25519 prekey pin (reversing FSR §2.1 for it): a
+  and handed to `storeProfileRow` as `kept`), `LOCKED_BITS` (the ratchet bits and, since revision 42, `CAP_INLINE_ACK`) and the X25519 prekey pin (reversing FSR §2.1 for it): a
   pinned stranger's profile still clears them. An answer reuses its flood's id, so a `pqkeys` id dropped unread (sender unpinned, post-quantum off) is reopened
   at the router when its sender is wanted (so are the ids of clock-refused and evicted frames). `PqDropped` notes only
   frames of `pqkeys` size, keeps a sender's first four ids within the `SeenSet` window, and never evicts a live entry for
@@ -679,8 +683,8 @@ LoRa plane (2026-09.ggq4).
   `peerLocked` / `OpenOutcome.Failed.DOWNGRADE_REFUSED` / `OpenDelta.adoptedPqRoot` / `abandonedOwnInitAt`, the kind rule in
   `resolveRace`, `RatchetSessions.PqPeer` / `pqPeer` / `kemSeedFor` / `sealPqReRoot` / `PqReRootFrame` /
   `downgradeResetDue` / `classicalSessionPeers` / `ResetCause.PQ_ROOT`, `PqReRootPacer`, `DropReason.RATCHET_DOWNGRADE_REFUSED`,
-  `InboundPipeline.pqShapeValid` / `refusesV1Dm` / `onDowngradeRefused`, or `MeshManager.reRootAtOnce` / `afterPqPin` /
-  `downgradeWants`:** READ ADR 2026-11.d97g (its amendment "Phase 1a and 1e as built") and the pqxdh contract's §6 to §10. A v4 frame
+  `InboundPipeline.pqShapeValid` / `refusesV1Dm` / `onDowngradeRefused` / `endOwed` / `askResetAgain`, `PqOneOffWants`, or
+  `MeshManager.reRootAtOnce` / `afterPqPin` / `afterKeptByUser` / `endRestoreHold` / `downgradeWants`:** READ ADR 2026-11.d97g (its amendment "Phase 1a and 1e as built") and the pqxdh contract's §6 to §10. A v4 frame
   is exactly one whose init carries `pq`; the seal picks it from the row under the lock, the open from the header, and the
   bad headers (v4 without `pq`, v2/v3 with it, `kct` ≠ 1,568, `kpkid` < 1, `pq` beside a carried nonce) are `BAD_HEADER`.
   One KEM secret per open, decapsulated in `contextFor` and zeroed after; a missing one nulls the prekey private, so an
@@ -689,9 +693,16 @@ LoRa plane (2026-09.ggq4).
   `RATCHET_CLASSICAL_REFUSED`, uncounted). It refuses a classical init from a locked peer past the anchor, held
   root and staleness checks (never a remnant read), and a v1 DM to us; a refusal counts `pqDowngradeRefused` and, signed,
   live and in era, sends the v4 reset at once within the 6 h floor (`lastUnreadableResetAt`, which the re-root never
-  writes), or raises one want when not ready. The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
+  writes), or raises one want when not ready (`PqOneOffWants`: it lives with its debt, revision 42 — raised again by each
+  not-ready retry, ended when the owed entry settles, expires or is evicted, `InboundPipeline.endOwed` →
+  `onDowngradeWantEnded`, or when `downgradeWants` finds nothing owed (`owesDowngradeReset`, expiry read), at the pin,
+  or at readiness). The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
   reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11; see below for revision 37's split); a responder re-roots only once its clock
-  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`); the next-seal re-root rides only a DM the user
+  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`), and a re-root takes the floor rule first:
+  over §9's pending classical reset (`replacesOwnClassicalReset`: `lastResetSentAt > 0` and `≥ establishedAt`, whatever
+  the slot holds, a restore's marked first contact included, never only `pendingResetInit`'s replaced-root case) it is
+  declined FLOORED inside the 60 s floor before `resetPlan`'s superseded-prekey rule, and past it re-roots carrying
+  `CTL_SESSION_RESET` (revision 42); the next-seal re-root rides only a DM the user
   sends or `flushPendingFor`'s waiting DM, never `MeshManager.reseal`'s re-seals (`resealAndFlood`'s `reRoot`, revision
   10); `resetPlan` judges our own pending init toward a ready peer in revision 37's order, ahead of the after-wipe rule — a
   superseded `pkid` or `kpkid` re-roots at once (`prekeySuperseded`), our own pending classical reset inside the reset
@@ -721,7 +732,12 @@ LoRa plane (2026-09.ggq4).
   (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
   before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
   group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
-  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`); a release declined for a reason that will clear (our own
+  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`); at a DM accept or verify (`onAcceptanceMoved`'s newly
+added) and an unblock (`BlockListWatch.onUnblocked`) the owed retry toward that peer runs forced whether or not a hold
+exists, then the release without a second forced run (`MeshManager.afterKeptByUser`, revision 42: a roster-only debt
+deferred on the shared budget goes once the user accepts its sender); a hold ends when our reset's ask is sealed again
+under an adopted root (`InboundPipeline.askResetAgain` → `onResetAskedAgain` → `MeshManager.endRestoreHold`, revision
+42), and one whose ask fails to seal is kept; a release declined for a reason that will clear (our own
   reset inside its floor, no usable prekey, a failed send: `InboundPipeline.sendSessionResetTyped`'s `ResetSend.Kind`, from
   `RatchetSessions.DeclineKind`) keeps the hold, retried on the next trigger and by `pqReRootTick` after the owed retries
   from a retry-not-before backing off 60 s doubling to 6 h (`MeshManager.sendTakenRestoreReset`, `restoreResetRetries`);

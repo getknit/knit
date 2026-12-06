@@ -115,3 +115,51 @@ internal class PqSenderFloor(
         const val MAX_SENDERS = 1_024
     }
 }
+
+/**
+ * One token bucket shared by every `pqkeys` sender outside the keep set (the pqxdh contract §4, "What a verify costs",
+ * revision 42): beside [PqSenderFloor]'s hour per sender, a frame from such a sender also takes a token before the
+ * verifies and the store, so a swarm of pinned strangers — each with its own hour — can't buy ML-DSA verifies and 9 kB
+ * writes without bound. A kept peer never draws on it. [capacity] tokens, refilled one per [refillMs]; full at the start.
+ *
+ * The numbers are iOS's (32, one per 10 s): a burst of 32 strangers' first publishes (a crowd after an update) all pin,
+ * and a sustained swarm buys at most 360 verifies an hour, a few seconds of one core and a pool that byte-caps itself
+ * (`PeerPqRepository.POOL_MAX_BYTES`). The same numbers on both ports keep a crowd's pins alike in the interop run. A
+ * local refusal only (the router relays regardless). In memory: a restart refills it. Pure, on the caller's clock.
+ */
+internal class PqStrangerBucket(
+    private val capacity: Int = CAPACITY,
+    private val refillMs: Long = REFILL_MS,
+) {
+    private var tokens = capacity
+    private var refilledAt: Long? = null
+
+    /**
+     * Takes one token at [now], true when one was left. Refills first by the whole [refillMs] steps since the last refill;
+     * a clock stepped back refills nothing and keeps the later stamp.
+     */
+    @Synchronized
+    fun take(now: Long): Boolean {
+        val since = refilledAt
+        if (since == null) {
+            refilledAt = now
+        } else if (now > since) {
+            val steps = (now - since) / refillMs
+            if (steps > 0) {
+                tokens = (tokens + minOf(steps, capacity.toLong()).toInt()).coerceAtMost(capacity)
+                refilledAt = if (tokens == capacity) now else since + steps * refillMs
+            }
+        }
+        if (tokens == 0) return false
+        tokens--
+        return true
+    }
+
+    companion object {
+        /** The burst: as many strangers' frames as reach the verifies back to back. */
+        const val CAPACITY = 32
+
+        /** One token back per this many milliseconds. */
+        const val REFILL_MS = 10_000L
+    }
+}

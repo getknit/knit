@@ -453,8 +453,15 @@ class InboundPipeline(
     private val onPqKeysPinned: (nodeId: String, version: Long, firstPin: Boolean) -> Unit = { _, _, _ -> },
     // A classical init (or v1 DM) refused from a locked peer this phone is not ready toward (the pqxdh contract §5, revision
     // 8): raise one post-quantum want for that peer (MeshManager's one-off want set, asked only while it is kept, revision
-    // 37; cleared on pin).
+    // 37; cleared on pin). Raised again by each not-ready retry, and ended by [onDowngradeWantEnded] once nothing is owed
+    // to the peer (revision 42: the want lives with its debt).
     private val onDowngradeWant: (nodeId: String) -> Unit = {},
+    // No downgrade reset is owed to the peer any more ([owedDowngrades]: settled, expired, evicted or forgotten): its
+    // one-off want ends (the pqxdh contract §5, revision 42).
+    private val onDowngradeWantEnded: (nodeId: String) -> Unit = {},
+    // Our reset's ask went again under an adopted post-quantum root ([askResetAgain], contract §8, revision 42): the peer
+    // runs the same reset arm a held restore reset would start, so MeshManager ends that hold.
+    private val onResetAskedAgain: (nodeId: String) -> Unit = {},
     // The kind rule took a peer's post-quantum init over our own classical one (contract §8, revision 1): re-seal our
     // unacked DMs to it authored at or after [since] (our clock, the abandoned init's), which the locked peer refused.
     private val resealSince: suspend (peerId: String, since: Long) -> Unit = { _, _ -> },
@@ -2938,7 +2945,9 @@ class InboundPipeline(
      * revision 10): the peer refused that reset unread — a lock, or a qerd decline — so its recovery half (the 24 h re-seal,
      * the forced seed flush) never ran there. Ask again: a `CTL_SESSION_RESET` sealed under the root we just adopted, as
      * its responder (confirmed only, no init and no flag, so it is no reset of ours and starts no floor), whose arrival runs
-     * the peer's ordinary ctl arm. Post-commit and outside the lock; a failure is logged, never thrown.
+     * the peer's ordinary ctl arm. Post-commit and outside the lock; a failure is logged, never thrown. Once sealed and
+     * sent, MeshManager's restore hold for the peer ends ([onResetAskedAgain], revision 42): the peer runs the same reset
+     * arm, and the hold's own reset would only floor ours. One that fails to seal keeps the hold.
      */
     private suspend fun askResetAgain(
         peerId: String,
@@ -2964,6 +2973,9 @@ class InboundPipeline(
                     payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
                 ),
             )
+            // The peer's reset arm runs on this ask as on a restore's reset: a hold for one ends (revision 42). Only once it
+            // sealed and went; an ask that failed to seal, or threw, keeps the hold for its next trigger.
+            onResetAskedAgain(peerId)
         }.onFailure { Log.w(TAG, "reset ask to $peerId failed: ${it.message}") }
     }
 
@@ -4473,7 +4485,7 @@ class InboundPipeline(
             when (val v = verdict) {
                 DowngradeVerdict.Settled -> {
                     refusedFrames.settle(sender, env.id)
-                    owedDowngrades.remove(sender, env.id)
+                    endOwed(sender, env.id)
                 }
 
                 is DowngradeVerdict.Deferred -> {
@@ -4485,19 +4497,25 @@ class InboundPipeline(
                         // A remnant takes the sender's entry over whatever its signed time (revision 30): its copies read
                         // DUPLICATE, so the entry is its only way back, while a refusal's copies are refused, and retried, again.
                         // Its stamp rides as the entry's own ([PqOwedResets.Entry.stamp]), which a refresh may raise.
-                        owedDowngrades.owe(
-                            sender,
-                            env,
-                            env.id,
-                            signedAt,
-                            now,
-                            budgeted = v.budgeted,
-                            declined = v.declined,
-                            takeOver = remnantAt != null,
-                            stamp = remnantAt,
-                        )
+                        val evicted =
+                            owedDowngrades.owe(
+                                sender,
+                                env,
+                                env.id,
+                                signedAt,
+                                now,
+                                budgeted = v.budgeted,
+                                declined = v.declined,
+                                takeOver = remnantAt != null,
+                                stamp = remnantAt,
+                            )
+                        // A debt a full table gave up ends its want too (revision 42), the new one's included.
+                        evicted.forEach { onDowngradeWantEnded(it) }
+                        // Not ready: one want for its `pqkeys`, raised only now the debt it lives with is written, so the
+                        // ask it starts (`MeshManager.downgradeWants`' owed check) never reads the want before its debt.
+                        if (v.wantsKeys && owedDowngrades.entry(sender) != null) onDowngradeWant(sender)
                     } else {
-                        owedDowngrades.remove(sender, env.id)
+                        endOwed(sender, env.id)
                     }
                 }
             }
@@ -4508,11 +4526,16 @@ class InboundPipeline(
     private sealed interface DowngradeVerdict {
         data object Settled : DowngradeVerdict
 
-        /** [declined]: a reset sealed nothing, which backs the next retry off; [budgeted]: the sender is group-only. */
+        /**
+         * [declined]: a reset sealed nothing, which backs the next retry off; [budgeted]: the sender is group-only;
+         * [wantsKeys]: deferred because we are not ready toward the sender, so its one-off want is raised once the debt is
+         * written ([onDowngradeRefused]).
+         */
         data class Deferred(
             val notBefore: Long,
             val declined: Boolean,
             val budgeted: Boolean = false,
+            val wantsKeys: Boolean = false,
         ) : DowngradeVerdict
     }
 
@@ -4573,8 +4596,7 @@ class InboundPipeline(
         val budgeted = !isAccepted(sender, me)
         if (!PqReadiness.ready(pqOn(), pqKeys.keys(sender)?.version, clock())) {
             Log.d(TAG, "downgrade gate: not ready toward $sender, asking for its pqkeys")
-            onDowngradeWant(sender)
-            return DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false, budgeted = budgeted)
+            return DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false, budgeted = budgeted, wantsKeys = true)
         }
         if (!ratchet.downgradeResetDue(sender, now)) {
             return DowngradeVerdict.Deferred(ratchet.downgradeResetDueAt(sender), declined = false, budgeted = budgeted)
@@ -4611,7 +4633,7 @@ class InboundPipeline(
         if (declined == null) {
             // One reset re-seals everything the sender sent us: nothing more is owed toward it, and no frame of theirs
             // deferred before it may fire another — a replay of one past STRANDED_TAIL_MS reads as live evidence again.
-            owedDowngrades.remove(sender)
+            endOwed(sender)
             refusedFrames.settleAll(sender)
             return DowngradeVerdict.Settled
         }
@@ -4640,7 +4662,7 @@ class InboundPipeline(
             runCatchingUnlessCancelled {
                 when (refusedFrames.claim(sender, entry.frameId, now, force)) {
                     PqRefusedFrames.Turn.NONE -> {
-                        if (refusedFrames.settled(sender, entry.frameId)) owedDowngrades.remove(sender, entry.frameId)
+                        if (refusedFrames.settled(sender, entry.frameId)) endOwed(sender, entry.frameId)
                     }
 
                     else -> {
@@ -4659,14 +4681,33 @@ class InboundPipeline(
         frameId: String,
     ): Boolean = refusedFrames.settled(senderId, frameId)
 
-    /** Whether a downgrade reset is still owed to [senderId] ([owedDowngrades]): a test's view of the entry. */
-    @VisibleForTesting
-    internal fun owesDowngradeReset(senderId: String): Boolean = owedDowngrades.entry(senderId) != null
+    /**
+     * Whether a downgrade reset is still owed to [senderId] ([owedDowngrades]), an entry past its day reading as none though
+     * no retry has settled it yet: what keeps the sender's one-off want alive (`MeshManager.downgradeWants`, the pqxdh
+     * contract §5, revision 42), and a test's view of the entry.
+     */
+    internal fun owesDowngradeReset(senderId: String): Boolean =
+        owedDowngrades.entry(senderId)?.let { !owedDowngrades.expired(it, downgradeClock()) } == true
+
+    /**
+     * Drops [sender]'s owed entry (only while it is [frameId]'s, when given) and, once nothing is owed to it, ends its
+     * one-off want ([onDowngradeWantEnded], the pqxdh contract §5, revision 42): settled by a reset, by a final verdict or
+     * by its day's expiry, or forgotten. Every removal goes through here, so a want never outlives its debt.
+     */
+    private fun endOwed(
+        sender: String,
+        frameId: String? = null,
+    ) {
+        val had = owedDowngrades.entry(sender) != null
+        owedDowngrades.remove(sender, frameId)
+        // Once per debt: a settle that ends the entry and its frame's own settle after it tell the hook once.
+        if (had && owedDowngrades.entry(sender) == null) onDowngradeWantEnded(sender)
+    }
 
     /** [nodeId] was blocked or removed: nothing is owed to it any more, and its refused frames are done with. */
     internal fun forgetOwedDowngrades(nodeId: String) {
         owedDowngrades.entry(nodeId)?.let { refusedFrames.settle(nodeId, it.frameId) }
-        owedDowngrades.remove(nodeId)
+        endOwed(nodeId)
     }
 
     /**
@@ -7325,8 +7366,10 @@ class InboundPipeline(
      * 2. The Ed25519 frame signature: [verifyInbound]'s, not run again; an unsigned frame never got here, checked anyway.
      * 3. Lengths, and `kem.id` of 1 or more. 4. A `version` past our clock's skew window, or older than
      *    `PqReadiness.PQ_PREKEY_MAX_AGE_MS` (revision 8), is refused, never clamped or stored; one at or below the pin's
-     *    version floor or the frame held is ignored. Then a sender outside the keep set whose last frame reached the verifies
-     *    within the hour is refused locally ([PqSenderFloor], the security review), before any verify.
+     *    version floor or the frame held is ignored. Then a sender other than a direct contact whose last frame reached the
+     *    verifies within the hour is refused locally ([PqSenderFloor], the security review; a roster-only peer too since
+     *    revision 42), and a sender outside the keep set takes a token from the bucket all such senders share
+     *    ([PqStrangerBucket], revision 42) or is refused the same way, before any verify.
      * 5. `kem.sig` under the pinned Ed25519 key. 6. FIPS 203 §7.2's check of `kem.pub`. 7. The pin: another ML-DSA key
      *    than the pinned one is refused (`pqPinRefused`). 8. `idk.sig` over the
      *    signed bytes rebuilt from the **pinned** bundle and node id, never the frame's. 9. Pin, prekey, version and frame
@@ -7375,19 +7418,27 @@ class InboundPipeline(
             metrics.onDropped(DropReason.PQKEYS_STALE)
             return
         }
-        // A sender outside the keep set gets one verify attempt an hour (the security reviews), checked before the
-        // verifies. The keep set is built once per frame, and only when the floor would refuse or the pool needs it. The
-        // id is noted, so an answer under it after the user accepts the sender is not deduped.
+        // Only a direct contact skips the hour (revision 42): any other sender, a roster-only peer included, gets one verify
+        // attempt an hour (the security reviews), checked before the verifies, since one hostile contact can roster many
+        // identities, each buying a verify and a 9 kB write per version. The keep set is built once per frame. The id is
+        // noted, so an answer under it after the user accepts the sender is not deduped.
         var keepSet: PqKeepSet? = null
         val keepSetOnce: suspend () -> PqKeepSet = { keepSet ?: pqKeepSet().also { keepSet = it } }
-        if (pqSenderFloor.floored(sender, now) && !keepSetOnce().keeps(sender)) {
+        if (pqSenderFloor.floored(sender, now) && !keepSetOnce().direct(sender)) {
             pqDropped.note(sender, env.id, wire.signed.size, now)
-            return refusePqKeys(env, DropReason.PQKEYS_SENDER_FLOOR, "a newer frame inside the hour from outside the keep set")
+            return refusePqKeys(env, DropReason.PQKEYS_SENDER_FLOOR, "a newer frame inside the hour from beyond our direct contacts")
+        }
+        // A sender outside the keep set also draws on the one bucket every such sender shares (revision 42), so a swarm
+        // of pinned strangers, each inside its own hour, can't buy verifies without bound. Refused as the floor is, the id
+        // noted the same way, and the sender's hour not started: its frame reached no verify.
+        if (!keepSetOnce().keeps(sender) && !pqStrangerBucket.take(now)) {
+            pqDropped.note(sender, env.id, wire.signed.size, now)
+            return refusePqKeys(env, DropReason.PQKEYS_SENDER_FLOOR, "the strangers' shared verify budget is spent")
         }
         // Ticked before the verifies, whatever their verdict: a bad `kem.sig`, a bad key, another ML-DSA key or a bad
         // `idk.sig` spends the hour as an accept does, so a pinned stranger can't buy one ML-DSA verify per frame. Only the
-        // sender's own signed frames reach here (step 2), and replays of its old ones stopped at the floor above. A kept
-        // peer is ticked too and never floored.
+        // sender's own signed frames reach here (step 2), and replays of its old ones stopped at the floor above. A direct
+        // contact is ticked too and never floored.
         pqSenderFloor.onVerified(sender, now)
         if (!MessageCrypto.verify(bundle, kem.sig, RatchetCrypto.pqspkSigningBytes(kem.id, kem.pub))) {
             return refusePqKeys(env, DropReason.PQKEYS_KEM_SIG_INVALID, "kem signature does not verify")
@@ -7490,6 +7541,9 @@ class InboundPipeline(
     private val pqDropped = PqDropped()
 
     private val pqSenderFloor = PqSenderFloor()
+
+    /** The verify budget every `pqkeys` sender outside the keep set shares ([PqStrangerBucket], contract §4, revision 42). */
+    private val pqStrangerBucket = PqStrangerBucket()
 
     /** The peers on a live link of ours now: the `pqkeys` pool's linked tier ([PeerPqRepository.boundPool]). */
     private fun linkedNow(): Set<String> = transport.neighbors.value.mapTo(HashSet()) { it.nodeId }
@@ -7644,9 +7698,10 @@ class InboundPipeline(
 
     /**
      * The capabilities a profile row keeps (ADR 2026-11.d97g, the pqxdh contract §8): [announced] (the profile's, or the
-     * row's when the profile is stale), with `CAP_PQ` kept once the row held it, and, for a [locked] peer, the ratchet bits
-     * kept too. No later profile clears them: a peer that published post-quantum keys stays post-quantum here, and one this
-     * phone has locked can never be downgraded to v1 by a profile without the bits.
+     * row's when the profile is stale), with `CAP_PQ` kept once the row held it, and, for a [locked] peer, [LOCKED_BITS]
+     * (the ratchet bits and, since revision 42, inline acks) kept too. No later profile clears them: a peer that published
+     * post-quantum keys stays post-quantum here, and one this phone has locked can never be downgraded to v1 by a profile
+     * without the bits.
      */
     private fun lockedCapabilities(
         announced: Long?,
@@ -8300,8 +8355,12 @@ class InboundPipeline(
         /** An Ed25519 signature's length: a `pqkeys` frame's `kem.sig` (the pqxdh contract §4, step 3). */
         private const val ED25519_SIG_BYTES = 64
 
-        /** The bits a locked peer's row keeps whatever a later profile says: the ratchet's (contract §8). */
-        private const val LOCKED_BITS = Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3
+        /**
+         * The bits a locked peer's row keeps whatever a later profile says: the ratchet's and inline acks' (the pqxdh
+         * contract §8, revision 42). Every build that can hold a post-quantum pin reads inline acks, so a profile without
+         * the bit is a downgrade or a forgery, and clearing it would only move the delivered tick onto an extra sealed frame.
+         */
+        private const val LOCKED_BITS = Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3 or Protocol.CAP_INLINE_ACK
 
         /** Types a missing sender key never spends a key request on — see the comment in `verifyInbound`. */
 

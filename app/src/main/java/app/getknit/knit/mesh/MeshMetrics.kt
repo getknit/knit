@@ -444,9 +444,11 @@ enum class DropReason {
     PQKEYS_AGED,
 
     /**
-     * A newer `pqkeys` frame from a sender outside the keep set within an hour of the last one this phone accepted from it
-     * (the security review): a local refusal ahead of the verifies, so a stranger's re-publishing costs no ML-DSA verify or
-     * 9 kB write. The router still relays it.
+     * A newer `pqkeys` frame from a sender other than a direct contact within an hour of the last one that reached this
+     * phone's verifies (the security review; a roster-only peer too since the pqxdh contract's revision 42), or from a
+     * sender outside the keep set once the bucket all such senders share is spent (`PqStrangerBucket`, revision 42): a
+     * local refusal ahead of the verifies, so re-publishing costs no ML-DSA verify or 9 kB write. Never reset-triggering.
+     * The router still relays it.
      */
     PQKEYS_SENDER_FLOOR,
 

@@ -738,9 +738,16 @@ class RatchetSessions(
     }
 
     /**
-     * [ResetCause.PQ_ROOT]'s plan: [resetPlan]'s, but never inside the reset floor over our own reset still unanswered
-     * ([pendingResetInit]). A re-root is never urgent, and one now would drop the root that reset's answer and the peer's
-     * re-seal ride under (the stage 3 crypto review); the next seal or the 60 s tick tries again once the floor ends. And,
+     * [ResetCause.PQ_ROOT]'s plan: [resetPlan]'s, but never inside the reset floor over our own classical reset still
+     * unanswered ([replacesOwnClassicalReset], §9's pending classical reset: a restore's marked first contact and a reset
+     * from no session included, whatever the previous-root slot holds). A re-root is never urgent, and one now would drop
+     * the root that reset's answer and the peer's re-seal ride under (the stage 3 crypto review); the peer may also have
+     * adopted the marked init, and a re-root inside its replacement floor would meet that floor and be held there only in
+     * memory. This floor runs before [resetPlan]'s superseded-prekey rule (the pqxdh contract §7, revision 42: a re-root
+     * takes the floor rule first); past the floor a superseded prekey re-roots, carrying `CTL_SESSION_RESET` over the
+     * pending reset ([pqReRootUnderLock]). Before revision 42 the check read [pendingResetInit], which needs a replaced
+     * root and an unmarked stamp, so a restore's marked first contact under a superseded `pkid` re-rooted at once, inside
+     * the peer's floor. The next seal or the 60 s tick tries again once the floor ends. And,
      * holding the classical root as its responder, never until our own clock passes its `establishedAt` (the peer's clock)
      * by [Protocol.MAX_FUTURE_SKEW_MS] (revision 11): before that the peer may read our init's `at` as stale and keep S0.
      */
@@ -751,7 +758,7 @@ class RatchetSessions(
         now: Long,
         kem: RatchetEngine.PeerKemPrekey,
     ): ResetPlan =
-        if (pendingResetInit(old) != null && now - old.lastResetSentAt < resetFloorMs()) {
+        if (replacesOwnClassicalReset(old) && now - old.lastResetSentAt < resetFloorMs()) {
             ResetPlan.Decline("our reset is still on its way", DeclineKind.FLOORED)
         } else if (!old.weAreInitiator && now <= old.establishedAt + Protocol.MAX_FUTURE_SKEW_MS) {
             // The responder waits out the skew (the pqxdh contract §9, revision 11): its `establishedAt` is the peer's clock,

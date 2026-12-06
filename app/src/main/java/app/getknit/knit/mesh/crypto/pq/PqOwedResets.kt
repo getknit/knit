@@ -55,7 +55,8 @@ class PqOwedResets<T>(
      * once, never deferred to the previous entry's retry-not-before, and the back-off resumes from the kept count after it
      * (revision 32). [stamp] (a remnant's, [Entry.stamp]) follows the frame; a take-over by a remnant over a remnant keeps
      * the larger of the two, as [refresh] does (revision 37), and a refusal taking over carries none, so its retries are a
-     * refusal's.
+     * refusal's. Answers the senders a full table gave up, [senderId] itself included when its own debt was the one dropped,
+     * so the caller ends their one-off wants (the pqxdh contract §5, revision 42: a want lives with its debt).
      */
     @Synchronized
     @Suppress("LongParameterList") // the frame, its two times, and how it was deferred
@@ -69,7 +70,7 @@ class PqOwedResets<T>(
         declined: Boolean,
         takeOver: Boolean = false,
         stamp: Long? = null,
-    ) {
+    ): List<String> {
         val previous = entries.remove(senderId)
         val takesOver = previous == null || (previous.frameId != frameId && (takeOver || signedAt > previous.signedAt))
         val kept = previous?.stamp
@@ -92,10 +93,13 @@ class PqOwedResets<T>(
                         null
                     },
             )
+        val evicted = mutableListOf<String>()
         while (entries.size > max) {
             val out = entries.entries.firstOrNull { it.value.budgeted }?.key ?: entries.keys.first()
             entries.remove(out)
+            evicted += out
         }
+        return evicted
     }
 
     /**

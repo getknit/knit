@@ -713,7 +713,7 @@ From the contract's §11 (revisions 1 and 8):
   carrying v4 between two new ones; a restore, then a re-root; a missed rotation fetched on `pqv`; and the
   malicious-fork cases. Device trials T1 to T3 follow the flip.
 
-### Parity with knit-ios (contract revisions 37 to 41, 2026-12-06)
+### Parity with knit-ios (contract revisions 37 to 42, 2026-12-06)
 
 A read of both ports against the contract settled where they differed, and each rule below is now law on both:
 
@@ -742,6 +742,27 @@ A read of both ports against the contract settled where they differed, and each 
 - **`pqDowngradeRefused` counts once per sender and frame id**, before the gates; how many copies of a refused frame
   arrive depends on the paths, not the peer. The pin-time rule applies to a v1 DM only.
 - **The KEM prekey rotates on its own 7-day age**, in the X25519 rotation's write when both are due, never younger.
+- **A re-root takes the floor rule first** (revision 42). When §9's own re-root judges our pending init, the 60 s floor
+  over §9's pending classical reset (`lastResetSentAt > 0` and at or after `establishedAt`, whatever the slot holds, a
+  restore's marked first contact included) runs before the superseded-prekey rule: the peer may have adopted the marked
+  init, and a re-root is never urgent. Past the floor a superseded prekey re-roots, carrying `CTL_SESSION_RESET`.
+- **The locked bits are ratchet, cryptoV3 and inlineAck** (revision 42). Every build that can pin a post-quantum key
+  reads inline acks; clearing the bit only moves the delivered tick onto an extra sealed frame.
+- **What a verify costs** (revision 42). Only a direct contact skips the per-sender `pqkeys` limit (Android: one an
+  hour); a roster-only peer meets it, since one hostile contact can roster many identities. Senders outside the keep
+  set also draw on one bucket all of them share (both ports: 32, one back per 10 s) before the ML-DSA verify and the
+  store.
+- **The one-off want lives with its debt** (revision 42): raised again by each not-ready retry, it ends when the owed
+  reset settles or expires, at the pin, or at readiness, in place of the want table's expiry.
+- **The owed retry runs forced at a DM accept or verify and at an unblock** (revision 42), whether or not a restore hold
+  exists, so a roster-only debt deferred on the shared budget goes once the user accepts its sender; before a held
+  restore reset it still runs first, and once. A refusal past the group-only budget goes to the 3-frame heuristic and
+  is settled; only a remnant stays owed past it. A full owed table evicts the oldest debt of the lowest tier present,
+  the new one included.
+- **A sealed re-ask ends a held restore reset** (revision 42): the peer runs the same reset arm on the ask under the
+  adopted root. A re-ask that fails to seal keeps the hold. qerd's minute after the peer adopted an init or reset of
+  ours is a decline that keeps the hold where a port's restore reset goes as an unreadable reset (iOS); Android's goes
+  as `AFTER_WIPE`, whose plan marks or declines before qerd's rule, so it never meets that decline.
 
 ### Follow-ups for the maintainer
 

@@ -7,6 +7,7 @@ import app.getknit.knit.mesh.PartialBlobs
 import app.getknit.knit.mesh.Peer
 import app.getknit.knit.mesh.PqAskPlanner
 import app.getknit.knit.mesh.PqSenderFloor
+import app.getknit.knit.mesh.PqStrangerBucket
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.protocol.KeyReqContent
 import app.getknit.knit.mesh.protocol.PqWant
@@ -206,8 +207,23 @@ class PqKeysForkLabTest {
         }
 
     /**
-     * A crowd of fresh identities, each with a valid frame, past the stranger pool's byte cap: the pool stays under it
-     * (strangers' frames evicted oldest first, their pins kept), and a contact's frame and pin survive.
+     * A crowd of fresh identities, each with a valid frame, against the two bounds a stranger's `pqkeys` frame meets: the
+     * verify budget all strangers share (the pqxdh contract §4, "What a verify costs", revision 42) and the stranger
+     * pool's byte cap (§5, revision 39). The oracle, in order:
+     *
+     * 1. **The bucket bounds a swarm.** [SWARM] strangers' frames inside one refill window: the bucket ([PqStrangerBucket])
+     *    pins its [PqStrangerBucket.CAPACITY], plus at most one per [PqStrangerBucket.REFILL_MS] the swarm took on the lab
+     *    clock, and refuses the rest as `PQKEYS_SENDER_FLOOR`. The calendar runs at a tenth of the wall's rate through the
+     *    swarm, and any refill the swarm's span on the lab clock allows is allowed for.
+     * 2. **A refusal costs the sender nothing later.** The refused and the rest of the crowd, flooded in batches of at most
+     *    the capacity with the calendar advanced to refill the bucket before each, all pin and none is refused: a refused
+     *    frame reached no verify, so it started no sender's hour ([PqSenderFloor]).
+     * 3. **The pool stays under its cap, and a contact's pin survives.** Past the byte cap the strangers' frames are evicted
+     *    oldest stored first (the swarm's, stored a refill before any batch), every pin kept; the contact's frame stays.
+     *
+     * Pat, the contact, pins before the swarm, so his pin never waits on the bucket: his frame takes a token only if it
+     * lands before `befriend` makes him a contact, from a bucket still full (no stranger's frame precedes his), and the
+     * advance before the swarm gives that token back.
      */
     @Test
     fun aCrowdOfSybilFramesStaysUnderThePoolCapAndAContactsPinSurvives() =
@@ -227,18 +243,53 @@ class PqKeysForkLabTest {
             val at = alice.now()
             sybils.forEach { fork.flood(it.profile(at)) }
             lab.await(CROWD) { sybils.count { alice.pinned(it.nodeId) != null } }
-            sybils.forEach { fork.flood(it.pqKeys(at)) }
-            lab.await(CROWD + 1) {
-                alice.metrics
-                    .keys()
-                    .pqKeysPinned
-                    .toInt()
+            val pins = { alice.metrics.keys().pqKeysPinned }
+            val refusals = { alice.drops(DropReason.PQKEYS_SENDER_FLOOR) }
+
+            // 1. A full bucket, then more strangers' frames than it holds, inside one refill window.
+            lab.clock.advance(PqStrangerBucket.CAPACITY * PqStrangerBucket.REFILL_MS)
+            val swarm = sybils.take(SWARM)
+            val pinsBefore = pins()
+            val refusalsBefore = refusals()
+            lab.clock.pace(0)
+            val took =
+                try {
+                    val from = alice.now()
+                    swarm.forEach { fork.flood(it.pqKeys(from)) }
+                    lab.await(SWARM) { (pins() - pinsBefore + refusals() - refusalsBefore).toInt() }
+                    alice.now() - from
+                } finally {
+                    lab.clock.endPace()
+                }
+            val pinned = pins() - pinsBefore
+            assertTrue(
+                "a full bucket pins ${PqStrangerBucket.CAPACITY} of $SWARM, and one more a refill at most: pinned $pinned, " +
+                    "refused ${refusals() - refusalsBefore}, in $took ms of the lab clock",
+                pinned in PqStrangerBucket.CAPACITY..PqStrangerBucket.CAPACITY + took / PqStrangerBucket.REFILL_MS,
+            )
+
+            // 2. The refused and the rest of the crowd, a bucket's worth at a time, each batch behind a refill.
+            val swarmPinned = swarm.filter { alice.pqPinned(it.nodeId) }.toSet()
+            val refusedBySwarm = refusals()
+            (swarm - swarmPinned + sybils.drop(SWARM)).chunked(PqStrangerBucket.CAPACITY).forEach { batch ->
+                lab.clock.advance(batch.size * PqStrangerBucket.REFILL_MS)
+                val before = pins()
+                val version = alice.now()
+                batch.forEach { fork.flood(it.pqKeys(version)) }
+                lab.await((before + batch.size).toInt()) { pins().toInt() }
             }
+            assertEquals("a refilled bucket refuses no batch", refusedBySwarm, refusals())
             // The pin is counted before the pool's bound runs on that frame: the bound is done once the frame is handled.
             withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
 
+            // 3. The pool's cap, oldest stored first, and the contact.
             assertTrue("the pool passed its cap: ${alice.pqPoolBytes()}", alice.pqPoolBytes() <= PeerPqRepository.POOL_MAX_BYTES)
-            assertTrue("the crowd never reached the cap", sybils.count { alice.pqKeysOf(it.nodeId) != null } < CROWD)
+            val evicted = sybils.filter { alice.pqKeysOf(it.nodeId) == null }
+            assertTrue("the crowd never reached the cap", evicted.isNotEmpty())
+            assertTrue(
+                "evicted oldest stored first, the swarm's: ${evicted.map { sybils.indexOf(it) }}",
+                swarmPinned.containsAll(evicted),
+            )
             assertTrue("an evicted stranger keeps its pin", sybils.all { alice.pqPinned(it.nodeId) })
             assertEquals("the contact's frame survives", pat.publishedVersion(), alice.pqKeysOf(pat.nodeId)?.version)
             lab.assertConverged(listOf(alice, fork), atLeast = 0, custodyAcross = listOf(alice)) { Conversations.NEARBY }
@@ -300,5 +351,8 @@ class PqKeysForkLabTest {
 
         // Past `PeerPqRepository.POOL_MAX_BYTES` at ~9.3 kB a frame (the cap is not a lab knob: the manager builds the repository).
         const val CROWD = 120
+
+        // More strangers' frames at once than the bucket holds (it is not a lab knob either: the pipeline builds it).
+        const val SWARM = PqStrangerBucket.CAPACITY + 8
     }
 }
