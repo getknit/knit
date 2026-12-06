@@ -58,3 +58,13 @@ never connects a live call. `CallManagerTest`'s `aLiveOfferWithNoNetworkAndNoLeg
 `aLiveOfferThisPhoneCouldJoinStillRingsWithNoNetwork`, `aWalkieOfferRingsWithNoNetwork`,
 `anAutoLiveCallDeclinedNoRouteIsRePlacedAsAWalkieOnce` and `aLiveCallPlacedOnPurposeEndsOnTheSameDecline` keep it
 true.
+
+## Amendment 2026-12-06 — the walkie keeps the live attempt's mute
+
+The re-placed walkie (C-3.3-9) started unmuted, so a mute set while the live attempt rang was lost.
+`CallManager.asWalkieInstead` now carries it over, and C-3.3-9 says so. The test is
+`CallManagerTest.aRePlacedWalkieKeepsTheMuteOfTheLiveAttempt`.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9`: two `Knit_Mesh_BT` (API 36), the callee with Wi-Fi and mobile data off
+and Bluetooth on. A call placed with no kind and muted 0.8 s in was declined `no_route` and re-placed as a walkie under
+a new id within 1.2 s. It stayed muted while it rang and after it was answered, and neither phone held the microphone.

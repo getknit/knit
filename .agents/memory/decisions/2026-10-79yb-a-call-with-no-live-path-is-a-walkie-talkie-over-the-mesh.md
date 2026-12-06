@@ -684,3 +684,15 @@ amendment (16) whole, and the same day's 1:1 trial bore it out: with the calling
 122 of the 124 chunks it heard came over the held link, none late, and the link came back 2.1–2.9 s after each window.
 The phone that answered kept its access point with the link up about 90 % of the time, so a held link alone is not
 what cost the other phone its Wi-Fi in the group run.
+
+## Amendment 2026-12-06 (18): a press whose encoder stalls closes the microphone
+
+A press's loop serves one burst. A burst that ended any way but the lift (the encoder refused a frame, or the take was
+refused) left the loop reading the microphone with nothing to feed, and the lift's `stop` waited on it for good. Every
+later press then found the microphone busy until the process died. `TalkRecorder`'s loop now ends with its burst and
+closes the microphone (`goOn`). A test seam, `faultStall`, makes the encoder refuse its next frame. The test is
+`WalkieOpusInstrumentedTest.aPressWhoseEncoderStallsClosesTheMicrophone`, and its oracle is the device's list of
+recordings, not the recorder's state.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9` (`Knit_Mesh_BT`, API 36, through `am instrument`): the test and the
+class's other three passed, and no recording was left behind.

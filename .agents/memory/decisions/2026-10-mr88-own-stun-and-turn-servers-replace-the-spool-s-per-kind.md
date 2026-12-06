@@ -46,3 +46,13 @@ holds, so a release built with `-PliveCalls=true` keeps "Relay all calls" and th
 rows, Test or Save, never names an own server on the Settings row, and builds no `IceProbe` or `OverridingTurnSource`:
 every call takes the spools' servers, whatever `OwnIceStore` holds. The feature stays behind the switch until it has
 had more use; flipping the constant to `LIVE_CALLS_WIRED` brings it back unchanged.
+
+## Amendment 2026-12-06 — a spool's credential passes the same check
+
+A spool's TURN credential now passes the URL and credential check a person's own server does (`TurnServer.fromSpool`):
+at most eight URLs, and the credential is dropped when none is left. The test is
+`CustomIceTest.aSpoolsCredentialKeepsOnlyTheUrlsLibwebrtcTakes`.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9`, a local knit-spool. A credential naming 18 URLs reached the call as the
+eight the check passes, and the call connected host to host. A credential with no URL the check passes gave the call no
+TURN server.

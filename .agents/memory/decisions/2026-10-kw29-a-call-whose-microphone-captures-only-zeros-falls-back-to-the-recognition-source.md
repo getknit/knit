@@ -87,3 +87,9 @@ ended `NO_ROUTE` after 16 s: `stopRecording` came 2 ms after the end, the record
 A second call hung up at Calling did the same. The Calls screen's Test, run against an unroutable STUN address, built
 the module without starting the recorder and released it 8 ms after the probe's answer. `dumpsys audio` showed no
 Knit record after each step. Connected calls were left to the emulator trial above.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9`, which also undoes an open that fails part way and closes a session step
+by step before the factory goes. Two `Knit_Mesh_BT` (API 36). After each of these, `dumpsys audio` showed no Knit record
+and `dumpsys appops` no running `RECORD_AUDIO` on either end, read 0.1–0.5 s after the end: a call to a stopped Knit
+left to end `NO_ROUTE`, one hung up at Calling, a connected call hung up from the caller, and a connected call carrying
+a spool's TURN credential. A failed open was not tried: nothing in a debug build makes one fail.
