@@ -2683,6 +2683,8 @@ quote", and, for replies, "stored in our row's body". Maintainer decisions (2026
     it (N1). In both cases the comparison skips the post's own leading token.
   - **Exactly one fits.** The quote is rebuilt from the held post (`rebuiltQuote`, `settleQuote`'s verified rule) under
     the name it was heard under, never the token's spelling, or as ours. It takes that post's own moderation verdict.
+    The snippet reads the post's words past its own leading token (`MeshcoreQuotes.snippetText`, added after the
+    2026-12-05 passive trial on the P9), as MeshCore One's preview does. The composer quotes a room post the same way.
   - **None or several fit.** The sender's words and token name are kept, cleaned, under an empty `replyToId` that jumps
     nowhere. The quote is also screened on its own, as a Knit sender's snippet is (N3).
   - A replay of a post already held is not placed or screened again.

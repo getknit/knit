@@ -257,6 +257,7 @@ import app.getknit.knit.di.TRANSLATE_WIRED
 import app.getknit.knit.identity.PeerLabel
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.ArrivingFile
+import app.getknit.knit.mesh.MeshcoreQuotes
 import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.lora.LoraSizeHint
 import app.getknit.knit.mesh.protocol.BodyStyle
@@ -2173,6 +2174,8 @@ internal fun ChatScreenContent(
                                             quickReactions = quickReactions,
                                             onMoreReactions = { emojiSheetFor = it },
                                             onReply = { msg ->
+                                                // A MeshCore post is quoted past its own leading `@[name]`.
+                                                val quoted = if (state.isMeshcoreRoom) MeshcoreQuotes.snippetText(msg.body) else msg.body
                                                 onStartReply(
                                                     ReplyRef(
                                                         messageId = msg.id,
@@ -2183,7 +2186,7 @@ internal fun ChatScreenContent(
                                                         // The rule a recipient holding the original rebuilds it by.
                                                         snippet =
                                                             quoteSnippet(
-                                                                msg.body,
+                                                                quoted,
                                                                 msg.attachmentName,
                                                                 msg.attachmentMime,
                                                                 msg.attachmentAnimated,

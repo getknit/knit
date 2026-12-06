@@ -6998,6 +6998,23 @@ class InboundPipelineTest {
             assertEquals("the shade reads the words", "Nice!", notification.captured.body)
         }
 
+    /** A placed quote of a reply reads the reply's words, past the name that reply addressed, as MeshCore One's preview does. */
+    @Test
+    fun aPlacedMeshcoreQuoteOfAReplyLeavesItsTokenOut() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Pacheco] try the download on Apple app store", name = "Ann", stamp = 1))
+            advanceUntilIdle()
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Ann]\n>try the do..\nMeshtrax?", stamp = 2))
+            advanceUntilIdle()
+
+            val reply = rig.meshcoreRowWithBody("Meshtrax?")
+            assertEquals(rig.meshcoreRowWithBody("@[Pacheco] try the download on Apple app store").id, reply.replyToId)
+            assertEquals("try the download on Apple app store", reply.replyToSnippet)
+        }
+
     @Test
     fun aMeshcoreQuoteOfOurOwnPostPlacesOnlyWhenItIsAddressedToOurBoard() =
         runTest {

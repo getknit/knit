@@ -106,6 +106,13 @@ class MeshcoreQuotesTest {
     }
 
     @Test
+    fun aCardQuotesAReplyPastTheNameItAddressed() {
+        assertEquals("try the download on Apple app store", MeshcoreQuotes.snippetText("@[Pacheco] try the download on Apple app store"))
+        assertEquals("plain", MeshcoreQuotes.snippetText("plain"))
+        assertEquals("a token that is all the post holds stays", "@[Bob]", MeshcoreQuotes.snippetText("@[Bob]"))
+    }
+
+    @Test
     fun aQuotePlacesOnTheOnePostItFits() {
         val posts =
             listOf(

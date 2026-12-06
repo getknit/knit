@@ -2006,7 +2006,8 @@ class InboundPipeline(
             val ref = ReplyRef(messageId = "", authorId = "", author = quote.shownName, snippet = quote.shownQuote)
             return MeshcoreQuoted(ref, check = MessageEntity.REPLY_UNCHECKED, flagged = classifyText(quote.quote, "incoming quote", true))
         }
-        val held = quotes.rebuilt(target)
+        // Rebuilt from the post's words past its own leading token, as the card reads it.
+        val held = quotes.rebuilt(target.copy(body = MeshcoreQuotes.snippetText(target.body)))
         val ref =
             ReplyRef(
                 messageId = target.id,

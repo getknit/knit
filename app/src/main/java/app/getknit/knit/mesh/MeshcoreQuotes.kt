@@ -106,6 +106,12 @@ object MeshcoreQuotes {
     }
 
     /**
+     * The words a card quotes of a room post whose text is [body]: [shownText], so a quote of a reply reads its words, not
+     * the name it addressed (as MeshCore One's own preview does), or the whole post when that token is all it holds.
+     */
+    fun snippetText(body: String): String = shownText(body).ifEmpty { body.trim() }
+
+    /**
      * The id of the one [candidates] post [quote] can name, or null when none or more than one fits (the reactions' rule:
      * a namesake's post makes it ambiguous, never takes it). A post fits when its author is the token's by [NameKey] — a
      * heard post by its [Candidate.name], one of ours only when the reply is [addressedToUs] — and its [shownText] is the
