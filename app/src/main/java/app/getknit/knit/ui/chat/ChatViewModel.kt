@@ -4787,11 +4787,16 @@ class ChatViewModel(
         viewModelScope.launch { meshManager.onMessagesRead(fresh) }
     }
 
-    /** Chat left the screen: resume notifying for this conversation's incoming messages. */
+    /**
+     * Chat left the screen: resume notifying for this conversation's incoming messages. A voice note being recorded
+     * stops and is staged, as at the cap: its recorder would otherwise run on behind another screen, Home or the lock
+     * screen, recording live audio wherever a call holds the microphone in the background (security shape 18).
+     */
     fun onChatBackground() {
         chatForeground.value = false
         notifier.setVisibleConversation(null)
         pauseLocation()
+        stopVoiceRecordingAndStage()
     }
 
     // Wall clock of the last typing cue we sent, so we throttle to at most one per TYPING_SEND_INTERVAL_MS

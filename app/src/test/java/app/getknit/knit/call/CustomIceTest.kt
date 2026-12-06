@@ -37,6 +37,31 @@ class CustomIceTest {
         ).forEach { assertFalse(it, TurnUrls.accepts(it)) }
     }
 
+    /** A spool's credential keeps only the URLs a typed server could hold, at most eight, under a credential that passes. */
+    @Test
+    fun aSpoolsCredentialKeepsOnlyTheUrlsLibwebrtcTakes() {
+        val good = "turn:turn.example.org:3478?transport=udp"
+        val kept =
+            checkNotNull(
+                TurnServer.fromSpool(
+                    urls = listOf("turn:bad host", good, "http://turn.example.org", "turn:turn.example.org:99999"),
+                    user = "1700000000:knit",
+                    pass = "secret",
+                    spoolHosts = listOf("turn.example.org:3478"),
+                    asked = 1,
+                ),
+            )
+        assertEquals(listOf(good), kept.urls)
+        assertEquals(1, kept.asked)
+        assertEquals("turn.example.org:3478", kept.entry)
+
+        val many = (1..20).map { "turn:t$it.example.org:3478" }
+        assertEquals(TurnServer.MAX_SPOOL_URLS, TurnServer.fromSpool(many, "u", "p", emptyList(), 0)?.urls?.size)
+        assertNull("no URL left", TurnServer.fromSpool(listOf("turn:bad host"), "u", "p", emptyList(), 0))
+        assertNull("no username", TurnServer.fromSpool(listOf(good), "", "p", emptyList(), 0))
+        assertNull("a control character", TurnServer.fromSpool(listOf(good), "u", "p\u0000", emptyList(), 0))
+    }
+
     @Test
     fun aCredentialIsNonEmptyAndPrintable() {
         assertTrue(TurnUrls.credentialOk("ada"))

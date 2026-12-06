@@ -102,11 +102,12 @@ lines.
   amendment: a call that never connected left its recorder running) and built fresh for the next call, never swapped
   under an open one, and the tap watches every 10 ms buffer and moves a call whose path hands it only zeros onto
   its own recorder mid-call.
-  **Before touching `call/OverridingTurnSource`, `CustomIce` / `OwnIceServers` / `TurnUrls`, `call/IceProbe`
-  (`WebRtcCallMedia.probe`), `data/settings/OwnIceStore`, the `calls_stun_` / `calls_turn_` keys or `ui/callsettings/`:**
-  READ ADR 2026-10.mr88 and `docs/VOICE_CALLS.md` §3.14 — the person's own STUN and TURN each replace the spools' for
-  that kind (an own TURN sends no `turnreq`), a stored value is re-validated on every read, the password is never
-  logged, and the Test opens no microphone and never runs under a call. Debug builds only for now (`OWN_ICE_WIRED`, the
+  **Before touching `call/OverridingTurnSource`, `CustomIce` / `OwnIceServers` / `TurnUrls`, `TurnServer.fromSpool`,
+  `call/IceProbe` (`WebRtcCallMedia.probe`), `data/settings/OwnIceStore`, the `calls_stun_` / `calls_turn_` keys or
+  `ui/callsettings/`:** READ ADR 2026-10.mr88 and `docs/VOICE_CALLS.md` §3.14 — the person's own STUN and TURN each
+  replace the spools' for that kind (an own TURN sends no `turnreq`), a stored value is re-validated on every read, a
+  spool's credential passes the same URL and credential check (`TurnServer.fromSpool`: at most eight URLs, dropped
+  with none left), the password is never logged, and the Test opens no microphone and never runs under a call. Debug builds only for now (`OWN_ICE_WIRED`, the
   ADR's 2026-10-20 amendment): elsewhere no server row, no Test and no `OverridingTurnSource`.
   **Before touching `call/TurnRanking`, `TurnMeasure`, `StunBinding`, `ui/call/UdpTurnProbe`, `mesh/spool/TurnHosts`,
   `SpoolHello.turnHosts`, `SpoolTurnReq.host`, `ScopeSync.turnCredentialFor` / `onTurnHosts`, `CallManager.oneServer` /

@@ -95,6 +95,27 @@ class TurnServer(
     fun describe(): String = if (ranked) "slot $slot of ${spoolHosts.size}" else "${urls.size} url(s)"
 
     override fun toString(): String = "TurnServer(${describe()})"
+
+    companion object {
+        /** The most URLs a spool's credential is taken with: one server's UDP, TCP and TLS entries, with room to spare. */
+        const val MAX_SPOOL_URLS = 8
+
+        /**
+         * A spool's credential as a call takes it: only the URLs [TurnUrls.accepts], at most [MAX_SPOOL_URLS], under a
+         * username and password [TurnUrls.credentialOk] takes; null when none is left.
+         */
+        fun fromSpool(
+            urls: List<String>,
+            user: String,
+            pass: String,
+            spoolHosts: List<String>,
+            asked: Int,
+        ): TurnServer? {
+            if (!TurnUrls.credentialOk(user) || !TurnUrls.credentialOk(pass)) return null
+            val usable = urls.filter(TurnUrls::accepts).take(MAX_SPOOL_URLS)
+            return if (usable.isEmpty()) null else TurnServer(usable, user, pass, spoolHosts, asked)
+        }
+    }
 }
 
 /** "1 TURN, 1 STUN" for a log line: the credential-free STUN entry is not a relay, so it is counted apart. */

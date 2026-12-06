@@ -100,6 +100,9 @@ logged them.
   `.agents/rules/shared-shapes.md` that the others carry.
 - A shape that bit code outside the plane that logged it moves into `.agents/rules/shared-shapes.md`, and the plane's
   catalogue keeps a pointer to it.
+- A new reviewer, or a path added to a reviewer's gate, owes each file already under that path one whole-file pass;
+  a new shape in a catalogue owes one sweep of the files it could live in (`.agents/rules/review-rounds.md`, section
+  7). The change that adds it asks for the pass.
 - A new owner is a persona and its reviewer, their symlinks in `.claude/agents/`, a `.agents/context/<subsystem>.md`
   both read (the subsystem's symbol → ADR routing), a review-gate line, an entry here and one routing line in
   `AGENTS.md`.

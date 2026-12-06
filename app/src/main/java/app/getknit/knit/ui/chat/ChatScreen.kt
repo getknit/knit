@@ -335,6 +335,7 @@ import app.getknit.knit.ui.voice.rememberMicGate
 import app.getknit.knit.ui.voice.voiceTranscriptView
 import app.getknit.knit.update.AskState
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -6153,23 +6154,31 @@ private fun MicButton(
                             }
                             var locked = false
                             var cancelled = false
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                val dx = change.position.x - down.position.x
-                                val dy = change.position.y - down.position.y
-                                if (!locked && dy < -LOCK_SLOP_PX) {
-                                    locked = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-                                    onLock()
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    val dx = change.position.x - down.position.x
+                                    val dy = change.position.y - down.position.y
+                                    if (!locked && dy < -LOCK_SLOP_PX) {
+                                        locked = true
+                                        haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                                        onLock()
+                                    }
+                                    if (!locked && dx * towardStart > CANCEL_SLOP_PX) {
+                                        cancelled = true
+                                        haptics.performHapticFeedback(HapticFeedbackType.Reject)
+                                        onCancel()
+                                        break
+                                    }
+                                    if (!change.pressed) break
                                 }
-                                if (!locked && dx * towardStart > CANCEL_SLOP_PX) {
-                                    cancelled = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.Reject)
-                                    onCancel()
-                                    break
-                                }
-                                if (!change.pressed) break
+                            } catch (e: CancellationException) {
+                                // The button left the screen mid-hold, or its keys changed: no lift will reach it, so the
+                                // hold ends here as a lift would rather than record on with nothing left to stop it. A
+                                // locked recording keeps its bar's stop button.
+                                if (!locked) onStop()
+                                throw e
                             }
                             // Three ways out, and only one of them still has a finger on the glass:
                             //  - cancelled: the slide crossed the threshold while still pressed, so the

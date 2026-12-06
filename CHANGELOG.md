@@ -56,6 +56,12 @@ document:
 - After a call that never reached the other phone, Knit kept the microphone open until your next answered call
   or until Knit restarted, and Android showed it in use whenever Knit was on screen. It now closes when the
   call ends.
+- On a busy phone, a walkie press could leave the microphone open until Knit restarted, and every later press
+  then failed. The microphone now closes as soon as the press ends.
+- A voice note kept recording after you left its chat for another screen, Home or the lock screen, up to its
+  five-minute limit. Leaving the chat now stops it and keeps what you said for review.
+- If you muted a call while it rang and the other person called you at the same moment, the call that
+  connected was unmuted. It now stays muted.
 - With a LoRa radio, a private message could sit unsent for up to 15 minutes after Knit restarted, held for a
   relay the contact had never used. It now goes over LoRa, and that contact no longer shows as reachable
   through your relay.

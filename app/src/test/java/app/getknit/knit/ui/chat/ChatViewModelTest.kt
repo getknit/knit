@@ -696,6 +696,35 @@ class ChatViewModelTest {
             assertEquals(staged, vm.pendingAttachment.value)
         }
 
+    /**
+     * Leaving the chat mid-note (Home, the lock screen, another chat over it) stops the recorder and stages what was
+     * said, as the cap does (security shape 18): before, the recorder ran on behind the next screen until the cap. With
+     * no note being recorded, leaving touches the recorder not at all.
+     */
+    @Test
+    fun aNoteBeingRecordedStopsAndIsStagedWhenTheChatLeavesTheScreen() =
+        runTest {
+            val bytes = adts(frames = 32)
+            val staged = AttachmentStore.Ingested(hash = "left", mime = VoiceAudio.MIME)
+            coEvery { attachments.ingestVoice(bytes) } returns AttachmentStore.IngestResult.Success(staged, flagged = false)
+            val recorder = recorder(elapsedMs = MIN_VOICE_MS + 100, bytes = bytes)
+            val vm = recordingVm(recorder, mutableListOf())
+
+            vm.onChatBackground()
+            advanceUntilIdle()
+            coVerify(exactly = 0) { recorder.stop() }
+            verify(exactly = 0) { recorder.cancel() }
+
+            assertTrue(vm.startVoiceRecording(locked = true))
+            vm.onChatBackground()
+            // Not advanceUntilIdle: a recorder left running keeps its ticker, which never lets the scheduler go idle.
+            runCurrent()
+
+            assertNull("the recorder is gone once the chat leaves", vm.voiceRecording.value)
+            coVerify(exactly = 1) { recorder.stop() }
+            assertEquals(staged, vm.pendingAttachment.value)
+        }
+
     /** The cap's neighbour: just under five minutes, the recording runs on and the tick shows how long it is. */
     @Test
     fun aRecordingUnderTheCapRunsOn() =

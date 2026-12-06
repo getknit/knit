@@ -2,6 +2,7 @@ package app.getknit.knit.ui.call
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -26,6 +27,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -45,7 +47,8 @@ import java.util.Collections
  * [TalkPlayer] decodes can be held against what went in: the same pitch, the same length, at the walkie's bit rate,
  * every packet one 20 ms Opus frame and, where the encoder offers constant bitrate, one size (§2.7: a chunk's size must
  * say nothing about what was said). The second records from the microphone itself. The third arms the microphone
- * hands-free (C-3.11-11) on a file of two utterances and a click.
+ * hands-free (C-3.11-11) on a file of two utterances and a click. One more stalls a press's encoder and reads the
+ * platform's list of recordings to see the microphone close.
  *
  *     ./gradlew :app:pixel7api33DebugAndroidTest \
  *         -Pandroid.testInstrumentationRunnerArguments.class=app.getknit.knit.ui.call.WalkieOpusInstrumentedTest
@@ -147,6 +150,41 @@ class WalkieOpusInstrumentedTest {
         val heardMs = decode(burst).size * 1_000L / SttPolicy.SAMPLE_RATE
         val spokenMs = burst.size * FRAME_MS.toLong()
         assertTrue("decoded $heardMs ms of $spokenMs", heardMs in spokenMs - 100..spokenMs + 200)
+    }
+
+    /**
+     * A press whose encoder stalls ends its burst, and the microphone closes with it (security shape 18): before, the
+     * press loop read on with no burst to feed, the lift's stop waited on it for good, and every later press found the
+     * microphone busy. The oracle is the device's list of recordings, not the recorder's state: another app's recording
+     * can only hold it non-empty and turn the test red.
+     */
+    @Test
+    fun aPressWhoseEncoderStallsClosesTheMicrophone() {
+        assertTrue("a microphone", context.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE))
+        val audio = checkNotNull(context.getSystemService(AudioManager::class.java))
+        val recorder = TalkRecorder(scope)
+        val take = checkNotNull(runBlocking { recorder.start(headset = false) }) { "the microphone or the Opus encoder would not open" }
+        awaitRecording(audio, recording = true)
+
+        recorder.faultStall = true
+        awaitRecording(audio, recording = false)
+        assertFalse("the stall seam closed it, not a stall of its own", recorder.faultStall)
+        // The lift still returns, and the microphone is free for the next press.
+        runBlocking { withTimeout(LIFT_BUDGET_MS) { recorder.stop(take) } }
+        val next = checkNotNull(runBlocking { recorder.start(headset = false) }) { "the next press found the microphone busy" }
+        runBlocking { recorder.cancel(next) }
+        awaitRecording(audio, recording = false)
+    }
+
+    private fun awaitRecording(
+        audio: AudioManager,
+        recording: Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + AWAIT_MS
+        while (audio.activeRecordingConfigurations.isNotEmpty() != recording) {
+            assertTrue("recording=$recording after $AWAIT_MS ms", System.currentTimeMillis() < deadline)
+            Thread.sleep(POLL_MS)
+        }
     }
 
     /** Every packet is one 20 ms frame (what the player's timestamps count on) and fits a chunk's one-byte length. */
@@ -272,6 +310,7 @@ class WalkieOpusInstrumentedTest {
         const val MAX_PACKET = 255
         const val DECODE_CAP_MS = 10_000L
         const val PLAY_BUDGET_MS = 30_000L
+        const val LIFT_BUDGET_MS = 5_000L
 
         // Sized for a software-rendered emulator: a 2 s burst read at the microphone's pace.
         const val AWAIT_MS = 30_000L

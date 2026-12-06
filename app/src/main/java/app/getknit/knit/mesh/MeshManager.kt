@@ -7722,7 +7722,7 @@ class MeshManager(
     override suspend fun turnServers(
         peerId: String,
         pick: (List<String>) -> String?,
-    ): List<TurnServer> = scopeSync?.turnCredentials(peerId, pick).orEmpty().mapIndexed { asked, issue -> issue.toServer(asked) }
+    ): List<TurnServer> = scopeSync?.turnCredentials(peerId, pick).orEmpty().mapIndexedNotNull { asked, issue -> issue.toServer(asked) }
 
     /** [TurnSource]: a credential for the TURN server [entry] names, from a spool that lists it (C-7.6-54). */
     override suspend fun turnServerFor(
@@ -7730,8 +7730,9 @@ class MeshManager(
         entry: String,
     ): TurnServer? = scopeSync?.turnCredentialFor(peerId, entry)?.toServer(asked = 0)
 
-    private fun TurnIssue.toServer(asked: Int) =
-        TurnServer(urls = reply.urls, user = reply.user, pass = reply.pass, spoolHosts = hosts, asked = asked)
+    // Null for a credential with no URL libwebrtc would take: [TurnServer.fromSpool].
+    private fun TurnIssue.toServer(asked: Int): TurnServer? =
+        TurnServer.fromSpool(urls = reply.urls, user = reply.user, pass = reply.pass, spoolHosts = hosts, asked = asked)
 
     /** [TurnSource]: the STUN URIs every connected spool advertised in its HELLO (C-7.6-20); empty without the plane. */
     override fun stunUrls(): List<String> = scopeSync?.stunUrls().orEmpty()

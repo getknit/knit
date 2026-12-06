@@ -880,6 +880,8 @@ class CallManager(
             endLine(current, CallPayload.REASON_USER, current.phase, clock(), unreached = false).copy(reason = CallEndReason.GLARE),
         )
         val l = Live(p.id, sender, outgoing = false, startedAt = now, phase = CallPhase.Connecting, remoteOffer = sdp)
+        // The person's mute carries over: the call they muted while it rang is the call that connects (C-3.5-1).
+        l.muted = current.muted
         live = l
         l.answeredAt = now
         // The surviving offer's kind is the call's (§3.11): a walkie one connects at once, there being no media to wait on.
@@ -1035,6 +1037,7 @@ class CallManager(
         field.record(endLine(l, CallPayload.REASON_NO_ROUTE, l.phase, clock(), unreached = false))
         val w = Live(id = newId(), peerId = l.peerId, outgoing = true, startedAt = l.startedAt, phase = CallPhase.Calling)
         w.walkie = true
+        w.muted = l.muted
         live = w
         armRingOut(w)
         watchReach(w)

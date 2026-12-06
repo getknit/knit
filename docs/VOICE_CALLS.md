@@ -571,7 +571,7 @@ both:   Connected ─path lost→ Reconnecting ─ICE ok→ Connected
 | **C-3.3-6** | A caller that something reaches (C-3.3-5) but that has no `RINGING` 8 s in says it is waiting for the peer's phone. With no `RINGING` at its ring-out, the call ends `no_route`, since nothing shows the peer's phone rang. |
 | **C-3.3-7** | A callee whose person switched off incoming calls of the offer's kind (live or walkie, the Calls screen's two switches) answers `DECLINE rsn=timeout` at once, which the caller shows as "No answer", and does not alert, prefetch TURN or record a missed call, busy or not. A glare offer (C-3.5-1) is still taken. ADR 2026-10.fcrd. |
 | **C-3.3-8** | A callee with no network at all (no default network, validated or not) that cannot join the offer's Wi-Fi Direct group (no usable `dw`, or §3.10's join refused: Wi-Fi off, no permission, the radio held) answers a live `OFFER` `DECLINE rsn=no_route` at once, after the busy and glare answers, and does not alert, prefetch TURN or record a missed call. A walkie `OFFER` is never declined for it. ADR 2026-11.mfbq. |
-| **C-3.3-9** | A caller whose live call was placed without a kind (C-3.11-3), toward a peer carrying `CAP_WALKIE`, that gets `DECLINE rsn=no_route` before an `ANSWER` re-places it at once as a walkie session (§3.11) under a new `id`, sending no `CANCEL` and writing no record for the live attempt. It does so once per call. A call placed live on purpose ends `no_route`. ADR 2026-11.mfbq. |
+| **C-3.3-9** | A caller whose live call was placed without a kind (C-3.11-3), toward a peer carrying `CAP_WALKIE`, that gets `DECLINE rsn=no_route` before an `ANSWER` re-places it at once as a walkie session (§3.11) under a new `id`, keeping its mute, sending no `CANCEL` and writing no record for the live attempt. It does so once per call. A call placed live on purpose ends `no_route`. ADR 2026-11.mfbq. |
 
 > **What counts as reaching the peer (C-3.3-5).** Any one of these, read off state already in memory (`call/CallReach`,
 > `CallReachRule`), never on the inbound path:
@@ -619,7 +619,7 @@ Each side sends an `OFFER` to the other before seeing the other's offer.
 
 | ID          | Requirement                                                                                                                                                       |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **C-3.5-1** | The offer from the **lower node id** survives. The higher side MUST drop its own attempt without sending `CANCEL`, and MUST answer the surviving offer at once without alerting. |
+| **C-3.5-1** | The offer from the **lower node id** survives. The higher side MUST drop its own attempt without sending `CANCEL`, and MUST answer the surviving offer at once without alerting, keeping its person's mute: a call muted while it rang connects muted. |
 
 > **Why auto-answer.** Both users just asked to talk to each other. A `CANCEL` would race the surviving
 > offer and could suppress it on a peer that sees them out of order (C-3.4-3).
