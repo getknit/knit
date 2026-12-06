@@ -1024,6 +1024,23 @@ class CallManagerTest {
             assertTrue(alice.missed.isEmpty() && bob.missed.isEmpty())
         }
 
+    /**
+     * C-3.5-1 keeps the person's mute: Bob mutes his call while it rings, Alice's offer crosses it and survives, and the
+     * call Bob is answered into connects muted. Before, it started unmuted and sent what he had muted.
+     */
+    @Test
+    fun aCallMutedWhileItRangStaysMutedWhenGlareHandsItTheOtherOffer() =
+        runTest {
+            val (_, alice, bob) = pair()
+            alice.manager.start(BOB)
+            bob.manager.start(ALICE)
+            bob.manager.setMuted(true)
+            runCurrent()
+            assertEquals(alice.state!!.id, bob.state!!.id)
+            assertTrue("the surviving call is muted", bob.state!!.muted)
+            assertTrue("its microphone is off", bob.media.last.micOff)
+        }
+
     @Test
     fun aConnectionThatNeverComesUpEndsWithNoRoute() =
         runTest {
@@ -2129,6 +2146,19 @@ class CallManagerTest {
             runCurrent()
             assertEquals(CallPhase.Ended, alice.state!!.phase)
             assertEquals(2, alice.sent.size)
+        }
+
+    /** C-3.3-9's walkie keeps the mute the person set on the live attempt it replaces. */
+    @Test
+    fun aRePlacedWalkieKeepsTheMuteOfTheLiveAttempt() =
+        runTest {
+            val (_, alice, bob) = walkies(live = true, dropToWalkie = false)
+            bob.networked = false
+            assertNull(alice.manager.start(BOB))
+            alice.manager.setMuted(true)
+            runCurrent()
+            assertTrue(alice.state!!.walkie)
+            assertTrue("the walkie is muted", alice.state!!.muted)
         }
 
     /** C-3.3-9 is for a peer that runs the walkie: toward one that does not, the same refusal ends the call. */

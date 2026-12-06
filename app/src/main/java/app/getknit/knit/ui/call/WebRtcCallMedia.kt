@@ -140,28 +140,43 @@ internal class WebRtcCallMedia(
         synchronized(audioLock) {
             val a = audioFor(capture.choice.value.profile)
             // A C-7.6-54 move's fresh session opens beside the retired one, on the same module: it is the same call.
-            if (open.isEmpty()) {
+            val first = open.isEmpty()
+            if (first) {
                 a.tap.begin(a.profile.name.lowercase(), canSwitch = a.profile == CaptureProfile.STANDARD)
                 captions?.begin()
             }
-            WebRtcSession(
-                a.factory,
-                a.tap,
-                servers,
-                relayOnly,
-                direct,
-                link,
-                events,
-                scope,
-                log,
-                path,
-                captions,
-                field,
-                onClosed = ::closed,
-                onDisposed = ::disposed,
-            ).also {
-                open.add(it)
-                undisposed.add(it)
+            var opened: WebRtcSession? = null
+            try {
+                WebRtcSession(
+                    a.factory,
+                    a.tap,
+                    servers,
+                    relayOnly,
+                    direct,
+                    link,
+                    events,
+                    scope,
+                    log,
+                    path,
+                    captions,
+                    field,
+                    onClosed = ::closed,
+                    onDisposed = ::disposed,
+                ).also {
+                    open.add(it)
+                    undisposed.add(it)
+                    opened = it
+                }
+            } finally {
+                // A session that threw while it was built (a configuration libwebrtc refused) never reaches [open], so
+                // nothing will close it: what this open began ends here, and the module goes once nothing holds it.
+                if (opened == null) {
+                    if (first) {
+                        a.tap.end()
+                        captions?.end()
+                    }
+                    releaseLater()
+                }
             }
         }
 
@@ -623,16 +638,33 @@ private class WebRtcSession(
                 preferred = it
             }
         }
-        pc = checkNotNull(factory.createPeerConnection(config, observer)) { "no peer connection" }
-        pc.addTrack(track, listOf("knit"))
-        log(
-            "webrtc: opened (${servers.iceSummary()}, relay=$relayOnly, direct=$direct" +
-                (if (tlsUnchecked) ", turns unchecked" else "") +
-                (if (prune) "" else ", prune off") +
-                (if (followPath) ", prefer ${preferred?.name?.lowercase() ?: "pending"}" else "") + ")",
-        )
-        // Also fires at once with the current default: the first call of a process gets its preference here.
-        pathWatch = if (followPath) path.watch(::onDefaultNetwork) else null
+        pc = factory.createPeerConnection(config, observer) ?: run {
+            // Refused: nothing will close a session that never opened, so its source and track are freed here.
+            track.dispose()
+            source.dispose()
+            error("no peer connection")
+        }
+        // Past here too, a throw leaves a session nobody closes: what it built is disposed before the open gives up, so
+        // the factory is never freed under a live connection.
+        var ready = false
+        pathWatch =
+            try {
+                pc.addTrack(track, listOf("knit"))
+                log(
+                    "webrtc: opened (${servers.iceSummary()}, relay=$relayOnly, direct=$direct" +
+                        (if (tlsUnchecked) ", turns unchecked" else "") +
+                        (if (prune) "" else ", prune off") +
+                        (if (followPath) ", prefer ${preferred?.name?.lowercase() ?: "pending"}" else "") + ")",
+                )
+                // Also fires at once with the current default: the first call of a process gets its preference here.
+                (if (followPath) path.watch(::onDefaultNetwork) else null).also { ready = true }
+            } finally {
+                if (!ready) {
+                    pc.dispose()
+                    runCatching { track.dispose() }
+                    source.dispose()
+                }
+            }
     }
 
     // The peer's audio track has arrived: its decoded audio, as it plays, to a captions source of this session's own.
@@ -783,20 +815,29 @@ private class WebRtcSession(
             if (closed) return
             closed = true
         }
-        pathWatch?.close()
-        onClosed(this)
+        // The steps before the dispose only tidy, so none of them may stop it: a session left undisposed holds the
+        // module, and its recorder, for the rest of the process. The factory hears of the dispose only once it is done,
+        // so it is never freed under a live connection.
+        tidy { pathWatch?.close() }
+        tidy { onClosed(this) }
         gathered.complete(Unit)
         // What this phone held of the TURN server's quota when the call ended (C-7.6-26).
-        log("webrtc: ${relays.summary()}")
-        synchronized(sinkLock) {
-            sinkClosed = true
-            heard.also { heard = null }
-        }?.let { (remote, sink) -> remote.removeSink(sink) }
+        tidy { log("webrtc: ${relays.summary()}") }
+        tidy {
+            synchronized(sinkLock) {
+                sinkClosed = true
+                heard.also { heard = null }
+            }?.let { (remote, sink) -> remote.removeSink(sink) }
+        }
         // dispose() closes the connection and its senders; the source is ours to free.
         pc.dispose()
         source.dispose()
         log("webrtc: closed")
         onDisposed(this)
+    }
+
+    private inline fun tidy(step: () -> Unit) {
+        runCatching(step).onFailure { log("webrtc: close step failed: ${it.javaClass.simpleName}") }
     }
 
     /**

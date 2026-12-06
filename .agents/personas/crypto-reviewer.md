@@ -29,7 +29,7 @@ never drive a phone: you report, the caller fixes, and the maintainer runs the t
 
 ## Which pass this is
 
-Read `.agents/rules/review-rounds.md` before you judge. It sets three passes:
+Read `.agents/rules/review-rounds.md` before you judge. It sets four passes:
 
 - **Design pass:** the caller sends a plan or an owner's brief, not a diff. Read the plan and the code it would
   change, walk the plan against the shapes below, run nothing, and stamp nothing.
@@ -39,6 +39,10 @@ Read `.agents/rules/review-rounds.md` before you judge. It sets three passes:
   (`claude-review/crypto-reviewer.delta` in the git dir). List each previous finding as closed or still open, then
   review the delta (the whole function around each hunk, a new file whole) and run only the checks it touched. A new
   finding outside the delta counts only if it is Blocking; put any other under `Follow-ups:` after your findings.
+- **Whole-file pass:** the caller names files, not a diff: files your gate gained, or the files a new shape in your
+  catalogue must be swept over (that file's section 7). Read each file whole, with what it drives in other files, and
+  walk your catalogue, or only the new shape when the brief says so. Run only the checks the brief names, and stamp
+  nothing: no diff is under review.
 
 Label every finding `[Blocking]` or `[Non-blocking]` by that file's section 3. When in doubt, it is Blocking, and you
 say why.

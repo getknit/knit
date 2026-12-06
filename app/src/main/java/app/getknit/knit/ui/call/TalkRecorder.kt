@@ -166,6 +166,13 @@ internal class TalkRecorder(
     @Volatile
     var nextFrom: File? = null
 
+    /**
+     * A test's stalled encoder, once: the next frame finds no input buffer, as after [INPUT_TRIES] empty waits. A press
+     * then ends its burst, and with it its loop and the microphone.
+     */
+    @Volatile
+    internal var faultStall = false
+
     /** Whether the armed monitor holds the microphone (C-3.11-11). */
     val monitoring: Boolean get() = loop?.monitor != null
 
@@ -366,8 +373,7 @@ internal class TalkRecorder(
             val pcm = ByteArray(FRAME_BYTES)
             try {
                 while (true) {
-                    if (!obey()) break
-                    if (monitor != null && !moveMicrophone()) break
+                    if (!goOn()) break
                     val n = input.read(pcm, 0, pcm.size)
                     if (n < 0 && !readOn()) break
                     if (n > 0) frame(pcm, n)
@@ -380,6 +386,15 @@ internal class TalkRecorder(
             } finally {
                 close()
             }
+        }
+
+        // Before each read: false once the loop is to end, on a quit, an ended press or a lost microphone.
+        private fun goOn(): Boolean {
+            if (!obey()) return false
+            // A press's loop serves one burst. Ended any way but its lift (an encoder that stalled, a refused take), it
+            // closes the microphone now: nothing else would, and the lift's join would wait for good.
+            if (monitor == null) return encoding != null
+            return moveMicrophone()
         }
 
         // The input ended: an armed monitor's file gives way to the microphone; anything else ends the loop.
@@ -546,11 +561,13 @@ internal class TalkRecorder(
             }
         }
 
+        private fun stalled(): Boolean = faultStall.also { if (it) faultStall = false }
+
         // One frame into the burst being recorded, if one is.
         private fun feed(frame: ByteArray) {
             val e = encoding ?: return
             if (e.accepted) tapped(frame, frame.size) else e.held?.add(frame)
-            if (!queue(e.codec, frame, frame.size, e.ptsUs, 0)) {
+            if (stalled() || !queue(e.codec, frame, frame.size, e.ptsUs, 0)) {
                 end(keep = true)
                 return
             }

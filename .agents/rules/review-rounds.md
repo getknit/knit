@@ -101,3 +101,26 @@ owner write more code.
   across a memo after a cut or restarts a node beside a board or a link plane, gets its changed methods swept at
   `--runs 200` or more as well: twenty runs see a 1-in-200 flake about one time in ten (the mesh-lab-reviewer's
   "Size the sweep to the risk").
+
+## 7. A whole-file pass reads code no diff brought
+
+The gate shows a reviewer only what changes. Code that was already there when its reviewer arrived, or when its
+catalogue learned a shape, is read by nobody until some diff happens to touch it.
+
+- A **whole-file pass** is owed:
+  - when a reviewer gains a path: a new persona, or a path added to its line in `review-gate.conf`. Each file already
+    under that path gets one, with the full catalogue;
+  - when a shape joins a catalogue: the reviewer sweeps every file the shape could live in for that shape alone, its
+    gated files and any outside its gate that the shape names (the security reviewer's shape 18 names every file that
+    opens a capture).
+- The change that adds the path or the shape asks for the pass, and the main session spawns it. The brief names the
+  files and the trigger. The reviewer reads each file whole with what it drives, labels each finding as in section 3,
+  runs only the checks the brief names, and stamps nothing: the gate watches diffs, and none is under review.
+- Its findings are against code that already ships, so they open no round. Each blocking finding becomes its own
+  fix, with the usual full pass, or an issue per `.agents/rules/issues.md`; the maintainer chooses. The non-blocking
+  ones go to the maintainer as follow-ups.
+
+Why it exists: 9585238. `ui/call/WebRtcCallMedia.kt` joined the security reviewer's gate on 2026-11-01 (f85acb1a2),
+three weeks after its audio module was designed (236f56b5d, 8d87dbd92), when no reviewer covered calls at all. Only a
+detekt cleanup touched the file afterwards, so no reviewer ever read the design. A call that never connected held the
+microphone open from 2.11.0 to 2.14.0-alpha.1, until the next connected call or the end of the process.
