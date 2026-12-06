@@ -26,7 +26,7 @@ import app.getknit.knit.mesh.protocol.BodyStyle
 
 /** A conversation participant. [ME] is the local profile; the rest map to the stable demo node ids in
  *  [DemoSeeder] (so [DemoSeeder.ONLINE_NODE_IDS] and the fake transport stay theme-independent). */
-enum class Slot { ME, SAM, DANI, THEO, PRIYA, JONAS, LENA, JONAS_TWO, RIVER, NOAH, MARLO }
+enum class Slot { ME, SAM, DANI, THEO, PRIYA, JONAS, LENA, JONAS_TWO, RIVER, NOAH, MARLO, MILA }
 
 /** A reaction left on a message: who reacted, the emoji, and how long ago. */
 data class DemoReaction(
@@ -258,12 +258,19 @@ data class DemoScenario(
      * a build with direct links (`BuildConfig.DIRECT_LINKS`, see [forBuild]), which no shipped build is yet.
      */
     val linked: List<DemoMsg> = emptyList(),
+    /**
+     * A DM that is mostly pictures ([Slot.MILA]), for the borderless-media capture (ADR 2026-12.k5bq): a photo with no
+     * caption (the time on the picture), a link card, and one of ours with its read tick on the picture. Joined to the
+     * DMs in every build ([forBuild]), since the layout ships without a flag, but kept apart from [dms] so the trailer
+     * director, which seeds [dms] alone, keeps its chat list as it was.
+     */
+    val media: DemoThread? = null,
 )
 
 /**
  * This scenario as the running build can show it: [DemoScenario.translated] joins the DMs where translation is built in,
- * and [DemoScenario.linked] joins the verified contact's DM where direct links are. A listing build (neither flag) seeds
- * exactly what it always has, so the store captures never show a feature the shipped app lacks.
+ * and [DemoScenario.linked] joins the verified contact's DM where direct links are, so the store captures never show a
+ * feature the shipped app lacks. [DemoScenario.media] joins in every build: it carries no flagged feature.
  */
 fun DemoScenario.forBuild(
     translate: Boolean = BuildConfig.TRANSLATE,
@@ -276,9 +283,10 @@ fun DemoScenario.forBuild(
             dms
         }
     return copy(
-        dms = withLinks + listOfNotNull(translated?.takeIf { translate }),
+        dms = withLinks + listOfNotNull(translated?.takeIf { translate }, media),
         translated = null,
         linked = emptyList(),
+        media = null,
     )
 }
 
@@ -362,6 +370,7 @@ private val HIKING_SCENARIO =
                 DemoPeer(Slot.RIVER, "River Salas", "Just got here"),
                 DemoPeer(Slot.NOAH, "Noah Adeyemi", "Ridge run 2026"),
                 DemoPeer(Slot.MARLO, "Marlo K.", ""),
+                DemoPeer(Slot.MILA, "Mila Novak", "Out for the light 📷"),
             ),
         nearby =
             listOf(
@@ -614,6 +623,34 @@ private val HIKING_SCENARIO =
                 DemoMsg("demo-dm-dani-8", Slot.ME, "Here it is 🏔️", 60, image = "summit", via = DeliveryPlane.DirectLink),
                 DemoMsg("demo-dm-dani-9", Slot.DANI, "Wow. That one's going on my wall.", 58, via = DeliveryPlane.DirectLink),
             ),
+        // The borderless-media capture (`dm-photos`): her photo with no caption wears its time on the picture, her link
+        // card's picture runs to the bubble's edges, and our camp photo carries the read tick on it. Older than the
+        // group's newest line, so the thread is the chat list's last row.
+        media =
+            DemoThread(
+                Slot.MILA,
+                read = true,
+                messages =
+                    listOf(
+                        DemoMsg("demo-dm-mila-1", Slot.ME, "Did you make it up to the lake?", 190),
+                        DemoMsg("demo-dm-mila-2", Slot.MILA, "Just before the cloud came in", 162),
+                        DemoMsg("demo-dm-mila-3", Slot.MILA, "", 161, image = "lake"),
+                        DemoMsg(
+                            "demo-dm-mila-4",
+                            Slot.MILA,
+                            "An hour past the falls: https://trails.getknit.app/ridge-loop",
+                            160,
+                            link =
+                                DemoLink(
+                                    url = "https://trails.getknit.app/ridge-loop",
+                                    title = "Ridge Loop — conditions & closures",
+                                    description = "Bridge out at the falls; upper loop open. Updated this morning by the ranger station.",
+                                    image = "ridge-card",
+                                ),
+                        ),
+                        DemoMsg("demo-dm-mila-5", Slot.ME, "", 150, image = "camp", readBy = listOf(Slot.MILA)),
+                    ),
+            ),
         meshRoom =
             listOf(
                 // A stranger's radio, named by the board's NodeDB, three hops out: the ordinary case, and the
@@ -708,6 +745,7 @@ private val FESTIVAL_SCENARIO =
                 DemoPeer(Slot.RIVER, "Wren Halvorsen", "First burn"),
                 DemoPeer(Slot.NOAH, "Cass Ibarra", "Sunrise bike posse"),
                 DemoPeer(Slot.MARLO, "Marlo K.", ""),
+                DemoPeer(Slot.MILA, "Juno Park", "Shooting the playa 📷"),
             ),
         nearby =
             listOf(
@@ -954,6 +992,40 @@ private val FESTIVAL_SCENARIO =
                 DemoMsg("fest-dm-luna-7", Slot.DANI, "Back in the city 😢 send me the dragon?", 62, via = DeliveryPlane.DirectLink),
                 DemoMsg("fest-dm-luna-8", Slot.ME, "Here you go 🐉", 60, image = "dragon", via = DeliveryPlane.DirectLink),
                 DemoMsg("fest-dm-luna-9", Slot.DANI, "Instant wallpaper. Miss you all already.", 58, via = DeliveryPlane.DirectLink),
+            ),
+        // The borderless-media capture, festival side: the same shape as the hiking thread.
+        media =
+            DemoThread(
+                Slot.MILA,
+                read = true,
+                messages =
+                    listOf(
+                        DemoMsg("fest-dm-juno-1", Slot.ME, "Did you get out to the deep playa?", 190),
+                        DemoMsg("fest-dm-juno-2", Slot.MILA, "Right as the lights came on", 162),
+                        DemoMsg("fest-dm-juno-3", Slot.MILA, "", 161, image = "dragon"),
+                        DemoMsg(
+                            "fest-dm-juno-4",
+                            Slot.MILA,
+                            "Catching this one at dawn: https://playa.getknit.app/sunrise-sets",
+                            160,
+                            link =
+                                DemoLink(
+                                    url = "https://playa.getknit.app/sunrise-sets",
+                                    title = "Sunrise Sets — the whole week",
+                                    description = "Every dawn set on the playa, camp by camp, with the walk time from center camp.",
+                                    image = "sunrise-card",
+                                ),
+                        ),
+                        DemoMsg(
+                            "fest-dm-juno-5",
+                            Slot.ME,
+                            "",
+                            150,
+                            image = "playamagic",
+                            imageMime = "image/webp",
+                            readBy = listOf(Slot.MILA),
+                        ),
+                    ),
             ),
         meshRoom =
             listOf(

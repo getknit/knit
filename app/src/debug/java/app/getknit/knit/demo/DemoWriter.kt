@@ -423,6 +423,7 @@ class DemoWriter(
             Slot.RIVER -> DemoSeeder.RIVER
             Slot.NOAH -> DemoSeeder.NOAH
             Slot.MARLO -> DemoSeeder.MARLO
+            Slot.MILA -> DemoSeeder.MILA
         }
 
     /** The display name of a [Slot]: the local profile name for [Slot.ME], else the peer's scenario name. */
