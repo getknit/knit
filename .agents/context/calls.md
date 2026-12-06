@@ -98,8 +98,10 @@ lines.
   the audio module in `WebRtcCallMedia`, `call/TalkCapture` or the `call_capture_` keys:** READ ADR 2026-10.kw29 (and
   79yb's thirteenth amendment: the walkie's phone microphone follows the same profile) and `docs/VOICE_CALLS.md`
   C-3.13-12/13 — a generic image (and a phone where a call went silent) records calls from `VOICE_RECOGNITION` with
-  WebRTC's own canceller, the module is rebuilt per profile between calls only, and the tap watches every 10 ms buffer
-  and moves a call whose path hands it only zeros onto its own recorder mid-call.
+  WebRTC's own canceller, the module is released once no session or probe holds it (`releaseIdle`, the ADR's 2026-12-05
+  amendment: a call that never connected left its recorder running) and built fresh for the next call, never swapped
+  under an open one, and the tap watches every 10 ms buffer and moves a call whose path hands it only zeros onto
+  its own recorder mid-call.
   **Before touching `call/OverridingTurnSource`, `CustomIce` / `OwnIceServers` / `TurnUrls`, `call/IceProbe`
   (`WebRtcCallMedia.probe`), `data/settings/OwnIceStore`, the `calls_stun_` / `calls_turn_` keys or `ui/callsettings/`:**
   READ ADR 2026-10.mr88 and `docs/VOICE_CALLS.md` §3.14 — the person's own STUN and TURN each replace the spools' for

@@ -23,6 +23,7 @@ import app.getknit.knit.fieldlog.FieldEvent
 import app.getknit.knit.fieldlog.FieldRecorder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -57,7 +58,8 @@ import kotlin.coroutines.resume
 /**
  * [CallMedia] over libwebrtc (experimental, `LIVE_CALLS_WIRED` — the library is packaged only there): one audio-only
  * Unified Plan peer connection per call, Opus over DTLS-SRTP, bundled and RTCP-muxed (C-3.7-4). The factory and its
- * audio device module are built on the first call and kept for the process. Its audio goes where Telecom routes the
+ * audio device module are built for a call and released once no session or probe holds them ([releaseIdle], ADR
+ * 2026-10.kw29's 2026-12-05 amendment), so no call means no microphone. Its audio goes where Telecom routes the
  * call (§3.13, [TelecomCalls]): the module plays and records on the voice-communication usage, which follows the call's
  * endpoint, so nothing here sets a route, a mode or focus.
  *
@@ -120,8 +122,12 @@ internal class WebRtcCallMedia(
     // Probes running now (under [audioLock]): their factory is not swapped under them, as an open call's is not.
     private var probes = 0
 
-    // The sessions open now, newest last: a glare's dropped one can close after its replacement opened.
+    // The sessions open now, newest last: a C-7.6-54 move's retired one can close after its replacement opened.
     private val open = CopyOnWriteArrayList<WebRtcSession>()
+
+    // Under [audioLock]: every session from its open until its connection is disposed. A closing session leaves [open]
+    // before its connection goes, so this, not [open], says whether the factory is still in use.
+    private val undisposed = HashSet<WebRtcSession>()
     private val path = DefaultPath(context.applicationContext)
 
     override fun open(
@@ -129,29 +135,35 @@ internal class WebRtcCallMedia(
         relayOnly: Boolean,
         direct: Boolean,
         events: (MediaEvent) -> Unit,
-    ): CallSession {
-        val a = audioFor(capture.choice.value.profile)
-        // A glare's replacement opens beside the dropped session on the same module: the call is the same call.
-        if (open.isEmpty()) {
-            a.tap.begin(a.profile.name.lowercase(), canSwitch = a.profile == CaptureProfile.STANDARD)
-            captions?.begin()
+    ): CallSession =
+        // Under [audioLock] until the session is in [open], so an idle release never frees the factory it opens on.
+        synchronized(audioLock) {
+            val a = audioFor(capture.choice.value.profile)
+            // A C-7.6-54 move's fresh session opens beside the retired one, on the same module: it is the same call.
+            if (open.isEmpty()) {
+                a.tap.begin(a.profile.name.lowercase(), canSwitch = a.profile == CaptureProfile.STANDARD)
+                captions?.begin()
+            }
+            WebRtcSession(
+                a.factory,
+                a.tap,
+                servers,
+                relayOnly,
+                direct,
+                link,
+                events,
+                scope,
+                log,
+                path,
+                captions,
+                field,
+                onClosed = ::closed,
+                onDisposed = ::disposed,
+            ).also {
+                open.add(it)
+                undisposed.add(it)
+            }
         }
-        return WebRtcSession(
-            a.factory,
-            a.tap,
-            servers,
-            relayOnly,
-            direct,
-            link,
-            events,
-            scope,
-            log,
-            path,
-            captions,
-            field,
-            onClosed = ::closed,
-        ).also(open::add)
-    }
 
     private fun closed(session: WebRtcSession) {
         open.remove(session)
@@ -159,6 +171,35 @@ internal class WebRtcCallMedia(
             audio?.tap?.end()
             captions?.end()
         }
+    }
+
+    /** [session]'s connection and source are freed: it no longer uses the factory. */
+    private fun disposed(session: WebRtcSession) {
+        synchronized(audioLock) { undisposed.remove(session) }
+        releaseLater()
+    }
+
+    // Off the caller's thread: a hang-up closes the session on Main, and the factory's dispose joins its threads and
+    // the module's record thread. A late release is safe, since [releaseIdle] checks again under [audioLock].
+    private fun releaseLater() {
+        scope.launch(Dispatchers.Default) { releaseIdle() }
+    }
+
+    /**
+     * With no session undisposed and no probe running, frees the audio module and its factory, so no call means no
+     * microphone. A session that closed before it ever connected leaves the module's recorder running (the native
+     * side started it at open and never asks it to stop), so closing the connection alone is not enough. The next
+     * call builds a fresh module. Runs once a session's connection is disposed, and after each probe.
+     */
+    private fun releaseIdle() {
+        synchronized(audioLock) {
+            if (undisposed.isNotEmpty() || probes > 0) return
+            val idle = audio ?: return
+            audio = null
+            idle.factory.dispose()
+            idle.module.release()
+        }
+        log("webrtc: audio module released")
     }
 
     /**
@@ -169,7 +210,7 @@ internal class WebRtcCallMedia(
         synchronized(audioLock) {
             initialized
             val current = audio
-            val held = open.isNotEmpty() || probes > 0
+            val held = undisposed.isNotEmpty() || probes > 0
             if (current != null && (current.profile == wanted || held)) return current
             current?.let {
                 it.factory.dispose()
@@ -236,6 +277,7 @@ internal class WebRtcCallMedia(
             }.also { log("webrtc: probe stun ${it.stun}, turn ${it.turn}") }
         } finally {
             synchronized(audioLock) { probes-- }
+            releaseLater()
         }
     }
 
@@ -319,7 +361,7 @@ internal class WebRtcCallMedia(
 
     /** A trial's dead standard path (`…debug.CALL --es op capture --es fault silence`): the module's buffers zeroed. */
     var faultSilence: Boolean
-        get() = audio?.tap?.faultSilence == true
+        get() = audio?.tap?.faultSilence ?: pendingFault
         set(value) {
             pendingFault = value
             audio?.tap?.faultSilence = value
@@ -419,7 +461,10 @@ private class WebRtcSession(
     private val path: DefaultPath,
     private val captions: CallCaptioner?,
     field: FieldRecorder,
+    // Told first, before the connection goes: the call is over and the microphone's buffers belong to no call.
     private val onClosed: (WebRtcSession) -> Unit,
+    // Told last, once the connection and the source are freed: nothing of this session uses the factory any more.
+    private val onDisposed: (WebRtcSession) -> Unit,
 ) : CallSession {
     // Two locks, because libwebrtc's observer runs on its signaling thread and a getStats or setConfiguration call
     // blocks the caller until that thread has run it. [lock] keeps the description's bookkeeping (the late and group
@@ -751,6 +796,7 @@ private class WebRtcSession(
         pc.dispose()
         source.dispose()
         log("webrtc: closed")
+        onDisposed(this)
     }
 
     /**

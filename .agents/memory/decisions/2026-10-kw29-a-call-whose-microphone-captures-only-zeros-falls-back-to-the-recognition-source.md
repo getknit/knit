@@ -56,3 +56,34 @@ the Pixel switched about 3 s into `…debug.CALL --es op capture --es fault sile
 that `end()` runs before the module stops recording: a switched call's hang-up reopened the tap's recorder and spun the
 record thread into a stale DEAD. The tap now keeps the call (`calling`) apart from the switch (`external`), opens
 nothing and judges nothing past the end, and paces the module's thread until it stops.
+
+## Amendment 2026-12-05 — the module is released once no session holds it
+
+The decision kept one audio module and factory alive between calls, rebuilt only when the profile changed. A session
+that closes before it ever connects leaves that module's recorder running: the native side starts recording at open,
+and closing the peer connection never asks it to stop. On 2026-12-05 a Pixel 7's 1:1 call to a phone whose Knit was
+force-stopped ended `NO_ROUTE` at Calling after 16 s, and its `VOICE_COMMUNICATION` record ran for 7.5 hours, silenced
+while Knit was in the background and live again each time it came to the foreground, until the process died. The next
+connected call reuses the running recorder and stops it at its own hang-up, so a hang-up after a connected call never
+showed the fault. The webrtc-sdk build's `requestStopRecording()` cannot stop it: it stops only what the client started,
+not what the native side asked for.
+
+So `WebRtcCallMedia.releaseIdle` disposes the factory and releases the module once no session is undisposed and no
+probe runs. It is asked after each session's connection is freed (`WebRtcSession.close`'s `onDisposed`, after
+`pc.dispose()`) and after each probe, on `Dispatchers.Default`: a hang-up closes the session on Main, and the dispose
+joins the factory's threads and the record thread. It decides on sessions not yet disposed, not on the open list,
+since a closing session leaves that list before its connection goes, and `audioFor` asks the same before it swaps a
+profile.
+`open` holds `audioLock` until the session is counted, so a release never frees the factory a new session is opening on.
+The next call builds a fresh module. The tap's `end()` still runs first (`onClosed`), before the module stops recording.
+
+Emulator trial 2026-12-05, two `Knit_Mesh_BT` (API 36) instances: before the change, a live call to a force-stopped
+contact ended `NO_ROUTE` after 16 s and `dumpsys audio` still showed Knit's record active and not silenced a minute
+later, with `RECORD_AUDIO` running. After it, `stopRecording` comes 1 ms after `webrtc: closed`, and connected calls
+both ways capture (`call capture: LIVE`) and leave no record behind.
+
+Device trial 2026-12-06 on a Pixel 8 (Android 17), the change over main `bd665987b`. A live call to a retired contact
+ended `NO_ROUTE` after 16 s: `stopRecording` came 2 ms after the end, the record stopped, and the module was released.
+A second call hung up at Calling did the same. The Calls screen's Test, run against an unroutable STUN address, built
+the module without starting the recorder and released it 8 ms after the probe's answer. `dumpsys audio` showed no
+Knit record after each step. Connected calls were left to the emulator trial above.
