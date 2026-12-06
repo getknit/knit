@@ -226,7 +226,9 @@ class PqKeysLabTest {
         lab.awaitAcquainted(alice, bob, ray)
         assertTrue("bob never asked alice at the link-up", lab.tryAwait(1) { asksOfAlice() })
         assertEquals("one ask at the link-up: ${bob.transport.keyAsks}", 1, asksOfAlice())
-        lab.link(bob, carol)
+        // Carol's relay of the v2 flood is scheduled after her pin and fires 0–150 ms later in real time (later under load),
+        // naming whoever is linked then: the air loses it, as for Ray. Her answers to Bob's asks (relay=false) still cross.
+        lab.link(bob, carol) { carol.transport.lossy(bob.transport) { it.relay && it.isPqKeysFrom(alice) } }
         lab.awaitAcquainted(alice, bob, carol, ray)
         assertEquals("carol's link-up asks nothing of alice: ${bob.transport.keyAsks}", 1, asksOfAlice())
         assertEquals(
