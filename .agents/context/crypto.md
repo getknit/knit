@@ -661,9 +661,16 @@ LoRa plane (2026-09.ggq4).
   (which outlives a pool-evicted frame; with none held the floor's own version is that frame re-served, and re-pins:
   `PeerPqRepository.staleFor`, shared law since revision 10); a sender outside the keep set gets one newer frame an hour (`PQKEYS_SENDER_FLOOR`) before any verify; the signed
   bytes are rebuilt from the **pinned** bundle; the pin and frame land in one write that re-reads the pin. The pin cap
-  evicts pins with no `peers` row first, never a kept one; the pool scans only when its running total passes the cap. No `PQKEYS_*` refusal is reset-triggering. The lock
-  keeps `CAP_PQ` sticky for anyone and, for a pinned peer, the ratchet bits and the X25519 prekey pin (reversing FSR §2.1
-  for it). An answer reuses its flood's id, so a `pqkeys` id dropped unread (sender unpinned, post-quantum off) is reopened
+  evicts pins with no `peers` row first, never a kept one (pins stay untiered). The serve frames sit in three tiers
+  (revision 39, `PeerPqRepository.ServeTier`, from `PqKeepSet.serveTier`): a direct contact's (`PqKeepSet.direct`, the
+  DM half: accepted, verified or written to) is never evicted; a peer kept only through a group roster has its own tier
+  capped at `ROSTER_MAX_BYTES` (2 MiB), oldest first; anyone else's is in the pool (`POOL_MAX_BYTES`), strangers before
+  peers on a live link (`transport.neighbors`, the caller's snapshot), oldest first within each. The two caps are
+  independent, and each tier scans only when its own running total passes its cap. A full owed table
+  (`PqOwedResets`) gives a roster-only debt up to a direct contact's (§8, revision 39). No `PQKEYS_*` refusal is reset-triggering. The lock
+  keeps `CAP_PQ` sticky for anyone and, for a pinned peer in the keep set (revision 10; read before the row's transaction
+  and handed to `storeProfileRow` as `kept`), the ratchet bits and the X25519 prekey pin (reversing FSR §2.1 for it): a
+  pinned stranger's profile still clears them. An answer reuses its flood's id, so a `pqkeys` id dropped unread (sender unpinned, post-quantum off) is reopened
   at the router when its sender is wanted (so are the ids of clock-refused and evicted frames). `PqDropped` notes only
   frames of `pqkeys` size, keeps a sender's first four ids within the `SeenSet` window, and never evicts a live entry for
   a new sender. Regression: `PqKeysInboundTest`, `InboundPipelineTest`'s `…Pqkeys…` and
@@ -683,10 +690,20 @@ LoRa plane (2026-09.ggq4).
   root and staleness checks (never a remnant read), and a v1 DM to us; a refusal counts `pqDowngradeRefused` and, signed,
   live and in era, sends the v4 reset at once within the 6 h floor (`lastUnreadableResetAt`, which the re-root never
   writes), or raises one want when not ready. The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
-  reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11); a responder re-roots only once its clock
-  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`), and only a proven, kept asker gets others'
+  reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11; see below for revision 37's split); a responder re-roots only once its clock
+  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`); the next-seal re-root rides only a DM the user
+  sends or `flushPendingFor`'s waiting DM, never `MeshManager.reseal`'s re-seals (`resealAndFlood`'s `reRoot`, revision
+  10); `resetPlan` judges our own pending init toward a ready peer in revision 37's order, ahead of the after-wipe rule — a
+  superseded `pkid` or `kpkid` re-roots at once (`prekeySuperseded`), our own pending classical reset inside the reset
+  floor declines any cause, then a classical init re-roots, never marked — `remarkPlan` (`REMARK_OWN` / `RESEND_OWN`)
+  follows the same order except rule 1, where a superseded prekey waits for `restoreReRoot`'s own floor and cap (dgj2,
+  revision 40); a race lost over our own pending re-root, or over §9's pending classical reset (a restore's marked first
+  contact included), re-seals the window whatever the previous-root slot holds (`RatchetEngine.loseReSeals`,
+  `ownPendingClassicalReset`, revisions 37 and 40), a race won only while its drained root leaves the slot and no peer
+  init is anchored (`keepReSeals`); and only a proven, kept asker gets others'
   `pqkeys` (`KeyExchange.answerPq`, revision 12). The stage 3 lab's findings: a reset of any cause toward a `CAP_PQ`
-  or pinned peer (`sealResetDm`'s `pqCapable`) numbers past `highestLocalEpoch` and keeps receive state as the re-root
+  or pinned peer (`sealResetDm`'s `pqCapable`, or the raw pin `pqPeer(…).locked`, never the keep-set-bound lock) numbers
+  past `highestLocalEpoch` and keeps receive state as the re-root
   does — a locked peer that refused it seals on the replaced root against our old epochs — while a classical peer keeps
   ADR 027's restart at 1 and purge; `RatchetRepository.sweepLocalEpochs` retires nothing by the acked-past rule while a
   `prevRoot` drains; abandoning our own classical init re-holds and flushes the ✓✓ that rode it
@@ -704,7 +721,12 @@ LoRa plane (2026-09.ggq4).
   (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
   before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
   group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
-  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`), which also retries the owed reset first, forced, as the
+  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`); a release declined for a reason that will clear (our own
+  reset inside its floor, no usable prekey, a failed send: `InboundPipeline.sendSessionResetTyped`'s `ResetSend.Kind`, from
+  `RatchetSessions.DeclineKind`) keeps the hold, retried on the next trigger and by `pqReRootTick` after the owed retries
+  from a retry-not-before backing off 60 s doubling to 6 h (`MeshManager.sendTakenRestoreReset`, `restoreResetRetries`);
+  the pass retries only a hold that declined, never a fourth trigger; a decline because a reset already went ends it
+  (revision 38), which also retries the owed reset first, forced, as the
   pin does: an accept pass landing after the pin would otherwise send the restore's marker ahead of the pin's retry and
   floor the owed v4 reset 6 h. F4 (revisions 22, 25–33): a locked peer's unflagged
   classical follow-up is read read-only at all three refusal sites (`RatchetEngine.lockedRemnantCandidates`,
@@ -718,8 +740,10 @@ LoRa plane (2026-09.ggq4).
   post-quantum init is unconfirmed (revision 30); a confirmed root we initiated goes through `isLiveEvidence`, so a wiped
   peer's flagged classical reset with no follow-up still gets our v4 reset. The remnant's run swaps `isLiveEvidence` for
   Q4 on the remnant's raw init stamp (revision 31: revision 30's clamp before the comparison darkened a responder whose
-  peer runs ahead), stored in the owed entry clamped to `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` and re-checked with
-  the lock on every retry (revision 29). The entry settles by that clock rule alone, with no root tag (revision 33,
+  peer runs ahead), stored in the owed entry clamped to `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` (`PqOwedResets.Entry.stamp`) and
+  re-checked with the lock on every retry (revision 29); every gated remnant's refresh raises that stamp to the larger of
+  the stored one and its own, each clamped at its own read, never lowering it (`PqOwedResets.refresh`, revision 37), so a
+  root established between two remnants' stamps keeps the debt. The entry settles by that clock rule alone, with no root tag (revision 33,
   withdrawing revision 32's: a root moved to the peer's own older v4 reset, delivered late after its wipe, settled the
   debt and stranded our direction); the accepted cost is at most one redundant v4 reset, after another reset of ours
   while the peer's clock runs ahead or when the peer's own v4 reset lands within the skew of the stored stamp (ADR 026's

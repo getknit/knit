@@ -362,6 +362,9 @@ class InboundPipelineTest {
         var pqOn = pq
         val pqKept: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        /** How many keep sets the pipeline built: each one costs DataStore and table reads in production. */
+        @Volatile var keepSetsBuilt = 0
+
         /** Every pin the pipeline reported after its commit: (node id, version, first pin). */
         val pqPinned = mutableListOf<Triple<String, Long, Boolean>>()
 
@@ -873,7 +876,10 @@ class InboundPipelineTest {
                     previewThumbs = previewThumbs,
                     pqKeys = pqKeys,
                     pqOn = { pqOn },
-                    pqKeepSet = { PqKeepSet { it in pqKept } },
+                    pqKeepSet = {
+                        keepSetsBuilt++
+                        PqKeepSet { it in pqKept }
+                    },
                     onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
                     reopenFrame = { id, sender -> reopened += id to sender },
                     onDowngradeWant = { downgradeWants += it },
@@ -10616,6 +10622,42 @@ class InboundPipelineTest {
         }
 
     /**
+     * The pqxdh contract §8, revision 37: a refresh raises the owed entry's stored stamp to the newer remnant's. Owed at
+     * Alice's first remnant (init stamped 1 000) while we are not ready; her second remnant, a new init stamped 10 000, is
+     * floored (one raise per peer per 6 h) and only refreshes. Then her own v4 reset, stamped 5 000, between the two, moves
+     * our session. The newest remnant shows that reset is older than her last wipe, so the readiness retry still seals our
+     * v4 reset. Before the fix the entry kept the first stamp, read as older than the moved session, and settled the debt.
+     */
+    @Test
+    fun aRefreshRaisesTheOwedStampSoARootBetweenTwoRemnantsKeepsTheDebt() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            rig.wallMs = System.currentTimeMillis()
+            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
+            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow-1", "first", sentAt = 1_000L))
+            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
+            rig.deliver(alice, V2Author(alice, rig, at = 10_000L).dm("follow-2", "second", sentAt = 10_000L))
+            assertEquals("second", rig.msgMap["follow-2"]?.body)
+            assertEquals("floored: raised nothing", 1, rig.downgradeWants.size)
+
+            val herReset =
+                V2Author(alice, rig, at = 5_000L, kem = rig.selfKem())
+                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 5_000L, flags = RatchetHeader.FLAG_RESET)
+            rig.deliver(alice, herReset)
+            assertEquals(5_000L, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
+            rig.originated.clear()
+
+            rig.pinPq(alice, kemPub = kemPub)
+            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
+            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
+            assertEquals("the debt is kept: our v4 reset goes", EncEnvelope.VERSION_DM_PQ, reset.v)
+        }
+
+    /**
      * The pqxdh contract §8, revision 30: Bob initiated the v4 root and Alice confirmed it; then Alice wiped and sends only
      * a flagged classical reset, with no follow-up for F4 to read. The refusal counts, and — our root confirmed, so our own
      * init no longer settles it — Bob seals exactly one v4 reset, which the post-wipe Alice adopts by the kind rule over her
@@ -15553,7 +15595,8 @@ class InboundPipelineTest {
                 rig.deliver(p, rig.profileWithPrekey(p, sentAt = 100L, prekey = prekey, version = 100L, capabilities = bits, pqv = 9_000L))
             }
             assertEquals(9_000L, rig.peerMap[alice.nodeId]?.pqv)
-            // Alice is locked: her ML-DSA key is pinned. Bob is not.
+            // Alice is locked: her ML-DSA key is pinned and she is in the keep set (revision 10). Bob is not.
+            rig.pqKept += alice.nodeId
             rig.deliver(alice, pqKeysFrame(alice, PqParty(), version = 9_000L))
             assertNotNull(rig.pqKeys.pin(alice.nodeId))
 
@@ -15570,6 +15613,66 @@ class InboundPipelineTest {
             val unlocked = checkNotNull(rig.peerMap[bob.nodeId])
             assertEquals("CAP_PQ is sticky for anyone", Protocol.CAP_PQ, unlocked.capabilities)
             assertNull("FSR §2.1 still clears an unlocked peer's prekey", unlocked.prekeyId)
+        }
+
+    /**
+     * The batch security review: a profile from a sender with no post-quantum pin never builds the keep set (four reads in
+     * production, per profile frame from anyone); a pinned sender's does, since the lock may bind it.
+     */
+    @Test
+    fun anUnpinnedSendersProfileNeverBuildsTheKeepSet() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val stranger = party()
+            rig.nowMs = 10_000L
+            rig.deliver(stranger, rig.profileWithPrekey(stranger, sentAt = 100L, prekey = null, version = 100L))
+            assertNotNull(rig.peerMap[stranger.nodeId])
+            assertEquals("no pin: no keep set", 0, rig.keepSetsBuilt)
+
+            rig.deliver(stranger, pqKeysFrame(stranger, PqParty(), version = 9_000L))
+            assertNotNull("the stranger's pqkeys pinned", rig.pqKeys.pin(stranger.nodeId))
+            val afterPin = rig.keepSetsBuilt
+            rig.deliver(stranger, rig.profileWithPrekey(stranger, sentAt = 200L, prekey = null, version = 200L))
+            assertEquals("pinned: one keep set for the profile", afterPin + 1, rig.keepSetsBuilt)
+        }
+
+    /**
+     * The lock's profile half binds only a pinned peer in the keep set (the pqxdh contract §8, revision 10): a pinned
+     * stranger's newer profile without a prekey or the ratchet bits clears both, as FSR §2.1 says, and only `CAP_PQ` stays.
+     * The same profile from a kept, pinned peer keeps them. Before the fix the pin alone locked, and the stranger kept them.
+     */
+    @Test
+    fun aPinnedStrangersProfileClearsItsPrekeyAndRatchetBitsWhileAKeptPinnedPeersKeepsThem() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val stranger = party()
+            val kept = party()
+            val spk = RatchetCrypto.generateKeyPair()
+            val bits = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ
+            rig.nowMs = 10_000L
+            for (p in listOf(stranger, kept)) {
+                val prekey = PrekeyInfo(id = 3, pub = spk.pub, sig = p.crypto.signRaw(RatchetCrypto.spkSigningBytes(3, spk.pub)))
+                rig.deliver(p, rig.profileWithPrekey(p, sentAt = 100L, prekey = prekey, version = 100L, capabilities = bits, pqv = 9_000L))
+            }
+            // Both pinned; only [kept] is in the keep set. The stranger's frame comes first, inside its hourly floor's budget.
+            rig.deliver(stranger, pqKeysFrame(stranger, PqParty(), version = 9_000L))
+            rig.pqKept += kept.nodeId
+            rig.deliver(kept, pqKeysFrame(kept, PqParty(), version = 9_000L))
+            assertNotNull(rig.pqKeys.pin(stranger.nodeId))
+            assertNotNull(rig.pqKeys.pin(kept.nodeId))
+
+            for (p in listOf(stranger, kept)) {
+                rig.deliver(p, rig.profileWithPrekey(p, sentAt = 200L, prekey = null, version = 200L, capabilities = 0L))
+            }
+
+            val ratchetBits = Protocol.CAP_RATCHET or Protocol.CAP_CRYPTO_V3
+            val strangerRow = checkNotNull(rig.peerMap[stranger.nodeId])
+            assertEquals("only CAP_PQ stays for a pinned stranger", Protocol.CAP_PQ, strangerRow.capabilities)
+            assertNull("a pinned stranger's prekey pin clears (FSR §2.1)", strangerRow.prekeyId)
+            assertNull(strangerRow.prekeyPub)
+            val keptRow = checkNotNull(rig.peerMap[kept.nodeId])
+            assertEquals(Protocol.CAP_PQ or ratchetBits, (keptRow.capabilities ?: 0L) and (Protocol.CAP_PQ or ratchetBits))
+            assertEquals("a kept, pinned peer's prekey pin stays", 3, keptRow.prekeyId)
         }
 
     // --- profile prekey pinning ---

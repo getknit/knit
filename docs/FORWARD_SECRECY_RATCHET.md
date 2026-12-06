@@ -307,7 +307,9 @@ skipped-key path absorbs.
   the ids, and only two inits of one kind race by node id. A side that adopts the peer's post-quantum init over its
   own classical one re-seals its whole unacked 24 h window (never filtered by its init's stamp), which a locked peer
   refused, and never reclaims that root; a race resolved over one's own pending re-root or reset re-seals the same
-  window, won or lost. Whichever way a side abandons a classical init of its own (this rule, its own re-root over it,
+  window: lost, always, whatever the previous-root slot holds, and a pending classical reset counts as §9 defines it
+  (`lastResetSentAt > 0` and `≥ establishedAt`, so a restore's marked first contact too); won, only while that reset's
+  drained root leaves the slot and no peer init is anchored (pqxdh revisions 37 and 40). Whichever way a side abandons a classical init of its own (this rule, its own re-root over it,
   a lost crossing), it also re-sends under the root it now holds the delivery receipts it sealed under that init, which
   a locked peer refused unread (a v4 init of ours re-sends none: the peer reads its frames through the v4 remnant
   read); a v4 loser's frames still open read-only by decapsulating its `kct`.
@@ -323,7 +325,10 @@ skipped-key path absorbs.
   pass) for 24 h after the newest remnant that passed the gate, raised or not (revision 31). A re-raise for a new
   ephemeral keeps the entry's declines; its first run is not deferred to the previous retry-not-before, and the
   back-off resumes after it (revision 32). The owed entry stores the stamp clamped to
-  `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` (revision 31), so a forged far-future stamp is bounded. Each retry
+  `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` (revision 31), so a forged far-future stamp is bounded, and each
+  remnant that passes the gate raises it to the larger of the stored stamp and its own, each clamped at its own read,
+  never lowering it (revision 37): a root established between the two stamps doesn't settle a debt the newer remnant
+  shows is still owed. Each retry
   re-runs the remnant's own gate — locked, our session post-quantum and confirmed, the remnant newer — in place of the
   live-evidence and own-init gates, and that clock rule alone settles the entry (revision 33): there is no root tag. A
   tag would settle the debt when the root moves to the peer's own older v4 reset, delivered late after its wipe, and
@@ -461,7 +466,12 @@ skipped-key path absorbs.
   send's) is *marked* — the `CTL_SESSION_RESET` sealed under it, v2, `flags = RESET` on a header that still
   carries the same init, so the peer resolves it idempotently or adopts it under the reset floor, and the
   recovery runs the same (it keys on the ctl, not on a purge) — and one that already is a reset is declined
-  for a minute, then re-rooted. When the heuristic asks, over its own init **confirmed under a minute ago**
+  for a minute, then re-rooted. Toward a peer it is ready toward (ADR 2026-11.d97g; pqxdh contract §7, revision 37)
+  its own pending init is judged first, ahead of the restore rule below, in this order: one naming a prekey the peer
+  has superseded (its `pkid`, or a post-quantum init's `kpkid`) is re-rooted at once; over its own pending classical
+  reset still inside the minute, a reset of any cause, the re-root's included, is declined until the minute passes;
+  and any other classical init is re-rooted v4, never marked, so a restore's marker never goes under a classical init
+  toward a ready peer. When the heuristic asks, over its own init **confirmed under a minute ago**
   it declines: the unreadable frames prove the peer held another session, so taking the init was a
   replacement that started its floor, no later than it sealed the answer (a reset asked for on demand goes
   out — on first contact the peer established, which starts no floor). The first start after a **backup restore**, whose

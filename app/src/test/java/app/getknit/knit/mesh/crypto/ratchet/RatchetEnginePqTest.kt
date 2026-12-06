@@ -486,6 +486,42 @@ class RatchetEnginePqTest {
     }
 
     /**
+     * The lose branch re-seals whatever the previous-root slot holds (the pqxdh contract §8, revision 37): Bob's own
+     * pending re-root has outlived its 48 h drain, so its slot is expired, and no peer init is anchored. Alice's crossing
+     * re-root wins by id; Bob's open still hands back the whole window, which the caller re-seals under the adopted root,
+     * and a DM so re-sealed lands at Alice.
+     */
+    @Test
+    fun aLossOverOurOwnPendingReRootPastItsDrainStillReSealsTheWindow() {
+        val (a, b) = classicalPair()
+        val t = T + 10 * 60_000L
+        b.reRoot(t)
+        val late = t + RatchetEngine.PREV_ROOT_TTL_MS + 60_000L
+        val reRootA = a.reRoot(late)
+        assertEquals("re-root", text(b.open(reRootA, late + 1_000)))
+        assertFalse("bob lost the race", checkNotNull(b.session).weAreInitiator)
+        assertEquals("the whole window, the slot expired", 0L, checkNotNull(b.lastDelta).abandonedOwnInitAt)
+        assertEquals("re-sealed", text(a.open(b.seal("re-sealed", late + 2_000), late + 2_000)))
+    }
+
+    /**
+     * The pqxdh contract §8, revision 40: a same-kind race lost over our own **marked** first contact (a restore's
+     * after-wipe marker under a pending classical init: `lastResetSentAt` past `establishedAt`, no previous root) re-seals
+     * the window, as §9's pending classical reset. Before it, only a re-root or reset stamped at its own init counted.
+     */
+    @Test
+    fun aSameKindLossOverOurOwnMarkedFirstContactReSealsTheWindow() {
+        val (a, b) = pair()
+        val t = T + 10 * 60_000L
+        b.initiate(t, pq = false)
+        b.session = checkNotNull(b.session).copy(lastResetSentAt = t + 1)
+        a.initiate(t + 2, pq = false)
+        assertEquals("hello", text(b.open(a.seal("hello", t + 2), t + 3)))
+        assertFalse("bob lost the race by id", checkNotNull(b.session).weAreInitiator)
+        assertEquals("the whole window", 0L, checkNotNull(b.lastDelta).abandonedOwnInitAt)
+    }
+
+    /**
      * The crossing re-seal fires once (the stage 3 crypto follow-up): after a keep-branch race, Alice's slot holds Bob's
      * root, not S0, and the anchor is set, so a second distinct crossing init hands back no re-seal.
      */

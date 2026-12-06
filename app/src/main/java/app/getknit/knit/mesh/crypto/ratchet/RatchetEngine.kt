@@ -348,7 +348,8 @@ class RatchetEngine(
          * kind rule, contract §8): the DMs we sealed under it went to a peer that refused them as a downgrade (#83's loss),
          * and since revision 17 none is filtered by our init's stamp — the opener may sit a millisecond before it, and a DM
          * flushed after `pendingKey` keeps its older `sentAt`. And when a race resolved over our own pending re-root or
-         * reset, won or lost: its drained root left the slot (revision 11, [crossesOwnReRoot]). Null otherwise.
+         * reset: won, while its drained root leaves the slot and no peer init is anchored (revision 11, [crossesOwnReRoot]);
+         * lost, always, whatever the slot holds, our own marked first contact included (revisions 37 and 40). Null otherwise.
          */
         val abandonedOwnInitAt: Long? = null,
         /**
@@ -963,15 +964,21 @@ class RatchetEngine(
     ): Boolean = crossesOwnReRoot(session, now) && session.peerInitEphPub == null
 
     /**
-     * The re-seal a race owes when **we lose** over our own pending re-root or reset (the pqxdh contract §8, revision 11,
-     * "won or lost"): whenever that init is the one abandoned, whatever the anchor. An anchored loss means an earlier race
-     * kept it and re-sealed the window into the very root we now leave — which a locked peer refused — so the window goes
-     * again under the adopted root (the stage 3 crypto follow-up's blocking finding).
+     * The re-seal a race owes when **we lose** over our own pending re-root or reset (the pqxdh contract §8, revisions 11,
+     * 37 and 40): whenever that init is the one abandoned, whatever the anchor and whatever the previous-root slot holds.
+     * "Reset" is §9's pending classical reset (revision 40): a classical pending init of ours whose `lastResetSentAt` is
+     * above 0 and at or after its `establishedAt`, so a restore's after-wipe mark on a pending first contact counts. An
+     * anchored loss means an earlier race kept it and re-sealed the window into the very root we now leave — which a locked
+     * peer refused (the stage 3 crypto follow-up's blocking finding). An empty or expired slot (a reset from no session, or
+     * one past its 48 h drain) still leaves our own frames under the abandoned init, which the winner reads only as a
+     * remnant. The re-seal reads none of the slot: the caller seals the window under the root this open adopted.
      */
-    private fun loseReSeals(
-        session: SessionState,
-        now: Long,
-    ): Boolean = crossesOwnReRoot(session, now) || (ownPendingReRoot(session) && session.peerInitEphPub != null)
+    private fun loseReSeals(session: SessionState): Boolean = ownPendingReRoot(session) || ownPendingClassicalReset(session)
+
+    /** §9's pending classical reset (the pqxdh contract, revisions 37 and 40): ours, unanswered, classical, stamped at or past its init. */
+    private fun ownPendingClassicalReset(session: SessionState): Boolean =
+        session.weAreInitiator && !session.confirmed && session.initKct == null &&
+            session.lastResetSentAt > 0L && session.lastResetSentAt >= session.establishedAt
 
     /** Whether [init] is a classical init the lock refuses: the peer is locked ([OpenContext.peerLocked]) and no KEM half rides. */
     private fun downgrades(
@@ -1158,7 +1165,7 @@ class RatchetEngine(
                 // Our DMs under the classical init we abandon went to a peer that refused them as a downgrade: re-sealed.
                 // Revision 17: the whole window, never from our init's stamp — the opener can sit a millisecond before it, and a
                 // DM flushed after `pendingKey` keeps its older `sentAt`.
-                abandonedOwnInitAt = 0L.takeIf { loseReSeals(session, now) || (theirs && !ours) },
+                abandonedOwnInitAt = 0L.takeIf { loseReSeals(session) || (theirs && !ours) },
                 abandonedOwnReset = theirs && !ours && session.lastResetSentAt > 0L && session.lastResetSentAt >= session.establishedAt,
             )
         } else {

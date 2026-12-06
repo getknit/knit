@@ -84,7 +84,7 @@ class PeerPqRepositoryTest : RoomDbTest() {
             repo.storeFrame("s2", version = 3, now = 3)
             repo.storeFrame("s3", version = 4, now = 4)
 
-            val evicted = repo.boundPool { it == "kept" }
+            val evicted = repo.boundPool { tierOf(it, direct = setOf("kept")) }
 
             assertEquals("three 9 kB strangers over a 20 kB pool: the oldest goes", listOf("s1"), evicted.map { it.nodeId })
             assertNull(repo.keys("s1"))
@@ -93,13 +93,100 @@ class PeerPqRepositoryTest : RoomDbTest() {
             assertNotNull(repo.keys("s3"))
         }
 
+    /** The serve tier of [nodeId] over these sets ([PeerPqRepository.ServeTier]). */
+    private fun tierOf(
+        nodeId: String,
+        direct: Set<String> = emptySet(),
+        rostered: Set<String> = emptySet(),
+    ): PeerPqRepository.ServeTier =
+        when (nodeId) {
+            in direct -> PeerPqRepository.ServeTier.DIRECT
+            in rostered -> PeerPqRepository.ServeTier.ROSTERED
+            else -> OTHER
+        }
+
+    /** The pqxdh contract §5, revision 39: a direct contact's frame survives any pressure, both caps at 0 included. */
+    @Test
+    fun aDirectContactsFrameSurvivesAnyPressure() =
+        runTest {
+            val repo = PeerPqRepository(db, poolMaxBytes = 0, rosterMaxBytes = 0)
+            repo.storeFrame("direct", version = 1, now = 1)
+            repo.storeFrame("rostered", version = 2, now = 2)
+            repo.storeFrame("stranger", version = 3, now = 3)
+
+            val evicted = repo.boundPool { tierOf(it, direct = setOf("direct"), rostered = setOf("rostered")) }
+
+            assertEquals(setOf("rostered", "stranger"), evicted.mapTo(HashSet()) { it.nodeId })
+            assertNotNull("never evicted", repo.keys("direct"))
+        }
+
+    /** Revision 39: the roster-only tier evicts its oldest frames first once past its own cap. */
+    @Test
+    fun theRosterTierEvictsOldestFirstPastItsCap() =
+        runTest {
+            val repo = PeerPqRepository(db, rosterMaxBytes = 20_000)
+            repo.storeFrame("r1", version = 1, now = 1)
+            repo.storeFrame("r2", version = 2, now = 2)
+            repo.storeFrame("r3", version = 3, now = 3)
+
+            // Three 9 kB frames over a 20 kB tier: the oldest goes.
+            assertEquals(listOf("r1"), repo.boundPool { tierOf(it, rostered = setOf("r1", "r2", "r3")) }.map { it.nodeId })
+            assertNotNull(repo.keys("r3"))
+        }
+
+    /**
+     * The pool (revisions 37 and 39): strangers go before peers on a live link, oldest first within each; the linked peers'
+     * frames are the oldest here, so an untiered oldest-first bound would take them first.
+     */
+    @Test
+    fun thePoolEvictsStrangersBeforeLinkedPeers() =
+        runTest {
+            val repo = PeerPqRepository(db, poolMaxBytes = 20_000)
+            repo.storeFrame("linked-old", version = 1, now = 1)
+            repo.storeFrame("linked-new", version = 2, now = 2)
+            repo.storeFrame("s-old", version = 3, now = 3)
+            repo.storeFrame("s-new", version = 4, now = 4)
+            val linked = setOf("linked-old", "linked-new")
+
+            // Four 9 kB frames over a 20 kB pool: both strangers go, oldest first, before any linked peer.
+            assertEquals(setOf("s-old", "s-new"), repo.boundPool(linked) { OTHER }.mapTo(HashSet()) { it.nodeId })
+            assertNotNull(repo.keys("linked-old"))
+            // One frame's room: the older linked peer goes next.
+            assertEquals(listOf("linked-old"), PeerPqRepository(db, poolMaxBytes = 10_000).boundPool(linked) { OTHER }.map { it.nodeId })
+        }
+
+    /**
+     * Revision 39: the roster tier and the pool are capped independently. A pool over its cap never evicts a rostered
+     * peer's frame, however old, and a roster tier under its cap is left alone while the pool sheds; and the reverse.
+     */
+    @Test
+    fun theRosterTierAndThePoolAreCappedIndependently() =
+        runTest {
+            val repo = PeerPqRepository(db, poolMaxBytes = 10_000, rosterMaxBytes = 20_000)
+            repo.storeFrame("r-old", version = 1, now = 1)
+            repo.storeFrame("r-new", version = 2, now = 2)
+            repo.storeFrame("s1", version = 3, now = 3)
+            repo.storeFrame("s2", version = 4, now = 4)
+            val rostered = setOf("r-old", "r-new")
+
+            // The pool holds two 9 kB frames over its 10 kB: one stranger goes. The roster tier (18 kB of 20) keeps both,
+            // though its frames are older than every stranger's.
+            assertEquals(listOf("s1"), repo.boundPool { tierOf(it, rostered = rostered) }.map { it.nodeId })
+            assertNotNull(repo.keys("r-old"))
+
+            // A third rostered frame takes the roster tier over its cap: its oldest goes, and the pool's stranger stays.
+            repo.storeFrame("r-third", version = 5, now = 5)
+            assertEquals(listOf("r-old"), repo.boundPool { tierOf(it, rostered = rostered + "r-third") }.map { it.nodeId })
+            assertNotNull(repo.keys("s2"))
+        }
+
     @Test
     fun theVersionFloorOutlivesAnEvictedFrameSoAnOlderOneCannotRollThePrekeyBack() =
         runTest {
             val repo = PeerPqRepository(db, poolMaxBytes = 0)
             repo.storeFrame("s", version = 100)
             repo.storeFrame("s", version = 200, kemId = 2)
-            assertEquals(listOf("s"), repo.boundPool { false }.map { it.nodeId })
+            assertEquals(listOf("s"), repo.boundPool { OTHER }.map { it.nodeId })
             assertNull(repo.keys("s"))
 
             assertEquals(PeerPqRepository.Stored.STALE, repo.storeFrame("s", version = 150))
@@ -134,19 +221,19 @@ class PeerPqRepositoryTest : RoomDbTest() {
         runTest {
             val repo = PeerPqRepository(db, poolMaxBytes = 20_000)
             var scans = 0
-            val kept: suspend (String) -> Boolean = {
+            val tier: suspend (String) -> PeerPqRepository.ServeTier = {
                 scans++
-                false
+                OTHER
             }
             repo.storeFrame("s1", version = 1, now = 1)
-            assertTrue(repo.boundPoolIfOver(9_064, kept).isEmpty())
+            assertTrue(repo.boundPoolIfOver(9_064, OTHER, tier = tier).isEmpty())
             val firstScan = scans
             assertTrue("the first call scans: the total is unknown", firstScan > 0)
             repo.storeFrame("s2", version = 2, now = 2)
-            assertTrue(repo.boundPoolIfOver(9_064, kept).isEmpty())
+            assertTrue(repo.boundPoolIfOver(9_064, OTHER, tier = tier).isEmpty())
             assertEquals("under the cap: no scan", firstScan, scans)
             repo.storeFrame("s3", version = 3, now = 3)
-            assertEquals(listOf("s1"), repo.boundPoolIfOver(9_064, kept).map { it.nodeId })
+            assertEquals(listOf("s1"), repo.boundPoolIfOver(9_064, OTHER, tier = tier).map { it.nodeId })
             assertTrue("over it: one scan", scans > firstScan)
         }
 
@@ -195,8 +282,12 @@ class PeerPqRepositoryTest : RoomDbTest() {
             peers.upsert(PeerEntity("classical", capabilities = Protocol.CAP_RATCHET))
             val repo = PeerPqRepository(db, poolMaxBytes = 0)
             repo.storeFrame("clobbered", version = 40)
-            repo.boundPool { false }
+            repo.boundPool { OTHER }
 
             assertEquals(listOf(PqWantRow("clobbered", null, null)), repo.wantRows())
         }
+
+    private companion object {
+        val OTHER = PeerPqRepository.ServeTier.OTHER
+    }
 }

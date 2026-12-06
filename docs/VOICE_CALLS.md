@@ -874,8 +874,10 @@ its media (`REASON_MEDIA`).
 - **C-3.11-6** A chunk rides a frame of type `talk`, sealed on the DM ratchet and sent unsigned: its AEAD
   authenticates it to its addressee, as ADR 059's tick is authenticated, and only the addressee reads it.
   - **Payload.** `0x01 · varint se · varint pe · varint n · ek (32 bytes) · ciphertext`: the v3 seal with its nonce
-    derived. A header that form cannot carry (an init, a reset flag), or a peer that reads only v2, gets a
-    `ChatContent` instead, whose CBOR never begins with `0x01`.
+    derived. A peer that reads only v2 gets a `ChatContent` instead, whose CBOR never begins with `0x01`.
+  - **Session.** A chunk is sealed only under a session the sender holds confirmed, so it never carries an init
+    (classical or post-quantum) on an unsigned frame. With no session, or while the sender's own init is unanswered,
+    nothing is sealed and the ratchet does not move (ADR 2026-10.79yb's amendment 19).
   - **Id.** Its frame id is 11 characters.
   - **Reach.** No node custodies it, parks it, re-serves it or fans it onto the coordination plane or LoRa, and no
     spool stores it. A neighbour of the sender gets it alone, with `ttl = 0`. A contact's direct link

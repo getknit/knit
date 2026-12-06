@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh
 
+import app.getknit.knit.data.PeerPqRepository
 import app.getknit.knit.data.group.GroupEntity
 
 /**
@@ -14,6 +15,21 @@ import app.getknit.knit.data.group.GroupEntity
  */
 fun interface PqKeepSet {
     suspend fun keeps(nodeId: String): Boolean
+
+    /**
+     * Whether [nodeId] is in the keep set as a **direct contact** — a peer the user accepted, verified or wrote a DM to, not
+     * blocked — rather than only through a group roster (the pqxdh contract §8's revision 16 split, which §5's serve tiers
+     * read since revision 39). The default, for a keep set built from one predicate, counts every kept peer as direct.
+     */
+    suspend fun direct(nodeId: String): Boolean = keeps(nodeId)
+
+    /** [nodeId]'s `pqkeys` serve tier ([PeerPqRepository.boundPool]): direct, kept only through a roster, or neither. */
+    suspend fun serveTier(nodeId: String): PeerPqRepository.ServeTier =
+        when {
+            direct(nodeId) -> PeerPqRepository.ServeTier.DIRECT
+            keeps(nodeId) -> PeerPqRepository.ServeTier.ROSTERED
+            else -> PeerPqRepository.ServeTier.OTHER
+        }
 
     companion object {
         /** Keeps no one: a rig, or a build whose post-quantum is off. */
@@ -30,7 +46,12 @@ fun interface PqKeepSet {
         ): PqKeepSet {
             var groups: Collection<GroupEntity>? = null
             val groupsOnce: suspend () -> Collection<GroupEntity> = { groups ?: activeGroups().also { groups = it } }
-            return PqKeepSet { nodeId -> nodeId !in blocked && acceptance.acceptsPeer(nodeId, groupsOnce) }
+            return object : PqKeepSet {
+                override suspend fun keeps(nodeId: String): Boolean = nodeId !in blocked && acceptance.acceptsPeer(nodeId, groupsOnce)
+
+                // The DM half alone ([AcceptanceSnapshot.isAccepted]): accepted, verified or written to.
+                override suspend fun direct(nodeId: String): Boolean = nodeId !in blocked && acceptance.isAccepted(nodeId)
+            }
         }
     }
 }

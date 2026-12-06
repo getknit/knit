@@ -42,6 +42,109 @@ class PqOwedResetsTest {
     }
 
     /**
+     * The batch crypto review: a refusal signed later that takes over a remnant's entry carries no stamp, so its retries
+     * are judged as a refusal's, never as the remnant's it replaced.
+     */
+    @Test
+    fun aRefusalTakingOverARemnantEntryCarriesNoStamp() {
+        val owed = PqOwedResets<String>(max = 4)
+        owed.owe("alice", "remnant", "r1", signedAt = T, now = T, budgeted = false, declined = false, takeOver = true, stamp = T + MIN)
+        owed.owe("alice", "refused", "f1", signedAt = T + HOUR, now = T + HOUR, budgeted = false, declined = false)
+        val entry = checkNotNull(owed.entry("alice"))
+        assertEquals("taken over", "f1", entry.frameId)
+        assertNull(entry.stamp)
+    }
+
+    /**
+     * The bounded owed table (the pqxdh contract §8, revision 39): a full table gives a roster-only debt (`budgeted`) up to
+     * a direct contact's. A contact's debt arriving at a table full of roster-only debts evicts the oldest of those; a
+     * roster-only debt arriving at a table full of contacts' drops itself and evicts no contact.
+     */
+    @Test
+    fun aFullTableGivesARosterOnlyDebtUpToAContactsAndNeverTheReverse() {
+        val rosters = PqOwedResets<String>(max = 2)
+        rosters.owe("r1", "f", "r1", signedAt = T, now = T, budgeted = true, declined = false)
+        rosters.owe("r2", "f", "r2", signedAt = T, now = T, budgeted = true, declined = false)
+        rosters.owe("contact", "f", "c", signedAt = T, now = T, budgeted = false, declined = false)
+        assertEquals(listOf("r2", "contact"), rosters.entries().map { it.first })
+
+        val contacts = PqOwedResets<String>(max = 2)
+        contacts.owe("c1", "f", "c1", signedAt = T, now = T, budgeted = false, declined = false)
+        contacts.owe("c2", "f", "c2", signedAt = T, now = T, budgeted = false, declined = false)
+        contacts.owe("roster", "f", "r", signedAt = T, now = T, budgeted = true, declined = false)
+        assertEquals("the roster debt dropped itself", listOf("c1", "c2"), contacts.entries().map { it.first })
+    }
+
+    /**
+     * `refresh`'s stamp (the pqxdh contract §8, revision 37): a newer remnant's clamped stamp raises a remnant entry's, an
+     * older one never lowers it, and nothing else of the entry moves; a refusal's entry, which has no stamp, gets none.
+     */
+    @Test
+    fun aRefreshRaisesTheStampAndNeverLowersIt() {
+        val owed = PqOwedResets<String>(max = 4)
+        owed.owe(
+            "alice",
+            "remnant",
+            "r1",
+            signedAt = T - HOUR,
+            now = T,
+            budgeted = false,
+            declined = true,
+            takeOver = true,
+            stamp = T + MIN,
+        )
+        owed.refresh("alice", T + HOUR, stamp = T + 5 * MIN)
+        val raised = checkNotNull(owed.entry("alice"))
+        assertEquals(T + 5 * MIN, raised.stamp)
+        assertEquals(T + HOUR, raised.refusedAt)
+        assertEquals("remnant", raised.frame)
+        assertEquals("r1", raised.frameId)
+        assertEquals(T - HOUR, raised.signedAt)
+        assertEquals(1, raised.declines)
+
+        // A refresh read at or before the anchor still raises the stamp, and leaves the anchor where it was.
+        owed.refresh("alice", T, stamp = T + 10 * MIN)
+        val early = checkNotNull(owed.entry("alice"))
+        assertEquals("raised at an earlier read", T + 10 * MIN, early.stamp)
+        assertEquals("anchor kept", T + HOUR, early.refusedAt)
+
+        owed.refresh("alice", T + 2 * HOUR, stamp = T)
+        assertEquals("never lowered", T + 10 * MIN, checkNotNull(owed.entry("alice")).stamp)
+        owed.refresh("alice", T + 3 * HOUR)
+        assertEquals("no stamp handed: kept", T + 10 * MIN, checkNotNull(owed.entry("alice")).stamp)
+        // A retry of the same frame keeps the raised stamp; a remnant taking the entry over keeps the larger one.
+        owed.owe(
+            "alice",
+            "remnant",
+            "r1",
+            signedAt = T - HOUR,
+            now = T + 3 * HOUR,
+            budgeted = false,
+            declined = true,
+            takeOver = true,
+            stamp = T,
+        )
+        assertEquals(T + 10 * MIN, checkNotNull(owed.entry("alice")).stamp)
+        owed.owe(
+            "alice",
+            "next",
+            "r2",
+            signedAt = T,
+            now = T + 4 * HOUR,
+            budgeted = false,
+            declined = false,
+            takeOver = true,
+            stamp =
+                T + 2 * MIN,
+        )
+        assertEquals(T + 10 * MIN, checkNotNull(owed.entry("alice")).stamp)
+
+        owed.owe("bob", "refused", "f1", signedAt = T, now = T, budgeted = false, declined = false)
+        owed.refresh("bob", T + HOUR, stamp = T + 5 * MIN)
+        assertNull("a refusal's entry gets no stamp", checkNotNull(owed.entry("bob")).stamp)
+    }
+
+    /**
      * `takeOver` (the pqxdh contract §8, revision 30, F4's remnant): a frame signed earlier takes the entry over anyway and
      * re-anchors its expiry, keeping the declines; without it, the earlier-signed frame leaves the entry as it was.
      */

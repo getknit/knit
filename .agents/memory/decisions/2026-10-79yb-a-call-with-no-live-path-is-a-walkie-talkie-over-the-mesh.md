@@ -696,3 +696,18 @@ recordings, not the recorder's state.
 
 Emulator trial 2026-12-06 on main `fa4f3f8e9` (`Knit_Mesh_BT`, API 36, through `am instrument`): the test and the
 class's other three passed, and no recording was left behind.
+
+## Amendment 2026-12-05 (19): a chunk never carries an init
+
+Amendment (2) let a chunk whose header the compact form cannot carry, an init or a reset flag, ride the CBOR form. Such
+a chunk went unsigned with an init on it: `MeshManager.sendCallTalk` sealed through the DM ratchet with no session
+(minting our classical init) or over our own unanswered init. The pqxdh contract §6 (revision 10) forbids it: no sender
+sends an unsigned frame that carries an init, and a receiver drops a `talk` chunk that carries a post-quantum one.
+
+A chunk is now sealed only under a session this phone holds confirmed (`confirmedOnly`), as the link signal and the
+group walkie's pairwise HERE already are. With no session, or while our own init is unanswered, the chunk seals
+nothing and the session row is left as it was. A responder's row is confirmed from its first open, and the call's own
+OFFER and ANSWER are signed DMs that confirm the session before a burst can start, so a connected walkie loses no chunk
+to this. The CBOR form remains for a peer that reads only v2. Nothing on the wire changes, and a receiver is unchanged.
+Regression: `MeshManagerTest.aWalkieChunkIsSealedOnlyUnderAConfirmedSession` and
+`aWalkieChunkIsNeverSealedOverOurOwnUnansweredInit`.

@@ -1,10 +1,13 @@
 package app.getknit.knit.mesh.crypto.pq
 
 /**
- * The one-off post-quantum wants (the pqxdh contract §5, revision 8): a locked peer whose classical init this phone
- * refused while not ready toward it, stranger or not, asked for once. Bounded at [max], insertion order; past it a
- * stranger's entry goes first (oldest first) and a keep-set peer's only when no stranger is left (the stage 3 security
- * review), so a swarm of locked strangers can't push a contact's want out. In memory; cleared on the pin.
+ * The one-off post-quantum wants (the pqxdh contract §5, revisions 8 and 37): a locked peer whose classical init this
+ * phone refused while not ready toward it, asked for once. A want is asked only while its peer is in the keep set
+ * (revision 37: asking names the peer to neighbours, and a peer outside it isn't locked, so no reset is owed to it); the
+ * entry stays, and asking resumes if the peer comes back into the keep set (`MeshManager.downgradeWants` filters). Bounded
+ * at [max], insertion order; past it an entry raised outside the keep set goes first (oldest first) and a keep-set peer's
+ * only when none is left (the stage 3 security review), so a swarm can't push a contact's want out. In memory; cleared on
+ * the pin.
  */
 class PqOneOffWants(
     private val max: Int,

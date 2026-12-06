@@ -752,7 +752,7 @@ class RatchetSessions(
         kem: RatchetEngine.PeerKemPrekey,
     ): ResetPlan =
         if (pendingResetInit(old) != null && now - old.lastResetSentAt < resetFloorMs()) {
-            ResetPlan.Decline("our reset is still on its way")
+            ResetPlan.Decline("our reset is still on its way", DeclineKind.FLOORED)
         } else if (!old.weAreInitiator && now <= old.establishedAt + Protocol.MAX_FUTURE_SKEW_MS) {
             // The responder waits out the skew (the pqxdh contract §9, revision 11): its `establishedAt` is the peer's clock,
             // which judges our re-root's `at` stale (`init.at <= establishedAt`) while ours runs behind it.
@@ -775,7 +775,7 @@ class RatchetSessions(
     ): ResetSeal =
         when (val plan = pqReRootPlan(peerId, old, peerSpk, now, kem)) {
             is ResetPlan.Decline -> {
-                ResetSeal.Declined(plan.reason)
+                ResetSeal.Declined(plan.reason, plan.kind)
             }
 
             // A marker is never a re-root: the plan's own KEM rule re-roots a classical pending init toward a ready peer.
@@ -1247,7 +1247,7 @@ class RatchetSessions(
                 val seal =
                     when (val plan = resetPlan(peerId, old, peerSpk, now, cause, pq.kem)) {
                         is ResetPlan.Decline -> {
-                            ResetSeal.Declined(plan.reason)
+                            ResetSeal.Declined(plan.reason, plan.kind)
                         }
 
                         ResetPlan.Mark -> {
@@ -1260,7 +1260,9 @@ class RatchetSessions(
                             if (pq.locked && pq.kem == null) {
                                 ResetSeal.Declined("the peer's post-quantum key is pinned and we are not ready toward it")
                             } else {
-                                val keepsEras = pqCapable || pq.locked
+                                // The raw pin, not [pq]'s keep-set-bound lock (the pqxdh contract §9, F1): a pinned peer we
+                                // don't keep may still have locked us, and refuse this reset as a downgrade.
+                                val keepsEras = pqCapable || pqPeer(peerId).locked
                                 reRoot(peerId, old, peerIkPub, peerSpk, plaintext, aad, now, pq.kem, cause, keepsEras)
                             }
                         }
@@ -1293,10 +1295,15 @@ class RatchetSessions(
 
     /**
      * What [sealResetDm] should do against [old]; see its KDoc for the rules. Runs under the lock. [kem] is the peer's KEM
-     * prekey while we are ready toward it (contract §7): then a pending own init that is classical, or whose KEM prekey is
-     * no longer the peer's pinned one, is re-rooted and never marked (contract §7, revision 1) — the same reasoning as a
-     * moved X25519 prekey: a marker under that init is the classical form the peer's lock refuses, or one it may no longer
-     * open.
+     * prekey while we are ready toward it (contract §7). A pending init of our own is judged in the order the pqxdh contract
+     * §7 sets (revisions 1 and 37), all before the after-wipe rule, so a restore's mark is never sealed under a classical
+     * init toward a ready peer:
+     * 1. a superseded prekey re-roots it ([prekeySuperseded]): a marker under it may be one the peer can no longer open;
+     * 2. over our own pending classical reset still inside the reset floor, toward a ready peer, any cause is declined until
+     *    the floor passes: a v4 root now would meet the peer's floor and be held there only in memory, and §8's owed retry
+     *    carries a counted refusal's debt;
+     * 3. a classical init toward a ready peer is re-rooted, never marked: a classical marker is the form the peer's lock
+     *    refuses.
      */
     @Suppress("ReturnCount") // a decision ladder, as before the KEM half
     private fun resetPlan(
@@ -1307,20 +1314,25 @@ class RatchetSessions(
         cause: ResetCause,
         kem: RatchetEngine.PeerKemPrekey?,
     ): ResetPlan {
-        if (cause == ResetCause.REMARK_OWN) return remarkPlan(old, peerSpk.id, kem)
-        if (cause == ResetCause.RESEND_OWN) return remarkPlan(old, pinnedPkid = null, kem = kem)
+        if (cause == ResetCause.REMARK_OWN) return remarkPlan(old, peerSpk.id, kem, now)
+        if (cause == ResetCause.RESEND_OWN) return remarkPlan(old, pinnedPkid = null, kem = kem, now = now)
         if (old == null) return ResetPlan.ReRoot
         val pendingInit = old.weAreInitiator && !old.confirmed
-        // An init against a prekey the peer has since replaced may never be adoptable: only a fresh one heals it.
-        if (pendingInit && initLeft(old, peerSpk, kem)) return ResetPlan.ReRoot
+        if (pendingInit) ownInitFirst(old, peerSpk, now, kem)?.let { return it }
         if (cause == ResetCause.AFTER_WIPE) {
-            return if (old.lastResetSentAt > 0L) ResetPlan.Decline("a reset already went since the restore") else ResetPlan.Mark
+            return if (old.lastResetSentAt >
+                0L
+            ) {
+                ResetPlan.Decline("a reset already went since the restore", DeclineKind.ALREADY_WENT)
+            } else {
+                ResetPlan.Mark
+            }
         }
         if (pendingInit) {
             // initiate() stamps establishedAt with the same `now` a reset stamps; a plain sealDm init leaves 0.
             if (old.lastResetSentAt < old.establishedAt) return ResetPlan.Mark
             return if (now - old.lastResetSentAt < resetFloorMs()) {
-                ResetPlan.Decline("our reset is still on its way")
+                ResetPlan.Decline("our reset is still on its way", DeclineKind.FLOORED)
             } else {
                 ResetPlan.ReRoot
             }
@@ -1329,41 +1341,92 @@ class RatchetSessions(
     }
 
     /**
-     * Whether our pending init [old] is one the peer may no longer adopt, so only a fresh init heals it ([resetPlan]): it
-     * names an X25519 prekey the peer has replaced, or — while we are ready toward the peer ([kem]) — it is classical, or
-     * names a KEM prekey other than the peer's pinned one (contract §7, revision 1).
+     * [resetPlan]'s first three rules over our own pending init [old], in the pqxdh contract §7's order (revision 37); null
+     * when none decides, and the after-wipe rule and the rest of the ladder run.
      */
-    private fun initLeft(
+    private fun ownInitFirst(
+        old: RatchetEngine.SessionState,
+        peerSpk: RatchetEngine.PeerPrekey,
+        now: Long,
+        kem: RatchetEngine.PeerKemPrekey?,
+    ): ResetPlan? =
+        when {
+            // An init against a prekey the peer has since replaced may never be adoptable: only a fresh one heals it.
+            prekeySuperseded(old, peerSpk, kem) -> {
+                ResetPlan.ReRoot
+            }
+
+            // Toward a ready peer: our own pending classical reset waits out its floor, which a v4 root now would meet.
+            kem == null -> {
+                null
+            }
+
+            replacesOwnClassicalReset(old) && now - old.lastResetSentAt < resetFloorMs() -> {
+                ResetPlan.Decline("our reset is still on its way", DeclineKind.FLOORED)
+            }
+
+            // A classical init toward a ready peer is re-rooted, never marked.
+            old.initKct == null -> {
+                ResetPlan.ReRoot
+            }
+
+            else -> {
+                null
+            }
+        }
+
+    /**
+     * Whether our pending init [old] names a prekey the peer has superseded, so only a fresh init heals it ([resetPlan]'s
+     * first rule): an X25519 prekey other than the pinned one, or — while we are ready toward the peer ([kem]) — a
+     * post-quantum init's KEM prekey other than the pinned one (contract §7, revisions 1 and 37). A classical init toward a
+     * ready peer is not superseded: it is re-rooted too, but only after the floor of our own pending reset (rule 2).
+     */
+    private fun prekeySuperseded(
         old: RatchetEngine.SessionState,
         peerSpk: RatchetEngine.PeerPrekey,
         kem: RatchetEngine.PeerKemPrekey?,
     ): Boolean {
         if (old.initPkid != peerSpk.id) return true
-        return kem != null && (old.initKct == null || old.initKpkid != kem.id)
+        return kem != null && old.initKct != null && old.initKpkid != kem.id
     }
 
     /**
      * [ResetCause.REMARK_OWN]'s and [ResetCause.RESEND_OWN]'s plan: the marker under our own unanswered reset init — still
      * against the peer's pinned prekey [pinnedPkid], unless null (a restore's re-send) — or nothing, and a new root only
-     * when that init is classical and we are ready toward the peer ([kem], the pqxdh contract §7, revision 1). Runs under
-     * the lock.
+     * when that init is classical and we are ready toward the peer ([kem], the pqxdh contract §7, revision 1). In
+     * [resetPlan]'s order (revisions 37 and 40), except rule 1: a superseded prekey here waits for `restoreReRoot`'s own
+     * floor and cap (ADR 2026-11.dgj2; revision 40), so a REMARK_OWN whose init names a superseded X25519 prekey declines
+     * as before and a RESEND_OWN never checks it. Then, over our own pending classical reset still inside the reset floor
+     * toward a ready peer, it declines until the floor passes; then a classical init re-roots. Runs under the lock.
      */
     private fun remarkPlan(
         old: RatchetEngine.SessionState?,
         pinnedPkid: Int?,
         kem: RatchetEngine.PeerKemPrekey?,
+        now: Long,
     ): ResetPlan {
         val ownReset =
             old != null && old.weAreInitiator && !old.confirmed && old.lastResetSentAt > 0L &&
                 (pinnedPkid == null || old.initPkid == pinnedPkid)
         return when {
-            !ownReset -> ResetPlan.Decline("no pending reset of ours to mark")
+            !ownReset -> {
+                ResetPlan.Decline("no pending reset of ours to mark")
+            }
+
+            // Rule 2 (the pqxdh contract §7, revision 37): a v4 root inside our own reset's floor would meet the peer's.
+            kem != null && replacesOwnClassicalReset(old) && now - old.lastResetSentAt < resetFloorMs() -> {
+                ResetPlan.Decline("our reset is still on its way", DeclineKind.FLOORED)
+            }
 
             // The pqxdh contract §7, revision 1: a pending classical init of ours toward a peer we are ready toward is
             // re-rooted (v4), never marked — a classical marker meets the lock of a peer that has pinned us.
-            kem != null && old.initKct == null -> ResetPlan.ReRoot
+            kem != null && old.initKct == null -> {
+                ResetPlan.ReRoot
+            }
 
-            else -> ResetPlan.Mark
+            else -> {
+                ResetPlan.Mark
+            }
         }
     }
 
@@ -1551,7 +1614,23 @@ class RatchetSessions(
 
         class Decline(
             val reason: String,
+            val kind: DeclineKind = DeclineKind.OTHER,
         ) : ResetPlan
+    }
+
+    /**
+     * What kind of decline a [ResetSeal.Declined] is, for a caller that holds a reset and must know whether to keep holding
+     * it (the pqxdh contract §8, revision 38: a restore's reset held for our readiness).
+     */
+    enum class DeclineKind {
+        /** Any other reason: nothing a retry is owed for. */
+        OTHER,
+
+        /** Our own reset is still inside its floor: it clears by itself, so a held reset is retried. */
+        FLOORED,
+
+        /** A reset already went since the restore: it did the restore's job, so a held one ends. */
+        ALREADY_WENT,
     }
 
     /** Why [sealResetDm] is asked for a reset: what the caller knows about the session it would replace. */
@@ -1623,9 +1702,10 @@ class RatchetSessions(
             val abandonedRootTag: Long? = null,
         ) : ResetSeal
 
-        /** Nothing sealed: the peer would refuse a new root now, or already has the reset it needs. */
+        /** Nothing sealed: the peer would refuse a new root now, or already has the reset it needs ([kind]: which). */
         class Declined(
             val reason: String,
+            val kind: DeclineKind = DeclineKind.OTHER,
         ) : ResetSeal
 
         /** The peer has no usable prekey, or X25519 refuses its prekey or identity key (#172). */

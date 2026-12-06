@@ -71,7 +71,8 @@ lines.
   `onTalk`, `MeshTransport.sendLive` / `holdLink`, `mesh/wifiaware/NanLinkHold` (the hold in `superviseLink`), `TalkLink`,
   `ui/call/WalkieTalk` / `TalkRecorder` / `TalkPlayer` / `call/TalkCapture` or `BuildConfig.MESH_CALLS`:** READ ADR 2026-10.79yb and
   `docs/VOICE_CALLS.md` §3.11 — a call with no live path is a media-less walkie session whose bursts stream as Opus in
-  unsigned, compactly sealed `talk` frames nobody custodies, sized for Coded PHY (a pin in `TalkSealTest`), so nothing
+  unsigned, compactly sealed `talk` frames nobody custodies, sealed only under a confirmed session (`confirmedOnly`: never an
+  init, classical or post-quantum, on an unsigned frame; amendment 19), sized for Coded PHY (a pin in `TalkSealTest`), so nothing
   lands in the thread; a chunk stays on the radios while `TalkRadioPaths` holds fresh, link-bound evidence of a path,
   and is cast beside them otherwise or while the listener's per-burst reports say they lose it (C-3.11-10, the twelfth
   amendment; never `heardIndirectly`); a contact's direct link takes a chunk as a radio neighbour does, alone and

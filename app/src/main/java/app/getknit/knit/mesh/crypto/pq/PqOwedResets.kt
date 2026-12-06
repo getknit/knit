@@ -11,11 +11,13 @@ package app.getknit.knit.mesh.crypto.pq
  *   more than a day is still owed its last 24 h at the pin, and a re-served old frame can neither plant an early anchor
  *   nor, replayed in turn with another, keep a late one alive (the stage 3 reviews). A remnant the caller's gate passed
  *   restarts the day too ([refresh], the pqxdh contract §8, revision 31): F4's remnants are read, not refused, and only
- *   the gate (not the replay-prone refusal) vouches for them.
+ *   the gate (not the replay-prone refusal) vouches for them. Such a refresh also raises a remnant entry's [Entry.stamp]
+ *   to the newer remnant's, never lowering it (revision 37).
  * - A decline **backs off** ([declineRetryAt]): 60 s doubling per decline, capped at the 6 h floor, so a sender whose reset
  *   keeps being declined costs one attempt per backoff step, not one a minute for a day.
  * - **Bounded** at [max] senders. Past it a budgeted (group-only) sender's entry goes first, oldest first, and a direct
  *   contact's only when none is left: a swarm of declining group-only Sybils can't push an honest contact's owed reset out.
+ *   So a full table of contacts drops a new roster-only debt itself (the pqxdh contract §8, revision 39).
  *
  * In memory: a restart forgets an owed reset, and the sender's next refused frame starts it afresh. Thread-safe.
  */
@@ -25,7 +27,8 @@ class PqOwedResets<T>(
 ) {
     /**
      * One owed reset: the [frame] that deferred it, its signed time [signedAt] (the sender's clock, clamped), when that frame
-     * was refused here, how often declined, and who it is for.
+     * was refused here, how often declined, and who it is for. [stamp] is set only for F4's remnant (the pqxdh contract §8,
+     * revisions 30, 31 and 37): the remnant's init stamp, clamped at its read, which the caller's retries judge the debt by.
      */
     class Entry<T>(
         val frame: T,
@@ -34,6 +37,7 @@ class PqOwedResets<T>(
         val refusedAt: Long,
         val declines: Int,
         val budgeted: Boolean,
+        val stamp: Long? = null,
     )
 
     // Sender -> entry, oldest first; guarded by `synchronized(this)`.
@@ -49,7 +53,9 @@ class PqOwedResets<T>(
      * signed time — F4's remnant (the pqxdh contract §8, revision 30), whose copies never come back to retry it, bounded
      * by its own gate and floor. Such a re-raise keeps the declines too (revision 31); its first run is the caller's, at
      * once, never deferred to the previous entry's retry-not-before, and the back-off resumes from the kept count after it
-     * (revision 32).
+     * (revision 32). [stamp] (a remnant's, [Entry.stamp]) follows the frame; a take-over by a remnant over a remnant keeps
+     * the larger of the two, as [refresh] does (revision 37), and a refusal taking over carries none, so its retries are a
+     * refusal's.
      */
     @Synchronized
     @Suppress("LongParameterList") // the frame, its two times, and how it was deferred
@@ -62,9 +68,11 @@ class PqOwedResets<T>(
         budgeted: Boolean,
         declined: Boolean,
         takeOver: Boolean = false,
+        stamp: Long? = null,
     ) {
         val previous = entries.remove(senderId)
         val takesOver = previous == null || (previous.frameId != frameId && (takeOver || signedAt > previous.signedAt))
+        val kept = previous?.stamp
         entries[senderId] =
             Entry(
                 frame = if (takesOver) frame else checkNotNull(previous).frame,
@@ -73,6 +81,16 @@ class PqOwedResets<T>(
                 refusedAt = if (takesOver) now else checkNotNull(previous).refusedAt,
                 declines = (previous?.declines ?: 0) + if (declined) 1 else 0,
                 budgeted = budgeted,
+                // Only a remnant taking over a remnant keeps the larger stamp; a refusal taking over carries none, so its
+                // retries judge it as a refusal (the batch crypto review).
+                stamp =
+                    if (!takesOver) {
+                        kept
+                    } else if (stamp != null) {
+                        larger(stamp, kept)
+                    } else {
+                        null
+                    },
             )
         while (entries.size > max) {
             val out = entries.entries.firstOrNull { it.value.budgeted }?.key ?: entries.keys.first()
@@ -83,17 +101,28 @@ class PqOwedResets<T>(
     /**
      * Restarts [senderId]'s entry's day at [now], whatever frame it carries (the pqxdh contract §8, revision 31): a gated
      * remnant from a still-stuck peer keeps its debt owed, though only a new ephemeral past the floor may raise it again.
-     * Nothing else of the entry moves; a clock stepped back keeps the later anchor. No entry, nothing.
+     * The new remnant's [stamp], clamped at its own read, raises a remnant entry's [Entry.stamp] to the larger of the two
+     * (revision 37), so a root established between the two stamps doesn't settle a debt the newer remnant shows is still
+     * owed; it never lowers it, and an entry with no stamp (a refusal's) gets none. Nothing else of the entry moves —
+     * [Entry.frame], [Entry.frameId], [Entry.signedAt] and [Entry.declines] stay — and a clock stepped back keeps the later
+     * anchor. No entry, nothing.
      */
     @Synchronized
     fun refresh(
         senderId: String,
         now: Long,
+        stamp: Long? = null,
     ) {
         val e = entries[senderId] ?: return
-        if (now <= e.refusedAt) return
-        entries[senderId] = Entry(e.frame, e.frameId, e.signedAt, now, e.declines, e.budgeted)
+        val raised = e.stamp?.let { larger(stamp, it) }
+        entries[senderId] = Entry(e.frame, e.frameId, e.signedAt, maxOf(e.refusedAt, now), e.declines, e.budgeted, raised)
     }
+
+    /** The larger of two remnant stamps, either absent (revision 37: a stamp is raised, never lowered). */
+    private fun larger(
+        a: Long?,
+        b: Long?,
+    ): Long? = if (a == null || b == null) a ?: b else maxOf(a, b)
 
     /** The entry for [senderId], or null. */
     @Synchronized

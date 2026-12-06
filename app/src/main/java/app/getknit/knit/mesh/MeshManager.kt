@@ -90,6 +90,7 @@ import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqOneOffWants
+import app.getknit.knit.mesh.crypto.pq.PqOwedResets
 import app.getknit.knit.mesh.crypto.pq.PqReRootPacer
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
@@ -3008,8 +3009,9 @@ class MeshManager(
     }
 
     /**
-     * The one-off wants (the pqxdh contract §5, revision 8): a locked peer whose classical init we refused while not ready
-     * toward it, stranger or not, asked for once its `pqkeys`: past the frame held when one is (aged out), else at the pin's
+     * The one-off wants (the pqxdh contract §5, revisions 8 and 37): a locked peer whose classical init we refused while
+     * not ready toward it, asked for once its `pqkeys` while it is in the keep set (the entry stays outside it, and asking
+     * resumes on its return): past the frame held when one is (aged out), else at the pin's
      * `versionFloor`, the frame a pool eviction took; the threshold-one reset can follow once it is pinned. Bounded
      * ([MAX_DOWNGRADE_WANTS], [PqOneOffWants]: strangers out first) and in memory; cleared on the pin ([afterPqPin]) and
      * for a peer we are ready toward again. [already] are the peers the ordinary want set asks for.
@@ -3065,11 +3067,7 @@ class MeshManager(
         // would defer it by six hours. The v4 reset does the restore's job (the peer's re-seal and seed flush), and the
         // restore's own reset then declines ("a reset already went since the restore").
         pipeline.retryOwedDowngrades(peerId, force = true)
-        if (takeRestoreResetOwed(peerId)) {
-            pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
-                Log.i(TAG, "no session reset to $peerId after its post-quantum keys: $it")
-            }
-        }
+        if (takeRestoreResetOwed(peerId)) sendTakenRestoreReset(peerId, "after its post-quantum keys")
         resetOnRestoredPeersPrekey(peerId)
         reRootAtOnce(peerId, pqKeepSet())
     }
@@ -3092,7 +3090,8 @@ class MeshManager(
      * security review, #329's shape). Any other peer — blocked, or only a message request — keeps its hold: the hold can
      * outlast the restore by days, and is released when the peer enters the keep set ([releaseRestoreReset], from an accept
      * or an unblock), so its DMs since the backup are still re-sealed then, as main's immediate reset re-sealed them. In
-     * memory, bounded by the wiped peers.
+     * memory, bounded by the wiped peers. A hold taken here and then declined for a reason that will clear is put back
+     * ([sendTakenRestoreReset], the pqxdh contract §8, revision 38), and the periodic pass retries only such a hold.
      */
     internal suspend fun takeRestoreResetOwed(peerId: String): Boolean = restoreResetMayGo(peerId) && restoreResetsAwaitingPq.remove(peerId)
 
@@ -3119,10 +3118,91 @@ class MeshManager(
         if (!restoreResetMayGo(peerId) || !pqReady(peerId)) return false
         pipeline.retryOwedDowngrades(peerId, force = true)
         if (!takeRestoreResetOwed(peerId)) return false
-        pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
-            Log.i(TAG, "no session reset to $peerId on its release: $it")
-        }
+        sendTakenRestoreReset(peerId, "on its release")
         return true
+    }
+
+    /**
+     * A held restore reset whose release was declined for a reason that will clear (the pqxdh contract §8, revision 38):
+     * how often, and from when the periodic pass ([retryDeclinedRestoreResets]) may retry it.
+     */
+    private class RestoreRetry(
+        val declines: Int,
+        val notBefore: Long,
+    )
+
+    /**
+     * The declined holds of [restoreResetsAwaitingPq] ([RestoreRetry]), the only ones the periodic pass retries: it is not a
+     * fourth trigger, so a hold never declined still waits for a pin, an accept or verify, or an unblock. In memory, as the
+     * hold is; an entry whose hold has ended is dropped at the next pass.
+     */
+    private val restoreResetRetries = ConcurrentHashMap<String, RestoreRetry>()
+
+    /** When the periodic pass may next retry [peerId]'s declined restore reset, or null when none is ([restoreResetRetries]). */
+    internal fun restoreResetRetryAt(peerId: String): Long? = restoreResetRetries[peerId]?.notBefore
+
+    /**
+     * Sends the restore reset whose hold a trigger just took ([takeRestoreResetOwed]): the pin ([afterPqPin]) or a release
+     * ([releaseRestoreReset]). The pqxdh contract §8, revision 38: a decline for a reason that will clear — our own reset
+     * still inside its floor, no usable prekey, a failed send — keeps the hold, retried on the next trigger at once and on
+     * each periodic pass from its retry-not-before, backing off from 60 s and doubling to 6 h
+     * ([PqOwedResets.declineRetryAt], the owed downgrade reset's own schedule). A decline because a reset already went since
+     * the restore ends the hold: that reset did the restore's job, and after revision 34's order it is the usual outcome.
+     * Any other decline ends it too, as before (nothing a retry is owed for). Before this, the take dropped the reset for
+     * good on any decline. [why] names the trigger in the log.
+     */
+    private suspend fun sendTakenRestoreReset(
+        peerId: String,
+        why: String,
+    ) {
+        val now = clock()
+        val result =
+            runCatchingUnlessCancelled {
+                pipeline.sendSessionResetTyped(peerId, identity.nodeId(), now, RatchetSessions.ResetCause.AFTER_WIPE)
+            }
+        val holds =
+            when (val sent = result.getOrNull()) {
+                null -> {
+                    Log.w(TAG, "session reset to $peerId $why failed: ${result.exceptionOrNull()?.message}")
+                    true
+                }
+
+                InboundPipeline.ResetSend.Sent -> {
+                    false
+                }
+
+                is InboundPipeline.ResetSend.Declined -> {
+                    Log.i(TAG, "no session reset to $peerId $why: ${sent.reason}")
+                    sent.kind == InboundPipeline.ResetSend.Kind.FLOORED || sent.kind == InboundPipeline.ResetSend.Kind.NO_PREKEY
+                }
+            }
+        if (!holds) {
+            restoreResetRetries.remove(peerId)
+            return
+        }
+        val declines = (restoreResetRetries[peerId]?.declines ?: 0) + 1
+        restoreResetRetries[peerId] = RestoreRetry(declines, PqOwedResets.declineRetryAt(now, declines))
+        restoreResetsAwaitingPq += peerId
+        Log.i(TAG, "session reset to $peerId held again (decline $declines)")
+    }
+
+    /**
+     * The periodic pass over declined restore holds (the pqxdh contract §8, revision 38), from [pqReRootTick] after the
+     * owed downgrade retries: each hold whose retry-not-before has come goes through [releaseRestoreReset] again, its gates
+     * and the owed retry before it included. Only a hold that has already declined ([restoreResetRetries]); an entry whose
+     * hold ended another way is dropped.
+     */
+    private suspend fun retryDeclinedRestoreResets() {
+        val now = clock()
+        restoreResetRetries.forEach { (peerId, retry) ->
+            if (peerId !in restoreResetsAwaitingPq) {
+                restoreResetRetries.remove(peerId)
+                return@forEach
+            }
+            if (now < retry.notBefore) return@forEach
+            runCatchingUnlessCancelled { releaseRestoreReset(peerId) }
+                .onFailure { Log.w(TAG, "restore reset retry to $peerId failed: ${it.message}") }
+        }
     }
 
     /** The at-once re-roots' pace ([PqReRootPacer], contract §9). */
@@ -3184,13 +3264,17 @@ class MeshManager(
     /**
      * The at-once re-roots' 60 s round: free the slots whose re-root confirmed, moved or aged out, then try every classical
      * session the trigger now holds for (the pacer bounds how many go). Catches a trigger that first held while nothing
-     * else looked — an acceptance, a restart, a prekey that came back into its 28 days.
+     * else looked — an acceptance, a restart, a prekey that came back into its 28 days. Internal for the tests that drive
+     * one round.
      */
-    private suspend fun pqReRootTick() {
+    internal suspend fun pqReRootTick() {
         if (!pqOn()) return
         // Downgrade resets owed past a floor or a decline that has since ended, with no copy of the refused frame to wake
         // them ([InboundPipeline.retryOwedDowngrades]).
         pipeline.retryOwedDowngrades()
+        // Then the restore holds that declined for a reason that will clear (revision 38), after the owed retries as every
+        // trigger orders them (revision 34).
+        retryDeclinedRestoreResets()
         pqReRootPacer.settle { peerId, tag ->
             val session = ratchet.sessionFor(peerId)
             session != null && !session.confirmed && session.weAreInitiator && RatchetCrypto.rootTag(session.root) == tag
@@ -3789,12 +3873,14 @@ class MeshManager(
         inlineAcks: List<String> = emptyList(),
         // Their read mask (ADR 2026-11.z6jw), with them and only with them.
         readMask: Long? = null,
+        // Whether this DM's seal may carry the next-seal re-root ([sealDmRatchet]): only a DM the user sends, or its flush.
+        reRoot: Boolean = true,
     ): ChatSealing {
         val thread = group?.id ?: recipientId.orEmpty()
         val aad = MessageCrypto.header(id, me, sentAt, thread)
         if (group == null && recipientId != null && recipientId != me) {
             val acks = inlineAcks.takeIf { it.isNotEmpty() }
-            sealDmRatchet(recipientId, content.copy(acks = acks, rm = readMask.takeIf { acks != null }), aad)?.let {
+            sealDmRatchet(recipientId, content.copy(acks = acks, rm = readMask.takeIf { acks != null }), aad, reRoot)?.let {
                 return ChatSealing.Sealed(it)
             }
         }
@@ -3841,11 +3927,16 @@ class MeshManager(
      * [sealEnvelopeFor]'s DM ratchet arm: v2 (v3 where the peer reads it) under the session with [recipientId], created on
      * first use, with whether that session was already confirmed. Null — the caller takes the v1 wrap — for a peer whose
      * pin lacks a bundle or [Protocol.CAP_RATCHET], or when the seal itself cannot run.
+     *
+     * [reRoot]: whether the seal may send the next-seal re-root first. The pqxdh contract §9 (revision 10) names that seal
+     * the next DM the user sends, the flush of a DM that waited included, and never a re-seal: a reset's 24 h window, its
+     * second pass and the kind-loss re-seal ([reseal]) pass false and seal on the root they find.
      */
     private suspend fun sealDmRatchet(
         recipientId: String,
         content: MessageContent,
         aad: ByteArray,
+        reRoot: Boolean,
     ): ChatSeal? {
         val peer = peers.find(recipientId)
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) }
@@ -3856,11 +3947,12 @@ class MeshManager(
         val reRootId = FrameId.new()
         // The next-seal re-root (the pqxdh contract §9): judged and sealed under the seal's own lock; it goes out first.
         val reRootFrame =
-            RatchetSessions.PqReRootFrame(
-                aad = MessageCrypto.header(reRootId, me, now, recipientId),
-                plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode(),
-                flood = { reRoot, abandoned -> floodPqReRoot(recipientId, reRootId, me, now, reRoot, "the next seal", abandoned) },
-            )
+            RatchetSessions
+                .PqReRootFrame(
+                    aad = MessageCrypto.header(reRootId, me, now, recipientId),
+                    plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode(),
+                    flood = { frame, abandoned -> floodPqReRoot(recipientId, reRootId, me, now, frame, "the next seal", abandoned) },
+                ).takeIf { reRoot }
         val sealed =
             ratchet.sealDmTagged(
                 recipientId,
@@ -6341,7 +6433,10 @@ class MeshManager(
         // would reopen first-pin for a forger. Acceptance moves, so they are re-judged here as well as on each pin.
         // The evicted frames' ids are remembered, so an answer under one of them is not taken for a duplicate.
         pqKeepSet().let { keepSet ->
-            pipeline.notePqEvicted(pqKeys.boundPins(keepSet::keeps) + pqKeys.boundPool(keepSet::keeps))
+            // The serve tiers (revision 39): direct contacts never, roster-only peers in their own capped tier, the rest in
+            // the pool, strangers before peers on a live link.
+            val linked = transport.neighbors.value.mapTo(HashSet()) { it.nodeId }
+            pipeline.notePqEvicted(pqKeys.boundPins(keepSet::keeps) + pqKeys.boundPool(linked, keepSet::serveTier))
         }
         // Bytes only an unaccepted request names, no frame carrying them any more: carrier bytes, dropped as such (#282).
         dropRequestOnlyBlobs()
@@ -7828,10 +7923,22 @@ class MeshManager(
         val now = clock()
         val aad = MessageCrypto.header(id, me, now, peerId)
         val scheme = if (peer.readsCryptoV3()) EncEnvelope.VERSION_DM_V3 else EncEnvelope.VERSION_RATCHET
-        // Never v4 (allowV4 false): the radio copy goes unsigned, and no unsigned frame may carry an init (the pqxdh contract
-        // §6). While our post-quantum init is unconfirmed the walkie sends nothing; the init's answer confirms it in seconds.
+        // Only inside a confirmed session (confirmedOnly): the radio copy goes unsigned, and no unsigned frame may carry an
+        // init, classical or post-quantum (the pqxdh contract §6, revision 10). With no session, or while our own init is
+        // unanswered, the walkie seals nothing and the row stays as it was; the init's answer confirms it in seconds, and a
+        // responder's row is confirmed from its first open. allowV4 false stays as the v4 half of the same rule.
         val sealed =
-            ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), chunk, aad, now, scheme, allowV4 = false) ?: return null
+            ratchet.sealDm(
+                peerId,
+                bundle.dhPublicKey(),
+                ratchetPrekeyOf(peer),
+                chunk,
+                aad,
+                now,
+                scheme,
+                confirmedOnly = true,
+                allowV4 = false,
+            ) ?: return null
         val compact = sealed.r?.takeIf { sealed.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, sealed.ct) }
         val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = sealed))
         val env = RelayEnvelope(type = FrameType.TALK, id = id, senderId = me, sentAt = now, recipientId = peerId, payload = payload)
@@ -9683,7 +9790,7 @@ class MeshManager(
         messages.pendingForRecipient(recipientId).forEach { row ->
             // This DM never flew, and custody takes these fresh bytes. Its compact copy goes too (ADR 2026-10.x9fa), unless
             // it waited past the window the far phone takes one in.
-            if (resealAndFlood(row, recipientId, me)) {
+            if (resealAndFlood(row, recipientId, me, reRoot = true)) {
                 messages.clearPending(row.id)
                 offerLoraDirect(recipientId, row.id, row.sentAt, row.sealedContent(previewThumbs.get(me, row.id)), DirectKind.MESSAGE)
             }
@@ -9847,7 +9954,8 @@ class MeshManager(
         val me = identity.nodeId()
         // No compact copy: a reset repairs the ratchet, and the compact leg never rode it (ADR 2026-10.x9fa). The DMs
         // still unacked are the LoRa plane's to re-air from its own source — its re-probe and its resend on hearing.
-        rows.forEach { row -> resealAndFlood(row, recipientId, me) }
+        // Never a re-root either (the pqxdh contract §9, revision 10): a re-seal seals on the root it finds.
+        rows.forEach { row -> resealAndFlood(row, recipientId, me, reRoot = false) }
     }
 
     /**
@@ -9861,18 +9969,22 @@ class MeshManager(
      * floods, and a copy sealed inside one never sets it: the peer may already be answering an earlier copy it opened
      * before it held our bit. A row that never flew (pendingKey) was saved false and stays so: with no key pinned there was
      * no session, so its first copy here carries our init.
+     *
+     * [reRoot] is true only for [flushPendingFor]'s DM that waited, which the pqxdh contract §9 (revision 10) counts as the
+     * user's next DM; a re-seal ([reseal]) never re-roots.
      */
     private suspend fun resealAndFlood(
         row: MessageEntity,
         recipientId: String,
         me: String,
+        reRoot: Boolean,
     ): Boolean {
         // The one builder sendChat seals through too, so a re-seal carries every sealed field the first send did
         // (a file's name and size were dropped here once — #131). A re-seal after a restart finds no thumb (ADR 2026-11.sv25:
         // the store is in memory) and goes without one.
         val content = row.sealedContent(previewThumbs.get(me, row.id))
         val seal =
-            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = content) as? ChatSealing.Sealed)
+            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = content, reRoot = reRoot) as? ChatSealing.Sealed)
                 ?.seal
                 ?: return false
         val envelope = seal.envelope

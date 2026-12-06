@@ -64,6 +64,7 @@ import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqOwedResets
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
@@ -4919,6 +4920,58 @@ class MeshManagerTest {
             assertFalse(session.confirmed)
             assertNull(manager.linkSignalFrame(rig.bob.nodeId, linkOffer()))
             assertEquals(session.sendCount, checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).sendCount)
+        }
+
+    /**
+     * The pqxdh contract §6 (revision 10): a walkie chunk goes unsigned, so it never carries an init, classical or
+     * post-quantum. With no session it seals nothing and opens none; over a confirmed session (here the responder's) it
+     * seals and sends. Before the fix a chunk with no session minted a classical init and flew unsigned.
+     */
+    @Test
+    fun aWalkieChunkIsSealedOnlyUnderAConfirmedSession() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            val bob = pair.bob
+            pair.pinBob()
+            pair.rig.transport.nearby.value = setOf(Peer(bob))
+            val chunk = ByteArray(40) { 3 }
+
+            assertNull("no session: nothing sealed", pair.manager.sendCallTalk(bob, chunk))
+            assertNull("and none opened", pair.ratchet.sessionFor(bob))
+            assertTrue(pair.rig.sentFrames().none { it.type == FrameType.TALK })
+
+            pair.confirm()
+            val before = pair.sendCount()
+            assertNotNull("a confirmed session seals the chunk", pair.manager.sendCallTalk(bob, chunk))
+            assertEquals(before + 1, pair.sendCount())
+            pair.close()
+        }
+
+    /** Our own first contact, still unanswered: the chunk waits for the answer, and the row is left as it was. */
+    @Test
+    fun aWalkieChunkIsNeverSealedOverOurOwnUnansweredInit() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                )
+            val manager = rig.build(ratchet = ratchet)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+            assertTrue(manager.sendChat("hello", recipientId = rig.bob.nodeId))
+            val session = checkNotNull(ratchet.sessionFor(rig.bob.nodeId))
+            assertFalse(session.confirmed)
+            val tag = ratchet.rootTagFor(rig.bob.nodeId)
+
+            assertNull(manager.sendCallTalk(rig.bob.nodeId, ByteArray(40) { 3 }))
+            val after = checkNotNull(ratchet.sessionFor(rig.bob.nodeId))
+            assertEquals("the chain did not move", session.sendCount, after.sendCount)
+            assertEquals(session.sendEpoch, after.sendEpoch)
+            assertEquals("the root did not move", tag, ratchet.rootTagFor(rig.bob.nodeId))
+            assertTrue(rig.sentFrames().none { it.type == FrameType.TALK })
         }
 
     /**
@@ -9837,6 +9890,61 @@ class MeshManagerTest {
         }
 
     /**
+     * The pqxdh contract §9 (revision 10): the next-seal re-root rides the next DM the user sends, the flush of a DM that
+     * waited included, and never a re-seal. A reset's 24 h re-seal toward a peer we are ready toward, over a classical root,
+     * seals on that root: no `CTL_PQ_ROOT` re-root goes out and the root stays classical. The flush of a DM that waited still
+     * re-roots first. Before the fix the re-seal went through the same seal and re-rooted.
+     */
+    @Test
+    fun aResetsResealNeverReRootsAndTheFlushOfAWaitingDmStillDoes() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            var ready = false
+            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                    pqPeer = { if (ready) readyPeer else RatchetSessions.PqPeer.CLASSICAL },
+                )
+            val manager = rig.build(ratchet = ratchet)
+            manager.start()
+
+            assertTrue(manager.sendChat("before we were ready", recipientId = rig.bob.nodeId))
+            assertFalse(checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
+            ready = true
+
+            // The reset's re-seal (and its second pass, and the kind-loss re-seal, which share it).
+            val unacked = rig.dmRow("unacked", sentAt = rig.clockNow)
+            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } returns listOf(unacked)
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            assertTrue("the re-seal flew", rig.sentChatFrames().any { it.id == unacked.id })
+            assertTrue("no re-root rode the re-seal", rig.resetInitsTo(rig.bob).isEmpty())
+            assertTrue("nothing went v4", rig.dmV4FramesTo(rig.bob).isEmpty())
+            assertFalse("the root stays classical", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
+
+            // The flush of a DM that waited is the user's next DM: it re-roots first.
+            val waiting = rig.dmRow("waited for its key", sentAt = rig.clockNow)
+            coEvery { rig.messages.pendingForRecipient(rig.bob.nodeId) } returns listOf(waiting)
+            manager.flushPendingFor(rig.bob.nodeId)
+            assertTrue("the waiting DM flew", rig.sentChatFrames().any { it.id == waiting.id })
+            assertEquals("the re-root went first", 1, rig.resetInitsTo(rig.bob).size)
+            assertTrue("re-rooted", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
+            manager.stop()
+        }
+
+    /** The DM frames this rig sent [p] in the post-quantum form (v4), one per frame id, in send order. */
+    private fun Rig.dmV4FramesTo(p: Party): List<RelayEnvelope> =
+        sentChatFrames().filter { env ->
+            env.recipientId == p.nodeId && WireCodec.decodePayload<ChatContent>(env.payload)?.enc?.v == EncEnvelope.VERSION_DM_PQ
+        }
+
+    /**
      * The stage 3 reviews (#329's shape, and main's restore re-seal kept): a restore's reset held for our readiness goes at
      * the pin toward a kept peer or a group co-member, blocked or not (ADR 010); a peer blocked, or only a request, keeps
      * its hold, which goes once it is unblocked or accepted.
@@ -9922,6 +10030,146 @@ class MeshManagerTest {
             assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
             assertFalse("nothing left to release", manager.releaseRestoreReset(rig.bob.nodeId))
             assertEquals(1, rig.resetInitsTo(rig.bob).size)
+        }
+
+    /** A post-quantum manager whose ratchet is ready toward Bob while [ready] says so, Bob accepted and pinned. */
+    private inner class RestoreHoldRig(
+        val rig: Rig,
+        prekey: Boolean = true,
+    ) {
+        var ready = true
+        private val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+        val ratchet =
+            RatchetSessions(
+                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+                pqPeer = {
+                    if (ready) {
+                        RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+                    } else {
+                        RatchetSessions.PqPeer.CLASSICAL
+                    }
+                },
+            )
+        val manager: MeshManager
+        val bob = rig.bob.nodeId
+
+        init {
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            if (prekey) {
+                rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            } else {
+                coEvery { rig.peers.find(bob) } returns
+                    PeerEntity(nodeId = bob, pubKey = rig.bob.bundle.encoded, capabilities = Protocol.LOCAL_CAPABILITIES, updatedAt = 1L)
+            }
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(bob))
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            coEvery { rig.groups.active() } returns emptyList()
+            manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
+        }
+
+        suspend fun pinBob() {
+            manager.pqKeys.store(bob, ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }, rig.clockNow, 1, bobKem, ByteArray(8), ByteArray(64), 1L)
+            assertTrue("ready toward Bob", manager.pqReady(bob))
+        }
+    }
+
+    /**
+     * The pqxdh contract §8, revision 38: a held restore reset whose release is declined for a reason that will clear keeps
+     * its hold. Our own classical reset to Bob went just before we became ready toward him, so the release meets that
+     * reset's floor and declines (§7's rule 2). The hold stays, with a retry a minute on; the next periodic pass past the
+     * floor sends it, v4. Before the fix the release took the hold before sending, and the decline dropped it for good.
+     */
+    @Test
+    fun aRestoreResetDeclinedInsideOurFloorStaysHeldAndGoesOnTheNextPassAfterIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope))
+            h.ready = false
+            assertNull("our classical reset goes", h.manager.forceRatchetReset(h.bob))
+            assertEquals(1, h.rig.resetInitsTo(h.rig.bob).size)
+            h.ready = true
+            h.pinBob()
+            h.manager.restoreResetsAwaitingPq += h.bob
+
+            assertTrue(h.manager.releaseRestoreReset(h.bob))
+            assertEquals("declined inside the floor: nothing more sent", 1, h.rig.resetInitsTo(h.rig.bob).size)
+            assertTrue("still held", h.bob in h.manager.restoreResetsAwaitingPq)
+            assertEquals(h.rig.clockNow + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+
+            h.rig.clockNow += RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+            h.manager.pqReRootTick()
+            val frames = h.rig.resetFramesTo(h.rig.bob)
+            assertEquals("the pass after the floor sends it", 2, frames.size)
+            assertEquals(EncEnvelope.VERSION_DM_PQ, checkNotNull(WireCodec.decodePayload<ChatContent>(frames.last().payload)?.enc).v)
+            assertTrue("the hold ended", h.manager.restoreResetsAwaitingPq.isEmpty())
+            assertNull(h.manager.restoreResetRetryAt(h.bob))
+        }
+
+    /**
+     * Revision 38: a release declined because a reset already went since the restore ends the hold, since that reset did
+     * the restore's job. Our own v4 reset to Bob is pending; the restore's reset declines and is never retried.
+     */
+    @Test
+    fun aRestoreResetDeclinedBecauseAResetAlreadyWentIsDropped() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope))
+            h.pinBob()
+            assertNull(h.manager.forceRatchetReset(h.bob))
+            h.manager.restoreResetsAwaitingPq += h.bob
+
+            assertTrue(h.manager.releaseRestoreReset(h.bob))
+            assertTrue("dropped", h.manager.restoreResetsAwaitingPq.isEmpty())
+            assertNull("no retry owed", h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow += PqOwedResets.MAX_RETRY_MS
+            h.manager.pqReRootTick()
+            assertEquals("only our own reset ever went", 1, h.rig.resetInitsTo(h.rig.bob).size)
+        }
+
+    /**
+     * Revision 38: the periodic pass is not a fourth trigger. A hold that never declined (Bob is ready and kept, but no pin,
+     * accept, verify or unblock has run since it was held) is not sent by the pass, and stays held for those triggers.
+     */
+    @Test
+    fun thePeriodicPassNeverSendsAHoldThatHasNotDeclined() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope))
+            h.pinBob()
+            h.manager.restoreResetsAwaitingPq += h.bob
+
+            h.manager.pqReRootTick()
+            h.rig.clockNow += PqOwedResets.MAX_RETRY_MS
+            h.manager.pqReRootTick()
+            assertTrue("nothing sent", h.rig.resetInitsTo(h.rig.bob).isEmpty())
+            assertTrue("still held for a trigger", h.bob in h.manager.restoreResetsAwaitingPq)
+        }
+
+    /**
+     * Revision 38's back-off: a hold declined for want of a usable prekey is retried by the pass from a minute on, doubling
+     * per decline, and a pass before the retry-not-before leaves it alone.
+     */
+    @Test
+    fun aDeclinedRestoreHoldBacksOffDoubling() =
+        runTest(UnconfinedTestDispatcher()) {
+            val h = RestoreHoldRig(Rig(backgroundScope), prekey = false)
+            h.pinBob()
+            h.manager.restoreResetsAwaitingPq += h.bob
+            val t = h.rig.clockNow
+
+            h.manager.releaseRestoreReset(h.bob)
+            assertEquals("no prekey: held, a minute on", t + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + PqOwedResets.FIRST_RETRY_MS / 2
+            h.manager.pqReRootTick()
+            assertEquals("not yet due: untouched", t + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + PqOwedResets.FIRST_RETRY_MS
+            h.manager.pqReRootTick()
+            assertEquals("then two", t + 3 * PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + 3 * PqOwedResets.FIRST_RETRY_MS
+            h.manager.pqReRootTick()
+            assertEquals("then four", t + 7 * PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            assertTrue(h.bob in h.manager.restoreResetsAwaitingPq)
+            assertTrue(h.rig.resetInitsTo(h.rig.bob).isEmpty())
         }
 
     /**

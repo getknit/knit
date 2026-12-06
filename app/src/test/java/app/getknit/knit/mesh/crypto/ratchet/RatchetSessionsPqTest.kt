@@ -30,6 +30,7 @@ import org.junit.runner.RunWith
  * `RatchetSessionsSealTest`.
  */
 @RunWith(AndroidJUnit4::class)
+@Suppress("LargeClass") // one facade's post-quantum contract over one shared two-Side harness: the contract grows it by design
 class RatchetSessionsPqTest {
     private val sides = mutableListOf<Side>()
 
@@ -49,6 +50,12 @@ class RatchetSessionsPqTest {
         /** Our pin of the peer, and whether we are ready toward it: what `pqPeer` answers under the lock. */
         var locked = false
         var ready = false
+
+        /** The id of the peer's KEM prekey we hold pinned while ready: moving it supersedes an init made under the old one. */
+        var kemId = 1
+
+        /** Whether the peer is in our keep set, which the lock binds to (revision 10); a pin outside it isn't locked. */
+        var kept = true
         var pqRoots = 0
 
         /** Whether our KEM prekey 1 is still held: false models its rotation out of the five kept. */
@@ -66,10 +73,11 @@ class RatchetSessionsPqTest {
                 pqPeer = { _ ->
                     RatchetSessions.PqPeer(
                         locked = locked || ready,
-                        kem = if (ready) RatchetEngine.PeerKemPrekey(1, PqCrypto.mlKemPublicKey(peer.kemSeed)) else null,
+                        kem = if (ready) RatchetEngine.PeerKemPrekey(kemId, PqCrypto.mlKemPublicKey(peer.kemSeed)) else null,
                     )
                 },
                 onPqRoot = { pqRoots++ },
+                pqKept = { kept },
             )
 
         fun prekey() = RatchetEngine.PeerPrekey(id = 1, pub = peer.spk.pub)
@@ -320,7 +328,8 @@ class RatchetSessionsPqTest {
     /**
      * Contract §7, revision 1, for a restore's re-sends: `REMARK_OWN` and `RESEND_OWN` mark our pending reset while it is
      * classical and the peer not ready (as before), and re-root it v4 once we are ready toward the peer — never a classical
-     * marker its lock may refuse.
+     * marker its lock may refuse — past our pending reset's floor (revision 37's rule 2; inside it they decline, which
+     * [aRestoresReMarkOrReSendWaitsOutOurPendingClassicalResetsFloor] pins).
      */
     @Test
     fun aRestoresMarkerReRootsOnceThePeerIsReady() =
@@ -344,14 +353,16 @@ class RatchetSessionsPqTest {
                 assertEquals(EncEnvelope.VERSION_RATCHET, marked.envelope.v)
 
                 a.ready = true
-                val reRooted = a.sessions.sealResetDm(b.nodeId, b.ik.pub, a.prekey(), "pq".toByteArray(), AAD, T + 2, cause)
+                // Past the floor the marker restarted at T + 1.
+                val t2 = T + 1 + RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+                val reRooted = a.sessions.sealResetDm(b.nodeId, b.ik.pub, a.prekey(), "pq".toByteArray(), AAD, t2, cause)
                 reRooted as ResetSeal.Sealed
                 assertTrue("$cause: ready, re-rooted", reRooted.reRooted)
                 assertEquals(EncEnvelope.VERSION_DM_PQ, reRooted.envelope.v)
                 assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reRooted.envelope.r).flags)
-                assertEquals("pq", text(b.open(reRooted.envelope, T + 2)))
+                assertEquals("pq", text(b.open(reRooted.envelope, t2)))
 
-                val again = a.sessions.sealResetDm(b.nodeId, b.ik.pub, a.prekey(), "again".toByteArray(), AAD, T + 3, cause)
+                val again = a.sessions.sealResetDm(b.nodeId, b.ik.pub, a.prekey(), "again".toByteArray(), AAD, t2 + 1, cause)
                 again as ResetSeal.Sealed
                 assertFalse("$cause: a post-quantum pending reset is marked again", again.reRooted)
                 assertEquals(EncEnvelope.VERSION_DM_PQ, again.envelope.v)
@@ -419,6 +430,105 @@ class RatchetSessionsPqTest {
                     t + RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS,
                 )
             assertEquals(EncEnvelope.VERSION_DM_PQ, (past as ResetSeal.Sealed).envelope.v)
+        }
+
+    /** [a]'s reset of [cause] toward its peer at [now]. */
+    private suspend fun reset(
+        a: Side,
+        now: Long,
+        cause: RatchetSessions.ResetCause = RatchetSessions.ResetCause.UNREADABLE,
+    ): ResetSeal = a.sessions.sealResetDm(a.peer.nodeId, a.peer.ik.pub, a.prekey(), "reset".toByteArray(), AAD, now, cause)
+
+    /**
+     * The pqxdh contract §7, revision 37, rule 2: over our own pending classical reset still inside the reset floor, a reset
+     * of any cause toward a peer we have since become ready toward is declined until the floor passes, and then re-roots
+     * v4. The reset here started from no session, so no previous root is held: the re-root's own floor check
+     * ([RatchetSessions.pendingResetInit]) never saw it, and before the fix the "classical while ready" rule re-rooted at
+     * once, inside the peer's floor.
+     */
+    @Test
+    fun aResetOverOurPendingClassicalResetWaitsOutItsFloorTowardAReadyPeer() =
+        runTest {
+            val floor = RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+            for (cause in listOf(RatchetSessions.ResetCause.UNREADABLE, RatchetSessions.ResetCause.AFTER_WIPE)) {
+                val (a, _) = pair()
+                val first = reset(a, T)
+                assertEquals(EncEnvelope.VERSION_RATCHET, (first as ResetSeal.Sealed).envelope.v)
+                a.ready = true
+                assertTrue("$cause inside the floor", reset(a, T + 1, cause) is ResetSeal.Declined)
+                val past = reset(a, T + floor, cause)
+                past as ResetSeal.Sealed
+                assertTrue("$cause past the floor re-roots", past.reRooted)
+                assertEquals(EncEnvelope.VERSION_DM_PQ, past.envelope.v)
+            }
+
+            val (c, d) = pair()
+            assertTrue(reset(c, T) is ResetSeal.Sealed)
+            c.ready = true
+            val inside = c.sessions.sealPqReRoot(d.nodeId, d.ik.pub, c.prekey(), "pq".toByteArray(), AAD, T + 1)
+            assertTrue("a re-root inside the floor: $inside", inside is ResetSeal.Declined)
+            val past = c.sessions.sealPqReRoot(d.nodeId, d.ik.pub, c.prekey(), "pq".toByteArray(), AAD, T + floor)
+            assertEquals(EncEnvelope.VERSION_DM_PQ, (past as ResetSeal.Sealed).envelope.v)
+        }
+
+    /**
+     * The pqxdh contract §7, revision 37, rule 2, for a restore's re-mark and re-send (`REMARK_OWN`, `RESEND_OWN`): over our
+     * own pending classical reset still inside the reset floor toward a peer we have since become ready toward, each
+     * declines, and past the floor re-roots v4. Before the fix both re-rooted at once, inside the peer's floor.
+     */
+    @Test
+    fun aRestoresReMarkOrReSendWaitsOutOurPendingClassicalResetsFloor() =
+        runTest {
+            val floor = RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
+            for (cause in listOf(RatchetSessions.ResetCause.REMARK_OWN, RatchetSessions.ResetCause.RESEND_OWN)) {
+                val (a, _) = pair()
+                assertEquals(EncEnvelope.VERSION_RATCHET, (reset(a, T) as ResetSeal.Sealed).envelope.v)
+                a.ready = true
+                val inside = reset(a, T + 1, cause)
+                assertTrue("$cause inside the floor: $inside", inside is ResetSeal.Declined)
+                assertEquals(RatchetSessions.DeclineKind.FLOORED, (inside as ResetSeal.Declined).kind)
+                val past = reset(a, T + floor, cause)
+                past as ResetSeal.Sealed
+                assertTrue("$cause past the floor re-roots", past.reRooted)
+                assertEquals(EncEnvelope.VERSION_DM_PQ, past.envelope.v)
+            }
+        }
+
+    /**
+     * Rule 1 stays first (the pqxdh contract §7, revision 37): our own pending v4 reset whose KEM prekey the peer has since
+     * superseded is re-rooted at once, inside the floor, since a marker under it may be a frame the peer can no longer
+     * decapsulate. The same reset under the still-pinned prekey is declined inside the floor.
+     */
+    @Test
+    fun aSupersededKemPrekeyReRootsOurPendingResetInsideTheFloor() =
+        runTest {
+            val (a, _) = pair()
+            a.ready = true
+            val first = reset(a, T)
+            assertEquals(EncEnvelope.VERSION_DM_PQ, (first as ResetSeal.Sealed).envelope.v)
+            assertTrue("same prekey, inside the floor", reset(a, T + 1) is ResetSeal.Declined)
+            a.kemId = 2
+            val again = reset(a, T + 2)
+            again as ResetSeal.Sealed
+            assertTrue("a superseded kpkid re-roots at once", again.reRooted)
+            assertEquals(2, checkNotNull(checkNotNull(again.envelope.r).init?.pq).kpkid)
+        }
+
+    /**
+     * The order's point (the pqxdh contract §7, revision 37): all three rules come before the after-wipe rule, so a restore's
+     * mark is never sealed under a classical init toward a ready peer. Over our pending classical first contact it re-roots
+     * v4; over our pending classical reset it waits out the floor (above), then re-roots.
+     */
+    @Test
+    fun theAfterWipeMarkIsNeverSealedUnderAClassicalInitTowardAReadyPeer() =
+        runTest {
+            val (a, _) = pair()
+            assertNotNull(a.seal("hello"))
+            a.ready = true
+            val sealed = reset(a, T + 1, RatchetSessions.ResetCause.AFTER_WIPE)
+            sealed as ResetSeal.Sealed
+            assertTrue("re-rooted, not marked", sealed.reRooted)
+            assertEquals(EncEnvelope.VERSION_DM_PQ, sealed.envelope.v)
         }
 
     /**
@@ -612,6 +722,40 @@ class RatchetSessionsPqTest {
                 c.sessions.sealResetDm(d.nodeId, d.ik.pub, c.prekey(), "reset".toByteArray(), AAD, t, RatchetSessions.ResetCause.UNREADABLE)
             assertTrue((classical as ResetSeal.Sealed).reRooted)
             assertEquals("a classical peer's reset restarts at 1 (ADR 027)", 1, checkNotNull(c.store.session(d.nodeId)).sendEpoch)
+        }
+
+    /**
+     * The pqxdh contract §9, F1: the era-keeping reset reads the raw pin, not the keep-set-bound lock. A pinned peer we don't
+     * keep, whose profile carries no `CAP_PQ`, may still have locked us and refuse the classical reset; it then keeps
+     * sealing on the root we replaced. The reset numbers past the epochs we hold and keeps our receive state, so its frame
+     * on the old root still opens. Before the fix the unkept pin read as unlocked, and the reset restarted at 1 and purged.
+     */
+    @Test
+    fun aResetTowardAPinnedPeerWeDontKeepKeepsTheOldEraReadable() =
+        runTest {
+            val t = T + 10 * 60_000L
+            val (a, b) = pair()
+            assertEquals("hello", text(b.open(checkNotNull(a.seal("hello")))))
+            assertEquals("hi", text(a.open(checkNotNull(b.seal("hi")))))
+            val inFlight = checkNotNull(b.seal("in flight"))
+            assertEquals(1, checkNotNull(inFlight.r).pe)
+            // Pinned, not ready toward, and outside the keep set: not locked, so the classical reset may go.
+            a.locked = true
+            a.kept = false
+            val reset =
+                a.sessions.sealResetDm(
+                    b.nodeId,
+                    b.ik.pub,
+                    a.prekey(),
+                    "reset".toByteArray(),
+                    AAD,
+                    t,
+                    RatchetSessions.ResetCause.UNREADABLE,
+                    pqCapable = false,
+                )
+            assertTrue((reset as ResetSeal.Sealed).reRooted)
+            assertTrue("numbered past the old era", checkNotNull(a.store.session(b.nodeId)).sendEpoch > 1)
+            assertEquals("the peer's frame on the old root still opens", "in flight", text(a.open(inFlight, t)))
         }
 
     /**
