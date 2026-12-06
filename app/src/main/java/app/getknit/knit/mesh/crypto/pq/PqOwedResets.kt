@@ -47,7 +47,9 @@ class PqOwedResets<T>(
      * declines carry over either way, so a fresh frame id can't reset the backoff; [declined] counts one more.
      * [budgeted]: the sender is kept only through a group. [takeOver]: another frame takes the entry over whatever its
      * signed time — F4's remnant (the pqxdh contract §8, revision 30), whose copies never come back to retry it, bounded
-     * by its own gate and floor.
+     * by its own gate and floor. Such a re-raise keeps the declines too (revision 31); its first run is the caller's, at
+     * once, never deferred to the previous entry's retry-not-before, and the back-off resumes from the kept count after it
+     * (revision 32).
      */
     @Synchronized
     @Suppress("LongParameterList") // the frame, its two times, and how it was deferred

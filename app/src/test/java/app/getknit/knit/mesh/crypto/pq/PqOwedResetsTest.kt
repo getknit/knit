@@ -24,11 +24,14 @@ class PqOwedResetsTest {
     @Test
     fun aRefreshRestartsTheDayAndNothingElse() {
         val owed = PqOwedResets<String>(max = 4)
-        owed.owe("alice", "f1", "f1", signedAt = T, now = T, budgeted = true, declined = true)
+        // The frame, its id and its signed time all distinct from each other and from the refresh's time.
+        owed.owe("alice", "frame-1", "f1", signedAt = T - HOUR, now = T, budgeted = true, declined = true)
         owed.refresh("alice", T + 20 * HOUR)
         val entry = checkNotNull(owed.entry("alice"))
         assertEquals(T + 20 * HOUR, entry.refusedAt)
+        assertEquals("frame-1", entry.frame)
         assertEquals("f1", entry.frameId)
+        assertEquals(T - HOUR, entry.signedAt)
         assertEquals(1, entry.declines)
         assertTrue(entry.budgeted)
         assertFalse("still owed past the first day", owed.expired(entry, T + 30 * HOUR))

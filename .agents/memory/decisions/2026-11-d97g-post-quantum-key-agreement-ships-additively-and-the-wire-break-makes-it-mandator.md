@@ -564,7 +564,12 @@ P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
   over a confirmed post-quantum session they postdate (the race remnant's too), make this phone's own v4 reset owed
   through the uncounted owed-downgrade path, once per ephemeral and once per peer per 6 h (revision 28; revision 22's
   ask under the post-quantum root couldn't start the reset it asked for), judged on the raw stamp and owed with it
-  clamped past the held session, its day refreshed by every remnant that passes the gate (revision 31); only an abandoned classical init of ours re-sends the ticks that rode it (F2). The vector
+  clamped past the held session as a size guard, its day refreshed by every remnant that passes the gate (revision 31).
+  The owed entry settles by that clock rule alone, with no root tag (revision 33, withdrawing revision 32's: a tag
+  settled the debt when the root moved to the peer's own older v4 reset, delivered late after its wipe), at the accepted
+  cost of at most one redundant v4 reset (another reset of ours while the peer's clock runs ahead, or the peer's own v4
+  reset within the skew of the stored stamp; ADR 026's cost). A re-raise keeps its declines, its first run isn't deferred, and the back-off resumes after it (revision 32). Only an
+  abandoned classical init of ours re-sends the ticks that rode it (F2). The vector
   `resetTowardPqPeerKeepsEras` pins the reset toward a `CAP_PQ` peer.
 - **Group seeds** minted before the re-root stay as exposed as they were. The next mint (at most 24 h or 200 messages
   later) travels under the new root.

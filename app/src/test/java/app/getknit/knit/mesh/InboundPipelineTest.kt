@@ -10803,6 +10803,95 @@ class InboundPipelineTest {
         }
 
     /**
+     * The pqxdh contract §8, revision 33's accepted cost, bounded: the owed entry settles by the clock rule alone. We
+     * answered Alice's v4 init, her clock an hour ahead (our `establishedAt` is her stamp); her classical remnant makes our
+     * reset owed while we are not ready. Then a reset of ours that is not the owed one (the heuristic's cause, driven
+     * directly) re-roots, and her answer confirms it: our root is now on our clock, an hour below the stored stamp, so the
+     * remnant still reads as newer. Once the 6 h floor opens the retry may seal one redundant v4 reset, at most one, and
+     * that seal ends the entry: a later retry seals nothing more.
+     */
+    @Test
+    fun anotherResetOfOursUnderAPeerRunningAheadCostsTheOwedEntryAtMostOneMoreReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            val aliceSpk = RatchetCrypto.generateKeyPair()
+            rig.pinRatchetCapable(alice, aliceSpk.pub)
+            val aliceKem = PqCrypto.mlKemNewSeed()
+            val aliceKemPub = PqCrypto.mlKemPublicKey(aliceKem)
+            rig.pinPq(alice, kemPub = aliceKemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            val t = System.currentTimeMillis()
+            rig.wallMs = t
+            val ahead = t + HOUR_MS
+            rig.deliver(alice, V2Author(alice, rig, at = ahead, kem = rig.selfKem()).dm("pq-open", "hello", sentAt = ahead))
+            val postWipe = V2Author(alice, rig, at = ahead + 60_000L)
+            rig.deliver(alice, postWipe.dm("follow", "read me", sentAt = ahead + 60_000L))
+            assertEquals("read me", rig.msgMap["follow"]?.body)
+            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
+
+            rig.pinPq(alice, kemPub = aliceKemPub)
+            val ours = t + 2 * 60_000L
+            rig.wallMs = ours
+            assertNull(rig.pipeline.sendSessionReset(alice.nodeId, rig.self.nodeId, ours, RatchetSessions.ResetCause.UNREADABLE))
+            val reset = rig.resetFramesTo(alice).single()
+            assertEquals(MessageContent.CTL_SESSION_RESET, postWipe.adoptReset(reset, aliceSpk.priv, aliceKem).ctl)
+            rig.deliver(alice, postWipe.dm("answer", "under your root", sentAt = ahead + 3 * 60_000L))
+            assertEquals("under your root", rig.msgMap["answer"]?.body)
+            val moved = checkNotNull(rig.ratchetStore.session(alice.nodeId))
+            assertTrue("our own root, confirmed", moved.rootIsPq && moved.weAreInitiator && moved.confirmed)
+            assertEquals(ours, moved.establishedAt)
+            assertTrue("still owed before the retry", rig.pipeline.owesDowngradeReset(alice.nodeId))
+            rig.originated.clear()
+
+            val pastFloor = ours + 6 * HOUR_MS + 60_000L
+            rig.wallMs = pastFloor
+            rig.pipeline.retryOwedDowngrades(now = pastFloor)
+            assertTrue("at most one further reset", rig.resetFramesTo(alice).size <= 1)
+            assertFalse("and the entry is gone after it", rig.pipeline.owesDowngradeReset(alice.nodeId))
+            val laterStill = pastFloor + 7 * HOUR_MS
+            rig.wallMs = laterStill
+            rig.pipeline.retryOwedDowngrades(now = laterStill)
+            assertTrue("nothing more past the next floor", rig.resetFramesTo(alice).size <= 1)
+        }
+
+    /**
+     * The pqxdh contract §8, revision 33 (the crypto review's strand, which withdrew revision 32's root tag): Alice sends
+     * her own v4 reset H, wipes a minute later and follows up classically under R. R's follow-up reaches us first and makes
+     * our reset owed while we are not ready; H, delivered late, is adopted as responder and moves our root. The debt is
+     * kept — H predates her wipe, she can open nothing under it, and R's ephemeral is floored so nothing would raise it
+     * again — and our v4 reset is sealed at readiness. A settle on the root move would leave our direction dark.
+     */
+    @Test
+    fun thePeersOlderV4ResetLandingLateKeepsTheOwedReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            val t = System.currentTimeMillis()
+            rig.wallMs = t
+            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
+            rig.deliver(alice, V2Author(alice, rig, at = t).dm("follow", "read me", sentAt = t))
+            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
+
+            val herAt = t - 60_000L
+            val herReset =
+                V2Author(alice, rig, at = herAt, kem = rig.selfKem())
+                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = herAt, flags = RatchetHeader.FLAG_RESET)
+            rig.deliver(alice, herReset)
+            assertEquals(herAt, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
+            rig.originated.clear()
+            assertTrue("the root moved to H: still owed", rig.pipeline.owesDowngradeReset(alice.nodeId))
+
+            rig.pinPq(alice, kemPub = kemPub)
+            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
+            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
+            assertEquals("our v4 reset, at readiness", EncEnvelope.VERSION_DM_PQ, reset.v)
+            assertFalse("and the debt paid", rig.pipeline.owesDowngradeReset(alice.nodeId))
+        }
+
+    /**
      * Revision 30's edge: a remnant signed earlier than a deferred refusal still takes the owed entry over. A locked Alice's
      * v1 DM is refused while we are not ready (owed, signed at T + 1 min); 23 h on, her classical follow-up — signed at T —
      * is read and makes our reset owed. At 25 h the refusal's entry would have expired and been settled, losing the

@@ -2875,9 +2875,15 @@ class InboundPipeline(
      * The stamp (revisions 30 and 31, the maintainer's choice) is compared raw ([remnantPostdates]: as responder both sides
      * of the comparison are the peer's own stamps, so a peer whose clock runs ahead is still newer) and stored clamped to
      * `max(now, establishedAt) + MAX_FUTURE_SKEW_MS`, so a forged far-future stamp cannot outlive a session move: the
-     * retries re-read it against the session held then. Every remnant that passes the gate refreshes the sender's owed
-     * entry's day ([PqOwedResets.refresh], revision 31), raised or floored: a re-raise needs a new ephemeral past the 6 h
-     * floor, and a still-stuck peer's debt must not expire in between. A re-raise keeps the entry's declines.
+     * retries re-read it against the session held then: the entry settles by that clock rule alone, with no root tag
+     * (revision 33, withdrawing revision 32's tag, the maintainer's choice). A tag settled the debt wrongly when the root
+     * moved to the peer's own older v4 reset, delivered late after its wipe, and left our direction dark; the clock rule
+     * keeps that debt, at the accepted cost of at most one redundant v4 reset (after another reset of ours while the peer's
+     * clock runs ahead, or the peer's own v4 reset stamped within the skew of the stored stamp), as ADR 026 accepts for the
+     * heuristic. Every remnant that passes the gate refreshes the sender's owed entry's day ([PqOwedResets.refresh],
+     * revision 31), raised or floored: a re-raise needs a new ephemeral past the 6 h floor, and a still-stuck peer's debt
+     * must not expire in between. A re-raise keeps the entry's declines and is not deferred to the previous
+     * retry-not-before: it runs the gates at once, and the back-off resumes after it (revision 32).
      *
      * At most once per remnant ephemeral and once per peer per 6 h ([PqRemnantResets], in memory). The frame is claimed in
      * [refusedFrames] only so the settle and defer bookkeeping holds; it is no refusal, so `pqDowngradeRefused`, the declined
@@ -4494,7 +4500,7 @@ class InboundPipeline(
 
     /**
      * An owed downgrade reset's frame ([owedDowngrades]): the refused [frame], or with [remnantAt] the classical remnant F4
-     * read, whose init's stamp the retries judge it by ([oweResetOnRemnant]).
+     * read, whose init's stamp the retries judge it by ([oweResetOnRemnant]), by the clock rule alone (revision 33).
      */
     private class OwedDowngrade(
         val frame: RelayEnvelope,
@@ -4519,13 +4525,14 @@ class InboundPipeline(
      * locked — blocked, out of every shared group, its request ended (the stage 3 security review, the #329 shape) — and one
      * past its [PqOwedResets.DEFAULT_TTL_MS], whose message no reset brings back.
      *
-     * A remnant's run ([remnantAt], F4's owed reset, the pqxdh contract §8, revisions 28 and 29) swaps three gates, since its
-     * frame opened and is no refusal:
+     * A remnant's run ([remnantAt], F4's owed reset, the pqxdh contract §8, revisions 28, 29 and 33) swaps three gates, since
+     * its frame opened and is no refusal:
      * - **The era:** [remnantPostdates] on the remnant's stored init stamp (clamped past the session it was read under) in
      *   place of [isLiveEvidence] on the frame's `sentAt` (the contract's Q4 rule; the two disagree on a follow-up flushed
      *   with an older stamp than its init). The session must still be post-quantum and confirmed — so [meetsOwnInit], an
-     *   unconfirmed init's gate, never holds — and a retry after the root moved (the peer's reset adopted, our own reset
-     *   sealed) settles.
+     *   unconfirmed init's gate, never holds. That clock rule alone settles the entry (revision 33: no root tag), so a
+     *   root moved to the peer's own older v4 reset, delivered late after its wipe, keeps the debt; the accepted cost is at
+     *   most one redundant reset ([oweResetOnRemnant]).
      * - **No reopen** of its id at the router: the frame opened, and its re-served copies read `DUPLICATE`, so a guard
      *   would never clear.
      * - **Past the group-only budget**, it is deferred as a decline (backed off), never handed to the 3-frame heuristic,
@@ -4653,6 +4660,10 @@ class InboundPipeline(
         senderId: String,
         frameId: String,
     ): Boolean = refusedFrames.settled(senderId, frameId)
+
+    /** Whether a downgrade reset is still owed to [senderId] ([owedDowngrades]): a test's view of the entry. */
+    @VisibleForTesting
+    internal fun owesDowngradeReset(senderId: String): Boolean = owedDowngrades.entry(senderId) != null
 
     /** [nodeId] was blocked or removed: nothing is owed to it any more, and its refused frames are done with. */
     internal fun forgetOwedDowngrades(nodeId: String) {
