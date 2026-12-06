@@ -2594,3 +2594,52 @@ MeshCore registered a value for Knit: PR #3918 (meshcore-dev/MeshCore), merged i
   cost: alpha.1 phones and newer ones do not hear each other's room posts, in either direction, until alpha.1 updates.
   DMs (contact text, not channel data) are unaffected.
 - **Air.** None: the type is two bytes either value.
+
+## Amendment 2026-12-05 — sharing a board with the stock MeshCore app, measured (draft)
+
+The 2026-11-13 amendment built the session for a board that the user's own MeshCore app may share. A device trial on
+2026-12-05 measured what sharing does. It used two Pixels (the P9 on feat/meshcore `d48730767`, the P7 on
+2.14.0-alpha.1), Heltec V4 boards on MeshCore v1.18.0, and the stock app `com.liamcottle.meshcore.android` 1.52.0. The
+evidence is the stock app's own `flutter` log, the Bluetooth stack's log and Knit's counters; the trial notes are in
+the maintainer's trial folder `2026-12-05-meshcore-share`. Each finding was observed unless it is marked otherwise.
+
+- **One link, two apps.** A connected board does not advertise, so the stock app cannot find a board Knit holds.
+  Connected first, it can. Knit's direct dial then joins the same LE link with no new connection: Android adds a
+  second GATT client to the existing ACL. Knit reached Ready in 8 s, and either app disconnecting leaves the other
+  connected.
+- **Pushes and command replies reach both apps.** This covers adverts, path updates, send confirmations and every
+  command reply.
+- **The offline queue does not reach both.** On `MSG_WAITING` both apps write `CMD_SYNC_NEXT_MESSAGE`. On the shared
+  link the stock app's write failed with `ERROR_GATT_WRITE_REQUEST_BUSY`, and the app did not retry; this happened for
+  both of the two posts that arrived. That the failure was a collision with Knit's write is inferred: the stock app had
+  nothing else in flight. The board's reply to Knit's `SYNC` reached the stock app too, and it showed nothing, because
+  it accepts a message only as the answer to its own `SYNC`. Knit kept both posts, as the 2026-11-13 rule has it
+  (Public heard 49 → 51). The stock app showed neither.
+- **What the stock app shows of Knit when it drains.** It lists the Knit slot as a channel named "Knit" and each key
+  Knit taught as a contact under that board's name. It drops a Knit frame, which is channel data under
+  `KNIT_DATA_TYPE` on the Knit slot, without a trace: its log reads `Unhandled ChannelDataRecvResponse{channelIdx=1,
+  dataType=352}`. A compact DM, which is `TXT_TYPE_PLAIN` COBS text, appears as a DM of unreadable characters from the
+  sender's board, with a notification.
+- **What Knit does with the user's own traffic (from the code).** `MeshcoreHooks.route` discards a foreign DM
+  (`foreignDms`) and a post on any slot but Public (`foreignPosts`). Draining takes them off the board, so they are
+  shown nowhere. This holds whenever Knit holds the board, shared or alone. The trial's counters for both stayed 0.
+
+Consequences:
+
+- Sharing works for the link and for pushes, and not for the queue. Whichever app drains decides what the stock app
+  sees. Knit sees everything either way.
+- Letting the stock app drain first, with Knit waiting on `MSG_WAITING`, is **not adopted**. The stock app would get
+  the user's DMs and Public back, but also every compact DM as unreadable text with a notification. Knit cannot choose
+  what is at the head of the queue.
+- A compact DM of a type the stock app ignores would cost the delivery ack: the receiving board acks only the
+  `ACKED_TXT_TYPES`. That is an air change and needs a design pass of its own.
+- A write that either app makes while the other's write is in flight can fail, and the stock app does not retry. That
+  its own sends fail the same way is inferred, not seen.
+
+Open, for the maintainer:
+
+- What Knit does with the foreign DMs and other-slot posts it drains: surface them rather than discard them.
+- A hand-off for the connection order: Knit steps off the board so the stock app can connect, then rejoins.
+- **A lead on stale covers, unverified.** On the P7, a compact DM to the P9 did not air with every link at 0 and the
+  relay switched off, until the board link was restarted. After the restart it aired and was acked within a second.
+  `skipCovered`'s inputs (`linkedPeers` and the spool cover) may stay stale until the board session restarts.
