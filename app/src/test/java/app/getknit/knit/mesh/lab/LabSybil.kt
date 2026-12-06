@@ -11,6 +11,7 @@ import app.getknit.knit.mesh.protocol.PqIdentity
 import app.getknit.knit.mesh.protocol.PqKeysContent
 import app.getknit.knit.mesh.protocol.PqPrekey
 import app.getknit.knit.mesh.protocol.PqWant
+import app.getknit.knit.mesh.protocol.PrekeyInfo
 import app.getknit.knit.mesh.protocol.ProfileContent
 import app.getknit.knit.mesh.protocol.Protocol
 import app.getknit.knit.mesh.protocol.RatchetHeader
@@ -19,6 +20,7 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.VectorParty
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
+import com.google.crypto.tink.subtle.X25519
 import kotlin.random.Random
 
 /**
@@ -215,6 +217,41 @@ class LabSybil(
         )
     }
 
+    // An X25519 signed prekey from its own seed, for [ratchetProfile]: nobody ever opens what is sealed to it.
+    private val spkPub by lazy { X25519.publicFromPrivate(Random(seed.toLong() xor SPK_SEED_SALT).nextBytes(KEY_BYTES)) }
+
+    /**
+     * A profile at [at] that a ratchet seal can reach: this build's capabilities with `CAP_PQ`, a signed X25519 prekey (id
+     * 1) and `pqv` = [pqv], the version of the [pqKeys] frame it floods beside it. A node ready toward it ([pqKeys] pinned)
+     * seals it a v4 init, as it would an honest peer, so a fork can spend that node's resets on itself; nothing it is sent
+     * is ever opened. The plain [profile] carries no prekey, so nobody seals to it at all.
+     */
+    fun ratchetProfile(
+        at: Long,
+        pqv: Long,
+    ): WireEnvelope =
+        signed(
+            RelayEnvelope(
+                type = FrameType.PROFILE,
+                id = FrameId.profileId(nodeId, at),
+                senderId = nodeId,
+                sentAt = at,
+                payload =
+                    WireCodec.encodePayload(
+                        ProfileContent(
+                            name = name,
+                            status = "",
+                            pubKey = party.bundle.encoded,
+                            protoVersion = Protocol.VERSION,
+                            capabilities = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ,
+                            prekey = PrekeyInfo(1, spkPub, party.sign(RatchetCrypto.spkSigningBytes(1, spkPub))),
+                            version = at,
+                            pqv = pqv,
+                        ),
+                    ),
+            ),
+        )
+
     /** A `keyreq` asking for [pq] alone, signed by this identity, point to point (`relay = false`) as `KeyExchange` asks. */
     fun keyRequest(
         pq: List<PqWant>,
@@ -252,6 +289,7 @@ class LabSybil(
 
         private const val NONCE_BYTES = 12
         private const val PQ_SEED_SALT = 0x5051_4B45_5953L
+        private const val SPK_SEED_SALT = 0x5350_4B53_4545L
         private const val TAG_BYTES = 16
     }
 }

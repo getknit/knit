@@ -299,7 +299,47 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   `pqkeys` paths (publish, the author-then-neighbour ask, the reopened answer, strangers, the spool wrapper, an aged
   frame) and `PqKeysForkLabTest` the forks and the proven-link rule. `LabPqKeys.awaitFlooded` waits for a holder's own
   first-link flood before its next link, or that flood names the newer link too; ask timing reads
-  `PqAskPlanner.FIRST_COOLDOWN_MS`, never a copy of it.
+  `PqAskPlanner.FIRST_COOLDOWN_MS`, never a copy of it. `PqSessionLabTest` (the kind race, crossing re-roots with S0 in
+  flight, a stranger entering the keep set, the owed reset at the pin) and `PqReRootLabTest` (a re-root over our own
+  refused reset, the responder's skew wait, a KEM prekey rotating out under an anchored init, a quiet pair's old-root
+  frame past the local-epoch sweep) hold the session rules, and `PqOwedResetLabTest` the owed downgrade reset:
+  `afterPqPin`'s order before a restore's reset, a peer writing for more than a day, F4's owed reset on a remnant in
+  both root roles and inside our 6 h floor (revisions 28 and 29), revision 30's lone flagged reset at once and inside
+  qerd's minute, a classical reset crossing our v4 init in both stamp orders, a relay replaying the genuine frames, the
+  peer's own v4 reset from before its wipe delivered late over the remnant's owed reset (revision 33), and a blocked
+  locked peer. `LabPqSessions.kt`'s helpers: `goPostQuantum` flips a node by restart and awaits the publish;
+  `LabNode.ratchetRow` reads the session row; `LabSybil.ratchetProfile` gives a fork a ratchet profile with `CAP_PQ` so
+  a node can seal resets to it; `LabNode.custodySig(id)` reads the signature custody holds under an id, which tells a
+  re-seal from the original; `LabNode.evictPqKeysOf` makes a locked peer we are not ready toward (the pool's eviction);
+  and `restoreFromBackupBeforePinning` gives a side that lost its state and its pin. The owed reset's timers (its
+  retry-not-before and decline backoff, the 6 h floor as a refusal reads it, qerd's decline as the retry seals,
+  `PqRemnantResets`' 6 h) run on the pipeline's `downgradeClock`, which `MeshManager` leaves at the wall clock while the
+  manager's own resets stamp the floor on the lab clock: a node that must move them boots with
+  `LabLimits.downgradeOnLabClock` (`PQ_LAB_CLOCK`, whose periodic re-offer round is a day apart, so only the case's own
+  `reoffer()` retries after a jump), which sets that clock to the node's lab clock by reflection. A qerd decline moves
+  no counter (`pqDowngradeResetDeclined` counts the group-only budget's alone): read the deferral with
+  `LabNode.owesDowngradeReset`. A forced retry at a pin (`afterPqPin`) inside qerd's minute declines again and doubles
+  the backoff, so a case that waits for a declined reset ticks through the decline steps
+  (`PqOwedResetLabTest.tickThroughDeclines`) rather than one minute's tick. qerd's answer stamps and the replacement
+  floor stay on the wall clock (shorten the floor with `resetFloorMs` and poll `reopenFlooredResets`).
+  `LabTransport.lossy` replaces a pipe's predicate rather than adding to it, so compose predicates
+  (`{ it.isPqKeys() || … }`) and pass them on through any helper that sets its own. Rotate KEM prekeys by hand
+  (`rotatePrekeysNow`) rather than jumping five weeks, which trips the 48 h ratchet-sweep limit; to keep a re-seal
+  observable, lose a frame by its signature (a re-seal signs anew) rather than by id; and await a pair's ✓✓ before a
+  long unlink, since a tick still in flight at the cut outlives custody's 24 h. Six traps from the owed-reset set: a
+  peer's reset is a ctl with no message row, so custody re-serving it after a restore re-establishes the root the
+  restore lost (drop it from custody first); a re-served DM whose row exists is acked by the exists-gate and never
+  opened, so a replay that must reach the ratchet withholds a frame until the replay; a node's raw `flood` never
+  custodies what it sends, and the pipe's memo keeps the far end's serve from crossing back, so leave that relay out of
+  custody parity; a classical reset stamped before our init is a stale init, dropped `AEAD_FAIL` and uncounted, never a
+  refusal (revision 1); and a `pqkeys` pin launches `MeshManager.afterPqPin` unawaited (no drain covers it), whose
+  forced retry of an owed reset can hold the frame's turn, on a clock read before the case's jump, while the tick the
+  case makes runs and skips it (chaos seed 1032), so keep a restored peer's new `pqkeys` from the node whose owed reset
+  a case times (`PqOwedResetLabTest.wipedPair`); and `MeshLab.befriend` waits for the acceptance re-arm
+  (`acceptanceRearms`), not the contact-acceptance pass (`acceptancePasses`) that releases a restore's held reset, so a
+  case whose restore reset waits for readiness awaits that pass before the pin, or it lands after the pin and its marker
+  floors the owed reset (chaos seeds 1018 and 1010). `MaliciousForkLabTest`'s group-only cases hold the hourly reset
+  budget and its refund.
 - **`MaliciousForkLabTest` is the modified-client set** (the malicious-fork review): one frame no build sends per case,
   and what the mesh must not do with it. A fork's identities are `LabSybil`s (fresh keys, a self-certifying profile,
   frames they sign themselves), flooded by a real node with `LabNode.flood`; `LabNode.floodSigned` sends a frame the

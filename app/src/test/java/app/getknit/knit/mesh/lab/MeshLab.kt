@@ -106,6 +106,7 @@ import app.getknit.knit.mesh.DmAckCoalescer
 import app.getknit.knit.mesh.DropReason
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.ForwardSync
+import app.getknit.knit.mesh.InboundPipeline
 import app.getknit.knit.mesh.IngressBudget
 import app.getknit.knit.mesh.IntroState
 import app.getknit.knit.mesh.MeshManager
@@ -1507,6 +1508,19 @@ data class LabLimits(
      * whatever this says (contract §2), as a phone's does. [LabNode.postQuantum] moves it across a restart.
      */
     val postQuantum: Boolean = false,
+    /**
+     * Whether the node's downgrade gates read its lab clock (ADR 2026-11.d97g, the pqxdh contract §8): the clock
+     * `InboundPipeline` takes as `downgradeClock`, on which an owed downgrade reset's retry-not-before, its decline backoff
+     * and its 24 h expiry, the 6 h reset floor as a refusal reads it, qerd's decline as the retry seals, and F4's
+     * once-per-peer-per-6 h (`PqRemnantResets`) all run. `MeshManager` leaves it at the wall clock, its production value,
+     * while every reset the manager seals itself (`resetSession`, a restore's) stamps the floor on the lab clock, so a lab
+     * jump moves none of those timers, and a floor a manager-side reset stamped ahead of the wall never opens. On, the boot
+     * sets the pipeline's clock to [LabNode.now] by reflection before the start (there is no constructor seam on the
+     * manager), so a jump and a poke ([LabNode.reoffer], the 60 s tick) move them. The open path's own floors stay on the
+     * wall clock (qerd's answer stamps, the one-minute replacement floor, [resetFloorMs]), and a jump past one reads as its
+     * end. Off by default: the post-quantum scenarios written before it keep the wall clock they were written against.
+     */
+    val downgradeOnLabClock: Boolean = false,
 ) {
     /** These limits with the Internet plane's timed waits cut to [MeshLab.CALENDAR_ROUND_MS] (see [spoolTickMs]). */
     fun calendarRounds(): LabLimits = copy(spoolTickMs = MeshLab.CALENDAR_ROUND_MS, spoolAttachmentRetryMs = MeshLab.CALENDAR_ROUND_MS)
@@ -1691,6 +1705,16 @@ class LabNode internal constructor(
 
     /** The [app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto.rootTag] of the session this node holds with [peer] now. */
     suspend fun rootTagFor(peer: LabNode): Long? = ratchetSessions.rootTagFor(peer.nodeId)
+
+    /**
+     * The DM session row this node holds with [peerId] as the ratchet reads it under its lock, or null: what
+     * [RatchetPeerState] leaves out, whether the root and the draining one are post-quantum (ADR 2026-11.d97g) among it.
+     * Read-only; for a peer no [LabNode] stands behind (a [LabSybil]) too.
+     */
+    suspend fun ratchetRowWith(peerId: String): RatchetEngine.SessionState? = ratchetSessions.sessionFor(peerId)
+
+    /** [ratchetRowWith] for [peer]. */
+    suspend fun ratchetRow(peer: LabNode): RatchetEngine.SessionState? = ratchetRowWith(peer.nodeId)
 
     /**
      * The envelope id of each blob [spool] took into the live DM scope this node shares with [peer], by blob id, each
@@ -2581,6 +2605,7 @@ class LabNode internal constructor(
                 meshcorePostsEnded = meshcorePostsEnded(),
             )
         countDrainsDownstream()
+        downgradeOnLabClock()
         buildLinks(scope, meshTransport)
         bindBoard()
         val callLines = CopyOnWriteArrayList<String>().also { callLog = it }
@@ -2629,6 +2654,11 @@ class LabNode internal constructor(
             }
         }
         awaitMeshcoreReady()
+    }
+
+    /** With [LabLimits.downgradeOnLabClock], points this boot's pipeline's downgrade clock at [now], before the start. */
+    private fun downgradeOnLabClock() {
+        if (limits.downgradeOnLabClock) DOWNGRADE_CLOCK_FIELD.set(PIPELINE_FIELD.get(manager), now)
     }
 
     /**
@@ -4262,6 +4292,9 @@ class LabNode internal constructor(
             .firstOrNull { it.envelope.id == messageId }
             ?.let { WireCodec.decodePayload<ChatContent>(it.envelope.payload)?.enc }
 
+    /** The signature of the live copy custody holds under [id] (the first bytes it stored for that id), or null. */
+    suspend fun custodySig(id: String): ByteArray? = forwardStore.frame(id, now())?.sig
+
     /** The custody store's live id set, as the digest exchange advertises it. */
     suspend fun custodyIds(): Set<String> = forwardStore.liveIds(now()).toSet()
 
@@ -4421,6 +4454,26 @@ class LabNode internal constructor(
             now = now(),
             keeps = manager.pqKeepSet()::keeps,
         )
+
+    /**
+     * Evicts the `pqkeys` frame this node holds for [peer] as `PeerPqRepository.boundPool` does: the frame goes, the pin and
+     * its version floor stay, and the pipeline notes the evicted id (`InboundPipeline.notePqEvicted`) so the router reopens
+     * it when the peer is wanted again. The peer stays locked if it is kept, and this node is not ready toward it until a
+     * frame at the floor or newer is pinned again.
+     */
+    suspend fun evictPqKeysOf(peer: LabNode) {
+        val dao = db.peerPqDao()
+        val evicted = dao.signedOf(listOf(peer.nodeId))
+        dao.deleteKeys(listOf(peer.nodeId))
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).notePqEvicted(evicted, now())
+    }
+
+    /**
+     * Whether this node owes [peer] a downgrade reset now (`InboundPipeline.owesDowngradeReset`): a refusal or a remnant
+     * whose reset was deferred (not ready, inside the 6 h floor, declined) and not yet settled. qerd's declines move no
+     * counter (`pqDowngradeResetDeclined` counts the group-only budget's alone), so this is how a case names that deferral.
+     */
+    fun owesDowngradeReset(peer: LabNode): Boolean = (PIPELINE_FIELD.get(manager) as InboundPipeline).owesDowngradeReset(peer.nodeId)
 
     /** The bytes of `pqkeys` frames this node holds for peers outside its keep set: the pool `PeerPqRepository` bounds. */
     suspend fun pqPoolBytes(): Long {
@@ -5094,6 +5147,14 @@ class LabNode internal constructor(
          */
         val FORWARD_SYNC_FIELD: java.lang.reflect.Field =
             MeshManager::class.java.getDeclaredField("forwardSync").apply { isAccessible = true }
+
+        /** The manager's private [InboundPipeline], for [LabNode.evictPqKeysOf]'s note of the evicted id; as [FORWARD_SYNC_FIELD]. */
+        val PIPELINE_FIELD: java.lang.reflect.Field =
+            MeshManager::class.java.getDeclaredField("pipeline").apply { isAccessible = true }
+
+        /** The pipeline's `downgradeClock`, which [LabLimits.downgradeOnLabClock] points at the node's lab clock. */
+        val DOWNGRADE_CLOCK_FIELD: java.lang.reflect.Field =
+            InboundPipeline::class.java.getDeclaredField("downgradeClock").apply { isAccessible = true }
 
         /** The text classifier's answer to words it minds, under [flaggedText]. */
         val FLAGGED_TEXT = TextVerdict(allowed = false, category = TextVerdict.Category.TOXICITY, score = 0.99f)

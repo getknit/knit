@@ -11,10 +11,13 @@ import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CarrierPullPolicy
 import app.getknit.knit.mesh.DropReason
+import app.getknit.knit.mesh.InboundPipeline
 import app.getknit.knit.mesh.Peer
+import app.getknit.knit.mesh.PqAskPlanner
 import app.getknit.knit.mesh.ResetReseal
 import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.crypto.MessageContent
+import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.link.LinkFraming
 import app.getknit.knit.mesh.link.LinkHandshake
 import app.getknit.knit.mesh.protocol.BlobReqContent
@@ -33,8 +36,10 @@ import app.getknit.knit.mesh.protocol.TestThumbs
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.sha256Hex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +51,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 /**
@@ -1637,6 +1643,314 @@ class MaliciousForkLabTest : StrandedLabBase() {
             }
         }
 
+    /**
+     * The pqxdh contract §8, revision 16: a contact who turned hostile fills a group with identities it minted, each pinned
+     * and post-quantum locked to us through the roster alone, and each refuses — a signed classical v1 DM to us. A refusal
+     * from a peer kept only through a group draws on one budget of [GROUP_ONLY_RESETS] at-once v4 resets an hour, shared
+     * by all of them; past it the decline is counted and the 3-frame heuristic decides. Carol, the accepted contact, gets
+     * hers at once, uncapped, after the budget is spent. Then each Sybil refuses twice more: the ones past the budget reach
+     * the heuristic's three and get their reset, the ones that had one are met by our own v4 init and get nothing more.
+     *
+     * Oracle: [PQ_SYBILS] refusals counted, [GROUP_ONLY_RESETS] resets and the rest declined; Carol's reset at once; every
+     * Sybil reset once at the end; the honest nodes converge on the group.
+     */
+    @Test
+    fun groupOnlySybilsDrawOnOneHourlyBudgetOfDowngradeResets() =
+        runBlocking {
+            val (alice, carol, mallory) = pqGroupCast()
+            val (groupId, sybils) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
+            val refused = alice.metrics.keys().pqDowngradeRefused
+            val declined = alice.metrics.keys().pqDowngradeResetDeclined
+
+            sybils.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
+            awaitRefusals(alice, refused + PQ_SYBILS)
+            assertEquals("the hour's budget, and no more", GROUP_ONLY_RESETS, resetSybils(alice, sybils))
+            assertEquals(
+                "the rest declined",
+                (PQ_SYBILS - GROUP_ONLY_RESETS).toLong(),
+                alice.metrics.keys().pqDowngradeResetDeclined - declined,
+            )
+
+            carol.floodSigned(v1DmTo(alice, from = carol))
+            awaitRefusals(alice, refused + PQ_SYBILS + 1)
+            assertTrue(
+                "carol's refusal was not answered at once past the spent budget",
+                lab.tryAwait(1) { if ((alice.ratchetRow(carol)?.lastResetSentAt ?: 0L) > 0L) 1 else 0 },
+            )
+
+            sybils.forEach { s -> (1..2).forEach { mallory.flood(s.dm(to = alice.nodeId, sentAt = lab.clock.now() + it)) } }
+            awaitRefusals(alice, refused + PQ_SYBILS + 1 + 2L * PQ_SYBILS)
+            assertEquals("the heuristic reset every declined sybil, once", PQ_SYBILS, resetSybils(alice, sybils))
+
+            // No custody leg: Mallory, a plain radio, custodies none of the forks' frames it floods, and Carol none of the
+            // downgrade she signs and floods herself, so the stores differ by construction (`PqKeysForkLabTest`'s note).
+            lab.assertConverged(listOf(alice, carol), atLeast = 1, carriers = listOf(mallory), custody = false) { groupId }
+        }
+
+    /**
+     * [groupOnlySybilsDrawOnOneHourlyBudgetOfDowngradeResets]'s budget-burn variant (revision 16, the stage 3 crypto
+     * review): one fork's refusal lands inside qerd's decline minute. Fred, kept only through a group of Carol's, answered
+     * Alice's own classical init — the seed of her post in that group, sealed before she was ready toward him — under a
+     * minute ago, so the reset his refusal takes from the budget is declined ("the peer adopted our init under a minute
+     * ago") and **refunds**. The forks' refusals after it still get the whole budget.
+     *
+     * Oracle: no reset toward the fork, [GROUP_ONLY_RESETS] Sybils reset and the rest declined, and the honest nodes
+     * converge on the group.
+     */
+    @Test
+    fun aDeclinedGroupOnlyResetRefundsTheHourlyBudget() =
+        runBlocking {
+            val (alice, carol, mallory) = pqGroupCast()
+            // Fred, a fork kept only through Carol's groups: Alice never holds his pqkeys before her seed reaches him, so
+            // her seed's init is classical; nor does he ever hold hers, so his lock never refuses it.
+            val fred = lab.pqNode("fred")
+            val hidesFred = { w: WireEnvelope -> w.isPqKeysFrom(fred) }
+            val hidesAlice = { w: WireEnvelope -> w.isPqKeysFrom(alice) }
+            lab.link(fred, alice) {
+                fred.transport.lossy(alice.transport, hidesFred)
+                alice.transport.lossy(fred.transport, hidesAlice)
+                carol.transport.lossy(alice.transport, hidesFred)
+                mallory.transport.lossy(alice.transport, hidesFred)
+            }
+            lab.link(fred, carol) { carol.transport.lossy(fred.transport, hidesAlice) }
+            // Linked to every node, so no profile waits out a relay the others suppress (one hung off a corner would).
+            lab.link(fred, mallory) { mallory.transport.lossy(fred.transport, hidesAlice) }
+            lab.awaitAcquainted(alice, carol, mallory, fred)
+            lab.befriend(carol, fred)
+            val (_, sybils) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
+            // One copy of each fork's frame reaches Alice, Mallory's, so the refusals she counts are the forks' frames, one each.
+            val forks = sybils.mapTo(HashSet()) { it.nodeId }
+            val fromAFork = { w: WireEnvelope -> WireCodec.decodeEnvelope(w.signed)?.senderId in forks }
+            carol.transport.lossy(alice.transport) { hidesFred(it) || fromAFork(it) }
+            fred.transport.lossy(alice.transport) { hidesFred(it) || fromAFork(it) }
+            assertEquals("alice is not ready toward fred", null, alice.pqKeysOf(fred.nodeId))
+            val fredsGroup = fredAnswersAClassicalSeed(alice, carol, fred, fromAFork)
+
+            // Baselines once Alice has finished what she holds: a refusal's count moves before its refund.
+            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            val refused = alice.metrics.keys().pqDowngradeRefused
+            val declined = alice.metrics.keys().pqDowngradeResetDeclined
+            val refunded = alice.metrics.keys().pqGroupOnlyResetRefunded
+            // Fred's downgrade reaches Alice by every path (his link, Carol's and Mallory's relays): a second copy, let through
+            // by the reset path's re-open, must not run the budget gates again, so the refund moves once per frame (F5). The
+            // three pipes into Alice are held until each carries its copy, then released one after the other: Alice's router
+            // takes one frame at a time, so the first copy's re-open is in place before the next, and each later copy reaches
+            // the refusal (one `RATCHET_DOWNGRADE_REFUSED` drop per copy) before the refund is read. Left racing, a relay copy
+            // could land after the read, or before the re-open and be deduped, and the check would see the first copy alone.
+            val paths = listOf(fred, carol, mallory)
+            paths.forEach { it.transport.hold(alice.transport) }
+            val drops = alice.drops(DropReason.RATCHET_DOWNGRADE_REFUSED)
+            val downgrade = v1DmTo(alice, from = fred)
+            fred.floodSigned(downgrade)
+            lab.await(paths.size) { paths.count { n -> n.transport.held(alice.transport).any { it.idIs(downgrade.id) } } }
+            paths.forEach { it.transport.release(alice.transport) }
+            lab.await((drops + paths.size).toInt()) { alice.drops(DropReason.RATCHET_DOWNGRADE_REFUSED).toInt() }
+            // The last copy's drop is counted before its claim and gates run: drain so a refund it moved is in before the read.
+            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            awaitRefusals(alice, refused + 1)
+            assertEquals(
+                "fred's reset took a slot and gave it back\n${lab.report(listOf(alice, carol, mallory, fred))}",
+                refunded + 1,
+                alice.metrics.keys().pqGroupOnlyResetRefunded,
+            )
+            assertEquals("the declined reset sealed nothing", 0L, alice.ratchetRow(fred)?.lastResetSentAt)
+            assertEquals("a refund is no decline", declined, alice.metrics.keys().pqDowngradeResetDeclined)
+
+            sybils.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
+            awaitRefusals(alice, refused + 1 + PQ_SYBILS)
+            assertEquals(
+                "the refund left the whole budget: declined ${alice.metrics.keys().pqDowngradeResetDeclined - declined}, " +
+                    "fred ${alice.ratchetRow(fred)?.lastResetSentAt}, held ${sybils.map { alice.pqKeysOf(it.nodeId)?.version }}\n" +
+                    lab.report(listOf(alice, carol, mallory, fred)),
+                GROUP_ONLY_RESETS,
+                resetSybils(alice, sybils),
+            )
+            assertEquals(
+                "the forks past the budget declined, each once",
+                (PQ_SYBILS - GROUP_ONLY_RESETS).toLong(),
+                alice.metrics.keys().pqDowngradeResetDeclined - declined,
+            )
+
+            lab.assertConverged(listOf(alice, carol, fred), atLeast = 2, carriers = listOf(mallory), custody = false) { fredsGroup }
+        }
+
+    /**
+     * Fred's own group with Carol and Alice ([aDeclinedGroupOnlyResetRefundsTheHourlyBudget]): Alice's post there seals her
+     * seed to Fred (and Carol) alone, classical since she is not ready toward him, so the forks hold no init of hers (each
+     * would meet her own v4 init and draw nothing). Waits for Fred's answer to confirm that init, then lets Fred's `pqkeys`
+     * through ([fromAFork] stays lost) and has Alice ask past the grace until she pins them. Returns the group.
+     */
+    private suspend fun fredAnswersAClassicalSeed(
+        alice: LabNode,
+        carol: LabNode,
+        fred: LabNode,
+        fromAFork: (WireEnvelope) -> Boolean,
+    ): String {
+        val fredsGroup = carol.createGroupWith(listOf(alice.nodeId, fred.nodeId))
+        assertTrue(carol.sendGroup(fredsGroup, "carol opens fred's group"))
+        lab.await(2) { listOf(alice, fred).count { n -> n.decrypted(fredsGroup).any { it.second == "carol opens fred's group" } } }
+        assertTrue(alice.sendGroup(fredsGroup, "alice posts"))
+        assertTrue(
+            "fred never answered alice's classical seed init",
+            lab.tryAwait(1) { if (alice.ratchetRow(fred)?.let { it.confirmed && it.weAreInitiator && !it.rootIsPq } == true) 1 else 0 },
+        )
+        fred.transport.lossy(alice.transport, fromAFork)
+        alice.reoffer() // the want's first sight: the grace runs from it
+        lab.clock.advance(PqAskPlanner.GRACE_MS + PQ_SLACK_MS)
+        alice.reoffer()
+        lab.awaitPinned(alice, fred, fred.publishedVersion())
+        return fredsGroup
+    }
+
+    /**
+     * Alice and Carol, post-quantum contacts holding each other's `pqkeys`, and Mallory, the forks' plain radio, hung off
+     * Alice alone: one path from the forks to her, so each of their frames reaches her once.
+     */
+    private suspend fun pqGroupCast(): Triple<LabNode, LabNode, LabNode> {
+        val alice = lab.pqNode("alice")
+        val carol = lab.pqNode("carol")
+        val mallory = lab.node("mallory", board = false)
+        lab.linkAll(mallory to alice, alice to carol)
+        lab.awaitAcquainted(alice, carol, mallory)
+        lab.befriend(alice, carol)
+        lab.awaitPinned(alice, carol, carol.publishedVersion())
+        lab.awaitPinned(carol, alice, alice.publishedVersion())
+        return Triple(alice, carol, mallory)
+    }
+
+    /**
+     * [count] forks with ratchet profiles and `pqkeys` flooded by Mallory, then Carol's group of Alice, [others] and every
+     * fork, and Carol's post in it: Alice holds the roster and accepts the group through Carol, so each fork is kept by her
+     * through it alone, and locked. Returns the group and the forks.
+     */
+    private suspend fun sybilGroup(
+        alice: LabNode,
+        carol: LabNode,
+        mallory: LabNode,
+        others: List<LabNode>,
+        count: Int,
+    ): Pair<String, List<LabSybil>> {
+        val sybils = (1..count).map { LabSybil(seed = 9_600 + it, name = "sybil $it") }
+        val at = lab.clock.now()
+        sybils.forEach { mallory.flood(it.ratchetProfile(at, pqv = at)) }
+        lab.await(count) { sybils.count { s -> listOf(alice, carol).all { it.pinned(s.nodeId) != null } } }
+        sybils.forEach { mallory.flood(it.pqKeys(version = at)) }
+        lab.await(count) { sybils.count { s -> listOf(alice, carol).all { it.pqKeysOf(s.nodeId) != null } } }
+        val groupId = carol.createGroupWith(listOf(alice.nodeId) + others.map { it.nodeId } + sybils.map { it.nodeId })
+        assertTrue(carol.sendGroup(groupId, "carol posts"))
+        assertTrue(
+            "alice never took carol's post in the forks' group: ${alice.metricsLine()}",
+            lab.tryAwait(1) { alice.decrypted(groupId).count { it.second == "carol posts" } },
+        )
+        val keeps = alice.manager.pqKeepSet()
+        for (s in sybils) {
+            assertTrue("${s.nodeId.take(6)} is kept through the group and locked", keeps.keeps(s.nodeId) && alice.pqPinned(s.nodeId))
+        }
+        assertFalse("and not a contact", sybils.any { it.nodeId in alice.settings.acceptedConversations.first() })
+        return groupId to sybils
+    }
+
+    /** How many of [sybils] Alice has sealed a reset to: each holds our own init, stamped. */
+    private suspend fun resetSybils(
+        alice: LabNode,
+        sybils: List<LabSybil>,
+    ): Int {
+        withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+        return sybils.count { (alice.ratchetRowWith(it.nodeId)?.lastResetSentAt ?: 0L) > 0L }
+    }
+
+    /** Waits for Alice's refusal count to reach [count], and for her to finish every frame she was handed. */
+    private suspend fun awaitRefusals(
+        alice: LabNode,
+        count: Long,
+    ) {
+        lab.await(count.toInt()) {
+            alice.metrics
+                .keys()
+                .pqDowngradeRefused
+                .toInt()
+        }
+        withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+    }
+
+    /** A classical v1 DM to [to] that [from] signs itself, noise inside: the downgrade a fork sends and no build would. */
+    private fun v1DmTo(
+        to: LabNode,
+        from: LabNode,
+    ): RelayEnvelope =
+        RelayEnvelope(
+            type = FrameType.CHAT,
+            id = FrameId.new(),
+            senderId = from.nodeId,
+            sentAt = from.now(),
+            recipientId = to.nodeId,
+            payload = WireCodec.encodePayload(ChatContent(enc = LabSybil.sealedNoise(Random(from.now())))),
+        )
+
+    /**
+     * A blocked peer's owed reset never goes (the pqxdh contract §8; the stage 3 crypto review). Alice holds Fred locked (his
+     * ML-DSA key pinned, he a contact), but his `pqkeys` frame is gone from her (evicted), so she is not ready toward him:
+     * she refuses his signed classical v1 DM, and the v4 reset she owes him waits. Then she blocks him, he re-publishes his
+     * keys (a rotation, flooded), the lab clock passes the minute and the seen window (or the 6 h floor), Fred re-serves
+     * the refused frame (the same signed bytes), and one re-offer tick runs. Three ways back to the owed reset — the
+     * re-pin, the re-served copy, the tick — and none may send it: the block clears what she owed him (`onBlocked`), a
+     * retry reads the lock again, and the block list drops his copy before the downgrade gates. The retry's own deadline
+     * reads the wall clock, which a lab jump does not move, so the tick's leg is the cleared entry, not a deadline the
+     * jump brought due.
+     *
+     * Oracle: Alice seals Fred no reset (no `FLAG_RESET` frame on his pipe, her `lastResetSentAt` toward him 0) and her
+     * custody takes no new frame of hers addressed to him; Alice and Carol, the honest pair, converge.
+     */
+    @Test
+    fun aBlockedPeersOwedResetNeverGoesPastTheMinute() = runBlocking { blockedPeersOwedReset(pastTheFloor = false) }
+
+    /** [aBlockedPeersOwedResetNeverGoesPastTheMinute], with the clock past the 6 h undecryptable floor too. */
+    @Test
+    fun aBlockedPeersOwedResetNeverGoesPastTheFloor() = runBlocking { blockedPeersOwedReset(pastTheFloor = true) }
+
+    private suspend fun blockedPeersOwedReset(pastTheFloor: Boolean) {
+        val alice = lab.pqNode("alice")
+        val carol = lab.pqNode("carol")
+        val fred = lab.pqNode("fred")
+        // Every frame Alice hands Fred's pipe with the reset flag, by id.
+        val resets = ConcurrentHashMap.newKeySet<String>()
+        val toFred = { w: WireEnvelope ->
+            val reset = w.isDm() && (w.header()?.flags ?: 0) and RatchetHeader.FLAG_RESET != 0
+            if (reset) WireCodec.decodeEnvelope(w.signed)?.id?.let(resets::add)
+            false
+        }
+        lab.link(fred, alice) { alice.transport.lossy(fred.transport, toFred) }
+        lab.link(alice, carol)
+        lab.awaitAcquainted(alice, carol, fred)
+        lab.befriend(alice, fred)
+        lab.befriend(alice, carol)
+        lab.awaitPinned(alice, fred, fred.publishedVersion())
+        alice.evictPqKeysOf(fred)
+        assertTrue("alice holds fred locked", alice.pqPinned(fred.nodeId) && alice.manager.pqKeepSet().keeps(fred.nodeId))
+
+        val refused = alice.metrics.keys().pqDowngradeRefused
+        val downgrade = v1DmTo(alice, from = fred)
+        fred.floodSigned(downgrade)
+        awaitRefusals(alice, refused + 1)
+        val custodied = alice.custodyIdsTo(fred)
+
+        alice.block(fred)
+        lab.await(1) { if (alice.manager.pqKeepSet().keeps(fred.nodeId)) 0 else 1 }
+        fred.rotatePrekeysNow()
+        withContext(Dispatchers.Default) { listOf(alice, fred).forEach { it.transport.awaitInboundDrained() } }
+        // Past the minute (or the floor) and past Alice's seen window, so a re-served copy of the refused frame is no repeat.
+        lab.clock.advance(if (pastTheFloor) RatchetSessions.RESET_MIN_INTERVAL_MS + PQ_SLACK_MS else SeenSet.DEFAULT_TTL_MS + PQ_SLACK_MS)
+        fred.floodSigned(downgrade) // the re-served copy: the same signed bytes under the same id
+        withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+        alice.reoffer() // the tick that retries what has come due
+        withContext(Dispatchers.Default) { listOf(alice, fred).forEach { it.transport.awaitInboundDrained() } }
+
+        assertEquals("no reset frame to a blocked peer", emptySet<String>(), resets.toSet())
+        assertEquals("no reset stamped toward him", 0L, alice.ratchetRow(fred)?.lastResetSentAt ?: 0L)
+        assertEquals("no new frame of hers to him in custody", custodied, alice.custodyIdsTo(fred))
+        lab.assertConverged(listOf(alice, carol), atLeast = 0) { Conversations.NEARBY }
+    }
+
     /** [stamps], a member's seed send stamps from the fan-out on: past the fan-out's gap, each within a step of 15, 30, 60. */
     private fun assertBacksOff(
         who: String,
@@ -1683,5 +1997,9 @@ class MaliciousForkLabTest : StrandedLabBase() {
         // The seed back-off case: five-minute steps for 150 min, past the quiet member's 15 + 30 + 60.
         const val FORK_STEP_MS = 5 * MINUTE_MS
         const val FORK_STEPS = 30
+
+        // The pqxdh contract §8, revision 16: the shared hourly budget of at-once resets toward group-only peers, and forks past it.
+        const val GROUP_ONLY_RESETS = InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR
+        const val PQ_SYBILS = 6
     }
 }
