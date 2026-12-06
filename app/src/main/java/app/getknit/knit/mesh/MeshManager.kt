@@ -3094,19 +3094,31 @@ class MeshManager(
      * or an unblock), so its DMs since the backup are still re-sealed then, as main's immediate reset re-sealed them. In
      * memory, bounded by the wiped peers.
      */
-    internal suspend fun takeRestoreResetOwed(peerId: String): Boolean {
+    internal suspend fun takeRestoreResetOwed(peerId: String): Boolean = restoreResetMayGo(peerId) && restoreResetsAwaitingPq.remove(peerId)
+
+    /** Whether [peerId]'s held restore reset may go now ([takeRestoreResetOwed]'s rule), without taking it. */
+    private suspend fun restoreResetMayGo(peerId: String): Boolean {
         if (peerId !in restoreResetsAwaitingPq) return false
         val coMember = groups.active().any { peerId in GroupMembersStore.decode(it.members) }
-        if (!coMember && !pqKeepSet().keeps(peerId)) return false
-        return restoreResetsAwaitingPq.remove(peerId)
+        return coMember || pqKeepSet().keeps(peerId)
     }
 
     /**
      * Sends [peerId]'s held restore reset if it is owed and may go now ([takeRestoreResetOwed]) and we are ready toward it:
      * the release on an accept or an unblock, which the pin found not kept. True when it went to the reset.
+     *
+     * A downgrade reset owed to the peer goes first, forced, as at the pin ([afterPqPin], contract revision 23): an accept
+     * pass that lands after the pin would otherwise send the restore's marker ahead of the pin's owed retry, and the marker
+     * over a confirmed classical session stamps our 6 h floor, deferring the owed v4 reset by six hours (the lab writer's
+     * and the mesh-lab review's finding). The retry runs its own gates — the lock read again, the 6 h floor, the group-only
+     * budget for a peer kept only through a group, qerd — and only when the hold is about to be released, so at most once
+     * per hold; a frame another run holds right now (the pin's own retry, the 60 s tick) is left to that run. The v4 reset
+     * does the restore's job, and the restore's reset then declines ("a reset already went since the restore").
      */
     internal suspend fun releaseRestoreReset(peerId: String): Boolean {
-        if (peerId !in restoreResetsAwaitingPq || !pqReady(peerId) || !takeRestoreResetOwed(peerId)) return false
+        if (!restoreResetMayGo(peerId) || !pqReady(peerId)) return false
+        pipeline.retryOwedDowngrades(peerId, force = true)
+        if (!takeRestoreResetOwed(peerId)) return false
         pipeline.sendSessionReset(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.AFTER_WIPE)?.let {
             Log.i(TAG, "no session reset to $peerId on its release: $it")
         }

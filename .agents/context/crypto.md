@@ -704,7 +704,9 @@ LoRa plane (2026-09.ggq4).
   (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
   before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
   group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
-  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`). F4 (revisions 22, 25–33): a locked peer's unflagged
+  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`), which also retries the owed reset first, forced, as the
+  pin does: an accept pass landing after the pin would otherwise send the restore's marker ahead of the pin's retry and
+  floor the owed v4 reset 6 h. F4 (revisions 22, 25–33): a locked peer's unflagged
   classical follow-up is read read-only at all three refusal sites (`RatchetEngine.lockedRemnantCandidates`,
   `isLockedFollowUp`; the race remnant stays for any peer), its own chain under its own tag, never adopted or counted,
   reported as `OpenDelta.remnantInit` (`OpenedUnder.remnantInitClassical`); a locked side with a confirmed post-quantum

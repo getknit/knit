@@ -64,6 +64,7 @@ import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
+import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
@@ -8944,6 +8945,21 @@ class MeshManagerTest {
                     ?.let { hex(it) }
             }
 
+    /** The flagged reset frames this rig sent [p], one per frame id, in send order. */
+    private fun Rig.resetFramesTo(p: Party): List<RelayEnvelope> =
+        transport.sent
+            .mapNotNull { WireCodec.decodeEnvelope(it.first.signed) }
+            .distinctBy { it.id }
+            .filter { env ->
+                val flags =
+                    WireCodec
+                        .decodePayload<ChatContent>(env.payload)
+                        ?.enc
+                        ?.r
+                        ?.flags ?: 0
+                env.type == FrameType.CHAT && env.recipientId == p.nodeId && flags and RatchetHeader.FLAG_RESET != 0
+            }
+
     /** A well-formed carried anchor row for [peer] (ADR 2026-11.dgj2), armed until [armedUntil]. */
     private fun anchorRow(
         peer: String,
@@ -9906,6 +9922,79 @@ class MeshManagerTest {
             assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
             assertFalse("nothing left to release", manager.releaseRestoreReset(rig.bob.nodeId))
             assertEquals(1, rig.resetInitsTo(rig.bob).size)
+        }
+
+    /**
+     * The release's order (the lab writer's and the mesh-lab review's finding, contract revision 23's rule at the pin): a
+     * restore's reset held for Bob and a downgrade reset owed to him, both waiting on our readiness. Bob, accepted and
+     * locked, wrote a v1 DM while we were not ready toward him: refused, the v4 reset owed. We become ready, and the accept
+     * pass's release ([MeshManager.releaseRestoreReset]) runs before the pin's own retry could. The owed reset goes first,
+     * and the restore's reset then declines ("a reset already went since the restore"): one reset on the wire, the debt
+     * paid. In the other order the restore's marker went first, and over a confirmed classical session it floors the owed
+     * reset for six hours.
+     */
+    @Test
+    fun aReleasedRestoreResetLetsTheOwedDowngradeResetGoFirst() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            rig.stubHealState()
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
+            coEvery { rig.groups.active() } returns emptyList()
+            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
+            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                    pqPeer = { readyPeer },
+                )
+            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
+            val pipeline =
+                MeshManager::class.java
+                    .getDeclaredField("pipeline")
+                    .apply { isAccessible = true }
+                    .get(manager) as InboundPipeline
+            val idk = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }
+
+            suspend fun storeBobsKeys(version: Long) =
+                manager.pqKeys.store(rig.bob.nodeId, idk, version, 1, bobKem, ByteArray(8), ByteArray(64), now = 1L)
+            // Pinned (locked), but his frame is older than a prekey may be: not ready toward him.
+            storeBobsKeys(rig.clockNow - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
+            assertFalse("not ready toward Bob yet", manager.pqReady(rig.bob.nodeId))
+
+            // His v1 DM, signed on the wall clock the owed entry's day is judged on: refused, and the reset owed.
+            val sentAt = System.currentTimeMillis()
+            val header = MessageCrypto.header("bobs-v1", rig.bob.nodeId, sentAt, rig.me.nodeId)
+            val enc = checkNotNull(rig.bob.crypto.seal(MessageContent(body = "v1").encode(), header, mapOf(rig.me.nodeId to rig.me.bundle)))
+            val dm =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "bobs-v1",
+                    senderId = rig.bob.nodeId,
+                    sentAt = sentAt,
+                    recipientId = rig.me.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                )
+            val signed = WireCodec.encodeEnvelope(dm)
+            pipeline.onDeliver(WireEnvelope(sig = rig.bob.crypto.signRaw(signed), signed = signed), dm, rig.bob.nodeId)
+            assertTrue("a downgrade reset is owed to Bob", pipeline.owesDowngradeReset(rig.bob.nodeId))
+            assertTrue("nothing sent while not ready", rig.resetInitsTo(rig.bob).isEmpty())
+
+            // The restore's reset waits for the same readiness; the pin makes us ready, and the accept pass releases it.
+            manager.restoreResetsAwaitingPq += rig.bob.nodeId
+            storeBobsKeys(rig.clockNow)
+            assertTrue("ready toward Bob", manager.pqReady(rig.bob.nodeId))
+            assertTrue("released", manager.releaseRestoreReset(rig.bob.nodeId))
+
+            assertFalse("the owed reset went first and paid the debt", pipeline.owesDowngradeReset(rig.bob.nodeId))
+            assertEquals("one reset: the restore's declined after the owed one", 1, rig.resetInitsTo(rig.bob).size)
+            // Which one: the owed retry stamps the pipeline's wall clock, the restore's reset the rig's `clockNow`.
+            assertNotEquals("the owed v4 reset, not the restore's marker", rig.clockNow, rig.resetFramesTo(rig.bob).single().sentAt)
+            assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
         }
 
     private fun profileCarriesPq(
