@@ -12,7 +12,8 @@ Status: Accepted for Phase 1a and 1e (2026-12-04, by the maintainer, as the pqxd
 amendment records them as built). Phases 1b, 1c, 1d, 2 and 3 stay Proposed. Proposed 2026-11-30, when it recorded
 research and a design only; amended 2026-12-04 twice: ML-KEM-1024 and ML-DSA-87 after NSA's PP-26-4956, then Phase 1a
 and 1e as built; amended 2026-12-05 for the OpenAI and Anthropic statement (context and open question 10 only, no
-design change). Discussion: getknit/knit#68, with its knit-ios twin knit-ios #70; the companion decision is knit-ios
+design change); amended 2026-12-06: 1a and 1e ship on in debug builds first, and a later order turns them on in
+releases. Discussion: getknit/knit#68, with its knit-ios twin knit-ios #70; the companion decision is knit-ios
 ADR 2026-12.w2fp. It amends ADR 059's 2026-08-29 amendment ("Rejected on the mesh's terms: post-quantum KEM material")
 and the matching "Rejected outright for the mesh" line in `.agents/memory/roadmap.md`, both amended with it. Phases 1
 and 3 below are additive under `docs/WIRE_COMPAT.md`; Phase 2 is parked as item 17 of `docs/NEXT_WIRE_BREAK.md`. The
@@ -328,7 +329,7 @@ Checked 2026-11-30:
 8. Whether to widen the 96-bit group id if group ids re-mint for any other reason.
 9. What Phase 2 does if a classical attack on Ed25519 or X25519 is confirmed before the break.
 10. Whether a v4 init toward a locked peer must carry an ML-DSA-87 signature by the initiator's pinned key (added
-    2026-12-05; the last amendment).
+    2026-12-05; the 2026-12-05 amendment).
 
 ## Kept true by
 
@@ -385,7 +386,8 @@ The maintainer accepted Phase 1a and 1e on 2026-12-04 as the pqxdh contract amen
 revision. The contract is shared law with the companion decision, knit-ios ADR 2026-12.w2fp. Where the text above and
 the contract disagree, the contract wins, and this section records the result. The public issue is getknit/knit#68, and
 its twin is knit-ios #70. Built on `feat/pqxdh` (`9a0d88d2f`, `bd19c6471` and the engine after them) behind
-`BuildConfig.POST_QUANTUM`, on by default since the interop run passed and both branches flipped it (2026-12-05). It replaces the stage
+`BuildConfig.POST_QUANTUM`, on by default since the interop run passed and both branches flipped it (2026-12-05), in debug
+builds only since the 2026-12-06 amendment. It replaces the stage
 3 draft that stood here and folds it in. Open questions 1 to 4 are settled below (a separate frame, not custodial; a
 `FLAG_RESET` init with its own ctl, on readiness; ML-DSA-87; BouncyCastle). Questions 5 to 9 stay open, as do 1b, 1c,
 1d, safety number v2 and the contact card's `pq` field.
@@ -645,7 +647,8 @@ P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
   askers outside the keep set; a kept asker never draws on it, so a crowd of fresh identities can't starve a contact. A
   25 s serve memo folds duplicate asks. The asks (`PqAskPlanner`): a 60 s grace, a cooldown climbing to 15 minutes, and
   256 wants apart from the profile's.
-- **The switch.** `BuildConfig.POST_QUANTUM` (`-PpostQuantum`; on by default since the flip), the debug bridge's
+- **The switch.** `BuildConfig.POST_QUANTUM` (`-PpostQuantum`; on by default in debug builds since the flip, off in
+  release-type builds by the 2026-12-06 amendment), the debug bridge's
   `RATCHET --es pq on|off|default`, and the lab's `withheldCapabilities`. It can't turn post-quantum off once this
   identity has published a `pqkeys` frame or pinned any peer's ML-DSA key: it logs one line and stays on. A release
   build has no switch.
@@ -818,3 +821,29 @@ What that changes:
   their KEMs go to the peer's ML-DSA-signed prekeys, and a forged reset would return them to generation 0, so the reset
   path needs the signature either way. While v4 is unfielded on both platforms, adding it costs a contract revision and
   new vectors, not a wire version.
+
+## Amendment 2026-12-06 — 1a and 1e ship in debug builds first
+
+The maintainer chose on 2026-12-06, as the pqxdh contract's revision 43 records, to merge `feat/pqxdh` before releases
+turn post-quantum on:
+
+- **The default is per build type.** `BuildConfig.POST_QUANTUM` is on in the `debug` build type and off in `release`,
+  and so in `staging` and `nonMinifiedRelease`, which take release's fields through `initWith`. The code ships in every
+  build and nothing is stripped. `-PpostQuantum=true|false` still overrides both, and a release build still has no
+  run-time switch. knit-ios builds it on in its Debug configuration and off in Release, which TestFlight and the App
+  Store use.
+- **A release build over a committed identity stays on.** The switch's rule is unchanged: once this identity has
+  published a `pqkeys` frame or pinned a peer's ML-DSA key, nothing turns it off. A phone that ran a debug build and then
+  takes a release keeps post-quantum, and so does an iPhone whose Debug and TestFlight installs share the Keychain
+  identity. `PostQuantumSwitchTest.aReleaseBuildDefaultingOffStaysOnOverAPublishedIdentity` and
+  `PqKeysLabTest.aBuildDefaultingOffStaysOnOverAPublishedIdentity` pin it.
+- **The release gate checks the default.** `scripts/release-defaults-gate.sh` reads the release build's generated
+  `BuildConfig` in the CI release job and the GitHub release workflow, and fails if `POST_QUANTUM` is on. Before the
+  merge, the R8 `staging` APK runs through onboarding on an emulator and shows no `CAP_PQ` in its profile and no
+  `pqkeys` published.
+- **The copy says built and upcoming.** The changelog, README and `SECURITY.md` say post-quantum protection is built and
+  coming in a future release, with the scope above as what is coming. None says a release protects anything with it
+  yet.
+- **Turning it on in releases is a later order.** That order changes the release default, drops the gate's line and
+  rewrites the copy as current. Trials T1 and T2 ran on debug builds, so they stand. The 2026-12-05 amendment's case for
+  fielding 1a and 1e in the next release is now the case for that order.

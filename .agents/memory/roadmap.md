@@ -7,8 +7,9 @@ doc). **Don't start a deferred item without explicit direction.**
 ## Already shipped (was deferred)
 
 - **Post-quantum key agreement, Phase 1a and 1e BUILT** (2026-12-04, ADR 2026-11.d97g's amendment of that day,
-  getknit/knit #68; on `feat/pqxdh` behind `BuildConfig.POST_QUANTUM`, on by default since the interop run with
-  knit-ios passed, 2026-12-05). Between two phones whose post-quantum is on, a DM session's root mixes an ML-KEM-1024
+  getknit/knit #68; on `feat/pqxdh` behind `BuildConfig.POST_QUANTUM`, on by default in debug builds since the
+  interop run with knit-ios passed, 2026-12-05, and off in release builds until a later order turns it on there, the
+  ADR's 2026-12-06 amendment). Between two phones whose post-quantum is on, a DM session's root mixes an ML-KEM-1024
   secret into X3DH (crypto scheme v4 until the session confirms), existing classical sessions re-root on their own, and
   each phone publishes, in a non-custodial `pqkeys` frame, an ML-DSA-87 identity key derived from its Ed25519 seed that
   peers pin once and that locks them against a classical downgrade. **Still owed:** the vectors, the mesh-lab

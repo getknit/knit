@@ -287,6 +287,8 @@ jobs:
           ./gradlew :app:assembleRelease --console=plain --stacktrace
           [ -f "$APK_DIR/app-release.apk" ] \
             || { echo "::error::$APK_DIR/app-release.apk not produced — did signing credentials resolve?"; exit 1; }
+          # Post-quantum is built but off in releases until a later order (the pqxdh contract's revision 43).
+          scripts/release-defaults-gate.sh release
           # A platform class R8 renamed breaks the first vector drawable at runtime (GitHub #59); android.jar is
           # the compile SDK the build above installed under $ANDROID_HOME.
           scripts/r8-platform-gate.sh app/build/outputs/mapping/release/mapping.txt
@@ -315,6 +317,7 @@ jobs:
           rm -f "$APK_DIR/app-release.apk" app/build/outputs/mapping/release/mapping.txt
           ./gradlew :app:assembleRelease -Pslim=true --console=plain --stacktrace
           [ -f "$APK_DIR/app-release.apk" ] || { echo "::error::slim $APK_DIR/app-release.apk not produced"; exit 1; }
+          scripts/release-defaults-gate.sh release
           scripts/r8-platform-gate.sh app/build/outputs/mapping/release/mapping.txt
           scripts/dex-api-cast-gate.sh "$APK_DIR/app-release.apk" app/build/outputs/mapping/release/mapping.txt
           cp "$APK_DIR/app-release.apk" "out/$SLIM_APK"

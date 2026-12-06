@@ -22,9 +22,9 @@ document:
 
 ### Added
 
-- Private messages between two phones on this version now use post-quantum encryption, so someone who records
-  them today can't read them later with a quantum computer. Chats these phones already share switch over on
-  their own. An iPhone needs iOS 26 or later, and messages sent over a LoRa board aren't covered.
+- Post-quantum encryption for private messages is built in, and a future release turns it on. Messages
+  sent from then on can't be read later with a quantum computer, even by someone who records them. It will
+  need both phones on that release and an iPhone on iOS 26 or later, and won't cover LoRa.
 - A group can now hold a mesh call: members in range of you, or one phone away, hear each other's push-to-talk
   messages without the Internet. Phones close together carry it over Wi-Fi, so voices arrive almost at once.
   Join from the call's card in the group chat; members on an older version of Knit won't hear it.

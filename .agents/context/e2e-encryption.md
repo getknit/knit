@@ -4,7 +4,7 @@ DMs and group chats are E2E-encrypted; the broadcast "Nearby" room stays plainte
 recipient set). The crypto schemes coexist, discriminated by `EncEnvelope.v`:
 
 **v4 — a post-quantum session's first frames (ADR 2026-11.d97g, Phase 1a and 1e; behind `BuildConfig.POST_QUANTUM`,
-on by default since the flip).** Between two phones whose post-quantum is on, the X3DH root also mixes in an
+on in debug builds since the flip and off in release builds until a later order, its 2026-12-06 amendment).** Between two phones whose post-quantum is on, the X3DH root also mixes in an
 ML-KEM-1024 secret, `HKDF(0xFF*32 ‖ DH1 ‖ DH2 ‖ DH3 ‖ ss_kem, 0*32, "knit/dm/v4/pqxdh")`. The KEM ciphertext rides
 `RatchetInit.pq` on every frame until the session confirms (about 1.6 kB, off the fast paths); after that the session's
 frames are v2 and v3 byte for byte under the post-quantum root, and everything derived from the root (epochs, chains,

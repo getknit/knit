@@ -701,7 +701,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
 - `…debug.RATCHET` — dumps the **DM ratchet's per-peer state** and, with `--es reset <peerNodeId>`, forces a
   session reset past the heuristic that guards it. `--es pq on|off|default` sets this debug build's **post-quantum
   switch** (ADR 2026-11.d97g; persisted as `SettingsStore.debugPostQuantum`, live at once; `default` reads
-  `BuildConfig.POST_QUANTUM`, on by default since the flip), and every reply carries `pq: {on, wanted, override,
+  `BuildConfig.POST_QUANTUM`, on in debug builds since the flip), and every reply carries `pq: {on, wanted, override,
   buildDefault}`: `wanted:false` with `on:true` is the switch's "can't turn off" rule (this identity published its
   `pqkeys` or pinned a peer's). The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
   `pqPinRefused` / `pqDowngradeRefused` / `pqDowngradeResetDeclined` / `pqGroupOnlyResetRefunded` (a group-only reset's

@@ -93,6 +93,37 @@ class PqKeysLabTest {
         }
 
     /**
+     * Revision 43: a release build defaults post-quantum off, and a phone that ran a debug build first takes it over an
+     * identity that has published its `pqkeys`. Alice publishes, then restarts as that release build ([LabNode.postQuantum]
+     * off), and only then meets Carol. She stays on (§2): she pins Carol's `pqkeys`, which a build with post-quantum off
+     * never does, and their first session stands on a post-quantum root, with a DM each way. An existing session would
+     * prove nothing here: a confirmed post-quantum root carries on under a switch that is off.
+     */
+    @Test
+    fun aBuildDefaultingOffStaysOnOverAPublishedIdentity() =
+        runBlocking {
+            val alice = lab.pqNode("alice")
+            lab.awaitPublished(alice)
+            val version = checkNotNull(alice.publishedPqKeys()).version
+
+            alice.postQuantum = false
+            alice.restart()
+            val carol = lab.pqNode("carol")
+            lab.awaitPublished(carol)
+            lab.link(alice, carol)
+            lab.awaitAcquainted(alice, carol)
+            lab.befriend(alice, carol)
+            lab.awaitPinned(carol, alice, version)
+            lab.awaitPinned(alice, carol, checkNotNull(carol.publishedPqKeys()).version)
+            assertTrue(alice.sendDm(carol, "from the release build"))
+            lab.await(1) { carol.count(alice, "from the release build") }
+            assertTrue(carol.sendDm(alice, "to the release build"))
+            lab.await(1) { alice.count(carol, "to the release build") }
+            lab.awaitOneRoot(alice, carol)
+            lab.assertConverged(listOf(alice, carol), atLeast = 2) { it.dmWith(if (it === alice) carol else alice) }
+        }
+
+    /**
      * Revisions 1 and 6: Bob misses Alice's rotation. Alice, Bob and Carol are contacts beside Ray, a plain relay with
      * post-quantum off. Bob is cut, Alice rotates, and her new flood reaches Carol and Ray: Carol pins it, Ray keeps
      * nothing. Bob comes back through Ray alone and learns the new `pqv` from Alice's custodied profile. He wants her

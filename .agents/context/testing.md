@@ -297,7 +297,7 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   flips it across a restart as `blindAdvert` does. The primitives are the real ML-KEM-1024 and ML-DSA-87, so a crowd of
   signed frames costs real time (the sweep calls the 120-Sybil pool case `slow`). `PqKeysLabTest` holds the honest
   `pqkeys` paths (publish, the author-then-neighbour ask, the reopened answer, strangers, the spool wrapper, an aged
-  frame) and `PqKeysForkLabTest` the forks and the proven-link rule; its 120-Sybil case also holds revision 42's
+  frame, a release build defaulting off over a published identity) and `PqKeysForkLabTest` the forks and the proven-link rule; its 120-Sybil case also holds revision 42's
   stranger bucket (`PqStrangerBucket`: of a swarm inside one refill window it pins the capacity plus one a refill the
   swarm took, and the senders it refused pin once it refills). `LabPqKeys.awaitFlooded` waits for a holder's own
   first-link flood before its next link, or that flood names the newer link too; ask timing reads

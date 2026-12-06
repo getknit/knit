@@ -622,13 +622,14 @@ whole archive; what a compromise exposes is bounded by how long the ratchet keep
 recoverable and for how long. Delivery receipts and reactions are sealed the same way, so an observer
 cannot read when a DM landed or who reacted to what.
 
-**Between two up-to-date phones, private messages are also post-quantum.** When both phones run this version
-or later, and an iPhone among them runs iOS 26 or later, a DM session's keys come from X25519 and ML-KEM-1024
-together, so ciphertext recorded today can't be read later with a quantum computer, and existing sessions between
-two such phones switch over on their own. Each phone also publishes an ML-DSA-87 identity key that its peers pin,
-after which they refuse to fall back to classical keys with it. It covers nothing wider: not messages with older
-phones or versions, not messages sent before a peer's post-quantum keys first reach you, not groups an old member
-pins to the static-key scheme, not the compact copy of a private message sent over a **LoRa board**, which stays
+**Post-quantum encryption for private messages is built, and a future release turns it on.** Release builds
+have it off until then. Once it is on, when both phones run that release or later, and an iPhone among them runs
+iOS 26 or later, a DM session's keys will come from X25519 and ML-KEM-1024 together, so ciphertext recorded from
+then on can't be read later with a quantum computer, and existing sessions between two such phones will switch
+over on their own. Each phone will also publish an ML-DSA-87 identity key that its peers pin, after which they
+refuse to fall back to classical keys with it. It will cover nothing wider: not messages with older phones or
+versions, not messages sent before a peer's post-quantum keys first reach you, not groups an old member pins to
+the static-key scheme, not the compact copy of a private message sent over a **LoRa board**, which stays
 classical, and not the backup recovery key. [`SECURITY.md`](SECURITY.md) has the full list.
 
 Peers' keys are pinned on first use (TOFU); if a peer's key later changes, verification is reset and

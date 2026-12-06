@@ -6,7 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** [PostQuantumSwitch] (ADR 2026-11.d97g, the pqxdh contract §2): on by default or override, never off once committed. */
+/** [PostQuantumSwitch] (ADR 2026-11.d97g, the pqxdh contract §2): the build's default or override, never off once committed. */
 class PostQuantumSwitchTest {
     @Test
     fun theBuildDefaultAndTheOverrideDecideUntilAnythingIsPublishedOrPinned() {
@@ -46,5 +46,20 @@ class PostQuantumSwitchTest {
         assertFalse(pinned.isOn())
         pinned.notePinned()
         assertTrue("pinned a peer: stays on", pinned.isOn())
+    }
+
+    /**
+     * Revision 43: a release build defaults off and has no override, so a phone that ran a debug build first takes it over
+     * an identity that published, and stays on; with nothing published or pinned, it is off. A pin under the same default
+     * is [itCannotBeTurnedOffOnceThisIdentityPublishedOrPinnedAndSaysSoOnce]'s second half.
+     */
+    @Test
+    fun aReleaseBuildDefaultingOffStaysOnOverAPublishedIdentity() {
+        var published = false
+        val release = PostQuantumSwitch(buildDefault = false, published = { published })
+        assertFalse("nothing published or pinned: off", release.isOn())
+        published = true
+        assertTrue("published under a debug build: stays on", release.isOn())
+        assertFalse("its own default still asks for off", release.wanted())
     }
 }

@@ -592,7 +592,7 @@ in `WIRE_COMPAT.md` then and take it off this list.
 Phase 1 ships post-quantum confidentiality additively, before any break:
 
 - PQXDH as DM scheme v4: an ML-KEM-1024 prekey mixed into the X3DH root. **Built** (1a, on `feat/pqxdh`, behind
-  `BuildConfig.POST_QUANTUM`, on by default since the flip).
+  `BuildConfig.POST_QUANTUM`, on in debug builds since the flip, off in release builds until a later order).
 - A post-quantum pair secret for the LoRa compact DM (1b, not built).
 - An X-Wing link key share (1c, not built).
 - An ML-DSA-87 identity key, derived from the Ed25519 seed, that the classical identity endorses and peers pin, with

@@ -642,7 +642,9 @@ LoRa plane (2026-09.ggq4).
   `recordPqSpoolWrapper`), or readiness and the want set (`PqReadiness`, `PqKeepSet`, `MeshManager.pqWants` / `pqReady` /
   `pqLocked` / `storedPqKeys` / `pqKeepSet`):** READ ADR 2026-11.d97g and the pqxdh contract's §2, §4, §5 and §7. One
   switch for every reader: on with the build default or a debug override, off while the profile withholds `CAP_PQ` or a
-  ratchet bit, and on for good once this identity published or pinned (it logs one line). `CAP_PQ` and `pqv` ride the
+  ratchet bit, and on for good once this identity published or pinned (it logs one line). The build default is per
+  build type (contract revision 43, the ADR's 2026-12-06 amendment): on in `debug`, off in `release` and the types that
+  `initWith` it, and `scripts/release-defaults-gate.sh` fails a release build that turns it on. `CAP_PQ` and `pqv` ride the
   profile only, and only after a publish. A publish happens on the first KEM mint and each rotation (a restore's
   included), never on a timer: signed under `profileLock`, recorded in `identity.key` with a flood-owed flag, never
   custodied, then the profile republishes. The flood goes at once if a neighbour is linked, else once at the session's
