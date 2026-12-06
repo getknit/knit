@@ -141,7 +141,7 @@ lines.
   is written out only on the person's tap, kept on the row, never during a call, and never on the wire (ADR 2026-10.am8d).
   **Before touching the group walkie — `call/GroupWalkie.kt` (`GroupCallManager`, `GroupCallState`, `GroupCallOffer`,
   `GroupCallLeft`, `GroupBeacon`, `GroupJoin`, `SpeakerBursts`), `call/GroupCallAlerts`, `call/GroupCallUpkeep`,
-  `ui/call/GroupCallNotices`, `TalkSession` and `WalkieTalk.speaking` / `sendToAll` / `groupPath` / `linking` (a session holds no link, C-3.15-15) in
+  `ui/call/GroupCallNotices`, `TalkSession` and `WalkieTalk.speaking` / `sendToAll` / `groupPath` / `pathMembers` / `groupLinks` / `linking` (a session holds no link, C-3.15-15) in
   `ui/call/WalkieTalk.kt`, `TalkIn.speaker`, `TranscriptLine.speaker`, `CallManager`'s `busyElsewhere` / `groupAdmit` /
   `onGroupTalk`, `call/ActiveCalls` (`asCallState`), `CallState.group`, `SystemCallRequest.group`, `CallFaces.ofCall` /
   `groupCallTitle`, `ui/call/GroupWalkieEntry`, `CallRecord.group`, `Notifier.notifyGroupCall`, the group chat's Mesh call

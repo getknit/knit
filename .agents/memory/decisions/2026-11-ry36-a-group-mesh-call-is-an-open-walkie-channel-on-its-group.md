@@ -409,3 +409,18 @@ or a HERE of another session, leaves `spoke` at once; a glare move empties it. C
 HERE. Tests: `GroupCallManagerTest.aSpeakerWhoseHeresLapsedIsDrawnInTheCallWhileHerChunksPlay`,
 `aLeaveOrAnotherSessionsHereTakesASpeakerOffTheCallScreenAtOnce`, and
 `GroupCallEpisodesTest.aMemberWhoseHeresLapsedButWhoseBurstPlayedIsListedOnTheCard`.
+
+## Amendment 2026-12-05 — the session's link counts the members in the call
+
+C-3.15-15 had the session show the best link any member's chunk would take, and "any member" was the whole roster. On
+the field run of 2026-12-05 (P7 and P9 together outside on cellular, P8 in the lab on Wi-Fi), Dae stayed out of the call
+but came into the P8's Bluetooth range, and from then on the P8's bursts read as Bluetooth, on the call screen and in
+the field log's `talk` `path`. Everyone in the call was reachable only through the relay.
+
+The session's link and each burst's path are now read only for the members listed in the call,
+`GroupCallState.connected` (`pathMembers`, used by `groupLinks` and `WalkieTalk.pathOf`). While nobody is listed yet, the
+whole roster still counts, since a first listener arrives by one of the roster's ways. Nothing that is sent changes:
+casts still go by `inCall`, and the radios still carry every frame to whoever is in range. Tests:
+`GroupPathTest.onlyTheMembersInTheCallAreCountedAndTheWholeRosterWhileNoneIs`,
+`aMemberOutsideTheCallInBluetoothRangeIsNotTheSessionsLink` and
+`withNoCastsAMemberInTheCallReachedOnlyByTheRelayIsNoLinkWhateverTheRosterHas`.
