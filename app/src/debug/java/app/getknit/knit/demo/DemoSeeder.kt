@@ -139,6 +139,7 @@ class DemoSeeder(
                 Slot.RIVER -> RIVER
                 Slot.NOAH -> NOAH
                 Slot.MARLO -> MARLO
+                Slot.MILA -> MILA
                 Slot.ME -> error("ME has no fixed id — it is this device's runtime node id")
             }
 
@@ -173,6 +174,9 @@ class DemoSeeder(
 
         /** The one blocked peer, so "Blocked users" has a row. */
         const val MARLO = "marlo9b3"
+
+        /** The contact whose DM is all pictures, for the borderless-media capture (ADR 2026-12.k5bq). */
+        const val MILA = "milan314"
 
         /** The subset of demo peers reported as connected by [app.getknit.knit.mesh.DemoTransport]. */
         val ONLINE_NODE_IDS: Set<String> = setOf(SAM, DANI, PRIYA)
