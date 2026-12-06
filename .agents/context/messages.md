@@ -69,6 +69,16 @@ lines.
   Anything new that can open an Internet socket, or a default that turns one on, must keep
   `scripts/egress-check.sh` green: a fresh install with default settings sends no byte over IP (the "Egress
   check" section of `.agents/context/testing.md`).
+- **When touching which words of a message are a tappable link — `findUrls` / `UrlSpan` (`ui/chat/MentionText.kt`),
+  the links `annotateMessageBody` draws, `ChatMediaViewModel.linkItems`, `statusLinks` / `annotateStatus`, or any new
+  surface that links a peer's words:** READ GitLab #385. `findUrls` is the one rule, and every surface reads it, never
+  a pattern of its own (link previews pick from it, `linkCardFor` matches against it, `VerbatimSpans` protects it). A
+  link ends at any control, Unicode space or separator, format character or blank-drawing letter, or at `<` / `>`,
+  named by general category so the desktop JDK and ART agree. A link stays plain text when its authority holds `@`,
+  `\` or anything outside printable ASCII (so an internationalised host is neither tappable nor previewed), or when a
+  directional embedding, override or isolate comes earlier in its paragraph. A profile status adds only its own rule
+  on top: `https://` alone, the scheme lowercased. knit-ios's `LinkText.swift` mirrors `findUrls` and owes the same
+  rules. Tests: `MentionTextTest`, `StatusLinksTest`, `LinkPreviewPolicyTest`, `ChatMediaViewModelTest`.
 - **When touching `translate/`, `ui/translate/`, `di/TranslateWiring`, `BuildConfig.TRANSLATE`, the `translate-native`
   pin, `TranslateDirections.kt`, `MessageDao.setTranslation` / `recentOwnSends`, `SettingsStore.translateTarget`,
   `MessageEntity.draftTranslatedFrom`, `LanguageRegistry` / `DeclaredLangs`, a frame's `lang` / `reads`,

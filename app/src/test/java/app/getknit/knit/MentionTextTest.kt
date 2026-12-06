@@ -254,6 +254,90 @@ class MentionTextTest {
         assertTrue(findUrls("geo:37.42,-122.08?q=37.42,-122.08(Home)").isEmpty())
     }
 
+    @Test
+    fun aLinkWhoseHostIsNotTheOneItReadsAsStaysPlain() {
+        // User-info before '@' reads as the host but is not; a backslash is a path separator to the browser.
+        assertTrue(findUrls("https://getknit.app@evil.example/login").isEmpty())
+        assertTrue(findUrls("http://getknit.app@evil.example").isEmpty())
+        assertTrue(findUrls("www.getknit.app@evil.example").isEmpty())
+        assertTrue(findUrls("https://evil.example\\@getknit.app").isEmpty())
+        // With no '@' at all: the browser reads the backslash as '/', so this opens evil.example.
+        assertTrue(findUrls("https://evil.example\\.getknit.app").isEmpty())
+        // A lookalike host (Cyrillic a) and a right-to-left letter in the host.
+        assertTrue(findUrls("https://pаypal.com").isEmpty())
+        assertTrue(findUrls("https://aא.example").isEmpty())
+    }
+
+    @Test
+    fun aLinkAfterADirectionalControlInItsParagraphStaysPlain() {
+        // An override can change the order the link is drawn in.
+        assertTrue(findUrls("‮https://a.example/b").isEmpty())
+        assertTrue(findUrls("look ‮ here https://a.example").isEmpty())
+        // Embeddings, isolates and their pops count too, closed or not.
+        for (control in listOf('‪', '‫', '‬', '‭', '⁦', '⁧', '⁨', '⁩')) {
+            assertTrue(findUrls("${control}x https://a.example").isEmpty())
+        }
+    }
+
+    @Test
+    fun aDirectionalControlEndsAtALineBreakOnly() {
+        val text = "\u202Eolleh\nhttps://a.example"
+        val span = findUrls(text).single()
+        assertEquals("https://a.example", text.substring(span.start, span.end))
+        // Android lays text out a line feed at a time, so no other paragraph separator is trusted to end it.
+        for (end in listOf('\r', '\u2029', '\u0085', '\u001C')) {
+            assertTrue(findUrls("\u202Eolleh${end}https://a.example").isEmpty())
+        }
+    }
+
+    @Test
+    fun theSchemeMatchesInEitherAsciiCaseOnly() {
+        assertEquals(
+            listOf("HTTPS://A.example", "Http://b.example", "https://WwW.c.example"),
+            findUrls("HTTPS://A.example Http://b.example WwW.c.example").map { it.url },
+        )
+        // ICU's case-insensitive match folds U+017F (long s) to s; the desktop JDK does not. Neither links it.
+        assertTrue(findUrls("http\u017F://a.example HTTP\u017F://a.example").isEmpty())
+    }
+
+    @Test
+    fun aRefusedLinkDoesNotSwallowTheLinkAfterIt() {
+        val text = "https://getknit.app@evil.example and https://b.example"
+        val span = findUrls(text).single()
+        assertEquals("https://b.example", span.url)
+        assertEquals("https://b.example", text.substring(span.start, span.end))
+    }
+
+    @Test
+    fun anAtOrNonAsciiLetterAfterTheHostKeepsTheLink() {
+        assertEquals(
+            listOf("https://a.example/@ana", "https://b.example/café", "https://c.example?to=x@y.example"),
+            findUrls("https://a.example/@ana https://b.example/café https://c.example?to=x@y.example").map { it.url },
+        )
+    }
+
+    @Test
+    fun aLinkEndsAtAUnicodeSpaceInvisibleSeparatorOrControl() {
+        // Spaces and separators, the invisible separators, a bidi override, VT (which ICU's \s leaves out) and the
+        // letters that draw as blank.
+        val separators =
+            listOf(' ', ' ', '　', ' ', '​', '⁠', '﻿', '‮', '\u000B') +
+                listOf('ᅟ', 'ᅠ', 'ㅤ', 'ﾠ', '⠀')
+        for (sep in separators) {
+            val text = "https://a.example${sep}official site"
+            val span = findUrls(text).single()
+            assertEquals("https://a.example", span.url)
+            assertEquals("https://a.example", text.substring(span.start, span.end))
+            // In the path, where the authority rule cannot catch a run-on: only where the pattern stops ends it.
+            assertEquals("https://a.example/x", findUrls("https://a.example/x${sep}official site").single().url)
+        }
+    }
+
+    @Test
+    fun trailingPunctuationBeforeAUnicodeSpaceIsTrimmed() {
+        assertEquals("https://a.example", findUrls("see https://a.example.　ok").single().url)
+    }
+
     // --- annotateMessageBody ---
 
     @Test
@@ -273,6 +357,18 @@ class MentionTextTest {
         assertEquals(1, links.size)
         assertEquals("https://a.com", (links[0].item as LinkAnnotation.Url).url)
         assertEquals("https://a.com", out.text.substring(links[0].start, links[0].end))
+    }
+
+    @Test
+    fun aBubbleLinksNeitherASpoofedHostNorTheWordsAfterAnInvisibleSeparator() {
+        val spoofed = annotateMessageBody("https://getknit.app@evil.example", emptyList(), style, style)
+        assertTrue(spoofed.getLinkAnnotations(0, spoofed.length).isEmpty())
+
+        val body = "https://evil.example​(getknit.app official)"
+        val out = annotateMessageBody(body, emptyList(), style, style)
+        val link = out.getLinkAnnotations(0, out.length).single()
+        assertEquals("https://evil.example", body.substring(link.start, link.end))
+        assertEquals("https://evil.example", (link.item as LinkAnnotation.Url).url)
     }
 
     // --- mention chips ---

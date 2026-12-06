@@ -53,6 +53,9 @@ document:
 
 ### Fixed
 
+- Chats are stricter about what they underline as a link. A link ends at the first space, even one you can't
+  see, and an address with unusual characters, such as non-Latin letters, stays plain text and gets no
+  preview.
 - After a call that never reached the other phone, Knit kept the microphone open until your next answered call
   or until Knit restarted, and Android showed it in use whenever Knit was on screen. It now closes when the
   call ends.

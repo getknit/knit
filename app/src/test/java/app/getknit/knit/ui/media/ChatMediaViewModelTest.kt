@@ -358,6 +358,19 @@ class ChatMediaViewModelTest {
         }
 
     @Test
+    fun aLinkIsListedOnlyAsFarAsItOpensWhereItReads() =
+        runTest {
+            // A host spoofed by user-info is no link; one followed by an invisible separator lists without the words after it.
+            linkRows.value =
+                listOf(row("spoof", 1L, null, body = "https://getknit.app@evil.example or https://evil.example​(getknit.app)"))
+            val vm = started()
+            vm.selectTab(MediaTab.Links)
+
+            val links = vm.state.first { it.links.isNotEmpty() }.links
+            assertEquals(listOf("https://evil.example"), links.map { it.url })
+        }
+
+    @Test
     fun aFlaggedCardIsDroppedForItsBareLinkWhileFilteringIsOn() =
         runTest {
             cards.value = mapOf("C1" to LinkCard("https://a.example", "a.example", "A", null, hasImage = true))

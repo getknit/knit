@@ -372,8 +372,33 @@ data class UrlSpan(
     val url: String,
 )
 
-// http(s):// or a bare www. link, running to the next whitespace or angle bracket. Case-insensitive.
-private val URL_PATTERN = Regex("""(?i)(?:https?://|www\.)[^\s<>]+""")
+// http(s):// or a bare www. link, running to the next control character (tab, line break, …), Unicode space or
+// line/paragraph separator, format character (the invisible separators U+200B, U+2060, U+FEFF, bidi overrides and
+// isolates), letter that draws as blank (the Hangul fillers U+115F, U+1160, U+3164, U+FFA0 and the blank braille
+// pattern U+2800) or angle bracket. General categories rather than `\s`, which is ASCII whitespace on the desktop JDK
+// the unit tests run on and ICU's `[\t\n\f\r\p{Z}]` on ART, so both end a link at the same characters. The prefix is
+// spelled in both ASCII cases rather than under `(?i)`, which on ICU also folds letters such as U+017F (long s) to `s`.
+private val URL_PATTERN =
+    Regex("""(?:[hH][tT][tT][pP][sS]?://|[wW][wW][wW]\.)[^\p{Cc}\p{Z}\p{Cf}ᅟᅠㅤﾠ⠀<>]+""")
+
+/** The printable ASCII range a link's authority must stay in ([readsAsItOpens]). */
+private const val FIRST_PRINTABLE = '!'
+private const val LAST_PRINTABLE = '~'
+
+/** What ends a URL's authority: the path, the query or the fragment. */
+private val AUTHORITY_ENDS = charArrayOf('/', '?', '#')
+
+/** The explicit directional embeddings, overrides and their pop (LRE, RLE, PDF, LRO, RLO). */
+private val BIDI_EMBEDDINGS = '‪'..'‮'
+
+/** The directional isolates and their pop (LRI, RLI, FSI, PDI). */
+private val BIDI_ISOLATES = '⁦'..'⁩'
+
+/**
+ * What ends the paragraph Android lays out, and with it every embedding, override and isolate: a line feed only.
+ * StaticLayout splits at it alone, so the bidi algorithm's other paragraph separators are not trusted to.
+ */
+private const val BIDI_PARAGRAPH_END = '\n'
 
 // Punctuation that commonly trails a URL in prose ("see https://x.com.") and isn't part of the link.
 private const val TRAILING_PUNCT = ".,;:!?\"'”’»"
@@ -383,9 +408,18 @@ private const val TRAILING_PUNCT = ".,;:!?\"'”’»"
  * punctuation and unbalanced closing brackets (e.g. the ')' in "(https://x.com)") are excluded from
  * the span; a "www." link is resolved to an absolute "https://" [UrlSpan.url] for opening while the
  * displayed range stays as written. Pure: no Android dependencies, so it is JVM-unit-testable.
+ *
+ * The text is a peer's, so a link's drawn words must name the place a tap opens (GitLab #385). A link ends at any
+ * Unicode space, invisible separator or blank-drawing letter. A link stays plain text when its authority (between
+ * the scheme and the first `/`, `?` or `#`) holds `@`, `\` or anything outside printable ASCII, or when an explicit
+ * directional embedding, override or isolate appears earlier in its paragraph, where it can change how the link is
+ * drawn. The cost is that a link with user-info or an internationalised host is not tappable (nor previewed, since
+ * `LinkPreviewPolicy.firstEligible` picks from these spans). Every surface that links a peer's words reads this
+ * function, never a pattern of its own.
  */
 fun findUrls(text: String): List<UrlSpan> {
     val spans = mutableListOf<UrlSpan>()
+    val directional = DirectionalScan(text)
     for (match in URL_PATTERN.findAll(text)) {
         val start = match.range.first
         val end = trimTrailing(text, start, match.range.last + 1)
@@ -398,9 +432,44 @@ fun findUrls(text: String): List<UrlSpan> {
             }
         if (raw.length <= schemeLen) continue // only the scheme/prefix survived trimming
         val url = if (raw.startsWith("www.", ignoreCase = true)) "https://$raw" else raw
-        spans += UrlSpan(start, end, url)
+        if (!directional.openedBefore(start) && readsAsItOpens(url)) spans += UrlSpan(start, end, url)
     }
     return spans
+}
+
+/**
+ * Whether an explicit directional embedding, override or isolate (or a pop of one) appears earlier in a position's
+ * paragraph of [text]. Any of them counts, closed or not: a reader trusts the drawn order, and an honest message has
+ * no reason to carry one. Asked at rising positions, so the whole of [text] is read once.
+ */
+private class DirectionalScan(
+    private val text: String,
+) {
+    private var cursor = 0
+    private var opened = false
+
+    fun openedBefore(index: Int): Boolean {
+        while (cursor < index) {
+            val c = text[cursor++]
+            if (c == BIDI_PARAGRAPH_END) {
+                opened = false
+            } else if (c in BIDI_EMBEDDINGS || c in BIDI_ISOLATES) {
+                opened = true
+            }
+        }
+        return opened
+    }
+}
+
+/**
+ * Whether the host a reader takes in from [url] is the one a browser opens: its authority holds no `@` (what comes
+ * before it is user-info, not the host), no `\` (a path separator to a browser) and nothing outside printable ASCII
+ * (a lookalike or right-to-left letter).
+ */
+private fun readsAsItOpens(url: String): Boolean {
+    val rest = url.substringAfter("://")
+    val authority = rest.substring(0, rest.indexOfAny(AUTHORITY_ENDS).takeIf { it >= 0 } ?: rest.length)
+    return authority.none { it == '@' || it == '\\' || it !in FIRST_PRINTABLE..LAST_PRINTABLE }
 }
 
 /** Shrinks [end] past trailing punctuation and unbalanced closing brackets, never below [start]. */
