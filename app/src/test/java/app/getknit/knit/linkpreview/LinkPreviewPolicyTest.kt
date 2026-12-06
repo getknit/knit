@@ -34,6 +34,13 @@ class LinkPreviewPolicyTest {
     }
 
     @Test
+    fun aBodyLinkWithAnInternationalHostGetsNoCardBecauseTheChatDoesNotLinkIt() {
+        // findUrls leaves a non-ASCII host plain (#385), so there is no link to card; the punycode form still is one.
+        assertNull(LinkPreviewPolicy.firstEligible("https://bücher.example/"))
+        assertEquals("https://xn--bcher-kva.example/", LinkPreviewPolicy.firstEligible("https://xn--bcher-kva.example/"))
+    }
+
+    @Test
     fun everyShapeThatCouldPointTheSocketSomewhereElseIsRefused() {
         listOf(
             "https://user:pw@example.com/" to "user-info",
