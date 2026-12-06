@@ -108,6 +108,7 @@ import app.getknit.knit.mesh.MeshcoreMentions
 import app.getknit.knit.mesh.MeshcoreReactionOutcome
 import app.getknit.knit.mesh.PublicPostOutcome
 import app.getknit.knit.mesh.PublicPostRefusal
+import app.getknit.knit.mesh.PublicPostReply
 import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.TransportKind
 import app.getknit.knit.mesh.lora.BoardKind
@@ -278,6 +279,8 @@ internal fun senderName(
  * The snippet names each `geo:` token by [locationLabel] through [GeoUri.describe], as every other line that names a
  * message does (#373). A verified or own snippet was built by `quoteSnippet`, which already did, so this leaves it as
  * it is.
+ *
+ * In the MeshCore room [meshcoreAuthor] names a quoted author, and the room's own rule applies ([meshcoreQuoteView]).
  */
 internal fun quoteViewFor(
     m: MessageEntity,
@@ -285,9 +288,11 @@ internal fun quoteViewFor(
     me: String?,
     selfLabel: String,
     locationLabel: String,
+    meshcoreAuthor: ((name: String?) -> String)? = null,
     labelOf: (String) -> String,
 ): QuoteView? {
     val id = m.replyToId ?: return null
+    if (meshcoreAuthor != null) return meshcoreQuoteView(m, id, mine, me, selfLabel, locationLabel, meshcoreAuthor)
     val authorId = m.replyToAuthorId.orEmpty()
     val state =
         when {
@@ -306,6 +311,31 @@ internal fun quoteViewFor(
         state = state,
     )
 }
+
+/**
+ * A MeshCore room quote ([quoteViewFor]; ADR 2026-11.gsqu's 2026-12-05 amendment), whose author has no id: one of our own
+ * posts reads [selfLabel], anyone else's is named by [author] over the name the row holds (the held post's for a placed
+ * quote, the sender's token for one placed nowhere), which marks it as claimed and says "Unnamed" while the row is hidden.
+ * Our own reply and a quote placed on a held post ([id] not empty) were rebuilt from a row this phone holds, so they read
+ * [QuoteState.Verified]; one placed nowhere is the sender's word for it, [QuoteState.Unverified], and its empty [id]
+ * jumps nowhere.
+ */
+private fun meshcoreQuoteView(
+    m: MessageEntity,
+    id: String,
+    mine: Boolean,
+    me: String?,
+    selfLabel: String,
+    locationLabel: String,
+    author: (name: String?) -> String,
+): QuoteView =
+    QuoteView(
+        messageId = id,
+        author = if (me != null && m.replyToAuthorId == me) selfLabel else author(m.replyToAuthor),
+        snippet = GeoUri.describe(m.replyToSnippet.orEmpty(), locationLabel),
+        hasAttachment = m.replyToHasAttachment,
+        state = if (mine || id.isNotEmpty()) QuoteState.Verified else QuoteState.Unverified,
+    )
 
 data class ChatRow(
     val id: String,
@@ -2084,7 +2114,24 @@ class ChatViewModel(
                         styles = StyleStore.decode(m.styles),
                         reactions = tallies,
                         quote =
-                            quoteViewFor(m, mine, me, selfLabel = selfLabel, locationLabel = locationLabel) { label(it).text },
+                            quoteViewFor(
+                                m,
+                                mine,
+                                me,
+                                selfLabel = selfLabel,
+                                locationLabel = locationLabel,
+                                // A MeshCore author is a stranger's claim: marked, and never named while the row is hidden
+                                // (2026-12-05 amendment's security design pass, B1).
+                                meshcoreAuthor =
+                                    if (isMeshcoreRoom) {
+                                        { name ->
+                                            val shown = name?.let(directory::shown)?.takeUnless { m.hiddenByFilter(hideSensitive) }
+                                            meshcoreAuthorLine(context, shown)
+                                        }
+                                    } else {
+                                        null
+                                    },
+                            ) { label(it).text },
                         origin = origin,
                         transfer =
                             if (m.kind ==
@@ -2881,8 +2928,11 @@ class ChatViewModel(
         // made under must be the same reading (ADR 2026-11.f4d3).
         val now = state.value
         // A reply in the MeshCore room is MeshCore's own `@[name] ` ahead of the words (ADR 2026-11.gsqu's 2026-11-19
-        // amendment), counted, screened and posted with them; the Meshtastic room's posts carry no reply.
-        val text = meshcoreReplyPrefix(replyTo.takeIf { isMeshcoreRoom }, now.rows, now.meshcoreHandle?.text).orEmpty() + typed
+        // amendment), counted, screened and posted with them; the Meshtastic room's posts carry no reply. Our row keeps the
+        // quote for its card only when the prefix airs (2026-12-05 amendment): a reply that goes as a plain post shows none.
+        val prefix = meshcoreReplyPrefix(replyTo.takeIf { isMeshcoreRoom }, now.rows, now.meshcoreHandle?.text)
+        val text = prefix.orEmpty() + typed
+        val reply = if (prefix != null && replyTo != null) PublicPostReply(prefix, replyTo) else null
         if (now.publicPostGate != PublicPostGate.Open) {
             _events.tryEmit(R.string.chat_mesh_post_not_connected)
             return
@@ -2910,7 +2960,7 @@ class ChatViewModel(
         viewModelScope.launch {
             var accepted = false
             try {
-                when (val outcome = meshManager.sendPublicPost(conversationId, text, consented)) {
+                when (val outcome = meshManager.sendPublicPost(conversationId, text, consented, reply)) {
                     PublicPostOutcome.Queued -> {
                         accepted = true
                         // The same clean slate an accepted chat send leaves: nothing is ever staged here,

@@ -30,6 +30,7 @@ import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MissingAttachment
+import app.getknit.knit.data.message.replyRef
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.peer.PeerAdvertised
 import app.getknit.knit.data.peer.PeerEntity
@@ -1498,6 +1499,40 @@ class MeshManagerTest {
             rig.manager.sendPublicPost(Conversations.MESHCORE_PUBLIC, "hello mesh")
 
             assertEquals("b45pc4ek", rig.saved.single().meshcoreTag)
+        }
+
+    /**
+     * A MeshCore reply (ADR 2026-11.gsqu's 2026-12-05 amendment) airs its `@[name] ` prefix with the words, while our row
+     * keeps the words and the quote for its card; the row id and the tag stay the board's answer over the aired text.
+     */
+    @Test
+    fun ourMeshcoreReplyAirsItsPrefixAndKeepsTheWordsAndTheQuote() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.meshcoreAnswer = PublicChannelAnswer.Queued("mc-row-8", tag = "b45pc4ek")
+            val ref = ReplyRef(messageId = "mc-heard", authorId = "", author = "Alice", snippet = "Heading to the trailhead")
+
+            rig.manager.sendPublicPost(Conversations.MESHCORE_PUBLIC, "@[Alice] on my way", reply = PublicPostReply("@[Alice] ", ref))
+
+            assertEquals(listOf("@[Alice] on my way"), rig.meshcorePosts)
+            val row = rig.saved.single()
+            assertEquals("mc-row-8", row.id)
+            assertEquals("b45pc4ek", row.meshcoreTag)
+            assertEquals("on my way", row.body)
+            assertEquals(ref, row.replyRef())
+        }
+
+    @Test
+    fun aReplyWhosePrefixDidNotAirKeepsNoQuote() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val ref = ReplyRef(messageId = "mc-heard", authorId = "", author = "Alice", snippet = "hi")
+
+            rig.manager.sendPublicPost(Conversations.MESHCORE_PUBLIC, "on my way", reply = PublicPostReply("@[Alice] ", ref))
+            rig.manager.sendPublicPost(Conversations.MESHTASTIC, "@[Alice] hi", reply = PublicPostReply("@[Alice] ", ref))
+
+            assertEquals(listOf("on my way", "@[Alice] hi"), rig.saved.map { it.body })
+            assertTrue(rig.saved.all { it.replyToId == null })
         }
 
     @Test

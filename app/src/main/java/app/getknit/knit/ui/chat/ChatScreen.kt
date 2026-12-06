@@ -3550,7 +3550,9 @@ internal fun MessageBubble(
                                                 { revealed = true }
                                             }
 
-                                            quote.state == QuoteState.Unavailable -> {
+                                            // A MeshCore quote placed on no held post names no message to jump to
+                                            // (ADR 2026-11.gsqu's 2026-12-05 amendment).
+                                            quote.state == QuoteState.Unavailable || quote.messageId.isBlank() -> {
                                                 null
                                             }
 
@@ -6700,6 +6702,55 @@ fun MessageBubbleWithMentionPreview() =
                     received = false,
                     mentions = listOf(Mention(nodeId = "node-grace", name = "Grace")),
                     styledMentions = listOf(Mention(nodeId = "node-grace", name = "Grace")),
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = true,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/**
+ * A MeshCore quoted reply (ADR 2026-11.gsqu's 2026-12-05 amendment) whose quote names no post this phone holds: the
+ * sender's words under their claimed, marked name, unverified, and only the reply's own words in the bubble.
+ */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubbleMeshcoreQuotePreview() =
+    KnitPreview {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "mc1",
+                    body = "Nice! Save me a spot.",
+                    mine = false,
+                    senderName = "Bob",
+                    senderNodeId = "node-me",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 5 * 60_000L,
+                    received = false,
+                    origin =
+                        MeshOrigin(
+                            nodeLabel = "Bob",
+                            name = "Bob",
+                            peerId = null,
+                            hops = null,
+                            snrDeci = null,
+                            viaMqtt = false,
+                            meshcore = true,
+                        ),
+                    quote =
+                        QuoteView(
+                            messageId = "",
+                            author = stringResource(R.string.chat_meshcore_name_claimed, "Alice"),
+                            snippet = "Heading to…",
+                            hasAttachment = false,
+                            state = QuoteState.Unverified,
+                        ),
                 ),
             now = PREVIEW_NOW,
             showSenderName = true,

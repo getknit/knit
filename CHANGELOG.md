@@ -42,6 +42,8 @@ document:
   The switch has moved to Settings › Connections, and both phones need this version.
 - A link in a contact's status on their profile now opens in your browser when you tap it. Only links that
   start with https:// work this way; others stay plain text.
+- Replies from MeshCore One and mc-webui that quote another post now show the quote in a card in the MeshCore
+  room, the way Knit replies do. Tap the card to jump to that post when Knit can tell which one it was.
 
 ### Changed
 

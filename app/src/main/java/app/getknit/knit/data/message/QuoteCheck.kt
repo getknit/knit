@@ -132,27 +132,34 @@ fun settleQuote(
     labels: QuoteLabels,
 ): QuoteSettlement =
     when (quoteVerdict(reply, original)) {
-        MessageEntity.REPLY_VERIFIED -> {
-            QuoteSettlement(
-                check = MessageEntity.REPLY_VERIFIED,
-                snippet =
-                    quoteSnippet(
-                        original.body,
-                        original.attachmentName,
-                        original.attachmentMime,
-                        original.attachmentAnimated,
-                        flagged = false,
-                        labels = labels,
-                    ),
-                hasAttachment = quoteHasAttachment(original.attachmentHash, original.attachmentMime),
-                flagged = original.moderation == MessageEntity.MODERATION_TEXT_FLAGGED,
-            )
-        }
-
-        else -> {
-            QuoteSettlement(MessageEntity.REPLY_MISMATCH, snippet = "", hasAttachment = false, flagged = false)
-        }
+        MessageEntity.REPLY_VERIFIED -> rebuiltQuote(original, labels)
+        else -> QuoteSettlement(MessageEntity.REPLY_MISMATCH, snippet = "", hasAttachment = false, flagged = false)
     }
+
+/**
+ * A quote rebuilt from [original] as this phone holds it: [settleQuote]'s verified form, and the MeshCore room's quote
+ * placed on a held post (ADR 2026-11.gsqu's 2026-12-05 amendment), one rule for both. The original's words are kept even
+ * when flagged, since the reader's Content filtering decides whether they show, and [QuoteSettlement.flagged] is the
+ * original's own verdict, never one it inherited.
+ */
+fun rebuiltQuote(
+    original: MessageEntity,
+    labels: QuoteLabels,
+): QuoteSettlement =
+    QuoteSettlement(
+        check = MessageEntity.REPLY_VERIFIED,
+        snippet =
+            quoteSnippet(
+                original.body,
+                original.attachmentName,
+                original.attachmentMime,
+                original.attachmentAnimated,
+                flagged = false,
+                labels = labels,
+            ),
+        hasAttachment = quoteHasAttachment(original.attachmentHash, original.attachmentMime),
+        flagged = original.moderation == MessageEntity.MODERATION_TEXT_FLAGGED,
+    )
 
 /** A copy with [settlement] written into the quote columns. */
 fun MessageEntity.settledWith(settlement: QuoteSettlement): MessageEntity =

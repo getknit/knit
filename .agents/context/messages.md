@@ -35,9 +35,11 @@ lines.
   `meshcoreAuthorLine`, `MessageDetailsViewModel`'s sender, `MeshOrigin.meshcore` /
   `nameClash`, `NotificationChannels.MESHCORE`, `SettingsStore.meshcorePostConsented` / `meshcorePostConsentPosition` /
   `setMeshcoreRoomEnabled`, `ChatViewModel`'s `meshcoreSharesPosition`, the room's replies and mentions
-  (`MeshcoreMentions`, `MeshcorePost.mentionedAs`, `ui/chat/meshcoreReplyPrefix`), or a
-  reader that turns `originNode` into a label:** READ ADR 2026-11.gsqu's Stage 6 amendment (part 6b) and its 2026-11-19
-  amendment, then "The Meshtastic
+  (`MeshcoreMentions`, `MeshcorePost.mentionedAs`, `ui/chat/meshcoreReplyPrefix`), its quoted replies (`MeshcoreQuotes`,
+  `InboundPipeline.meshcoreQuote`, `rebuiltQuote` / `QuoteVerifier.rebuilt`, `PublicPostReply`, `quoteViewFor`'s
+  `meshcoreAuthor` / `meshcoreQuoteView`), or a
+  reader that turns `originNode` into a label:** READ ADR 2026-11.gsqu's Stage 6 amendment (part 6b), its 2026-11-19
+  amendment and its 2026-12-05 amendment, then "The Meshtastic
   room" and "MeshCore's Public channel" in `lora-bridge.md`. Every rule both rooms share reads the one predicate. A MeshCore
   room post is always a stranger's: the fixed sentinel `originNode`, never resolved, never `!hex`, named by its own claim or
   "Unnamed", moderated with its name, marked when the name reads as someone the user knows, keyed `mc:`+SHA-256 in the
@@ -48,8 +50,13 @@ lines.
   render for a person. The details screen reads `writtenBy`. No Knit frame's reaction lands in either bridged room. The MeshCore room takes MeshCore One's reaction text (ADR 2026-11.gsqu's 2026-11-21 amendment: `MeshcoreReactions`, `messages.meshcoreTag`, `InboundPipeline.deliverMeshcoreReaction`, `ReactionRepository.applyMeshcore`, `MeshManager.sendMeshcoreReaction`, `ChatViewModel.reactMeshcore`): it lands on the one post its tag names, under reactor `mc:` + the claimed name, bounded per post and per phone, and is drawn by `ReactionDao`'s `meshcoreRoom` clause and named by `ui/reactorLine`, inert and marked. Each room is gated and titled by its own kind's facts (`perKind`), posts by room
   through its own kind's board and consent, and an own MeshCore post that ended without airing reads "Not sent" or "May
   not have gone out" off its row, never resent. A MeshCore reply posts MeshCore's own `@[name] ` ahead of the words,
-  counted, screened and stored with them; a `@[name]` token naming the user's board, by `NameKey`, is bound to us and
-  notified on the Mentions channel under the speaker; no other token draws as a mention. Regression: `MeshcoreMentionsTest`, `ConversationsKindTest`, `MeshcorePostIdTest`,
+  counted and screened with them, while our row keeps the words and the quote for its card (only when the prefix aired);
+  a `@[name]` token naming the user's board, by `NameKey`, is bound to us and
+  notified on the Mentions channel under the speaker; no other token draws as a mention. A heard quoted reply (MeshCore
+  One's `@[Name]\n>start..\nwords`, mc-webui's `@[Name] >quote\nwords`) stores its words as the body and its quote in the
+  `replyTo*` columns: rebuilt from the one held post it fits (by `NameKey` and the quoted start, within
+  `PLACE_WINDOW`), else kept as written, cleaned and screened alone under an empty `replyToId` that jumps nowhere; its
+  card names a stranger by `meshcoreAuthorLine`, "Unnamed" while the row is hidden. Regression: `MeshcoreMentionsTest`, `MeshcoreQuotesTest`, `ConversationsKindTest`, `MeshcorePostIdTest`,
   `InboundPipelineTest`'s MeshCore block, `MeshManagerTest`'s MeshCore posts, `MessageDaoTest`'s sentinel and ended cases,
   `MessageRetentionTest`, `ChatViewModelTest`'s and `ChatMeshRoomTest`'s MeshCore room, `ChatListViewModelTest`,
   `LoraReachTest`, `DeliveryStatusTest`, the notification tests, `LoraRadioViewModelTest`, `LoraPlaneWiringTest`.

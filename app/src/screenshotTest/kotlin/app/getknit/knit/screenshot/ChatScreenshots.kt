@@ -32,6 +32,7 @@ import app.getknit.knit.ui.chat.MessageBubbleEmojiPreview
 import app.getknit.knit.ui.chat.MessageBubbleFormattingPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkCardPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkPreview
+import app.getknit.knit.ui.chat.MessageBubbleMeshcoreQuotePreview
 import app.getknit.knit.ui.chat.MessageBubbleMineLoraReachedPreview
 import app.getknit.knit.ui.chat.MessageBubbleMinePreview
 import app.getknit.knit.ui.chat.MessageBubbleMineReadPreview
@@ -132,6 +133,11 @@ fun MessageBubbleMineLoraReached() = MessageBubbleMineLoraReachedPreview()
 @ComponentShots
 @Composable
 fun MessageBubbleWithMention() = MessageBubbleWithMentionPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleMeshcoreQuote() = MessageBubbleMeshcoreQuotePreview()
 
 @PreviewTest
 @ComponentShots

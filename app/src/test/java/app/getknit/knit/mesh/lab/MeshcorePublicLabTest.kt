@@ -9,6 +9,7 @@ import app.getknit.knit.mesh.MeshcoreReactionOutcome
 import app.getknit.knit.mesh.NotificationLabels
 import app.getknit.knit.mesh.PublicPostOutcome
 import app.getknit.knit.mesh.PublicPostRefusal
+import app.getknit.knit.mesh.PublicPostReply
 import app.getknit.knit.mesh.lora.GattResult
 import app.getknit.knit.mesh.lora.LoraFramePolicy
 import app.getknit.knit.mesh.lora.MeshcoreRenameResult
@@ -21,6 +22,7 @@ import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.ReactionContent
 import app.getknit.knit.mesh.protocol.RelayEnvelope
+import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.notifications.NotifMessage
 import app.getknit.knit.notifications.meshcoreReactionKey
@@ -703,6 +705,58 @@ class MeshcorePublicLabTest {
                     .drop(sent)
                     .none { atAlice.id in it },
             )
+            converge(alice, bob)
+        }
+
+    /**
+     * A quoted reply (ADR 2026-11.gsqu's 2026-12-05 amendment). A stock node posts, and another name replies in MeshCore
+     * One's quoted form: Alice and Bob each hold the reply as its words alone, its quote placed on their own mirror of the
+     * post (one id on both, as the mirrors share ids). Alice replies to her mirror: her board airs MeshCore's `@[name] `
+     * form, her row keeps the words and the quote, and Bob holds that reply as its text (no quote to place). A namesake's
+     * post with the same start leaves the next quote placed nowhere at both, and never on the wrong post.
+     */
+    @Test
+    fun aMeshcoreQuotedReplyPlacesOnTheSamePostAtEveryMirrorAndOursAirsMeshcoresForm() =
+        runBlocking {
+            val air = lab.meshcoreAir()
+            val stock = StockMeshcoreNode.on(lab, air, "stock")
+            air.meshcoreEdit {
+                link("stock", "alice")
+                link("stock", "bob")
+                link("alice", "bob")
+            }
+            val (alice, bob) = boards(air, "alice", "bob")
+            stock.post("Heading to the trailhead now", asName = "Stock")
+            val atAlice = awaitMirrored(alice, "Heading to the trailhead now")
+            val atBob = awaitMirrored(bob, "Heading to the trailhead now")
+
+            stock.post("@[Stock]\n>Heading to..\nNice!", asName = "Carol")
+            for ((node, original) in listOf(alice to atAlice, bob to atBob)) {
+                val reply = awaitMirrored(node, "Nice!")
+                assertStranger(node, reply, "Carol")
+                assertEquals("${node.name}: placed on its mirror", original.id, reply.replyToId)
+                assertEquals("Stock", reply.replyToAuthor)
+                assertEquals("Heading to the trailhead now", reply.replyToSnippet)
+            }
+
+            val quote = ReplyRef(messageId = atAlice.id, authorId = "", author = "Stock", snippet = "Heading to the trailhead now")
+            val aired = boardSends(alice).second
+            assertEquals(
+                PublicPostOutcome.Queued,
+                alice.postPublic("@[Stock] on my way", reply = PublicPostReply("@[Stock] ", quote)),
+            )
+            val ours = alice.mirrored("on my way").single()
+            assertEquals(atAlice.id, ours.replyToId)
+            // Bob's mirror is the event that it aired: the board's write count is read only after it.
+            assertNull("no quote form to place", awaitMirrored(bob, "@[Stock] on my way").replyToId)
+            assertEquals("one Public post", aired + 1, boardSends(alice).second)
+
+            stock.post("Heading to the store", asName = "stock")
+            awaitMirrored(alice, "Heading to the store")
+            awaitMirrored(bob, "Heading to the store")
+            stock.post("@[Stock]\n>Heading to..\nwhich one?", asName = "Dave")
+            assertEquals("ambiguous at alice", "", awaitMirrored(alice, "which one?").replyToId)
+            assertEquals("ambiguous at bob", "", awaitMirrored(bob, "which one?").replyToId)
             converge(alice, bob)
         }
 

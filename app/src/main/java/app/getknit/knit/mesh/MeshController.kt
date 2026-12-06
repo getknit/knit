@@ -245,11 +245,15 @@ interface MeshController {
      * [consented] is the MeshCore board name the composer's consent decision was made under (the face's `handle`, ADR
      * 2026-11.f4d3): the MeshCore room refuses [PublicPostRefusal.NAME_CHANGED] unless it is the board's name now, since the
      * firmware puts that name in front of the post. The Meshtastic room ignores it.
+     *
+     * [reply] is a MeshCore room reply whose prefix [text] starts with (ADR 2026-11.gsqu's 2026-12-05 amendment): the post
+     * airs [text] whole, and our row keeps the words after the prefix with the reply's quote, as a Knit reply's row does.
      */
     suspend fun sendPublicPost(
         conversationId: String,
         text: String,
         consented: MeshcoreHandle? = null,
+        reply: PublicPostReply? = null,
     ): PublicPostOutcome = PublicPostOutcome.Refused(PublicPostRefusal.NO_BOARD)
 
     /**

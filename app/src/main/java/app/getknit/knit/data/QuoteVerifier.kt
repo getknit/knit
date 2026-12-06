@@ -2,6 +2,8 @@ package app.getknit.knit.data
 
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.QuoteLabels
+import app.getknit.knit.data.message.QuoteSettlement
+import app.getknit.knit.data.message.rebuiltQuote
 import app.getknit.knit.data.message.settleQuote
 import app.getknit.knit.data.message.settledWith
 
@@ -35,6 +37,9 @@ class QuoteVerifier(
         val original = reply.replyToId?.let { messages.find(it) } ?: return null
         return reply.settledWith(settleQuote(reply, original, labels()))
     }
+
+    /** A quote rebuilt from [original] as held, in the reader's own labels ([rebuiltQuote]). */
+    fun rebuilt(original: MessageEntity): QuoteSettlement = rebuiltQuote(original, labels())
 
     /**
      * Runs after the row [id] was persisted: judges it if it is somebody else's still-unchecked reply whose original

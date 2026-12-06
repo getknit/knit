@@ -6939,6 +6939,209 @@ class InboundPipelineTest {
             assertEquals(3L, rig.drops(DropReason.REACTION_OUTSIDE_THREAD))
         }
 
+    // --- Quoted replies in the MeshCore room (ADR 2026-11.gsqu's 2026-12-05 amendment) ---
+
+    /** Backs [MessageRepository.newestIn] with [Rig.msgMap] as the real query answers it: one room's rows, newest first. */
+    private fun Rig.backMeshcoreRoom() {
+        coEvery { messages.newestIn(any(), any()) } answers {
+            val room = firstArg<String>()
+            msgMap.values
+                .filter { row -> row.conversationId == room }
+                .sortedWith(compareByDescending<MessageEntity> { row -> row.sentAt }.thenByDescending { row -> row.id })
+                .take(secondArg())
+        }
+    }
+
+    /** One of our own posts in the MeshCore room, as [MeshManager.sendPublicPost] stores it. */
+    private fun Rig.ownMeshcoreRow(
+        id: String,
+        body: String,
+        neverSent: Boolean = false,
+    ) {
+        msgMap[id] =
+            MessageEntity(
+                id = id,
+                senderId = self.nodeId,
+                conversationId = Conversations.MESHCORE_PUBLIC,
+                body = body,
+                sentAt = 1L,
+                pendingKey = neverSent,
+            )
+    }
+
+    private fun Rig.meshcoreRowWithBody(body: String): MessageEntity = msgMap.values.single { it.body == body }
+
+    @Test
+    fun aMeshcoreQuotedReplyKeepsItsWordsAndPlacesOnTheHeardPostItQuotes() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            val notification = slot<NotifMessage>()
+            coEvery { rig.notifier.notify(capture(notification), any(), any(), any(), any()) } returns Unit
+            rig.pipeline.deliverMeshcorePost(meshcorePost("Heading to the trailhead now", name = "Alice", stamp = 1))
+            advanceUntilIdle()
+            val original = rig.meshcoreRowWithBody("Heading to the trailhead now")
+
+            // A token that names Alice only by NameKey, so the stored name can only be the held post's.
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[ALICE]\n>Heading to..\nNice!", name = "Bob", stamp = 2))
+            advanceUntilIdle()
+
+            val reply = rig.meshcoreRowWithBody("Nice!")
+            assertEquals(original.id, reply.replyToId)
+            assertEquals("named as the held post was heard, never by the token", "Alice", reply.replyToAuthor)
+            assertEquals("", reply.replyToAuthorId)
+            assertEquals("rebuilt from the held post", "Heading to the trailhead now", reply.replyToSnippet)
+            assertEquals(MessageEntity.REPLY_VERIFIED, reply.replyCheck)
+            assertFalse(reply.replyToFlagged)
+            val aired = "Bob: @[ALICE]\n>Heading to..\nNice!".encodeToByteArray()
+            assertEquals("the row id is still the aired text's", FrameId.forMeshcorePost(2, aired), reply.id)
+            assertEquals("the shade reads the words", "Nice!", notification.captured.body)
+        }
+
+    @Test
+    fun aMeshcoreQuoteOfOurOwnPostPlacesOnlyWhenItIsAddressedToOurBoard() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.ownMeshcoreRow("own", "Heading to the trailhead")
+            val mention = slot<NotifMessage>()
+            coEvery { rig.notifier.notifyMention(capture(mention), any(), any(), any(), any()) } returns Unit
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[walter]\n>Heading to..\nsee you", mentionedAs = "walter", stamp = 2))
+            advanceUntilIdle()
+            val toUs = rig.meshcoreRowWithBody("see you")
+            assertEquals("own", toUs.replyToId)
+            assertEquals(rig.self.nodeId, toUs.replyToAuthorId)
+            assertEquals("still a mention of us, worded as its words", "see you", mention.captured.body)
+
+            // The same token, but the seam read no mention of our board in it: a namesake's, never placed on ours.
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[walter]\n>Heading to..\nme too", stamp = 3))
+            advanceUntilIdle()
+            assertEquals("", rig.meshcoreRowWithBody("me too").replyToId)
+        }
+
+    /** Security design pass, N2: a post of ours marked never sent was seen by no one, so no quote names it. */
+    @Test
+    fun aMeshcoreQuoteNeverPlacesOnOurPostThatNeverAired() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.ownMeshcoreRow("unsent", "Heading to the trailhead", neverSent = true)
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[walter]\n>Heading to..\nsee you", mentionedAs = "walter", stamp = 2))
+            advanceUntilIdle()
+
+            assertEquals("", rig.meshcoreRowWithBody("see you").replyToId)
+        }
+
+    /** Security design pass, B2 and N3: a quote placed nowhere keeps the sender's words and name, cleaned, and is screened alone. */
+    @Test
+    fun aMeshcoreQuotePlacedNowhereKeepsTheSendersWordsCleanedAndScreenedAlone() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            val screened = mutableListOf<String>()
+            rig.onClassifyText = { screened += it }
+            rig.flagWhen = { it == "Heading to" }
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Al\u202Eice]\n>Heading to..\nNice!", stamp = 2))
+            advanceUntilIdle()
+
+            val reply = rig.meshcoreRowWithBody("Nice!")
+            assertEquals("an empty id that jumps nowhere", "", reply.replyToId)
+            assertEquals("Alice", reply.replyToAuthor)
+            assertEquals("", reply.replyToAuthorId)
+            assertEquals("Heading to…", reply.replyToSnippet)
+            assertEquals(MessageEntity.REPLY_UNCHECKED, reply.replyCheck)
+            assertTrue("the quote alone was flagged", reply.replyToFlagged)
+            assertTrue("screened with the post", screened.any { it == "Bob: @[Al\u202Eice]\n>Heading to..\nNice!" })
+        }
+
+    @Test
+    fun aMeshcoreQuoteOfAFlaggedPostCarriesThatPostsVerdictAndKeepsItsWords() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.flagWhen = { it == "Alice: something vile here" }
+            rig.pipeline.deliverMeshcorePost(meshcorePost("something vile here", name = "Alice", stamp = 1))
+            advanceUntilIdle()
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Alice]\n>something..\nugh", stamp = 2))
+            advanceUntilIdle()
+
+            val reply = rig.meshcoreRowWithBody("ugh")
+            assertTrue(reply.replyToId!!.isNotEmpty())
+            assertTrue(reply.replyToFlagged)
+            assertEquals("the reader's filter decides whether they show", "something vile here", reply.replyToSnippet)
+        }
+
+    /** A reply placed on a flagged post is hidden in the shade too, while Content filtering is on: one predicate for both. */
+    @Test
+    fun aMeshcoreQuoteOfAFlaggedPostHidesItsNotification() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.settings.contentFilteringEnabled.value = true
+            rig.flagWhen = { it == "Alice: something vile here" }
+            val lines = mutableListOf<NotifMessage>()
+            coEvery { rig.notifier.notify(capture(lines), any(), any(), any(), any()) } returns Unit
+            rig.pipeline.deliverMeshcorePost(meshcorePost("something vile here", name = "Alice", stamp = 1))
+            advanceUntilIdle()
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Alice]\n>something..\nugh", stamp = 2))
+            advanceUntilIdle()
+
+            assertTrue(rig.meshcoreRowWithBody("ugh").replyToFlagged)
+            assertEquals(listOf(NotificationLabels.ENGLISH.hidden, NotificationLabels.ENGLISH.hidden), lines.map { it.body })
+        }
+
+    @Test
+    fun twoPostsAMeshcoreQuoteFitsLeaveItPlacedNowhere() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            rig.pipeline.deliverMeshcorePost(meshcorePost("Heading to the trailhead", name = "Alice", stamp = 1))
+            rig.pipeline.deliverMeshcorePost(meshcorePost("Heading to the bar", name = "alice", stamp = 2))
+            advanceUntilIdle()
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Alice]\n>Heading to..\nNice!", stamp = 3))
+            advanceUntilIdle()
+
+            assertEquals("", rig.meshcoreRowWithBody("Nice!").replyToId)
+        }
+
+    @Test
+    fun aMeshcoreQuoteWithNoWordsStaysItsText() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+
+            rig.pipeline.deliverMeshcorePost(meshcorePost("@[Alice]\n>Heading to.."))
+            advanceUntilIdle()
+
+            val row = rig.msgMap.values.single()
+            assertEquals("@[Alice]\n>Heading to..", row.body)
+            assertNull(row.replyToId)
+        }
+
+    @Test
+    fun aReplayOfAMeshcoreQuotedReplyIsNotPlacedOrScreenedAgain() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.backMeshcoreRoom()
+            val screened = mutableListOf<String>()
+            rig.onClassifyText = { screened += it }
+            val post = meshcorePost("@[Alice]\n>Heading to..\nNice!", stamp = 2)
+
+            rig.pipeline.deliverMeshcorePost(post)
+            rig.pipeline.deliverMeshcorePost(post)
+            advanceUntilIdle()
+
+            assertEquals(1, rig.msgMap.size)
+            assertEquals(1, screened.count { it == "Heading to" })
+            coVerify(exactly = 1) { rig.messages.newestIn(any(), any()) }
+        }
+
     // --- MeshCore One reactions in the MeshCore room (ADR 2026-11.gsqu's 2026-11-21 amendment) ---
 
     /**

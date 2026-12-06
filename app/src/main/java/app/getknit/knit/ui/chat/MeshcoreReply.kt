@@ -8,7 +8,8 @@ import app.getknit.knit.mesh.protocol.ReplyRef
  * `@[name] ` form, addressed to the name the quoted row [replyTo] came under as [rows] hold it — a heard post's own name, or
  * [ownName] (the board's name now, its owner's handle) for one of ours. Null for no reply, a row no longer loaded, an
  * unnamed post, one whose name the screen hides, or a name the token cannot carry ([MeshcoreMentions.replyPrefix]): the
- * reply then goes as a plain post. One rule for the composer's byte cap and the post itself, so the two always agree.
+ * reply then goes as a plain post. One rule for the composer's byte cap and the post itself, so the two always agree, and
+ * for whether our row keeps the quote for its card (the 2026-12-05 amendment): only a reply that airs this prefix does.
  */
 internal fun meshcoreReplyPrefix(
     replyTo: ReplyRef?,

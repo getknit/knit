@@ -81,6 +81,7 @@ import app.getknit.knit.mesh.MeshcoreReactionOutcome
 import app.getknit.knit.mesh.Peer
 import app.getknit.knit.mesh.PublicPostOutcome
 import app.getknit.knit.mesh.PublicPostRefusal
+import app.getknit.knit.mesh.PublicPostReply
 import app.getknit.knit.mesh.TransportKind
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64
@@ -2368,6 +2369,87 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             assertEquals(listOf("on my way"), mesh.sentPublicPosts)
+        }
+
+    /**
+     * Our own MeshCore reply keeps its quote for its card (ADR 2026-11.gsqu's 2026-12-05 amendment) only when the prefix
+     * airs (security design pass, N4): a reply that goes out as a plain post shows none.
+     */
+    @Test
+    fun ourMeshcoreReplyKeepsItsQuoteOnlyWhenItsPrefixAirs() =
+        runTest {
+            meshcoreConsentFlow.value = true
+            meshcoreSharesFlow.value = false
+            val vm = vm(Conversations.MESHCORE_PUBLIC, loraRooms = loraRoomsFlow)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            loraRoomsFlow.value = mapOf(BoardKind.MESHCORE to meshcoreLive)
+            messagesFlow.value = listOf(meshcoreHeard("bob", "Bob"), meshcoreHeard("unnamed", null))
+            advanceUntilIdle()
+
+            for ((text, quoted) in listOf("on my way" to "bob", "hi" to "unnamed", "plain" to null)) {
+                vm.send(text, replyTo = quoted?.let(::quoting))
+                advanceUntilIdle()
+                vm.onInputCleared()
+            }
+
+            assertEquals(listOf("@[Bob] on my way", "hi", "plain"), mesh.sentPublicPosts)
+            assertEquals(listOf(PublicPostReply("@[Bob] ", quoting("bob")), null, null), mesh.sentPublicPostReplies)
+        }
+
+    /**
+     * A MeshCore quote (the 2026-12-05 amendment) names its author as the room names a stranger, marked, or "You" for one of
+     * our posts; one placed on a held post reads verified and jumps there, one placed nowhere is unverified with nothing to
+     * jump to, and a hidden row's card names nobody (security design pass, B1).
+     */
+    @Test
+    @Config(qualifiers = "en-rUS")
+    fun aMeshcoreQuoteIsNamedAsAClaimAndReadsVerifiedOnlyWhenPlaced() =
+        runTest {
+            filteringFlow.value = true
+            val vm = vm(Conversations.MESHCORE_PUBLIC)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+
+            fun quoted(
+                id: String,
+                replyToId: String,
+                author: String?,
+                authorId: String = "",
+                moderation: Int = MessageEntity.MODERATION_NONE,
+            ) = meshcoreHeard(id, "Bob", moderation).copy(
+                body = "Nice!",
+                replyToId = replyToId,
+                replyToAuthorId = authorId,
+                replyToAuthor = author,
+                replyToSnippet = "Heading to the trailhead",
+            )
+            messagesFlow.value =
+                listOf(
+                    quoted("placed", "alice-post", "Alice"),
+                    quoted("nowhere", "", "Carol"),
+                    quoted("ours", "own-post", "Knit 1a2b", authorId = "me"),
+                    quoted("hidden", "alice-post", "Alice", moderation = MessageEntity.MODERATION_TEXT_FLAGGED),
+                    msg(senderId = "me", id = "mine", sentAt = 100, body = "on my way", conversationId = Conversations.MESHCORE_PUBLIC)
+                        .copy(replyToId = "bob-post", replyToAuthorId = "", replyToAuthor = "Bob", replyToSnippet = "hi"),
+                )
+            advanceUntilIdle()
+
+            val quotes =
+                vm.state.value.rows
+                    .associate { it.id to it.quote }
+
+            fun claimed(name: String) = context.getString(R.string.chat_meshcore_name_claimed, name)
+            assertEquals(
+                QuoteView("alice-post", claimed("Alice"), "Heading to the trailhead", hasAttachment = false, QuoteState.Verified),
+                quotes["placed"],
+            )
+            assertEquals(
+                QuoteView("", claimed("Carol"), "Heading to the trailhead", hasAttachment = false, QuoteState.Unverified),
+                quotes["nowhere"],
+            )
+            assertEquals(context.getString(R.string.chat_self_name), quotes["ours"]?.author)
+            assertEquals(QuoteState.Verified, quotes["ours"]?.state)
+            assertEquals("a hidden row's card names nobody", context.getString(R.string.chat_meshcore_unnamed), quotes["hidden"]?.author)
+            assertEquals(QuoteView("bob-post", claimed("Bob"), "hi", hasAttachment = false, QuoteState.Verified), quotes["mine"])
         }
 
     /**

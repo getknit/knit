@@ -1931,10 +1931,17 @@ class InboundPipeline(
             return
         }
         val me = identity.nodeId()
+        // A quoted reply (ADR 2026-11.gsqu's 2026-12-05 amendment) keeps its own words as the row's body and its quote in
+        // the reply columns, placed on a held post only when exactly one fits. Read before the row is stamped, so the posts
+        // it is placed among are the ones heard before it; a replay of a post already held, which writes nothing, is not
+        // placed or screened again.
+        val id = FrameId.forMeshcorePost(post.timestampSecs, post.raw)
+        val quote = MeshcoreQuotes.parse(post.body)
+        val quoted = quote?.takeUnless { messages.exists(id) }?.let { meshcoreQuote(post, it, me) }
         val env =
             RelayEnvelope(
                 type = FrameType.CHAT,
-                id = FrameId.forMeshcorePost(post.timestampSecs, post.raw),
+                id = id,
                 senderId = me,
                 sentAt = heardStamp(),
                 payload = ByteArray(0),
@@ -1943,8 +1950,13 @@ class InboundPipeline(
             env = env,
             // A `@[name]` token naming our own board (ADR 2026-11.gsqu's 2026-11-19 amendment) is a mention of us, bound to
             // our id here, so the bubble draws it and the Mentions channel takes it. Anyone can type one: it is a claim, as
-            // the name is, and buys only that channel.
-            content = ChatContent(body = post.body, mentions = listOfNotNull(post.mentionedAs?.let { Mention(me, "[$it]") })),
+            // the name is, and buys only that channel. A quoted reply's token is read off the whole post, so a reply
+            // addressed to our board still mentions us, though its body keeps only the words.
+            content =
+                ChatContent(
+                    body = quote?.words ?: post.body,
+                    mentions = listOfNotNull(post.mentionedAs?.let { Mention(me, "[$it]") }),
+                ),
             me = me,
             conversationId = Conversations.MESHCORE_PUBLIC,
             plane = DeliveryPlane.LoRa,
@@ -1959,11 +1971,62 @@ class InboundPipeline(
                     viaMqtt = false,
                 ),
             ack = false,
+            // The whole post as aired, its quote included, so a quote is screened with the words it came with.
             moderationText = post.name?.let { "$it: ${post.body}" } ?: post.body,
             // The tag a MeshCore One reaction will name this post by, computed by the plane over what aired.
             persist = { saveIfAbsentFromItsSender(it.copy(meshcoreTag = post.tag)) },
+            // Past [admitReply], which reads a Knit frame's quote and refuses one with no author id.
+            meshcoreQuoted = quoted,
         )
     }
+
+    /**
+     * What a MeshCore quoted reply's columns hold (ADR 2026-11.gsqu's 2026-12-05 amendment, under the security design
+     * pass). Placed ([MeshcoreQuotes.place]) among the room's newest [MeshcoreQuotes.PLACE_WINDOW] rows by local stamp —
+     * people's words, and of ours only those that may have aired (a post marked never sent was seen by no one) — the
+     * quote is rebuilt from the held post, under the name that post was heard under (never the token's spelling) or as
+     * ours, and takes the post's own moderation verdict. Unplaced, it keeps the sender's quote as written and their
+     * token's name, both cleaned, under an empty id that jumps nowhere, and the quote is screened on its own as a Knit
+     * sender's snippet is ([quoteOnArrival]). Runs before the persist and outside any transaction.
+     */
+    private suspend fun meshcoreQuote(
+        post: MeshcorePost,
+        quote: MeshcoreQuotes.Parsed,
+        me: String,
+    ): MeshcoreQuoted {
+        val addressedToUs = post.mentionedAs?.let { NameKey.of(it) == NameKey.of(quote.name) } == true
+        val rows =
+            messages
+                .newestIn(Conversations.MESHCORE_PUBLIC, MeshcoreQuotes.PLACE_WINDOW)
+                .filter { it.kind == MessageEntity.KIND_NORMAL && !it.pendingKey }
+        val ours = { row: MessageEntity -> row.originNode == null && row.senderId == me }
+        val candidates = rows.map { MeshcoreQuotes.Candidate(it.id, name = it.originName, ours = ours(it), text = it.body) }
+        val target = MeshcoreQuotes.place(quote, candidates, addressedToUs)?.let { id -> rows.first { it.id == id } }
+        if (target == null) {
+            val ref = ReplyRef(messageId = "", authorId = "", author = quote.shownName, snippet = quote.shownQuote)
+            return MeshcoreQuoted(ref, check = MessageEntity.REPLY_UNCHECKED, flagged = classifyText(quote.quote, "incoming quote", true))
+        }
+        val held = quotes.rebuilt(target)
+        val ref =
+            ReplyRef(
+                messageId = target.id,
+                authorId = if (ours(target)) me else "",
+                author = if (ours(target)) quote.shownName else target.originName.orEmpty(),
+                snippet = held.snippet,
+                hasAttachment = held.hasAttachment,
+            )
+        return MeshcoreQuoted(ref, check = held.check, flagged = held.flagged)
+    }
+
+    /** A MeshCore quoted reply's columns, as [meshcoreQuote] settled them. */
+    private class MeshcoreQuoted(
+        val ref: ReplyRef,
+        val check: Int,
+        val flagged: Boolean,
+    )
+
+    private fun MessageEntity.withMeshcoreQuote(quoted: MeshcoreQuoted?): MessageEntity =
+        if (quoted == null) this else withReply(quoted.ref).copy(replyCheck = quoted.check, replyToFlagged = quoted.flagged)
 
     /**
      * A MeshCore One reaction heard on the MeshCore room's channel (ADR 2026-11.gsqu's 2026-11-21 amendment, under the
@@ -5289,6 +5352,9 @@ class InboundPipeline(
         // What the moderator reads for this row, when it is more than [content]'s body: a MeshCore room post's name with
         // its words ([deliverMeshcorePost]), so a name the room would flag hides the post. The body otherwise.
         moderationText: String = content.body,
+        // A MeshCore quoted reply's columns ([meshcoreQuote]), set on the row before it is persisted, so the row written,
+        // the row read back and the notification's hidden test are one. Null on every other delivery.
+        meshcoreQuoted: MeshcoreQuoted? = null,
     ) {
         // Which sender holds this id. A row another sender holds is not this frame's: nothing is built, written, shown,
         // pulled or acknowledged for it. A re-serve of a row its own sender holds goes on as before.
@@ -5362,6 +5428,7 @@ class InboundPipeline(
                 bodyLang = DeclaredLangs.fromWire(content.lang, content.reads).lang,
                 authorReads = DeclaredLangs.fromWire(content.lang, content.reads).reads,
             ).withReply(admitReply(content.replyTo))
+                .withMeshcoreQuote(meshcoreQuoted)
         // Null when another sender's row landed between the read above and the persist: the same refusal, after it.
         val stored = persistQuoted(built.withVideo(video), isNew, me, conversationId, persist)
         if (stored == null) {

@@ -8387,6 +8387,7 @@ class MeshManager(
         conversationId: String,
         text: String,
         consented: MeshcoreHandle?,
+        reply: PublicPostReply?,
     ): PublicPostOutcome {
         // Routed by the room, never by the bound board (security N13): each room posts through its own kind's sink, and the
         // MeshCore sink refuses unless a MeshCore board is the bound one, so neither room's consent ever posts through the
@@ -8412,17 +8413,20 @@ class MeshManager(
                     is PublicChannelAnswer.Queued -> answer.rowId.also { tag = answer.tag }
                 }
             }
+        // A MeshCore reply (ADR 2026-11.gsqu's 2026-12-05 amendment) aired its prefix with the words; our row keeps the words
+        // and the quote, so it draws its card as a Knit reply does. The row id and the tag stay the aired text's.
+        val quoted = reply?.takeIf { conversationId == Conversations.MESHCORE_PUBLIC && text.startsWith(it.prefix) }
         messages.save(
             MessageEntity(
                 id = rowId,
                 senderId = identity.nodeId(),
                 conversationId = conversationId,
-                body = text,
+                body = quoted?.let { text.removePrefix(it.prefix) } ?: text,
                 sentAt = clock(),
                 received = false,
                 receivedVia = DeliveryPlane.LoRa.code,
                 meshcoreTag = tag,
-            ),
+            ).withReply(quoted?.ref),
         )
         // An end that outran this save (the pacer can give a post up at the write before the row lands) marks it now.
         synchronized(endsAheadOfRow) { endsAheadOfRow.remove(rowId) }?.let { neverSent ->

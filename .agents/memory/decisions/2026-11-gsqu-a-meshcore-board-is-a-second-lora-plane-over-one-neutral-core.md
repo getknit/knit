@@ -2643,3 +2643,85 @@ Open, for the maintainer:
 - **A lead on stale covers, unverified.** On the P7, a compact DM to the P9 did not air with every link at 0 and the
   relay switched off, until the board link was restarted. After the restart it aired and was acked within a second.
   `skipCovered`'s inputs (`linkedPeers` and the spool cover) may stay stale until the board session restarts.
+
+## Amendment 2026-12-05 — the MeshCore room's quoted replies drawn as cards (draft)
+
+Local MeshCore users reply with a quote, and the room showed it as plain text, header and all. Two clients write one
+(checked against their source, 2026-12-05):
+
+- **MeshCore One**, with its opt-in "Reply with Quote" (`MentionUtilities.buildReplyText`): `@[Name]\n>` plus the first
+  10 grapheme clusters of the parent, with one leading `@[…]` and its whitespace stripped, `..` when cut, then `\n` and
+  the words.
+- **mc-webui ≥ 2.2.0**: `@[Name] >quoted\nwords`, one `>` per quoted line, `...` for a cut.
+
+Neither names a post. The official app, MeshCore Open and mesh-client write `@[Name] words` with no quote. This amendment
+supersedes two sentences of the 2026-11-19 amendment: "an inbound reply is shown as its text, never rebuilt into a
+quote", and, for replies, "stored in our row's body". Maintainer decisions (2026-12-05):
+
+- link the card to a held post only on exactly one match;
+- leave our outbound form as it is on the air;
+- read no other form.
+
+- **The codec** (`mesh/MeshcoreQuotes`), parsed in one pass with no backtracking.
+  - `parse` reads a token at the very start by `MeshcoreMentions`' rule, with a non-empty `NameKey`. Then spaces or tabs
+    and at most one line break, one or more lines that open with `>` (spaces after the `>` are read), a line break, and
+    the words.
+  - A trailing `..`, `...` or `…` marks a cut.
+  - A post with no words or no quote, or whose name or quote cleans to nothing, stays a post. A reaction is parsed first
+    and never matches.
+  - `shownName` and `shownQuote` clean the stranger's text like a received name (security design pass, B2), so a bidi
+    control can't turn the "(unverified)" mark around.
+- **In** (`InboundPipeline.deliverMeshcorePostLocked`, under `heardPostLock`).
+  - The row stores the words as its body. The row id, `meshcoreTag` and the moderator's input (`"name: "` + the whole
+    post) stay the aired text's.
+  - The quote goes into the `replyTo*` columns from the persist hook, past `admitReply`. `QuoteVerifier` and its backlog
+    never read these rows: their sender is this phone, by convention.
+  - **Placement.** The candidates are the room's newest `PLACE_WINDOW` (200) rows by local stamp: people's words, and
+    ours unless marked never sent (N2). A heard post qualifies when its author is the token's by `NameKey`. One of ours
+    qualifies only when the token names our board (`MeshcorePost.mentionedAs`).
+  - A qualifying post must equal an uncut quote. For a cut quote of at least `MIN_CUT_GRAPHEMES` (3) it must start with
+    it (N1). In both cases the comparison skips the post's own leading token.
+  - **Exactly one fits.** The quote is rebuilt from the held post (`rebuiltQuote`, `settleQuote`'s verified rule) under
+    the name it was heard under, never the token's spelling, or as ours. It takes that post's own moderation verdict.
+  - **None or several fit.** The sender's words and token name are kept, cleaned, under an empty `replyToId` that jumps
+    nowhere. The quote is also screened on its own, as a Knit sender's snippet is (N3).
+  - A replay of a post already held is not placed or screened again.
+- **Out.** The air is unchanged: `@[name] words`.
+  - `MeshController.sendPublicPost` takes a `PublicPostReply`, the prefix and the quote. Our row keeps the words and the
+    quote, so our reply draws its card. The row id and tag stay the aired text's.
+  - The reply is passed only when the prefix airs (N4): a reply that goes as a plain post shows no card.
+- **Drawn** (`quoteViewFor`'s MeshCore branch, `meshcoreQuoteView`, keyed on the room).
+  - Our own reply, and a quote placed on a held post, read Verified: rebuilt from a row this phone holds.
+  - A quote placed nowhere reads Unverified (`chat_quote_unverified`), and its card is not clickable.
+  - A quoted author is "You" for one of our posts. Anyone else's is `meshcoreAuthorLine` over the name the screen shows,
+    so it is quoted and marked "(unverified)". It reads "Unnamed" while the row is hidden (B1), since the room moderates
+    a name with its words.
+
+**What it costs** (recorded, not built):
+
+- Which post a reply answers rests on two claims, a name and a quoted start, and is never verified.
+- Before this, a stranger's made-up quote sat as text in their own bubble. Now it gets the app's card, under any name,
+  ours included, quoted and marked. Placed, it attaches one of our real posts ("You") to a stranger's words (N5).
+- Exactly one match bounds this to a post the claimed name was heard writing. A namesake's post with the same start
+  leaves the quote placed nowhere, never on the wrong post.
+- These place nothing and draw as written:
+  - a MeshCore One quote of a reply (`>>…` quotes the parent's quote line, and our row holds only its words);
+  - a quote whose first line ends where the parent had a line break;
+  - a target outside the window or heard after the reply;
+  - our own post still queued, which the row cannot tell from one that aired.
+- Our own posts count only under the board's current name.
+- Rows stored before this build stay text.
+- A bare `@[Name] words`, and MeshCore Hardened's `> Name: text` (no token), stay text.
+- A row's body no longer holds the aired header, so copy, search and translation see only the words.
+
+Regression: `MeshcoreQuotesTest`; `InboundPipelineTest`'s, `MeshManagerTest`'s and `ChatViewModelTest`'s MeshCore quote
+cases; `ChatScreenContentTest`'s MeshCore quote taps; `MeshcorePublicLabTest`'s quoted-reply scenario; the
+`MessageBubbleMeshcoreQuote` screenshot.
+
+Board trial owed:
+
+- Turn on MeshCore One's "Reply with Quote" beside a Knit phone with its board, then reply to a Knit post and to a third
+  party's post. Knit draws a card that jumps to the right post. The bubble, the chat list and the notification show only
+  the words.
+- Reply from mc-webui, including under a name that carries a bidi control: the card's mark reads in order.
+- From Knit, reply to a MeshCore One post. MeshCore One shows `@[Name] words`, and Knit's own row shows the card.

@@ -112,6 +112,7 @@ import app.getknit.knit.mesh.PartialBlobs
 import app.getknit.knit.mesh.PublicChannelAnswer
 import app.getknit.knit.mesh.PublicPostEnd
 import app.getknit.knit.mesh.PublicPostOutcome
+import app.getknit.knit.mesh.PublicPostReply
 import app.getknit.knit.mesh.RatchetPeerState
 import app.getknit.knit.mesh.ReadSync
 import app.getknit.knit.mesh.SPOOL_COVER_MS
@@ -3315,7 +3316,8 @@ class LabNode internal constructor(
         text: String,
         room: String = Conversations.MESHCORE_PUBLIC,
         consented: MeshcoreHandle? = meshcoreHandle(),
-    ): PublicPostOutcome = spaced { manager.sendPublicPost(room, text, consented) }
+        reply: PublicPostReply? = null,
+    ): PublicPostOutcome = spaced { manager.sendPublicPost(room, text, consented, reply) }
 
     /**
      * Reacts to [messageId] in the MeshCore room as its picker does past the consent sheet (`ChatViewModel.reactMeshcore`,

@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
@@ -1010,6 +1011,24 @@ class ChatScreenContentTest {
 
         compose.onNodeWithText("Ada", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Unverified — original not on this phone", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    /** A MeshCore quote placed on no held post (ADR 2026-11.gsqu's 2026-12-05 amendment) shows its words and jumps nowhere. */
+    @Test
+    fun aMeshcoreQuotePlacedNowhereHasNothingToJumpTo() {
+        showQuote(quoteRow(QuoteView("", "“Carol” (unverified)", "Heading to…", hasAttachment = false, state = QuoteState.Unverified)))
+
+        compose.onNodeWithText("Heading to…", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("“Carol” (unverified)", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("chat_quote", useUnmergedTree = true).assertHasNoClickAction()
+    }
+
+    @Test
+    fun aMeshcoreQuotePlacedOnAHeldPostJumpsThere() {
+        val placed = QuoteView("o1", "“Alice” (unverified)", "Heading to the trailhead", hasAttachment = false, state = QuoteState.Verified)
+        showQuote(quoteRow(placed))
+
+        compose.onNodeWithTag("chat_quote", useUnmergedTree = true).assertHasClickAction()
     }
 
     @Test

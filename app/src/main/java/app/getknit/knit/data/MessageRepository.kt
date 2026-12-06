@@ -73,6 +73,15 @@ class MessageRepository(
         }
 
     /**
+     * The newest [limit] rows of [conversationId], newest first ([MessageDao.newestIn]): what a MeshCore quoted reply is
+     * placed among (ADR 2026-11.gsqu's 2026-12-05 amendment).
+     */
+    suspend fun newestIn(
+        conversationId: String,
+        limit: Int,
+    ): List<MessageEntity> = dao.newestIn(conversationId, limit)
+
+    /**
      * Ordinary messages whose body matches the typed query [raw], newest first and at most [limit], in the
      * threads [conversations] (an allow-list — the caller's visible threads, never every thread), from
      * senders not in [blocked]; [hideFlagged] leaves out text the on-device moderator flagged. Empty for a

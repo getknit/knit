@@ -80,6 +80,9 @@ class FakeMeshController : MeshController {
 
     /** The MeshCore name each of [sentPublicPosts] was consented under, in order (ADR 2026-11.f4d3); null outside that room. */
     val sentPublicPostHandles = mutableListOf<app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle?>()
+
+    /** The reply each of [sentPublicPosts] carried for our own row's card, in order; null for a plain post. */
+    val sentPublicPostReplies = mutableListOf<PublicPostReply?>()
     val sentGroupUpdates = mutableListOf<GroupInfo>()
     val sentGroupLeaves = mutableListOf<String>()
     val sentReactions = mutableListOf<Pair<String, String>>()
@@ -170,8 +173,10 @@ class FakeMeshController : MeshController {
         conversationId: String,
         text: String,
         consented: app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle?,
+        reply: PublicPostReply?,
     ): PublicPostOutcome {
         sentPublicPosts += text
+        sentPublicPostReplies += reply
         sentPublicPostRooms += conversationId
         sentPublicPostHandles += consented
         return publicPostOutcome

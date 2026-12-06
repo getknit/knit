@@ -130,6 +130,16 @@ data class PublicPostEnd(
     val neverSent: Boolean,
 )
 
+/**
+ * The reply a MeshCore room post makes (ADR 2026-11.gsqu's 2026-12-05 amendment): the [prefix] it airs ahead of the typed
+ * words, MeshCore's own `@[name] `, and the quote [ref] our row keeps so our own reply draws its card. The ref never leaves
+ * the phone: the post airs the prefix and the words, and nothing else.
+ */
+data class PublicPostReply(
+    val prefix: String,
+    val ref: app.getknit.knit.mesh.protocol.ReplyRef,
+)
+
 /** What became of a post typed in a bridged board room ([MeshController.sendPublicPost]). */
 sealed interface PublicPostOutcome {
     /** Queued on this phone's board. The only outcome that stores a row. */
