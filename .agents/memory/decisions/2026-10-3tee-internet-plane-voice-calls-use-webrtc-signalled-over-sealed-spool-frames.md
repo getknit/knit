@@ -227,3 +227,15 @@ Guards: `KoinGraphVerifyTest`, the `ui.call` tests, and the call screenshots.
 2026-10.swvp). WebRTC and `src/liveCalls/keepRules` follow `-PliveCalls`. Core-telecom and `src/calls/AndroidManifest.xml`
 follow either call kind. A build without live calls declines a live offer for its media, and `CAP_CALL` now means
 "takes a live call".
+
+## Amendment (2026-12-06): glare keeps the person's mute
+
+The higher side answers the surviving offer with a new call, and that call started unmuted. A person who muted while
+their call rang connected with the microphone open. `CallManager.onOfferWhileLive` now carries the mute over, and
+C-3.5-1 says so. The test is `CallManagerTest.aCallMutedWhileItRangStaysMutedWhenGlareHandsItTheOtherOffer`.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9`: two `Knit_Mesh_BT` (API 36) calling each other at once, both muting
+straight away. In the two runs where the answering side's mute held while it dialled, that side connected muted. In
+the third run, that side's mute was lost while it still dialled, before any offer crossed, and in the first run the
+side whose own call survived connected unmuted. Telecom repeats its first audio state, and that repeat undoes a mute
+set in a call's first moments (#389).

@@ -8,7 +8,8 @@ topics: [attachments, ui, audio]
 
 # ADR 034 — A voice note is an ordinary attachment with an audio MIME
 
-Status: Accepted (2026-08-23); amended 2026-11-23 (below: a voice note can be saved to the phone).
+Status: Accepted (2026-08-23); amended 2026-11-23 (below: a voice note can be saved to the phone) and 2026-12-06 (a
+recording stops when the chat leaves the screen).
 
 Voice notes ship with **no wire change, no crypto change, and no custody change**. Everything below the
 ingest seam was already content-type-blind: the `blobs` table, `AttachmentCrypto`, `BlobExchange`,
@@ -144,3 +145,14 @@ row's type), `VoiceNoteSaveMenuTest` (offered when held, not while arriving) and
 `GallerySaverInstrumentedTest` (the folder, the bytes, the second save, a deleted copy, a picture still in
 `Pictures/Knit`). Device trial owed: save a received note on a phone running Android 12 or later and on one running
 10 or 11, play it from the Files app, and save it twice.
+
+## Amendment 2026-12-06 — a recording stops when the chat leaves the screen
+
+A voice note being recorded kept recording behind whatever covered the chat (Home, the lock screen, another chat over
+it) until the five-minute cap. `ChatViewModel.onChatBackground` now stops it and stages what was said, as the cap does.
+A hold whose button leaves the screen mid-press ends as a lift would (`MicButton`). The test is
+`ChatViewModelTest.aNoteBeingRecordedStopsAndIsStagedWhenTheChatLeavesTheScreen`.
+
+Emulator trial 2026-12-06 on main `fa4f3f8e9` (`Knit_Mesh_BT`, API 36). Three notes were left mid-recording: a locked
+note by Home, a held note by Home and a held note by Back. Each stopped recording within 0.2 s of the key, read through
+`dumpsys audio` and `dumpsys appops`. The two left by Home were staged when the chat came back.
