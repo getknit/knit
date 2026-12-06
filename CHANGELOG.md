@@ -53,6 +53,9 @@ document:
 
 ### Fixed
 
+- After a call that never reached the other phone, Knit kept the microphone open until your next answered call
+  or until Knit restarted, and Android showed it in use whenever Knit was on screen. It now closes when the
+  call ends.
 - With a LoRa radio, a private message could sit unsent for up to 15 minutes after Knit restarted, held for a
   relay the contact had never used. It now goes over LoRa, and that contact no longer shows as reachable
   through your relay.
