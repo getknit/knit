@@ -78,7 +78,8 @@ lines.
   `\` or anything outside printable ASCII (so an internationalised host is neither tappable nor previewed), or when a
   directional embedding, override or isolate comes earlier in its paragraph. A profile status adds only its own rule
   on top: `https://` alone, the scheme lowercased. knit-ios's `LinkText.swift` mirrors `findUrls` and owes the same
-  rules. Tests: `MentionTextTest`, `StatusLinksTest`, `LinkPreviewPolicyTest`, `ChatMediaViewModelTest`.
+  rules. Tests: `MentionTextTest`, `StatusLinksTest`, `LinkPreviewPolicyTest`, `ChatMediaViewModelTest`, and on ART
+  (ICU folds case and reads `\s` its own way) the instrumented `text.ArtLinkRulesTest`.
 - **When touching `translate/`, `ui/translate/`, `di/TranslateWiring`, `BuildConfig.TRANSLATE`, the `translate-native`
   pin, `TranslateDirections.kt`, `MessageDao.setTranslation` / `recentOwnSends`, `SettingsStore.translateTarget`,
   `MessageEntity.draftTranslatedFrom`, `LanguageRegistry` / `DeclaredLangs`, a frame's `lang` / `reads`,

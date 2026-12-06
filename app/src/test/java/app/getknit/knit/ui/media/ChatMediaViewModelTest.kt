@@ -362,7 +362,7 @@ class ChatMediaViewModelTest {
         runTest {
             // A host spoofed by user-info is no link; one followed by an invisible separator lists without the words after it.
             linkRows.value =
-                listOf(row("spoof", 1L, null, body = "https://getknit.app@evil.example or https://evil.example​(getknit.app)"))
+                listOf(row("spoof", 1L, null, body = "https://getknit.app@evil.example or https://evil.example\u200B(getknit.app)"))
             val vm = started()
             vm.selectTab(MediaTab.Links)
 
