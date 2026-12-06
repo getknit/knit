@@ -242,12 +242,12 @@ val directLinks = (project.findProperty("directLinks") as? String)?.toBoolean() 
 //  - `blindAdvert`: writing tags (the advert airs a rotating tag in place of the node id). ON in every build since
 //    release N+1 (2.12.0 was release N; the ADR's 2026-11-22 amendment); `-PblindAdvert=true|false`.
 // Read once each, in `di/`. Not a code strip, and the defaults live in source so F-Droid's -P-free rebuild stays identical.
-// Post-quantum DM roots and identities (ADR 2026-11.d97g, the pqxdh contract §2): the switch's default. OFF on the
-// feat/pqxdh branch until the interop run passes; the flip turns it on. `-PpostQuantum=true|false` overrides it, and a
+// Post-quantum DM roots and identities (ADR 2026-11.d97g, the pqxdh contract §2): the switch's default. ON in every
+// build since the interop run with knit-ios passed (the flip). `-PpostQuantum=true|false` overrides it, and a
 // debug build's bridge can override it at run time (`RATCHET --es pq`). Once an identity has published its `pqkeys` or
 // pinned a peer's, nothing turns it off. Read once, in `di/`; not a code strip, and the default lives in source so
 // F-Droid's -P-free rebuild stays identical.
-val postQuantum = (project.findProperty("postQuantum") as? String)?.toBoolean() ?: false
+val postQuantum = (project.findProperty("postQuantum") as? String)?.toBoolean() ?: true
 val presenceKeys = (project.findProperty("presenceKeys") as? String)?.toBoolean()
 val blindAdvert = (project.findProperty("blindAdvert") as? String)?.toBoolean()
 

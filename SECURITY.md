@@ -38,6 +38,20 @@ they are documented and out of scope for reports:
 - **Conversations with pre-ratchet builds fall back to the static-key scheme**, which has no forward
   secrecy, and one member on an old build pins a whole group to it. Receipts and reactions toward
   those peers fall back to their cleartext form for the same reason.
+- **Post-quantum protection covers private messages between two up-to-date phones, and nothing wider.** When both
+  phones run this version or later, and an iPhone among them runs iOS 26 or later, a DM session's keys come from X25519
+  and ML-KEM-1024 together, so ciphertext recorded today can't be read later with a quantum computer. Existing sessions
+  between two such phones switch over on their own. Each phone also publishes an ML-DSA-87 identity key; once a peer
+  has pinned it, that peer refuses to fall back to classical keys with it. Not covered: messages with a phone on an
+  older version or an iPhone below iOS 26; messages sent before a peer's post-quantum keys first reach you (someone who
+  blocks them keeps that pair classical) and a session's traffic before it switches over; groups an old member pins to
+  the static-key scheme, and a group's keys until their next rotation; the compact copy of a private message sent over
+  a LoRa board, which stays classical X25519; the encryption of the radio links themselves, of connections to
+  Internet relays and of call audio (a private message crossing a link or a relay stays covered); and the backup
+  recovery key, which now also guards the post-quantum identity key derived from the backed-up seed. Message
+  signatures stay Ed25519, so a forger who has a quantum computer before the planned wire break could still
+  impersonate a phone
+  ([ADR 2026-11.d97g](.agents/memory/decisions/2026-11-d97g-post-quantum-key-agreement-ships-additively-and-the-wire-break-makes-it-mandator.md)).
 - **DMs currently flood the whole mesh** (only the addressed recipient delivers/acks); targeted
   multi-hop routing is future work, so relays see who is talking to whom and how often.
 - **Trust-on-first-use (TOFU)** key pinning: a relay substituting keys before first contact is

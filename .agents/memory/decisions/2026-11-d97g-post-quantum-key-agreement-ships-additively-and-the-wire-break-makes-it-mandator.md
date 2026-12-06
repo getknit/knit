@@ -377,7 +377,7 @@ The maintainer accepted Phase 1a and 1e on 2026-12-04 as the pqxdh contract amen
 revision. The contract is shared law with the companion decision, knit-ios ADR 2026-12.w2fp. Where the text above and
 the contract disagree, the contract wins, and this section records the result. The public issue is getknit/knit#68, and
 its twin is knit-ios #70. Built on `feat/pqxdh` (`9a0d88d2f`, `bd19c6471` and the engine after them) behind
-`BuildConfig.POST_QUANTUM`, off by default until the interop run passes and both branches flip it. It replaces the stage
+`BuildConfig.POST_QUANTUM`, on by default since the interop run passed and both branches flipped it (2026-12-05). It replaces the stage
 3 draft that stood here and folds it in. Open questions 1 to 4 are settled below (a separate frame, not custodial; a
 `FLAG_RESET` init with its own ctl, on readiness; ML-DSA-87; BouncyCastle). Questions 5 to 9 stay open, as do 1b, 1c,
 1d, safety number v2 and the contact card's `pq` field.
@@ -637,7 +637,7 @@ P is **locked** once its ML-DSA key is pinned. From then on, on this phone:
   askers outside the keep set; a kept asker never draws on it, so a crowd of fresh identities can't starve a contact. A
   25 s serve memo folds duplicate asks. The asks (`PqAskPlanner`): a 60 s grace, a cooldown climbing to 15 minutes, and
   256 wants apart from the profile's.
-- **The switch.** `BuildConfig.POST_QUANTUM` (`-PpostQuantum`; off on `feat/pqxdh` until the flip), the debug bridge's
+- **The switch.** `BuildConfig.POST_QUANTUM` (`-PpostQuantum`; on by default since the flip), the debug bridge's
   `RATCHET --es pq on|off|default`, and the lab's `withheldCapabilities`. It can't turn post-quantum off once this
   identity has published a `pqkeys` frame or pinned any peer's ML-DSA key: it logs one line and stays on. A release
   build has no switch.
