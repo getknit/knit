@@ -15,6 +15,9 @@ ADR 018, ADR 017 (and its spec, `docs/GROUP_FORWARD_SECRECY.md`), ADR 033, ADR 0
 Accept, and answers each member's held init first. Its trigger is the answer gate's group rule, equal and never wider. An
 accept other than the user's own acks and flushes only the members whose row was never sealed on. See the amendment below.
 
+**Amended 2026-12-07:** the accept pass skips a member's ack that the pipeline sealed at the same epoch for the same
+adoption (`SeedAckLedger`). See the second amendment below.
+
 **What was observed.** ADR 2026-11.sc3w holds B's answer to A's add until B's user adds A. Some seals B's phone made
 by itself, under the session A's intro built, ended that hold without B's user acting (#377).
 
@@ -240,6 +243,33 @@ Regression:
 - `CustodyLabTest.aDmSentAfterASeedAckFromACardOnlyContactShowsNoTickFromItsReceipt` and `MaliciousForkLabTest`'s seed
   counts pass unchanged: a row pinned into a group already accepted, and a creator's own first post, send no second ack
   or seed.
+
+## Amendment 2026-12-07 — the accept pass does not repeat the adoption's own ack (#387's regression)
+
+**What was observed.** Since the amendment above, a group the user accepted before its seed landed enters the watcher's
+accepted set only when the seed's own roster pin commits its row. That pass reads the never-sealed members at its start,
+while the pipeline's post-commit ack, its gate now open, seals beside it. When the read came first, both acked the same
+epoch: one sealed DM too many on the member's chain (`CustodyLabTest.aDmSentAfterASeedAckFromACardOnlyContactShowsNoTickFromItsReceipt`,
+seed 297809768, every shard since f0b1bf1c7).
+
+**What changed.** `SeedAckLedger`, in memory, records per (group, sender) what became of the pipeline's ack of its latest
+adoption: sealed at an epoch, held (quiet), unsealable, or unknown. The pipeline takes a ticket for every `CTL_GROUP_KEY`
+before the seed can pin its roster or commit, never inside the transaction, and settles it when the ack's seal returns, or
+on any other exit. Before its ack line, the pass waits for every ticket in flight for that member, holding nothing, and
+skips its ack only when the last settled outcome is a sealed ack at exactly the newest mint's epoch it would ack. A held,
+unsealable or unknown ack, or no record, acks as before; a seed merely in flight never suppresses the pass's ack. The
+user's own Accept takes the same skip, so the duplicate ack its revisions 6 and 7 allowed is avoided when the record shows
+that epoch sealed. The pipeline's ack is never suppressed: every re-sent copy of an unacked seed is still acked there. The
+flush is not gated. A record goes when the pass reads it and when its group leaves the active set; a restart loses them,
+which leaves the pass on the rule above.
+
+**What it costs.** The acceptance collector waits, for each member it would ack, on that member's seeds in flight in the
+pipeline: one commit and one seal at most. Nothing on the wire moves.
+
+Regression: `SeedAckLedgerTest`; `MeshManagerTest`'s `thePassWaitsOnASeedInFlightAndAcksOnceWhenItsAckWasHeld`,
+`theSeedWhoseCommitAcceptsTheGroupIsAckedOnceInEitherOrder`, `aSealedAckAtAnotherEpochDoesNotStopThePassesAck`,
+`aSeedThatNeverCommitsDoesNotHoldThePass`; `InboundPipelineTest.eachAdoptedSeedsAckIsSettledForTheAcceptPass`;
+`CustodyLabTest.aDmSentAfterASeedAckFromACardOnlyContactShowsNoTickFromItsReceipt` unchanged.
 
 ## Companion change for knit-ios
 

@@ -234,8 +234,8 @@ class CustodyLabTest {
             val passes = bob.metrics.keys().acceptancePasses
             bob.accept(groupId)
             // The accept's watcher pass runs before the seed lands, while Bob holds no row and no seed of the group: it acks
-            // nothing, so the seed's own ack is the one sealed DM parked below. Left racing, the pass can land after the
-            // adoption and ack the same seed again (ADR 2026-12.ajfq's ack on accept), an order the mesh does not fix.
+            // nothing, so the seed's own ack is the one sealed DM parked below. The pass the seed's roster pin wakes waits on
+            // that adoption's ack and leaves the epoch to it (`SeedAckLedger`, ADR 2026-12.ajfq's 2026-12-07 amendment).
             lab.await(1) { if (bob.metrics.keys().acceptancePasses > passes) 1 else 0 }
             bob.transport.hold(alice.transport)
             assertTrue(alice.sendGroup(groupId, "founded"))

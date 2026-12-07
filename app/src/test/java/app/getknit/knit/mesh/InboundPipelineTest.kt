@@ -175,6 +175,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -587,6 +588,9 @@ class InboundPipelineTest {
         /** The sealed DM receipts the pipeline filed, so a test can read an entry's era and floor (ADR 2026-10.8hn6). */
         val dmReAcks = DmReAckLedger(cap = reAckCap)
 
+        /** What became of each adopted seed's ack (#387's regression), so a test can read the record the accept pass would. */
+        val seedAcks = SeedAckLedger()
+
         /** `(authorId, frameId, content)` of every compact ✓✓ the pipeline offered the board (ADR 2026-10.x9fa). */
         val loraReceipts = mutableListOf<Triple<String, String, MessageContent>>()
 
@@ -627,6 +631,9 @@ class InboundPipelineTest {
 
         /** `(groupId, except)` for every first-sight seed-custody replay the pipeline asked for. */
         val seedCustodyReplays = mutableListOf<Pair<String, String?>>()
+
+        /** When set, the first-sight seed-custody replay throws it: a throw inside a seed's roster pin, before its commit. */
+        var seedCustodyReplayFailure: Exception? = null
         var failClassify = false
 
         /** What every inbound classification answers: true flags the text. */
@@ -803,6 +810,7 @@ class InboundPipelineTest {
                     },
                     dmAcks = dmAcks.takeIf { withDmAcks },
                     dmReAcks = dmReAcks,
+                    seedAcks = seedAcks,
                     holdsLive = forwardStore::holdsLiveReceipt,
                     offerLoraReceipt = { author, frameId, _, content ->
                         heldAtLoraOffer += heldTicks.size
@@ -826,7 +834,10 @@ class InboundPipelineTest {
                     redistributeGroupKey = { groupId, requester -> redistributed += groupId to requester },
                     flushGroupKeys = { member, force -> groupKeysFlushed += member to force },
                     replayGroupCustody = { groupId, senderId -> custodyReplays += groupId to senderId },
-                    replaySeedCustody = { groupId, except -> seedCustodyReplays += groupId to except },
+                    replaySeedCustody = { groupId, except ->
+                        seedCustodyReplayFailure?.let { throw it }
+                        seedCustodyReplays += groupId to except
+                    },
                     adoptGroupRoot = { sender, gk, _ ->
                         rootAdoptions += sender to gk
                         adoptRoot(gk)
@@ -17496,6 +17507,88 @@ class InboundPipelineTest {
             )
             assertEquals("acked once accepted", 1, acksToAlice())
             assertTrue(checkNotNull(rig.ratchet.sessionFor(alice.nodeId)).sendEpoch > 0)
+        }
+
+    /**
+     * #387's regression: every seed's ack is settled into [SeedAckLedger] for the accept pass, held, sealed, or with nothing
+     * adopted, and never left pending (a pending ticket would stall the acceptance watcher). A held ack reads as `Quiet`, so
+     * the pass still acks it; a sealed one names the epoch the pass would otherwise repeat. A seed parked for a group not
+     * held yet leaves the earlier record as it was.
+     */
+    @Test
+    fun eachAdoptedSeedsAckIsSettledForTheAcceptPass() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            val seed = GroupRatchetAuthor(alice, group.id).seed()
+            val from = V2Author(alice, rig)
+
+            rig.deliver(
+                alice,
+                from.dm("seed1", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+            assertEquals("held while quiet", SeedAckLedger.Outcome.Quiet, rig.seedAcks.awaitAndTake(group.id, alice.nodeId))
+
+            rig.settings.accepted.value = setOf(group.id)
+            rig.deliver(
+                alice,
+                from.dm("seed2", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+            assertEquals(SeedAckLedger.Outcome.Sealed(seed.epoch), rig.seedAcks.awaitAndTake(group.id, alice.nodeId))
+
+            // A re-send is still acked by the pipeline: the ledger never suppresses its ack (lost-ack recovery).
+            val before = rig.originated.count { it.type == FrameType.CHAT && it.recipientId == alice.nodeId }
+            rig.deliver(
+                alice,
+                from.dm("seed3", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id, keys = listOf(seed))),
+            )
+            assertEquals(before + 1, rig.originated.count { it.type == FrameType.CHAT && it.recipientId == alice.nodeId })
+
+            // A copy on the same key that adopts nothing (a root-only distribution carries no seed): settled as
+            // `NotAdopted`, so the sealed record above stands.
+            rig.deliver(alice, from.dm("root-only", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload(group.id)))
+            assertEquals(
+                "the earlier record stands",
+                SeedAckLedger.Outcome.Sealed(seed.epoch),
+                withTimeout(5_000) { rig.seedAcks.awaitAndTake(group.id, alice.nodeId) },
+            )
+
+            // A seed for a group this phone does not hold, carrying no roster, parks: settled, nothing recorded.
+            rig.deliver(
+                alice,
+                from.dm("seed-elsewhere", "", ctl = MessageContent.CTL_GROUP_KEY, gk = GroupKeyPayload("not-held", keys = listOf(seed))),
+            )
+            assertNull(withTimeout(5_000) { rig.seedAcks.awaitAndTake("not-held", alice.nodeId) })
+        }
+
+    /**
+     * The pipeline's `finally`: a seed whose roster pin throws, before its commit, settles its ticket as `Failed`. The
+     * accept pass waiting on it returns rather than stall the acceptance collector, and the record a sealed ack left on the
+     * key is dropped, since the ack's fate is unknown: the pass then acks by its own rule.
+     */
+    @Test
+    fun aSeedThatThrowsBeforeItsCommitReleasesThePassAndDropsTheRecord() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.unknownRatchetGroup(alice)
+            rig.settings.accepted.value = setOf(group.id)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.seedAcks.begin(group.id, alice.nodeId).settle(SeedAckLedger.Outcome.Sealed(1))
+            rig.seedCustodyReplayFailure = IllegalStateException("replay failed")
+
+            // Whether the throw surfaces through the deliver path is not this test's subject; only its ticket is.
+            try {
+                rig.deliver(alice, rig.rosterSeed(author, group, "seed-throws"))
+            } catch (e: IllegalStateException) {
+                assertEquals("replay failed", e.message)
+            }
+
+            assertEquals("the seed never adopted", 0L, rig.metrics.groups().groupSeedsAdopted)
+            assertNull("settled as Failed: the record went", withTimeout(5_000) { rig.seedAcks.awaitAndTake(group.id, alice.nodeId) })
         }
 
     /**

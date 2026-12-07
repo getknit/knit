@@ -350,6 +350,17 @@ LoRa plane (2026-09.ggq4).
   (`neverSealedMembersOf`) before the pass's own answers seal. The first snapshot
   answers but never acks. Regression: `MeshManagerTest`'s accept-hook cases, `GroupAcceptAnswerLabTest`,
   `OneSidedAddLabTest`, `CustodyLabTest`, `MaliciousForkLabTest`.
+- **When touching `SeedAckLedger`, the ticket the decrypt path takes for a `CTL_GROUP_KEY`, `InboundPipeline.ackGroupSeed`'s
+  `onSettled` / return, or the ack line of `MeshManager.ackSeedsOnGroupAccept`:** READ ADR 2026-12.ajfq's 2026-12-07
+  amendment. The ticket is taken before the seed can pin its roster (`holdGroupKeyForUnknownGroup`) or commit, never inside
+  the transaction, with no suspending lock (the pass's own ack reaches the transaction and the ratchet mutex), and settled
+  on every exit (a `finally`): a leaked ticket stalls the single acceptance collector. Settled when the seal returns, before
+  `originate`. The pass waits for every ticket in flight for the member, then skips only on `Sealed` at exactly the newest
+  mint's epoch (never `≥`: the pipeline acks the highest adopted number); `Quiet`, `CannotSeal`, `Failed`, no record, or a
+  ticket merely pending all ack. Never suppress the pipeline's own ack (lost-ack recovery), never gate the flush. Records go
+  when the pass takes them and when their group leaves the active set (`retainGroups`). Regression: `SeedAckLedgerTest`,
+  `MeshManagerTest`'s seed-in-flight cases, `InboundPipelineTest.eachAdoptedSeedsAckIsSettledForTheAcceptPass`,
+  `CustodyLabTest.aDmSentAfterASeedAckFromACardOnlyContactShowsNoTickFromItsReceipt`.
 - **When touching `RatchetEngine.SessionState.prevRootOwnInitAt`, `RatchetEngine.reclaim` / `reclaimsPrevRoot`,
   `OpenContext.sealedSinceLostRace`, `RatchetSessions.sealedSinceLostRace`, `OpenDelta.keepRecvTag` / `reclaimed`, the
   `ratchet_sessions.prevRootOwnInitAt` column, any write of `SessionState.prevRoot`, or `MeshMetrics.onRatchetReclaimed`

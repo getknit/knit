@@ -235,6 +235,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -1146,6 +1147,10 @@ class MeshManager(
      */
     private val scopeAnchors = DmScopeAnchors(db.dmScopeAnchorDao(), clock, DmScopeAnchors.ARM_WINDOW_MS)
 
+    // What became of the pipeline's ack of each adopted seed, so the ack on a group's accept does not seal the same
+    // epoch again ([ackSeedsOnGroupAccept], [SeedAckLedger]). In memory; a restart leaves the pass on its own rule.
+    internal val seedAcks = SeedAckLedger()
+
     // The inbound half of the mesh: verify → custody → dispatch → deliver/ack, plus the store-and-forward
     // carry gate and the avatar/group-photo/attachment screening. MeshManager still OWNS the DTN services
     // above and the outbound origination choke; the pipeline receives the services by reference and reaches
@@ -1159,6 +1164,7 @@ class MeshManager(
     private val pipeline: InboundPipeline =
         InboundPipeline(
             dmReAcks = dmReAcks,
+            seedAcks = seedAcks,
             carrierBlobBudgetBytes = carrierBlobBudgetBytes,
             transport = transport,
             messages = messages,
@@ -2551,7 +2557,9 @@ class MeshManager(
                     groups
                         .observeGroups()
                         .map { rows -> rows.filterNot { it.left }.mapTo(HashSet()) { it.groupId } }
-                        .distinctUntilChanged(),
+                        .distinctUntilChanged()
+                        // A group left or deleted takes its seed-ack records with it ([SeedAckLedger]'s bound).
+                        .onEach { seedAcks.retainGroups(it) },
                     messages.observeGroupSenders(emptySet()).distinctUntilChanged(),
                     messages
                         .observeConversationsIAuthoredIn(me)
@@ -2707,14 +2715,16 @@ class MeshManager(
      * write, or a DM accept of someone who posted there (#387). While the group was a request we were quiet toward its
      * members, so their seeds were adopted and their acks held ([InboundPipeline.ackGroupSeed]); left to the members'
      * re-sends, the ack would wait behind each sender's back-off, up to 8 h. Through the same builder and gate as every
-     * ack, which the accept now opens (a member blocked or not: the gate has no block clause). Nothing records which acks
-     * were held: the user's Accept ([explicit]) acks every member, and a member whose ack already went gets the same epoch
-     * again, which its outbox takes as a no-op and which moves no floor; any other accept acks only the members we were
-     * quiet toward ([ackSeedsOnGroupAccept]), [neverSealed] as [neverSealedMembersOf] read it before the pass sealed
-     * anything. Run from the acceptance watcher's later passes only, never its first
-     * snapshot: an accept made while the mesh was stopped is acked by the next re-send instead. After each member's ack,
-     * the seed DMs we held toward them while quiet are flushed ([flushPendingGroupKeysFor], revision 7): floored as ever,
-     * and they send only what is owed.
+     * ack, which the accept now opens (a member blocked or not: the gate has no block clause). The user's Accept
+     * ([explicit]) acks every member, and any other accept only the members we were quiet toward ([ackSeedsOnGroupAccept]),
+     * [neverSealed] as [neverSealedMembersOf] read it before the pass sealed anything. Either way a member whose latest
+     * adoption's ack the pipeline sealed at the epoch the pass would ack is left out ([SeedAckLedger], which the pass waits
+     * on first): the seed whose own commit accepted the group is acked there, and the pass acking it too sent the sender a
+     * second sealed DM (#387's regression). With no record (a restart, an ack that threw), a member whose ack already went
+     * gets the same epoch again, which its outbox takes as a no-op and which moves no floor. Run from the acceptance
+     * watcher's later passes only, never its first snapshot: an accept made while the mesh was stopped is acked by the
+     * next re-send instead. After each member's ack, the seed DMs we held toward them while quiet are flushed
+     * ([flushPendingGroupKeysFor], revision 7): floored as ever, and they send only what is owed.
      */
     private suspend fun ackSeedsOnGroupsAccepted(
         groupIds: Set<String>,
@@ -2731,18 +2741,24 @@ class MeshManager(
      * group clause counts them, so the answer goes as the open path would have sent it and a root gossip sealed after it
      * does not leave the debt to be paid a second time. Then the ack and the flush, for members not departed.
      *
-     * [ackEvery] is the user's own Accept of the group (contract revisions 6 and 7): every member's newest seed is acked, a
-     * duplicate of an ack that already went included, and every member flushed, as before. Any other accept (a contact's
-     * post, our own write, a DM accept of someone who posted there, a row pinned into a group already accepted, #387) acks
-     * and flushes only a member in [neverSealed]: the rows we had never sealed on ([RatchetSessions.neverSealed]) when the
-     * caller read them ([neverSealedMembersOf]), before its pass sealed anything. Read here instead, after the DM half of
+     * [ackEvery] is the user's own Accept of the group (contract revisions 6 and 7): every member's newest seed is acked and
+     * every member flushed, as before, save the ack [SeedAckLedger] shows the pipeline sealed at that same epoch. Any
+     * other accept (a contact's post, our own write, a DM accept of someone who posted there, a row pinned into a group
+     * already accepted, #387) acks and flushes only a member in [neverSealed]: the rows we had never sealed on
+     * ([RatchetSessions.neverSealed]) when the caller read them ([neverSealedMembersOf]), before its pass sealed anything.
+     * Read here instead, after the DM half of
      * the same pass had answered a newly added member who posted in the group, it found the row sealed and left the held
      * ack to the member's re-send, up to 8 h (#387's follow-up); a member two newly accepted groups share was lost the same
      * way to the first group's answer. Only toward such a row were we quiet, so only there was the ack surely held (an ack
      * is a seal) and the flush owed. Toward a row we have sealed on, the ack went at adoption in the common case, a
      * contact's new group, and our seed went with our own write: acking or flushing again cost every member a sealed DM
      * per sender, and a creator a second seed copy per member on its first post. A member whose ack was held before a
-     * seal that came ahead of the pass (a DM ✓✓, our own first post) waits for the sender's re-send, as before. One
+     * seal that came ahead of the pass (a DM ✓✓, our own first post) waits for the sender's re-send, as before.
+     *
+     * Before each ack the pass waits for every seed of that member's in flight in the pipeline ([SeedAckLedger.awaitAndTake])
+     * and skips the ack only when the last one's ack sealed at exactly the newest mint's epoch, never at a higher number
+     * (the pipeline acks the highest epoch adopted, the pass the newest mint). A held (quiet), unsealable or failed ack, or
+     * no record, acks as above; a seed merely in flight never suppresses one. The flush is not gated by the ledger. One
      * member's failure costs that member alone. `internal` for `MeshManagerTest`.
      */
     internal suspend fun ackSeedsOnGroupAccept(
@@ -2762,7 +2778,16 @@ class MeshManager(
             }
             if (member in departed || !heldWhileQuiet) return@forEach
             runRound({ Log.w(TAG, "group accept pass for a member of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
-                groupRatchet.newestAdoptedEpoch(groupId, member)?.let { epoch -> pipeline.ackGroupSeed(member, groupId, epoch, me, now) }
+                // The seed whose commit accepted the group may be acked by the pipeline right now: wait for its ack's
+                // seal, holding nothing, and leave the ack to it when it sealed this very epoch (#387's regression).
+                val record = seedAcks.awaitAndTake(groupId, member)
+                groupRatchet.newestAdoptedEpoch(groupId, member)?.let { epoch ->
+                    if (SeedAckLedger.sealedAt(record, epoch)) {
+                        Log.d(TAG, "group accept: seed ack for ${groupId.take(GROUP_LOG_CHARS)} at epoch $epoch already sealed")
+                    } else {
+                        pipeline.ackGroupSeed(member, groupId, epoch, me, now)
+                    }
+                }
                 // What we held toward them while quiet (our seed, the root gossip) goes now, not at the next trigger (revision 7).
                 flushPendingGroupKeysFor(member)
             }

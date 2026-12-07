@@ -266,6 +266,9 @@ class InboundPipeline(
     // 2026-10.8hn6); [holdsLive] answers whether one is still live in our own custody (`ForwardStore.frame`, never `has`).
     // The rigs' default holds nothing, so every re-delivery re-acks there as it always did.
     private val dmReAcks: DmReAckLedger = DmReAckLedger(),
+    // What became of the ack of each seed we adopted (`SeedAckLedger`), which MeshManager's ack on a group's accept reads
+    // so it does not seal the epoch this pipeline's own ack sealed. The rigs' default is a ledger nothing else reads.
+    private val seedAcks: SeedAckLedger = SeedAckLedger(),
     private val holdsLive: suspend (frameId: String, me: String, now: Long) -> Boolean = { _, _, _ -> false },
     private val flushPending: suspend (String) -> Unit,
     private val classifyText: suspend (String, String, Boolean) -> Boolean,
@@ -2818,16 +2821,26 @@ class InboundPipeline(
             return
         }
         if (unsignedButNotATick(signed, plain)) return
-        // Decided on the peek, before anything commits: a seed for a group we do not hold yet pins the
-        // roster it carries (so the commit below adopts it), or — carrying none — is parked whole with the
-        // chain left where it was, so the replay after the roster lands opens it again.
-        if (source != null && holdGroupKeyForUnknownGroup(source, plain, me)) return
         // A reset re-seals everything unacked itself (handleCtlDm): the kind rule's re-seal would only send it twice.
         val reSealsAbandoned = plain.ctl != MessageContent.CTL_SESSION_RESET
         val commit = v2Commit(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now, reSealsAbandoned, signed)
-        if (plain.ctl != null) {
-            handleCtlDm(env, plain, me, now, plane, commit, source, wireHeader.init?.eph)
-            return
+        // Before the roster pin and the commit, settled on every exit (#387's regression).
+        val seedAck = seedAckTicket(env, plain)
+        try {
+            // Decided on the peek, before anything commits: a seed for a group we do not hold yet pins the
+            // roster it carries (so the commit below adopts it), or — carrying none — is parked whole with the
+            // chain left where it was, so the replay after the roster lands opens it again.
+            if (source != null && holdGroupKeyForUnknownGroup(source, plain, me)) {
+                seedAck?.settle(SeedAckLedger.Outcome.NotAdopted)
+                return
+            }
+            if (plain.ctl != null) {
+                handleCtlDm(env, plain, me, now, plane, commit, source, wireHeader.init?.eph, seedAck)
+                return
+            }
+        } finally {
+            // A no-op once settled; otherwise the frame threw or was cancelled past its ticket, the ack's fate unknown.
+            seedAck?.settle(SeedAckLedger.Outcome.Failed)
         }
         deliverChat(
             env,
@@ -2841,6 +2854,20 @@ class InboundPipeline(
             persistDecides = true,
         )
     }
+
+    /**
+     * A seed's ack ticket ([SeedAckLedger]), null for any other frame. Taken before the seed can pin its group's roster or
+     * commit: either write can accept the group and wake the acceptance watcher, whose ack on accept waits on the ticket
+     * so it does not repeat the ack the pipeline seals (#387's regression). Never inside the commit, and the caller
+     * settles it on every exit.
+     */
+    private fun seedAckTicket(
+        env: RelayEnvelope,
+        plain: MessageContent,
+    ): SeedAckLedger.Ticket? =
+        plain.gk
+            ?.takeIf { plain.ctl == MessageContent.CTL_GROUP_KEY }
+            ?.let { seedAcks.begin(it.groupId, env.senderId) }
 
     /**
      * What a commit that took the peer's post-quantum init over our own classical one owes (the pqxdh contract §8), read
@@ -3171,8 +3198,11 @@ class InboundPipeline(
      * too, so a crash never splits the chain advance from the tick/reaction it carried. Post-commit
      * actions (reset recovery, the adoption ack, a key-request answer, a reaction's notification) run
      * strictly after, outside the transaction — a commit that refused the frame notifies nothing.
+     *
+     * A seed (`CTL_GROUP_KEY`) carries [seedAck], the [SeedAckLedger] ticket its caller took before the seed could pin its
+     * group or commit; this settles it when the ack's seal returns, or with nothing adopted.
      */
-    @Suppress("CyclomaticComplexMethod") // one arm per ctl value; splitting the dispatch would scatter the registry
+    @Suppress("CyclomaticComplexMethod", "LongParameterList") // one arm per ctl value; splitting the dispatch would scatter the registry
     private suspend fun handleCtlDm(
         env: RelayEnvelope,
         plain: MessageContent,
@@ -3184,13 +3214,17 @@ class InboundPipeline(
         source: InboundFrame? = null,
         // The X3DH init ephemeral the frame's ratchet header carried, if any: what a request to add us back is keyed by.
         initEph: ByteArray? = null,
+        seedAck: SeedAckLedger.Ticket? = null,
     ) {
         var outcome = CtlOutcome()
         // Read before the transaction (DataStore cannot enrol in it): a sealed profile from a sender whose DM we have not
         // accepted keeps the row's photo as it stands (ADR 2026-11.sc3w), see [applySealedProfile].
         val holdPhoto = plain.ctl == MessageContent.CTL_PROFILE && env.senderId != me && !isAccepted(env.senderId, me)
         val committed = commit { under -> outcome = applyCtlInTxn(env, plain, me, now, plane, under, holdPhoto) }
-        if (!committed) return
+        if (!committed) {
+            seedAck?.settle(SeedAckLedger.Outcome.NotAdopted)
+            return
+        }
         when (plain.ctl) {
             MessageContent.CTL_SESSION_RESET -> {
                 // The recovery half: re-seal our recent unacked DMs under the fresh session, and re-send
@@ -3204,8 +3238,11 @@ class InboundPipeline(
             }
 
             MessageContent.CTL_GROUP_KEY -> {
+                if (outcome.adoptedEpoch == null) seedAck?.settle(SeedAckLedger.Outcome.NotAdopted)
                 outcome.adoptedEpoch?.let {
-                    ackGroupSeed(env.senderId, plain.gk?.groupId, it, me, now)
+                    // Never suppressed by the ledger: every re-sent copy of an unacked seed is answered here (lost-ack
+                    // recovery). The ledger only keeps the accept pass from repeating this ack.
+                    ackGroupSeed(env.senderId, plain.gk?.groupId, it, me, now) { acked -> seedAck?.settle(acked) }
                     // The seed (or its idempotent re-distribution) may unlock frames we already carry.
                     plain.gk?.let { gk -> replayGroupCustody(gk.groupId, env.senderId) }
                 }
@@ -3903,6 +3940,10 @@ class InboundPipeline(
      * flush cadence (link-up, the re-offer pass), behind its back-off. When the user accepts the group itself,
      * `MeshManager.ackSeedsOnGroupAccept` calls this at once for each member's newest adopted seed (contract revision 6):
      * `internal` for that one caller, so there is one builder of the ack.
+     *
+     * Answers what became of the ack, and hands the same to [onSettled] as soon as the seal returns, before the ack is
+     * originated: the post-commit caller settles its [SeedAckLedger] ticket there, so an accept pass waiting on it is
+     * not held behind the send.
      */
     internal suspend fun ackGroupSeed(
         senderId: String,
@@ -3910,13 +3951,10 @@ class InboundPipeline(
         epoch: Int,
         me: String,
         now: Long,
-    ) {
-        groupId ?: return
-        val bundle =
-            peers
-                .find(senderId)
-                ?.pubKey
-                ?.let { PublicKeyBundle.decode(it) } ?: return
+        onSettled: (SeedAckLedger.Outcome) -> Unit = {},
+    ): SeedAckLedger.Outcome {
+        val bundle = groupId?.let { peers.find(senderId)?.pubKey }?.let { key -> PublicKeyBundle.decode(key) }
+        if (groupId == null || bundle == null) return SeedAckLedger.Outcome.CannotSeal.also(onSettled)
         val id = FrameId.new()
         val aad = MessageCrypto.header(id, me, now, senderId)
         val plaintext =
@@ -3946,14 +3984,15 @@ class InboundPipeline(
 
                 RatchetSessions.AnswerSeal.Quiet -> {
                     metrics.onGroupSeedAckHeld()
-                    return
+                    return SeedAckLedger.Outcome.Quiet.also(onSettled)
                 }
 
                 // Declined never comes back without `answer`; CannotSeal is the old null.
                 RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
-                    return
+                    return SeedAckLedger.Outcome.CannotSeal.also(onSettled)
                 }
             }
+        val acked = SeedAckLedger.Outcome.Sealed(epoch).also(onSettled)
         originate(
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -3964,6 +4003,7 @@ class InboundPipeline(
                 payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
             ),
         )
+        return acked
     }
 
     /**

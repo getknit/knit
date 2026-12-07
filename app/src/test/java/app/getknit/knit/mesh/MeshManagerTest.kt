@@ -142,6 +142,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -6055,6 +6056,128 @@ class MeshManagerTest {
 
             pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = true)
             assertEquals("the user's Accept acks every member", listOf<Int?>(2, 2), pair.acksToBob())
+            pair.close()
+        }
+
+    /** The pipeline of [LinkPair]'s manager, whose [InboundPipeline.ackGroupSeed] the race below drives by hand. */
+    private val LinkPair.pipeline: InboundPipeline
+        get() =
+            MeshManager::class.java
+                .getDeclaredField("pipeline")
+                .apply { isAccessible = true }
+                .get(manager) as InboundPipeline
+
+    /**
+     * The never-sealed set an accept other than the user's reads before its pass seals, read here on the test thread so the
+     * pass's start cannot fall after a seal the test makes; Bob must be in it.
+     */
+    private suspend fun LinkPair.quietMembers(gid: String): Set<String> =
+        manager.neverSealedMembersOf(setOf(gid), me).also { assertTrue("bob's row never sealed on", bob in it) }
+
+    /**
+     * An accept other than the user's, as the watcher runs it, over [quiet] ([quietMembers]), started undispatched so it
+     * runs to its wait on the ledger before the test goes on.
+     */
+    private fun TestScope.acceptByAnotherWay(
+        pair: LinkPair,
+        gid: String,
+        quiet: Set<String>,
+    ) = async(start = CoroutineStart.UNDISPATCHED) { pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = false, quiet) }
+
+    /**
+     * #387's regression, order (a): Bob's re-sent seed is in the pipeline, whose gate read quiet just before another
+     * trigger accepted the group. The pass waits on its ticket rather than act, and on the held ack (`Quiet`) acks once:
+     * a pending seed never by itself suppresses the pass's ack.
+     */
+    @Test
+    fun thePassWaitsOnASeedInFlightAndAcksOnceWhenItsAckWasHeld() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            val inFlight = pair.manager.seedAcks.begin(gid, pair.bob)
+
+            val pass = acceptByAnotherWay(pair, gid, pair.quietMembers(gid))
+            assertFalse("the pass waits for the seed in flight", pass.isCompleted)
+            assertEquals(emptyList<Int?>(), pair.acksToBob())
+
+            inFlight.settle(SeedAckLedger.Outcome.Quiet)
+            pass.await()
+            assertEquals("exactly one ack, the pass's", listOf<Int?>(2), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * #387's regression, order (b), `CustodyLabTest`'s card-only contact: the seed's own write accepts the group, so the
+     * pass and the pipeline's post-commit ack, its gate now open, both want the same epoch. Whichever runs first, exactly
+     * one ack is sealed, the pipeline's, and the pass still flushes. Before, the pass read Bob as never sealed and acked too.
+     */
+    @Test
+    fun theSeedWhoseCommitAcceptsTheGroupIsAckedOnceInEitherOrder() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            pair.mintOurSeed(gid)
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+
+            // The pass first: it reads Bob as never sealed, then waits on the ticket the seed took before its commit.
+            val first = pair.manager.seedAcks.begin(gid, pair.bob)
+            val pass = acceptByAnotherWay(pair, gid, pair.quietMembers(gid))
+            assertFalse(pass.isCompleted)
+            pair.pipeline.ackGroupSeed(pair.bob, gid, 2, pair.me, pair.rig.now) { first.settle(it) }
+            pass.await()
+            assertEquals("the pipeline's ack alone", listOf<Int?>(2), pair.acksToBob())
+            assertEquals("the flush is not the ledger's to gate", 1, pair.seedsToBob())
+
+            // The pipeline first, then the user's own Accept: its ack is left to the pipeline's too.
+            val second = pair.manager.seedAcks.begin(gid, pair.bob)
+            pair.pipeline.ackGroupSeed(pair.bob, gid, 2, pair.me, pair.rig.now) { second.settle(it) }
+            pair.manager.ackSeedsOnGroupAccept(gid, pair.me, ackEvery = true)
+            assertEquals("one more, the pipeline's re-ack; none from the pass", listOf<Int?>(2, 2), pair.acksToBob())
+            pair.close()
+        }
+
+    /**
+     * The pass skips only on a sealed ack at exactly the epoch it would ack: the pipeline acks the highest number adopted,
+     * the pass the newest mint, and a re-minted sender's two differ (ADR 2026-12.ajfq's revision 8).
+     */
+    @Test
+    fun aSealedAckAtAnotherEpochDoesNotStopThePassesAck() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            pair.manager.seedAcks
+                .begin(gid, pair.bob)
+                .settle(SeedAckLedger.Outcome.Sealed(6))
+
+            acceptByAnotherWay(pair, gid, pair.quietMembers(gid)).await()
+            assertEquals(listOf<Int?>(2), pair.acksToBob())
+            pair.close()
+        }
+
+    /** A seed that never committed (or adopted nothing) releases the pass, which acks by its own rule and does not hang. */
+    @Test
+    fun aSeedThatNeverCommitsDoesNotHoldThePass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope))
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            coEvery { pair.rig.settings.acceptedConversations } returns MutableStateFlow(setOf(gid))
+            val refused = pair.manager.seedAcks.begin(gid, pair.bob)
+
+            val pass = acceptByAnotherWay(pair, gid, pair.quietMembers(gid))
+            assertFalse("the pass waits for the seed in flight", pass.isCompleted)
+            refused.settle(SeedAckLedger.Outcome.NotAdopted)
+            pass.await()
+            assertEquals("no record: the never-sealed rule acks", listOf<Int?>(2), pair.acksToBob())
             pair.close()
         }
 
