@@ -238,6 +238,9 @@ def write_repo_config(repo: Path, name: str, url: str, webroot: str | None, ssh_
             "or translation. Every APK is the one published on GitHub Releases."),
         "archive_older": 0,
         "make_current_version_link": False,
+        # The repos live at /repo and /slim/repo, not under fdroidserver's customary /fdroid/, which `fdroid deploy`
+        # otherwise insists on (deploy.py, update_serverwebroots).
+        "nonstandardwebroot": True,
         "repo_keyalias": {"env": "FDROID_REPO_KEY_ALIAS"},
         "keystore": os.environ.get("FDROID_REPO_KEYSTORE", ""),
         "keystorepass": {"env": "FDROID_REPO_STORE_PASS"},
