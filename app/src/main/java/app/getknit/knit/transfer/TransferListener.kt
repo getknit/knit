@@ -64,7 +64,9 @@ internal class TransferListener(
                 bound.map { server ->
                     launch(io) {
                         val socket = acceptOn(server, key, id)
-                        if (socket != null && !winner.complete(socket)) runCatching { socket.close() }
+                        if (socket != null && !winner.complete(socket)) {
+                            val _ = runCatching { socket.close() }
+                        }
                     }
                 }
             launch(io) {
@@ -79,7 +81,7 @@ internal class TransferListener(
         }
 
     fun close() {
-        servers.toList().forEach { runCatching { it.close() } }
+        servers.toList().forEach { val _ = runCatching { it.close() } }
         servers.clear()
     }
 
@@ -102,7 +104,7 @@ internal class TransferListener(
                     return null
                 }
             if (admit(socket, key, id)) return socket
-            runCatching { socket.close() }
+            val _ = runCatching { socket.close() }
         }
     }
 

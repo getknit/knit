@@ -258,7 +258,7 @@ class DirectChannelsTest {
 
     private suspend fun refusalOf(hosting: suspend () -> Any?): DirectWifiException =
         try {
-            hosting()
+            val _ = hosting()
             throw AssertionError("raised a group, or nothing, where a refusal was due")
         } catch (e: DirectWifiException) {
             e

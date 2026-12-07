@@ -1566,11 +1566,6 @@ kotlin {
         allWarningsAsErrors.set(
             providers.gradleProperty("knit.warningsAsErrors").map(String::toBoolean).orElse(true),
         )
-        // Kotlin 2.5.0 turns its unused-return-value checker on by default (a warning for an ignored result of a
-        // marked function, which is most of the stdlib). Under allWarningsAsErrors that failed ~310 call sites, nearly
-        // all fire-and-forget `runCatching { … }`. `disable` keeps 2.4's diagnostics; turning it on is its own change.
-        // The flag, not KGP's `returnValueCheckerMode`: AGP's built-in Kotlin tasks ignore that property (2.5.0).
-        freeCompilerArgs.add("-Xreturn-value-checker=disable")
     }
 }
 

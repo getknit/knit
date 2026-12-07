@@ -759,7 +759,7 @@ class TransferManager(
     private fun closeSockets(l: LiveTransfer) {
         l.listener?.close()
         l.listener = null
-        runCatching { l.socket?.close() }
+        val _ = runCatching { l.socket?.close() }
     }
 
     private fun scheduleExpiry(l: LiveTransfer) {

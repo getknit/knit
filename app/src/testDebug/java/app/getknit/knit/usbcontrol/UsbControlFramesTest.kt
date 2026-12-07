@@ -91,7 +91,7 @@ class UsbControlFramesTest {
     @Test
     fun afterAResetTheNextFrameReadsCleanly() {
         val deframer = UsbControlDeframer(max = 16)
-        runCatching { deframer.feed(byteArrayOf(0x7f, 0, 0, 0, 1, 2)) }
+        val _ = runCatching { deframer.feed(byteArrayOf(0x7f, 0, 0, 0, 1, 2)) }
         deframer.reset()
         assertEquals(listOf("{}"), deframer.texts(UsbControlFrames.encode("{}")))
     }

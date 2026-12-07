@@ -477,7 +477,7 @@ class DirectCallPath(
                 socket.connect(InetSocketAddress(group.ownerAddress, leg.port), timings.tcpConnectMs)
                 return socket
             } catch (e: IOException) {
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 last = e
                 delay(timings.tcpConnectRetryMs)
             }
@@ -488,7 +488,7 @@ class DirectCallPath(
     private fun closeSockets(leg: Leg) {
         leg.frames.close()
         leg.listener?.close()
-        leg.socket?.let { runCatching { it.close() } }
+        leg.socket?.let { val _ = runCatching { it.close() } }
     }
 
     /** Gives [leg]'s radio back to the mesh, once; the lease makes it a no-op when the leg never took it. */

@@ -292,7 +292,7 @@ class LinkArq(
     // two threads' batches could cross on the wire, and the receiver's ack for the later one would declare the earlier
     // lost. The send is a seal and a non-blocking UDP send, and calls back into nothing here.
     private fun emit(out: List<ByteArray>) {
-        out.forEach { send(it) }
+        out.forEach { val _ = send(it) }
     }
 
     // Under the lock: the written bytes become the next whole segment.

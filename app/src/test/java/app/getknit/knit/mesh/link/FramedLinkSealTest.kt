@@ -53,7 +53,7 @@ class FramedLinkSealTest {
 
     @After
     fun tearDown() {
-        writers.forEach { runCatching { it.close() } }
+        writers.forEach { val _ = runCatching { it.close() } }
         scope.cancel()
     }
 
@@ -62,8 +62,8 @@ class FramedLinkSealTest {
         override val output: OutputStream,
     ) : LinkSocket {
         override fun close() {
-            runCatching { input.close() }
-            runCatching { output.close() }
+            val _ = runCatching { input.close() }
+            val _ = runCatching { output.close() }
         }
     }
 

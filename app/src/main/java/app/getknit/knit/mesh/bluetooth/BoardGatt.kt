@@ -573,8 +573,8 @@ internal class BoardGatt(
 
         /** Disconnects and unregisters the client. Apart: a dead stack refusing the disconnect must not cost the close. */
         fun close() {
-            runCatching { gatt?.disconnect() }
-            runCatching { gatt?.close() }
+            val _ = runCatching { gatt?.disconnect() }
+            val _ = runCatching { gatt?.close() }
             gatt = null
         }
     }

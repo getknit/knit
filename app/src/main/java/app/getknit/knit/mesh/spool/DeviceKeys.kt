@@ -163,7 +163,7 @@ class DeviceKeys(
         guarded(Unit) {
             lock.withLock {
                 val slot = slotOf(host, key)
-                runCatching { marks.putAccepted(slot, id) }
+                val _ = runCatching { marks.putAccepted(slot, id) }
                 withContext(io) {
                     // The issuer bound this pair: every other pair of the key is proven unbound.
                     keystore.aliases(slotPrefix(slot))?.filter { idOf(it) != id }?.forEach { keystore.delete(it) }

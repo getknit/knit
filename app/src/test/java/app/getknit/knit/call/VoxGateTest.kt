@@ -222,7 +222,7 @@ class VoxGateTest {
         val noise = listOf(-52.0, -50.0, -54.0, -51.0, -53.0)
         val room = { i: Int -> if (i % 20 == 19) -80.0 else noise[i % noise.size] }
         val feed = { db: Double -> gate.through(gain, db) }
-        repeat(SECOND * 2) { feed(room(it)) }
+        repeat(SECOND * 2) { val _ = feed(room(it)) }
         val said = List(SECOND) { feed(if (it % 5 == 0) room(it) else -25.0) }
         assertTrue(said.any { it == Action.Commit })
         val after = List(SECOND * 2) { feed(room(it)) }

@@ -60,7 +60,7 @@ class FramedLinkOutboundTest {
     fun tearDown() {
         outputs.forEach { it.open() }
         opened.forEach { it.close() }
-        writers.forEach { runCatching { it.close() } }
+        writers.forEach { val _ = runCatching { it.close() } }
         scope.cancel()
     }
 

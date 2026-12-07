@@ -157,7 +157,11 @@ class AndroidInternetGate(
             // the snapshot below still answers, and the stream simply stays at that value.
             val registered = runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess
             trySend(currentNetwork())
-            awaitClose { if (registered) runCatching { cm.unregisterNetworkCallback(callback) } }
+            awaitClose {
+                if (registered) {
+                    val _ = runCatching { cm.unregisterNetworkCallback(callback) }
+                }
+            }
         }.shareIn(scope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), replay = 1)
 
     override val online: StateFlow<Boolean> =
@@ -244,7 +248,9 @@ class AndroidInternetGate(
             val registered = runCatching { cm.registerNetworkCallback(lanRequest(), callback) }.isSuccess
             trySend(lans.keys.toSet())
             awaitClose {
-                if (registered) runCatching { cm.unregisterNetworkCallback(callback) }
+                if (registered) {
+                    val _ = runCatching { cm.unregisterNetworkCallback(callback) }
+                }
                 lans.clear()
             }
         }.shareIn(scope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), replay = 1)

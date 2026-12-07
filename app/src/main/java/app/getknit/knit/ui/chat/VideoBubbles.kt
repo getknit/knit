@@ -374,7 +374,7 @@ internal fun FullscreenVideoPlayer(
     var surface by remember { mutableStateOf<Surface?>(null) }
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { player.release() }
+            val _ = runCatching { player.release() }
             surface?.release()
         }
     }

@@ -98,7 +98,7 @@ internal class MeshtasticBonder(
             // stretches: dead code: MeshtasticBonder has no caller (and its NOT_EXPORTED bond receiver would never fire, 9utz).
             return kotlinx.coroutines.withTimeoutOrNull(BOND_TIMEOUT_MS) { settled.await() } ?: BondResult.Timeout
         } finally {
-            runCatching { appContext.unregisterReceiver(receiver) }
+            val _ = runCatching { appContext.unregisterReceiver(receiver) }
         }
     }
 

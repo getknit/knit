@@ -601,7 +601,7 @@ suspend fun MeshLab.dialRaw(
     val sockets = LabDoor.Sockets(chaos)
     return withContext(Dispatchers.IO) {
         val answered = async { LabDoor.answer(target.doorEnd(), sockets.responder) }
-        runCatching { script(sockets.dialer) }
+        val _ = runCatching { script(sockets.dialer) }
         sockets.dialer.close()
         answered.await().also { sockets.responder.close() }
     }

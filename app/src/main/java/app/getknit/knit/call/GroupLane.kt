@@ -249,7 +249,7 @@ class GroupLane(
         val uplinked = ConcurrentHashMap<String, Long>()
 
         fun close() {
-            runCatching { socket.close() }
+            val _ = runCatching { socket.close() }
             out.close()
         }
     }
@@ -361,7 +361,7 @@ class GroupLane(
             val from = slotFor(socket, group)
             if (from == null) {
                 turnedAway.incrementAndGet()
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 continue
             }
             launch {
@@ -374,7 +374,7 @@ class GroupLane(
                     }
                 if (conn == null) {
                     turnedAway.incrementAndGet()
-                    runCatching { socket.close() }
+                    val _ = runCatching { socket.close() }
                 } else {
                     carry(conn)
                 }
@@ -521,7 +521,7 @@ class GroupLane(
                     GroupLaneLink.join(socket.getInputStream(), socket.getOutputStream(), security, k.secret, sid, k.kid, hostId, selfId)
                 }
             if (link != null) return Conn(socket, link, k.kid).also { conn -> conns[hostId] = conn }
-            runCatching { socket.close() }
+            val _ = runCatching { socket.close() }
             delay(timings.connectRetryMs)
         }
         return null
@@ -545,7 +545,7 @@ class GroupLane(
         val watchdog =
             scope.launch {
                 delay(timings.handshakeMs)
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
             }
         return try {
             runCatchingUnlessCancelled { block() }.getOrNull()
@@ -566,7 +566,7 @@ class GroupLane(
 
     /** Ends the lane, takes the group down and gives the radio back, once. */
     override suspend fun stop() {
-        conns.values.forEach { c -> runCatching { c.link.send(GroupLaneFrame.Bye) } }
+        conns.values.forEach { c -> val _ = runCatching { c.link.send(GroupLaneFrame.Bye) } }
         // Every socket first: a read blocked on one ends only when it closes, and cancellation cannot interrupt it. Then
         // the job is joined (its finally shuts the lane down), so the radio is back before the next lease.
         closeSockets()
@@ -576,7 +576,7 @@ class GroupLane(
 
     private fun closeSockets() {
         val bound = synchronized(servers) { servers.toList().also { servers.clear() } }
-        bound.forEach { runCatching { it.close() } }
+        bound.forEach { val _ = runCatching { it.close() } }
         conns.values.forEach { it.close() }
     }
 

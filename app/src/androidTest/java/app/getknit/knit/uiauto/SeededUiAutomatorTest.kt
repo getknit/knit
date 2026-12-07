@@ -82,11 +82,12 @@ abstract class SeededUiAutomatorTest {
     @After
     fun captureScreenshotAndReset() {
         screenshot("${javaClass.simpleName}-${testName.methodName}")
-        runCatching {
-            device.setOrientationNatural()
-            device.unfreezeRotation()
-        }
-        runCatching { device.pressHome() }
+        val _ =
+            runCatching {
+                device.setOrientationNatural()
+                device.unfreezeRotation()
+            }
+        val _ = runCatching { device.pressHome() }
     }
 
     /**

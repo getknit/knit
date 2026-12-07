@@ -170,7 +170,7 @@ class SttModelStore(
             }
             return object : FilterInputStream(connection.inputStream) {
                 override fun close() {
-                    runCatching { super.close() }
+                    val _ = runCatching { super.close() }
                     connection.disconnect()
                 }
             }

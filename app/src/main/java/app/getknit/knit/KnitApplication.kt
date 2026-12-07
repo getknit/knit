@@ -122,14 +122,16 @@ class KnitApplication :
             // before the seed, so a fresh install's first seed never reads as an old one.
             koinApp.koin.get<HomeStore>().keepLegacyHome()
             settings.seedDefaultSpools(resources.getStringArray(R.array.default_spools).toList())
-            if (BuildConfig.COMMONS) runCatching { koinApp.koin.get<CommonsRepository>().renameRelays() }
+            if (BuildConfig.COMMONS) {
+                val _ = runCatching { koinApp.koin.get<CommonsRepository>().renameRelays() }
+            }
         }
 
         // Settle what the previous process left about hosting a Wi-Fi Direct group (ADR 2026-10.w3dw): a group of ours
         // still marked up means it died hosting. Before any group goes up (the lease waits on it), so a second death
         // latches before a third try; one store read on a phone that never hosted.
         koinApp.koin.get<CoroutineScope>().launch {
-            runCatching { koinApp.koin.get<DirectHostGuard>().load() }
+            val _ = runCatching { koinApp.koin.get<DirectHostGuard>().load() }
         }
 
         // Peer updates (ADR 2026-11.29m7): announce this build to contacts that stay on a link, and drop staged APKs
@@ -137,7 +139,7 @@ class KnitApplication :
         if (BuildConfig.PEER_UPDATE) {
             koinApp.koin.get<CoroutineScope>().launch {
                 delay(SWEEP_DELAY_MS)
-                runCatching { koinApp.koin.get<UpdateStaging>().sweep(STAGED_UPDATE_KEEP_MS) }
+                val _ = runCatching { koinApp.koin.get<UpdateStaging>().sweep(STAGED_UPDATE_KEEP_MS) }
                 koinApp.koin.get<PeerUpdates>().start()
             }
         }
@@ -148,7 +150,7 @@ class KnitApplication :
         // name, and held back past the cold-start window.
         koinApp.koin.get<CoroutineScope>().launch {
             delay(SWEEP_DELAY_MS)
-            runCatching { koinApp.koin.get<DirectWifi>().sweep() }
+            val _ = runCatching { koinApp.koin.get<DirectWifi>().sweep() }
         }
 
         // Keep the conversation shortcuts inside the chat list's universe (ADR 2026-10.jbsa): the first pass cleans

@@ -199,7 +199,11 @@ val meshModule =
         single { LowPowerSwitch(get()) }
         // The person's Settings › Wi-Fi Aware switch (GitHub #44). Its one-time move from low-power mode is written at
         // the first resolve; until it lands, the switch already reads that answer, so nothing attaches only to stop.
-        single { AwareSwitch(get()).also { switch -> get<CoroutineScope>().launch { runCatching { switch.migrateFromLowPower() } } } }
+        single {
+            AwareSwitch(get()).also { switch ->
+                get<CoroutineScope>().launch { val _ = runCatching { switch.migrateFromLowPower() } }
+            }
+        }
         // Built with the platform's answer, so the posture's first reading on a Battery Saver phone is already on.
         single { BatterySaverState(androidContext().getSystemService(PowerManager::class.java)?.isPowerSaveMode == true) }
         single { PowerMonitor(androidContext(), get(), get()) }

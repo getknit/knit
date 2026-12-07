@@ -204,7 +204,7 @@ class FieldLog(
         val drained = generateSequence { queue.poll()?.also { queued.decrementAndGet() } }.toList()
         if (!keep || drained.isEmpty()) return
         val names = pseudonyms ?: Pseudonyms(journal.salt()).also { pseudonyms = it }
-        runCatching { journal.append(drained.map { FieldLine.render(it.at, it.event, names) }) }
+        val _ = runCatching { journal.append(drained.map { FieldLine.render(it.at, it.event, names) }) }
     }
 
     /** Every kept line, oldest first, after writing what is queued. */
@@ -260,7 +260,7 @@ class FieldLog(
         }
         session.launch { followRadios(statuses) }
         // One that throws costs its own lines, never the session; it is not restarted until the next one.
-        followers.values.forEach { edges -> session.launch { runCatching { edges().collect(::record) } } }
+        followers.values.forEach { edges -> session.launch { val _ = runCatching { edges().collect(::record) } } }
         session.launch {
             while (true) {
                 delay(tickMs)

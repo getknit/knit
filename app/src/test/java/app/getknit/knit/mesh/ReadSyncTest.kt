@@ -496,7 +496,7 @@ class ReadSyncTest {
             rig.read("m1")
             rig.now += ReadSync.ABSENT_BASE_MS
             rig.originateThrows = true
-            runCatching { rig.sync.flushDue() }
+            val _ = runCatching { rig.sync.flushDue() }
             assertEquals(setOf("m1"), rig.marks.owed())
             // The restart: a fresh ReadSync over the same marks re-batches and sends it once more.
             rig.originateThrows = false

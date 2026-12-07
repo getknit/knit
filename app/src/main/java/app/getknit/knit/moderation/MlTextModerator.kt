@@ -108,7 +108,7 @@ class MlTextModerator(
      */
     private fun loadAndProbe(): Engine? =
         runCatching {
-            loadEngine()?.also { runCatching { infer(it, WARMUP_PROBE) } }
+            loadEngine()?.also { val _ = runCatching { infer(it, WARMUP_PROBE) } }
         }.getOrNull()
 
     /**

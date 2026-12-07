@@ -178,11 +178,15 @@ class MessageNotifier internal constructor(
             }
         when {
             // The reaction was all it said: the notification goes with it.
-            render == null -> runCatching { manager.cancel(tag, ID_MESSAGE) }
+            render == null -> {
+                val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
+            }
 
             // Re-posted without the line; setOnlyAlertOnce keeps the update silent. A state implies a post,
             // which recorded [lastSelf], so the null arm is defensive only.
-            self != null -> buildAndPost(render, self)
+            self != null -> {
+                buildAndPost(render, self)
+            }
         }
         postSummary()
     }
@@ -220,7 +224,7 @@ class MessageNotifier internal constructor(
             }
         if (render == null) {
             // State gone (e.g. process restarted since the notification was shown) — clear the reply spinner.
-            runCatching { manager.cancel(notificationTag, ID_MESSAGE) }
+            val _ = runCatching { manager.cancel(notificationTag, ID_MESSAGE) }
             return
         }
         buildAndPost(render, self)
@@ -233,7 +237,9 @@ class MessageNotifier internal constructor(
         // (both its normal and mention entries).
         if (conversationId != null) clearConversation(conversationId)
         // The open-to-chat cue points at the Nearby room: opening the room by hand is the cue taken.
-        if (conversationId == Conversations.NEARBY) runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+        if (conversationId == Conversations.NEARBY) {
+            val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+        }
     }
 
     override fun notifyOpenToChat(
@@ -243,7 +249,7 @@ class MessageNotifier internal constructor(
         // Already in the room the cue points at: nothing to say. (The policy still counts the peers as
         // named — the cue was moot, not missed.)
         if (names.isEmpty() || visibleConversationId == Conversations.NEARBY) {
-            runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+            val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
             return
         }
         val single = names.size == 1
@@ -394,24 +400,24 @@ class MessageNotifier internal constructor(
     }
 
     override fun clearGroupCall(groupId: String) {
-        runCatching { manager.cancel(GROUP_CALL_PREFIX + groupId, ID_GROUP_CALL) }
+        val _ = runCatching { manager.cancel(GROUP_CALL_PREFIX + groupId, ID_GROUP_CALL) }
     }
 
     override fun clearOpenToChat() {
-        runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
+        val _ = runCatching { manager.cancel(ID_OPEN_TO_CHAT) }
     }
 
     override fun clearConversation(conversationId: String) {
         listOf(tagFor(conversationId, false), tagFor(conversationId, true)).forEach { tag ->
             synchronized(states) { states.remove(tag) }
-            runCatching { manager.cancel(tag, ID_MESSAGE) }
+            val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
         }
         // The offer heads-up belongs to the same thread and goes when it does — opening the chat puts the
         // card itself in front of the user, which is more than the notification was offering.
-        runCatching { manager.cancel(transferTagFor(conversationId), ID_TRANSFER) }
-        runCatching { manager.cancel(UPDATE_PREFIX + conversationId, ID_UPDATE) }
+        val _ = runCatching { manager.cancel(transferTagFor(conversationId), ID_TRANSFER) }
+        val _ = runCatching { manager.cancel(UPDATE_PREFIX + conversationId, ID_UPDATE) }
         // A group's mesh call heads-up too: the thread's band now offers the call.
-        runCatching { manager.cancel(GROUP_CALL_PREFIX + conversationId, ID_GROUP_CALL) }
+        val _ = runCatching { manager.cancel(GROUP_CALL_PREFIX + conversationId, ID_GROUP_CALL) }
         postSummary()
     }
 
@@ -451,7 +457,7 @@ class MessageNotifier internal constructor(
     override fun onDismissed(tag: String) {
         if (tag == DISMISS_ALL) {
             synchronized(states) { states.clear() }
-            runCatching { manager.cancel(ID_SUMMARY) }
+            val _ = runCatching { manager.cancel(ID_SUMMARY) }
             return
         }
         synchronized(states) { states.remove(tag) }
@@ -462,7 +468,7 @@ class MessageNotifier internal constructor(
         // Coalesced: one HIGH-importance heads-up, refreshed in place. A Sybil flood only updates the
         // count, never re-alerts (setOnlyAlertOnce). count <= 0 — or the inbox being on screen — cancels it.
         if (count <= 0 || requestsVisible) {
-            runCatching { manager.cancel(ID_REQUESTS) }
+            val _ = runCatching { manager.cancel(ID_REQUESTS) }
             return
         }
         val notification =
@@ -482,7 +488,9 @@ class MessageNotifier internal constructor(
     override fun setRequestsVisible(visible: Boolean) {
         requestsVisible = visible
         // Opening the inbox clears any already-posted heads-up (the user is looking at the list).
-        if (visible) runCatching { manager.cancel(ID_REQUESTS) }
+        if (visible) {
+            val _ = runCatching { manager.cancel(ID_REQUESTS) }
+        }
     }
 
     /** Snapshots the mutable [state] into an immutable [Render] (call under the [states] lock). */
@@ -573,7 +581,7 @@ class MessageNotifier internal constructor(
         val channel: String
         synchronized(states) {
             if (states.isEmpty()) {
-                runCatching { manager.cancel(ID_SUMMARY) }
+                val _ = runCatching { manager.cancel(ID_SUMMARY) }
                 return
             }
             counts = states.values.map { it.count }
@@ -631,7 +639,7 @@ class MessageNotifier internal constructor(
         ) {
             return
         }
-        runCatching { if (tag != null) manager.notify(tag, id, notification) else manager.notify(id, notification) }
+        val _ = runCatching { if (tag != null) manager.notify(tag, id, notification) else manager.notify(id, notification) }
     }
 
     /** One summary line: the bold conversation title followed by the latest message preview. */

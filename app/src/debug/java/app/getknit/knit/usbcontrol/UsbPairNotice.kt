@@ -66,6 +66,6 @@ internal object UsbPairNotice {
                 .setTimeoutAfter((pair.expiresAt - System.currentTimeMillis()).coerceAtLeast(1))
                 .setOnlyAlertOnce(true)
                 .build()
-        runCatching { manager.notify(ID, notice) }
+        val _ = runCatching { manager.notify(ID, notice) }
     }
 }

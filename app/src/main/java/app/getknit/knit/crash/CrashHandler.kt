@@ -39,7 +39,7 @@ class CrashHandler(
         try {
             if (capturing.compareAndSet(false, true)) {
                 runCatching { store.record(environment, thread.name, throwable) }
-                    .onFailure { runCatching { Log.w(TAG, "crash capture failed", it) } }
+                    .onFailure { val _ = runCatching { Log.w(TAG, "crash capture failed", it) } }
             }
         } finally {
             previous?.uncaughtException(thread, throwable)

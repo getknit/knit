@@ -141,11 +141,11 @@ class BackupViewModel(
                     _backup.value = BackupPhase.Written(key, manifest.createdAt)
                 } catch (e: BackupException) {
                     Log.w(TAG, "backup failed: ${e.message}", e)
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    val _ = runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
                     _backup.value = BackupPhase.Failed(key, e.problem)
                 } catch (e: IOException) {
                     Log.w(TAG, "backup failed", e)
-                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    val _ = runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
                     _backup.value = BackupPhase.Failed(key, null)
                 }
             }

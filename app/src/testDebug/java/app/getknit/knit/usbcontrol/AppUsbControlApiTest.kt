@@ -405,7 +405,7 @@ class AppUsbControlApiTest : RoomDbTest() {
         runTest {
             sealedRow("stranger-pic", CY, byteArrayOf(9))
             val source = api.attachment("stranger-pic")
-            assertEquals(Codes.REFUSED, refused { source.open() })
+            assertEquals(Codes.REFUSED, refused { val _ = source.open() })
             assertEquals(Codes.REFUSED, refused { api.fetch("stranger-pic") })
             accepted.value = setOf(CY)
             assertArrayEquals(byteArrayOf(9), api.attachment("stranger-pic").open())

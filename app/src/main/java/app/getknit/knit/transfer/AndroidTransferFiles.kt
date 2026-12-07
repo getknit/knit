@@ -82,7 +82,7 @@ class AndroidTransferFiles(
     private fun contentSource(uri: Uri): TransferSource? {
         val resolver = app.contentResolver
         // The transfer runs minutes after the pick, off the app scope; keep the grant past the activity.
-        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val _ = runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val (name, declared) = nameAndSize(resolver, uri)
         val measured = runCatching { resolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull()?.takeIf { it > 0L }
         val size = measured ?: declared ?: return null
@@ -131,7 +131,7 @@ class AndroidTransferFiles(
 
         override suspend fun discard() {
             withContext(Dispatchers.IO) {
-                runCatching { out?.close() }
+                val _ = runCatching { out?.close() }
                 out = null
                 runCatching { resolver.delete(target, null, null) }
             }

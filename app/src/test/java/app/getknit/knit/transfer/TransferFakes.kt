@@ -204,12 +204,13 @@ class LossyLink(
         val port = upstreamPort()
         val listening = ServerSocket().apply { bind(InetSocketAddress(JOINER_SIDE, port)) }.also { server = it }
         thread(name = "lossy-accept") {
-            runCatching {
-                val joiner = listening.accept().also { sockets += it }
-                val host = dialHost(port).also { sockets += it }
-                thread(name = "lossy-down") { carry(host.getInputStream(), joiner, lag = 0L) }
-                thread(name = "lossy-up") { carry(joiner.getInputStream(), host, lag = lagMs) }
-            }
+            val _ =
+                runCatching {
+                    val joiner = listening.accept().also { sockets += it }
+                    val host = dialHost(port).also { sockets += it }
+                    thread(name = "lossy-down") { carry(host.getInputStream(), joiner, lag = 0L) }
+                    thread(name = "lossy-up") { carry(joiner.getInputStream(), host, lag = lagMs) }
+                }
         }
         return JOINER_SIDE
     }
@@ -217,7 +218,7 @@ class LossyLink(
     // READY leaves before the host listens, so the joiner can be on the link first: wait for the host as the dialer would.
     private fun dialHost(port: Int): Socket {
         repeat(HOST_TRIES) {
-            runCatching { return Socket(InetAddress.getByName("127.0.0.1"), port) }
+            val _ = runCatching { return Socket(InetAddress.getByName("127.0.0.1"), port) }
             Thread.sleep(HOST_RETRY_MS)
         }
         error("the host never listened on $port")
@@ -230,29 +231,31 @@ class LossyLink(
         lag: Long,
     ) {
         val buffer = ByteArray(64 * 1024)
-        runCatching {
-            while (true) {
-                val n = input.read(buffer)
-                if (lag > 0) Thread.sleep(lag)
-                if (dead) return
-                if (n < 0) {
-                    to.shutdownOutput()
-                    return
+        val _ =
+            runCatching {
+                while (true) {
+                    val n = input.read(buffer)
+                    if (lag > 0) Thread.sleep(lag)
+                    if (dead) return
+                    if (n < 0) {
+                        to.shutdownOutput()
+                        return
+                    }
+                    to.getOutputStream().write(buffer, 0, n)
                 }
-                to.getOutputStream().write(buffer, 0, n)
             }
-        }
     }
 
     /** The group goes away: nothing held is delivered, and both ends see a reset. */
     fun cut() {
         dead = true
-        runCatching { server?.close() }
+        val _ = runCatching { server?.close() }
         sockets.forEach { s ->
-            runCatching {
-                s.setSoLinger(true, 0)
-                s.close()
-            }
+            val _ =
+                runCatching {
+                    s.setSoLinger(true, 0)
+                    s.close()
+                }
         }
     }
 

@@ -168,7 +168,7 @@ object AudioFixtures {
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
             }
         } finally {
-            runCatching { codec.stop() }
+            val _ = runCatching { codec.stop() }
             codec.release()
         }
     }

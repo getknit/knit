@@ -407,7 +407,7 @@ class SealedLinkHandshakeTest {
     }
 
     private fun closePipes(vararg streams: Closeable) {
-        streams.forEach { runCatching { it.close() } }
+        streams.forEach { val _ = runCatching { it.close() } }
     }
 
     /** [bytes], then a read timeout, as a Wi-Fi Aware `soTimeout` cuts a read. */

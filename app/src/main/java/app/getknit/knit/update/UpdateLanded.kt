@@ -41,7 +41,7 @@ object UpdateLanded {
         if (!ours(pending, BuildConfig.VERSION_CODE.toLong(), now)) return
         val launch =
             context.packageManager.getLaunchIntentForPackage(context.packageName)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) ?: return
-        runCatching { context.startActivity(launch) }
+        val _ = runCatching { context.startActivity(launch) }
         notifyUpdated(context, launch)
     }
 
@@ -62,6 +62,6 @@ object UpdateLanded {
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .build()
-        runCatching { manager.notify(TAG_UPDATED, ID_UPDATED, notification) }
+        val _ = runCatching { manager.notify(TAG_UPDATED, ID_UPDATED, notification) }
     }
 }

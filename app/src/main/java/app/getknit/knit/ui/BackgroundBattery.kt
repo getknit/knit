@@ -61,5 +61,5 @@ fun requestIgnoreBatteryOptimizations(context: Context) {
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
             "package:${context.packageName}".toUri(),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
+    val _ = runCatching { context.startActivity(intent) }
 }

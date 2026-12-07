@@ -364,7 +364,7 @@ fun launchCrashShareChooser(
             // Knit itself is left out (#287): this file is on Knit's own provider, which the chat refuses on a
             // URI's word (ADR 2026-11.vdx4). Send in a chat hands the same bytes over in process instead.
             .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
-    runCatching { context.startActivity(chooser) }
+    val _ = runCatching { context.startActivity(chooser) }
 }
 
 private const val CLIP_LABEL = "crash log"

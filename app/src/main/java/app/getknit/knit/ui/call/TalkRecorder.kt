@@ -219,7 +219,7 @@ internal class TalkRecorder(
         val burst = Burst(vox = false)
         if (codec != null) press.attach(Encoding(burst, codec, accepted = true, held = null))
         if (codec != null && launch(press)) return burst
-        runCatching { codec?.release() }
+        val _ = runCatching { codec?.release() }
         input.close()
         return null
     }
@@ -592,8 +592,8 @@ internal class TalkRecorder(
             ) {
                 Log.w(TAG, "walkie encoder flush failed: ${x.javaClass.simpleName}: ${x.message}")
             } finally {
-                runCatching { e.codec.stop() }
-                runCatching { e.codec.release() }
+                val _ = runCatching { e.codec.stop() }
+                val _ = runCatching { e.codec.release() }
                 e.burst.channel.close()
                 e.burst.done.complete(kept)
             }
@@ -630,8 +630,8 @@ internal class TalkRecorder(
         }
 
         private fun close() {
-            runCatching { end(keep = true) }
-            runCatching { spare?.release() }
+            val _ = runCatching { end(keep = true) }
+            val _ = runCatching { spare?.release() }
             spare = null
             if (monitor == null) deadRoute(input, headset, samples, burstPeak)
             input.close()
@@ -751,9 +751,9 @@ internal class TalkRecorder(
 
         // The effect first: it is attached to the record's session, and outliving it leaks the native effect.
         override fun close() {
-            runCatching { effect?.release() }
-            runCatching { record.stop() }
-            runCatching { record.release() }
+            val _ = runCatching { effect?.release() }
+            val _ = runCatching { record.stop() }
+            val _ = runCatching { record.release() }
         }
     }
 
@@ -779,7 +779,7 @@ internal class TalkRecorder(
         }
 
         override fun close() {
-            runCatching { input.close() }
+            val _ = runCatching { input.close() }
         }
     }
 
@@ -811,7 +811,7 @@ internal class TalkRecorder(
                     )
                 }.getOrNull() ?: continue
             if (record.state == AudioRecord.STATE_INITIALIZED) {
-                runCatching { record.startRecording() }
+                val _ = runCatching { record.startRecording() }
                 if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     val effect = suppressorOn(record, source)
                     lastSource = source
@@ -823,7 +823,7 @@ internal class TalkRecorder(
                     return Microphone(record, effect, source)
                 }
             }
-            runCatching { record.release() }
+            val _ = runCatching { record.release() }
         }
         Log.w(TAG, "walkie microphone would not open")
         return null
@@ -853,7 +853,9 @@ internal class TalkRecorder(
         }
         val effect = runCatching { NoiseSuppressor.create(record.audioSessionId) }.getOrNull()
         val on = effect != null && runCatching { effect.setEnabled(true) == NoiseSuppressor.SUCCESS && effect.enabled }.getOrDefault(false)
-        if (!on) runCatching { effect?.release() }
+        if (!on) {
+            val _ = runCatching { effect?.release() }
+        }
         suppressor = if (on) "on" else "refused"
         return effect.takeIf { on }
     }

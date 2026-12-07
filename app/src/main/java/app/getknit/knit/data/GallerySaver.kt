@@ -140,7 +140,7 @@ class GallerySaver(
                         ?: error("null output stream for $uri")
                 }.onFailure { Log.w(TAG, "Failed writing $displayName to $relativePath", it) }.isSuccess
             if (!written) {
-                runCatching { resolver.delete(uri, null, null) } // drop the orphaned pending row
+                val _ = runCatching { resolver.delete(uri, null, null) } // drop the orphaned pending row
                 return@withContext false
             }
             values.clear()

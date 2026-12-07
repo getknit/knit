@@ -1551,7 +1551,7 @@ class BluetoothMeshTransport internal constructor(
     /** Closes [ss] (a throwaway, a server whose grace ended, every server at teardown) and ends its accept loop. */
     private fun closeServerSocket(ss: BluetoothServerSocket) {
         acceptJobs.remove(ss)?.cancel()
-        runCatching { ss.close() } // what ends a blocked accept(): a cancel does not
+        val _ = runCatching { ss.close() } // what ends a blocked accept(): a cancel does not
     }
 
     private fun startAccepting(ss: BluetoothServerSocket) {
@@ -1869,7 +1869,7 @@ class BluetoothMeshTransport internal constructor(
      * the worker, never under the engine's lock from here, never a mint of ours.
      */
     private fun requestKeyPass() {
-        runCatching { keyPassRequester() }
+        val _ = runCatching { keyPassRequester() }
     }
 
     /** The Coded set's interval now: fast while a fast window runs ([codedFast]), else the resting one. */
@@ -4157,18 +4157,18 @@ class BluetoothMeshTransport internal constructor(
                         val cause = TimeoutException("connect watchdog ${timeoutMs}ms")
                         failConnect(dialKey, ConnectFailReason.TIMEOUT, startedAt, cause, device, dial = dial)
                     }
-                    runCatching { socket.close() } // may block until the native connect unwinds; the slot is already freed
+                    val _ = runCatching { socket.close() } // may block until the native connect unwinds; the slot is already freed
                 }
             val connectErr = runCatching { socket.connect() }.exceptionOrNull()
             if (!settled.compareAndSet(false, true)) {
                 // The watchdog already timed this attempt out and released the slot; just tidy up and stop.
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 armUnlinked(device, named) // only if its ACL came up after all
                 return@launch
             }
             watchdog.cancel()
             if (connectErr != null) {
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 failConnect(dialKey, ConnectFailClassifier.classify(connectErr), startedAt, connectErr, device, dial = dial)
                 return@launch armUnlinked(device, named) // only if its ACL came up: a refused channel
             }
@@ -4485,7 +4485,9 @@ class BluetoothMeshTransport internal constructor(
         val job =
             scope.launch {
                 elapsedWait.sleep(ms)
-                if (settled.compareAndSet(false, true)) runCatching { socket.close() }
+                if (settled.compareAndSet(false, true)) {
+                    val _ = runCatching { socket.close() }
+                }
             }
         return Cut(settled, job)
     }
@@ -5723,7 +5725,7 @@ class BluetoothMeshTransport internal constructor(
 
     private fun unregisterAvailability() {
         if (!availabilityRegistered) return
-        runCatching { appContext.unregisterReceiver(availabilityReceiver) }
+        val _ = runCatching { appContext.unregisterReceiver(availabilityReceiver) }
         availabilityRegistered = false
     }
 
@@ -5787,7 +5789,7 @@ class BluetoothMeshTransport internal constructor(
 
     private fun unregisterAclEdges() {
         if (!aclEdgesRegistered) return
-        runCatching { appContext.unregisterReceiver(aclEdgeReceiver) }
+        val _ = runCatching { appContext.unregisterReceiver(aclEdgeReceiver) }
         aclEdgesRegistered = false
     }
 
@@ -5824,7 +5826,7 @@ class BluetoothMeshTransport internal constructor(
 
     private fun unregisterTimeChanges() {
         if (!timeRegistered) return
-        runCatching { appContext.unregisterReceiver(timeReceiver) }
+        val _ = runCatching { appContext.unregisterReceiver(timeReceiver) }
         timeRegistered = false
     }
 

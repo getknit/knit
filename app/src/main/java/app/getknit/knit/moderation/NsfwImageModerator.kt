@@ -98,7 +98,7 @@ class NsfwImageModerator(
     private fun loadAndProbe(): Loaded? =
         runCatching {
             loadInterpreter()?.also {
-                runCatching { infer(it.interpreter, createBitmap(1, 1)) }
+                val _ = runCatching { infer(it.interpreter, createBitmap(1, 1)) }
             }
         }.getOrNull()
 

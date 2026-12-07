@@ -113,7 +113,9 @@ internal class BleScanner(
 
     fun stop() {
         val s = active ?: return
-        if (scanning) runCatching { s.stopScan(callback) }
+        if (scanning) {
+            val _ = runCatching { s.stopScan(callback) }
+        }
         scanning = false
         active = null
     }

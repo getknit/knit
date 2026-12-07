@@ -600,7 +600,7 @@ internal class OrphanAclPolicy<D>(
     ) {
         val it = keys.iterator()
         while (keys.size > max && it.hasNext()) {
-            it.next()
+            val _ = it.next()
             it.remove()
         }
     }

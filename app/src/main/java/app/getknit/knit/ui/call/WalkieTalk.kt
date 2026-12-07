@@ -995,7 +995,7 @@ internal class WalkieTalk(
         tag: Int,
         report: TalkReport,
     ) {
-        send(peerId, TalkWire.encodeReport(tag, report), peerTicketed(), castToo())
+        val _ = send(peerId, TalkWire.encodeReport(tag, report), peerTicketed(), castToo())
         log("walkie: reported burst ${report.b}: ${report.radio} its own way (radios or direct link), ${report.relay} through the relay")
     }
 

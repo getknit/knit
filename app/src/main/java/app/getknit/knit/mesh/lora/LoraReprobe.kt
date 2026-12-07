@@ -50,7 +50,7 @@ internal class LoraReprobe(
         recipientId: String,
         now: Long,
     ) {
-        tracked.getOrPut(recipientId) { Entry(recipientId, now + baseMs, baseMs) }
+        val _ = tracked.getOrPut(recipientId) { Entry(recipientId, now + baseMs, baseMs) }
     }
 
     /** The peers due a re-probe at [now], soonest first. */

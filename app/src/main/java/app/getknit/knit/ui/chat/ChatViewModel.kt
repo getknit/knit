@@ -3884,7 +3884,7 @@ class ChatViewModel(
 
     init {
         // A covered photo's copy for a transfer is kept no longer than a week, even if no photo has been sent since.
-        if (FACE_REDACTION_WIRED) viewModelScope.launch(Dispatchers.IO) { runCatching { CoveredCopies.prune(context.cacheDir) } }
+        if (FACE_REDACTION_WIRED) viewModelScope.launch(Dispatchers.IO) { val _ = runCatching { CoveredCopies.prune(context.cacheDir) } }
     }
 
     /**

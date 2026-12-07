@@ -248,7 +248,11 @@ class BlePresenceTracker(
         if (s.coded) entry.lastCodedClock = clock
         // [note] has already folded this hit into rssi1m. A weak 1M hit, like a Coded one, only seeds a missing mark.
         val strongOneM = !s.coded && (entry.rssi1m ?: Double.NEGATIVE_INFINITY) >= oneMWeakDbm()
-        if (strongOneM) oneMMarks[s.nodeId] = clock else oneMMarks.getOrPut(s.nodeId) { clock }
+        if (strongOneM) {
+            oneMMarks[s.nodeId] = clock
+        } else {
+            val _ = oneMMarks.getOrPut(s.nodeId) { clock }
+        }
     }
 
     @Synchronized

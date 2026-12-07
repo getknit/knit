@@ -661,7 +661,7 @@ private class WebRtcSession(
             } finally {
                 if (!ready) {
                     pc.dispose()
-                    runCatching { track.dispose() }
+                    val _ = runCatching { track.dispose() }
                     source.dispose()
                 }
             }

@@ -295,7 +295,7 @@ object VoiceAudio {
             Log.w(TAG, "voice duration read failed: ${e.javaClass.simpleName}")
             null
         } finally {
-            runCatching { extractor.release() }
+            val _ = runCatching { extractor.release() }
         }
     }
 
@@ -408,9 +408,9 @@ object VoiceAudio {
             Log.w(TAG, "voice waveform decode failed: ${e.javaClass.simpleName}")
             return decoded
         } finally {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            runCatching { extractor.release() }
+            val _ = runCatching { codec?.stop() }
+            val _ = runCatching { codec?.release() }
+            val _ = runCatching { extractor.release() }
         }
     }
 }

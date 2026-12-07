@@ -234,7 +234,7 @@ private class RfcommRead(
             val watchdog =
                 launch {
                     delay(TIMEOUT_MS)
-                    runCatching { socket.close() }
+                    val _ = runCatching { socket.close() }
                 }
             try {
                 socket.connect()
@@ -243,7 +243,7 @@ private class RfcommRead(
                 null
             } finally {
                 watchdog.cancel()
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
             }
         }
 
@@ -328,10 +328,11 @@ private class OneShotRead(
                 value.await()
             }
         } finally {
-            runCatching {
-                gatt.disconnect()
-                gatt.close()
-            }
+            val _ =
+                runCatching {
+                    gatt.disconnect()
+                    gatt.close()
+                }
         }
     }
 

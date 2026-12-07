@@ -19,8 +19,8 @@ internal class StreamLink(
     constructor(bytes: ByteArray, output: OutputStream) : this(BufferedInputStream(ByteArrayInputStream(bytes)), output)
 
     override fun close() {
-        runCatching { input.close() }
-        runCatching { output.close() }
+        val _ = runCatching { input.close() }
+        val _ = runCatching { output.close() }
     }
 }
 

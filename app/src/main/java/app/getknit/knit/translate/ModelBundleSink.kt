@@ -63,7 +63,7 @@ class ModelBundleSink(
 
     override suspend fun discard() {
         withContext(Dispatchers.IO) {
-            runCatching { splitter?.close() }
+            val _ = runCatching { splitter?.close() }
             stage.deleteRecursively()
         }
         release(stage)

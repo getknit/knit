@@ -143,7 +143,7 @@ class ModelLease<T : Any>(
 
     /** Under [mutex]. A close that throws still drops the engine: holding a broken one helps nobody. */
     private fun release(current: T) {
-        runCatching { close(current) }
+        val _ = runCatching { close(current) }
         engine = null
         loaded = false
     }

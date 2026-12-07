@@ -310,8 +310,12 @@ internal class ConversationShortcuts(
                 "shortcuts: remove ${plan.remove.size}, disable ${plan.disable.size}, " +
                     "enable ${plan.enable.size}, update ${plan.update.size}",
             )
-            if (plan.remove.isNotEmpty()) runCatching { store.removeLive(plan.remove) }
-            if (plan.disable.isNotEmpty()) runCatching { store.disable(plan.disable, context.getString(R.string.chat_gone)) }
+            if (plan.remove.isNotEmpty()) {
+                val _ = runCatching { store.removeLive(plan.remove) }
+            }
+            if (plan.disable.isNotEmpty()) {
+                val _ = runCatching { store.disable(plan.disable, context.getString(R.string.chat_gone)) }
+            }
 
             fun shortcuts(ids: List<String>) =
                 ids.mapNotNull { id ->
@@ -319,7 +323,9 @@ internal class ConversationShortcuts(
                         build(it.conversation, it.title, avatarOf(it.conversation, it.title))
                     }
                 }
-            if (plan.enable.isNotEmpty()) runCatching { store.enable(shortcuts(plan.enable)) }
+            if (plan.enable.isNotEmpty()) {
+                val _ = runCatching { store.enable(shortcuts(plan.enable)) }
+            }
             plan.update.isEmpty() || runCatching { store.update(shortcuts(plan.update)) }.getOrDefault(false)
         }
     }
@@ -331,13 +337,15 @@ internal class ConversationShortcuts(
     fun forget(conversationIds: List<String>) {
         if (conversationIds.isEmpty()) return
         synchronized(lock) {
-            runCatching { store.removeLive(conversationIds) }
+            val _ = runCatching { store.removeLive(conversationIds) }
             val pinned =
                 runCatching { store.read() }
                     .getOrDefault(emptyList())
                     .filter { it.id in conversationIds && it.pinned && it.enabled }
                     .map { it.id }
-            if (pinned.isNotEmpty()) runCatching { store.disable(pinned, context.getString(R.string.chat_gone)) }
+            if (pinned.isNotEmpty()) {
+                val _ = runCatching { store.disable(pinned, context.getString(R.string.chat_gone)) }
+            }
         }
     }
 
@@ -393,11 +401,12 @@ internal class ConversationShortcuts(
          * without a Koin graph.
          */
         fun wipeAll(context: Context) {
-            runCatching {
-                val ids = ShortcutManagerCompat.getShortcuts(context, MATCH_ALL).map { it.id }
-                ShortcutManagerCompat.removeAllDynamicShortcuts(context)
-                if (ids.isNotEmpty()) ShortcutManagerCompat.removeLongLivedShortcuts(context, ids)
-            }
+            val _ =
+                runCatching {
+                    val ids = ShortcutManagerCompat.getShortcuts(context, MATCH_ALL).map { it.id }
+                    ShortcutManagerCompat.removeAllDynamicShortcuts(context)
+                    if (ids.isNotEmpty()) ShortcutManagerCompat.removeLongLivedShortcuts(context, ids)
+                }
         }
     }
 }

@@ -91,13 +91,13 @@ class VoiceRecorder(
                 startedAt = System.currentTimeMillis()
                 return true
             }
-            runCatching { rec.release() }
+            val _ = runCatching { rec.release() }
         }
 
         Log.w(TAG, "voice recorder failed to start on every audio source")
         job.cancel()
-        runCatching { write.close() }
-        runCatching { read.close() }
+        val _ = runCatching { write.close() }
+        val _ = runCatching { read.close() }
         return false
     }
 
@@ -146,7 +146,7 @@ class VoiceRecorder(
     fun cancel() {
         // reset() rather than stop(): stop() on a capture too short to have encoded a frame throws, and
         // there is nothing here worth throwing about — the bytes are being dropped either way.
-        runCatching { recorder?.reset() }
+        val _ = runCatching { recorder?.reset() }
         release()
         drain?.cancel()
         drain = null
@@ -242,10 +242,10 @@ class VoiceRecorder(
      * of the very calls that might have thrown, so a second failure here must not mask the first.
      */
     private fun release() {
-        runCatching { recorder?.release() }
+        val _ = runCatching { recorder?.release() }
         recorder = null
         // Closing the write side signals EOF to the drain; the read side is owned by AutoCloseInputStream.
-        runCatching { writeSide?.close() }
+        val _ = runCatching { writeSide?.close() }
         writeSide = null
         readSide = null
     }

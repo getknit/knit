@@ -1888,7 +1888,7 @@ class BlobHolderQueryTest {
             val c = nodes[2]
             val d = nodes[3]
             val e = nodes[4]
-            nodes.zipWithNext { x, y -> x.transport.connect(y.transport) }
+            val _ = nodes.zipWithNext { x, y -> x.transport.connect(y.transport) }
             val hash = sha256Hex(picture())
 
             a.exchange.want(hash)

@@ -1160,7 +1160,7 @@ class MeshcoreHooksTest {
             val bob = edKey()
             val map = holders("bob" to bob)
             hooks.onBoardMap(map)
-            (hooks.teachKey("bob", map.getValue("bob"), own, 0) as KeyTeach.Write).write()
+            val _ = (hooks.teachKey("bob", map.getValue("bob"), own, 0) as KeyTeach.Write).write()
             hooks.teachKey("bob", map.getValue("bob"), own, 0)
             hooks.onBoardMap(emptyMap())
             val everything =

@@ -764,7 +764,7 @@ class FakeSpool(
             val scopeHex = hex(scope)
             subscribed.add(scopeHex)
             subscribedScopes.add(scopeHex)
-            scopes.getOrPut(scopeHex) { ScopeState() }
+            val _ = scopes.getOrPut(scopeHex) { ScopeState() }
             emit(SpoolCodec.encode(digestFor(scope)))
         }
 

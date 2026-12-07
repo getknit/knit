@@ -59,7 +59,7 @@ class PowerMonitor(
     }
 
     fun stop() {
-        runCatching { appContext.unregisterReceiver(receiver) }
+        val _ = runCatching { appContext.unregisterReceiver(receiver) }
     }
 
     /** Reads current interactivity and a sticky battery snapshot so the state is correct immediately. */

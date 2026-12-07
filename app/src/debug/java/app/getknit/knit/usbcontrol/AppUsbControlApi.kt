@@ -327,7 +327,7 @@ internal class AppUsbControlApi :
         emoji: String?,
     ): JsonObject {
         // Hidden from every read when its sender is blocked, so hidden here too.
-        messages.find(id)?.takeIf { it.senderId !in blocked() } ?: fail(Codes.NOT_FOUND, "no such message")
+        val _ = messages.find(id)?.takeIf { it.senderId !in blocked() } ?: fail(Codes.NOT_FOUND, "no such message")
         val current = reactions.currentEmoji(id, identity.nodeId())
         // The send toggles, as the screen's tap does: our own emoji again takes it off.
         val toggle = emoji ?: current

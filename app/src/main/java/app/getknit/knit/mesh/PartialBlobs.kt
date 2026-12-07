@@ -274,7 +274,7 @@ class PartialBlobs(
         if (moved) {
             entries.remove(hash)
             entries[hash] = Entry(dest, length, now())
-            epochs.getOrPut(hash) { nextEpoch++ }
+            val _ = epochs.getOrPut(hash) { nextEpoch++ }
             log("partial ${hash.take(LOG_HASH)} kept ${length}B")
             evict()
         }

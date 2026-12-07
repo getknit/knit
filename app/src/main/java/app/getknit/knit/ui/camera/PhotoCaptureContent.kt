@@ -128,7 +128,7 @@ private fun CaptureFeed(
 
         onDispose {
             disposed = true
-            runCatching { provider?.unbindAll() }
+            val _ = runCatching { provider?.unbindAll() }
         }
     }
 

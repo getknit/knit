@@ -107,7 +107,7 @@ private fun CameraFeed(
 
         onDispose {
             disposed = true
-            runCatching { provider?.unbindAll() }
+            val _ = runCatching { provider?.unbindAll() }
             analysisExecutor.shutdown()
         }
     }

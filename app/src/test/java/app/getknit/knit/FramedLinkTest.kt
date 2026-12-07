@@ -135,9 +135,9 @@ class FramedLinkTest {
                 // Closed as a socket closes: the writing end too, because a read blocked in PipedInputStream ends only when
                 // its writer closes; closing the reading end leaves it waiting.
                 override fun close() {
-                    runCatching { toLink.close() }
-                    runCatching { linkInput.close() }
-                    runCatching { linkOutput.close() }
+                    val _ = runCatching { toLink.close() }
+                    val _ = runCatching { linkInput.close() }
+                    val _ = runCatching { linkOutput.close() }
                 }
             }
         val callbacks = Recording()
@@ -693,12 +693,13 @@ class FramedLinkTest {
         val chunks = AtomicInteger()
         val reader =
             Thread {
-                runCatching {
-                    while (true) {
-                        val rec = LinkFraming.read(h.fromLink) ?: break
-                        if (rec.type == LinkFraming.Type.FILE_CHUNK) chunks.incrementAndGet()
+                val _ =
+                    runCatching {
+                        while (true) {
+                            val rec = LinkFraming.read(h.fromLink) ?: break
+                            if (rec.type == LinkFraming.Type.FILE_CHUNK) chunks.incrementAndGet()
+                        }
                     }
-                }
             }.apply { start() }
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         while (System.nanoTime() < end) {
@@ -1309,7 +1310,7 @@ class FramedLinkTest {
                 override val output: OutputStream = linkOutput
 
                 override fun close() {
-                    runCatching { linkOutput.close() } // the input stays readable, as a buffered one does
+                    val _ = runCatching { linkOutput.close() } // the input stays readable, as a buffered one does
                 }
             }
         val callbacks = Recording()

@@ -141,7 +141,7 @@ class BluetoothAudioMonitor(
             ) {
                 // A proxy that lands after stop() is let go at once rather than leaked.
                 if (!registered) {
-                    runCatching { adapter?.closeProfileProxy(profile, proxy) }
+                    val _ = runCatching { adapter?.closeProfileProxy(profile, proxy) }
                     return
                 }
                 when (profile) {
@@ -265,14 +265,18 @@ class BluetoothAudioMonitor(
     fun stop() {
         if (!registered) return
         registered = false
-        if (a2dpRegistered) runCatching { appContext.unregisterReceiver(a2dpReceiver) }
-        if (headsetRegistered) runCatching { appContext.unregisterReceiver(headsetReceiver) }
+        if (a2dpRegistered) {
+            val _ = runCatching { appContext.unregisterReceiver(a2dpReceiver) }
+        }
+        if (headsetRegistered) {
+            val _ = runCatching { appContext.unregisterReceiver(headsetReceiver) }
+        }
         a2dpRegistered = false
         headsetRegistered = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) callWatch?.stop()
         callWatch = null
-        a2dpProxy?.let { p -> runCatching { adapter?.closeProfileProxy(BluetoothProfile.A2DP, p) } }
-        headsetProxy?.let { p -> runCatching { adapter?.closeProfileProxy(BluetoothProfile.HEADSET, p) } }
+        a2dpProxy?.let { p -> val _ = runCatching { adapter?.closeProfileProxy(BluetoothProfile.A2DP, p) } }
+        headsetProxy?.let { p -> val _ = runCatching { adapter?.closeProfileProxy(BluetoothProfile.HEADSET, p) } }
         a2dpProxy = null
         headsetProxy = null
         connected = false
@@ -354,8 +358,12 @@ class BluetoothAudioMonitor(
         }
 
         fun stop() {
-            if (deviceAdded) runCatching { am.removeOnCommunicationDeviceChangedListener(deviceListener) }
-            if (modeAdded) runCatching { am.removeOnModeChangedListener(modeListener) }
+            if (deviceAdded) {
+                val _ = runCatching { am.removeOnCommunicationDeviceChangedListener(deviceListener) }
+            }
+            if (modeAdded) {
+                val _ = runCatching { am.removeOnModeChangedListener(modeListener) }
+            }
             deviceAdded = false
             modeAdded = false
         }

@@ -39,7 +39,7 @@ internal class BluetoothSocketLink(
     override val output: OutputStream by lazy { SegmentingOutputStream(stamps.output(socket.outputStream), txChunk) }
 
     override fun close() {
-        runCatching { socket.close() }
+        val _ = runCatching { socket.close() }
     }
 
     private companion object {

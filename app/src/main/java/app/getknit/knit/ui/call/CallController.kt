@@ -221,6 +221,6 @@ internal object CallNotifications {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             return
         }
-        runCatching { manager.notify(tag, ID, notification) }
+        val _ = runCatching { manager.notify(tag, ID, notification) }
     }
 }

@@ -69,7 +69,7 @@ class AndroidDeviceKeystore(
                     try {
                         generate(alias, strongBox = true)
                     } catch (_: Exception) {
-                        runCatching { keyStore().deleteEntry(alias) }
+                        val _ = runCatching { keyStore().deleteEntry(alias) }
                         generate(alias, strongBox = false)
                     }
                 } else {

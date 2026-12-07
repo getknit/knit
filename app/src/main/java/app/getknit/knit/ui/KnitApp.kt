@@ -741,13 +741,13 @@ fun KnitApp(startRoute: String? = null) {
                     val listEntry =
                         remember(backStackEntry) { runCatching { navController.getBackStackEntry(Routes.INTERNET_RELAYS) }.getOrNull() }
                     if (relayKey == null || listEntry == null) {
-                        LaunchedEffect(Unit) { leave() }
+                        LaunchedEffect(Unit) { val _ = leave() }
                         return@composable
                     }
                     RelayDetailScreen(
                         relayKey = relayKey,
                         viewModel = koinViewModel(viewModelStoreOwner = listEntry),
-                        onBack = { leave() },
+                        onBack = { val _ = leave() },
                     )
                 }
             }

@@ -201,7 +201,7 @@ internal class WearStatusServer(
             close()
         }
         if (receiverRegistered) {
-            runCatching { appContext.unregisterReceiver(stateReceiver) }
+            val _ = runCatching { appContext.unregisterReceiver(stateReceiver) }
             receiverRegistered = false
         }
         inputs = null
@@ -265,7 +265,7 @@ internal class WearStatusServer(
             if (wantAdvert) startAdvert()
         } else {
             Log.w(TAG, "addService refused")
-            runCatching { opened.close() }
+            val _ = runCatching { opened.close() }
         }
     }
 
@@ -274,15 +274,16 @@ internal class WearStatusServer(
         stopAdvert()
         rfcomm?.let {
             rfcomm = null
-            runCatching { it.close() } // unblocks the accept loop
+            val _ = runCatching { it.close() } // unblocks the accept loop
             Log.i(TAG, "status RFCOMM closed")
         }
         val s = server ?: return
         server = null
-        runCatching {
-            s.clearServices()
-            s.close()
-        }
+        val _ =
+            runCatching {
+                s.clearServices()
+                s.close()
+            }
         Log.i(TAG, "status service closed")
     }
 
@@ -303,7 +304,7 @@ internal class WearStatusServer(
             scope.launch {
                 // stretches: a 3 s bound on a watch that never closes; a late close holds one socket longer.
                 delay(LINGER_MS)
-                runCatching { client.close() }
+                val _ = runCatching { client.close() }
             }
         try {
             if (client.remoteDevice.bondState != BluetoothDevice.BOND_BONDED) {
@@ -323,7 +324,7 @@ internal class WearStatusServer(
             // The watch closed (the normal end) or the linger did.
         } finally {
             linger.cancel()
-            runCatching { client.close() }
+            val _ = runCatching { client.close() }
         }
     }
 
@@ -356,7 +357,7 @@ internal class WearStatusServer(
     private fun stopAdvert() {
         val adv = advertiser ?: return
         advertiser = null
-        runCatching { adv.stopAdvertisingSet(advertCallback) }
+        val _ = runCatching { adv.stopAdvertisingSet(advertCallback) }
         Log.i(TAG, "pause advert down")
     }
 
@@ -390,7 +391,7 @@ internal class WearStatusServer(
                         snapshot = ::snapshot,
                     )
                 if (status != BluetoothGatt.GATT_SUCCESS) Log.d(TAG, "read refused: $status")
-                runCatching { s.sendResponse(device, requestId, status, offset, value) }
+                val _ = runCatching { s.sendResponse(device, requestId, status, offset, value) }
             }
         }
 

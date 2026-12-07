@@ -35,7 +35,7 @@ class GallerySaverInstrumentedTest {
     @After
     fun tearDown() {
         for (collection in listOf(AUDIO, IMAGES)) {
-            rowsNamedLike(collection, "%$run%").forEach { runCatching { context.contentResolver.delete(it, null, null) } }
+            rowsNamedLike(collection, "%$run%").forEach { val _ = runCatching { context.contentResolver.delete(it, null, null) } }
         }
     }
 

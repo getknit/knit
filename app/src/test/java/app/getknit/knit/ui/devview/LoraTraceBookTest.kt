@@ -246,7 +246,7 @@ class LoraTraceBookTest {
             listOf(
                 run { i -> book.note("id-${i % 40}", if (i % 2 == 0) heard(i.toLong()) else aired(i.toLong(), handle = i.toLong())) },
                 run { i -> book.noteByHandle(i.toLong(), ended(i.toLong())) },
-                run { i -> book.of("id-${i % 40}")?.events?.size },
+                run { i -> val _ = book.of("id-${i % 40}")?.events?.size },
             )
         start.countDown()
         writers.forEach { it.get(30, TimeUnit.SECONDS) }

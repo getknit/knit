@@ -44,7 +44,7 @@ class SlimtEngine(
         fun <T> on(block: () -> T): T = thread.submit(Callable(block)).get()
 
         fun free() {
-            runCatching { on { TranslateJni.nativeFree(handle) } }
+            val _ = runCatching { on { TranslateJni.nativeFree(handle) } }
             thread.shutdown()
         }
     }

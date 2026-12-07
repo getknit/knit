@@ -502,7 +502,7 @@ class ScopeSync(
      */
     private suspend fun loadUploads() {
         if (uploadsLoaded) return
-        runCatching { uploads.expire(clock()) }
+        val _ = runCatching { uploads.expire(clock()) }
         val stored =
             runCatching { uploads.load(clock()) }.getOrElse { e ->
                 log("uploads ledger unreadable: ${e.javaClass.simpleName}")
@@ -520,7 +520,7 @@ class ScopeSync(
      */
     private suspend fun loadAccounted() {
         if (accountedLoaded) return
-        runCatching { accountedLedger.expire(clock()) }
+        val _ = runCatching { accountedLedger.expire(clock()) }
         val stored =
             runCatching { accountedLedger.load(clock()) }.getOrElse { e ->
                 log("accounted ledger unreadable: ${e.javaClass.simpleName}")
@@ -571,14 +571,14 @@ class ScopeSync(
         blobIdHex: String,
     ) {
         synchronized(uploaded) { uploaded[scopeHex]?.remove(blobIdHex) }
-        runCatching { uploads.forget(scopeHex, blobIdHex) }
+        val _ = runCatching { uploads.forget(scopeHex, blobIdHex) }
     }
 
     /** Drops every expired entry of the ledger, in memory and on disk. */
     private suspend fun expireUploads() {
         val now = clock()
         synchronized(uploaded) { uploaded.values.forEach { ids -> ids.values.removeAll { it <= now } } }
-        runCatching { uploads.expire(now) }
+        val _ = runCatching { uploads.expire(now) }
     }
 
     /** Drops the ledger of every scope that was in the last table this process derived and is not in [live]. */
@@ -587,7 +587,7 @@ class ScopeSync(
         lastUploadTable = live
         if (left.isEmpty()) return
         synchronized(uploaded) { uploaded.keys.removeAll(left) }
-        runCatching { uploads.forgetScopes(left) }
+        val _ = runCatching { uploads.forgetScopes(left) }
     }
 
     /** How many entries of the uploads ledger [scopeHex] holds, for the debug bridge. */
@@ -1013,7 +1013,7 @@ class ScopeSync(
         // First, before any early return: with the relays off nothing below runs, and an expired upload row still names
         // a scope and when we relayed into it (removal removes, ADR 2026-09.adgd).
         expireUploads()
-        runCatching { accountedLedger.expire(clock()) }
+        val _ = runCatching { accountedLedger.expire(clock()) }
         val base = urls().toSet()
         val table = if (base.isEmpty()) emptyList() else registry.scopes(clock())
         val wanted = base + table.flatMap { it.spools.orEmpty() }
@@ -3437,7 +3437,7 @@ class ScopeSync(
             val group = scope.groupId
             if (group != null && opened.env.type == FrameType.GROUP_TALK && !groupTalkWanted(group, opened.env.senderId)) return
             if (!canCarry(opened.wire, opened.env)) return
-            deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
+            val _ = deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
         }
 
         /**
@@ -3454,7 +3454,7 @@ class ScopeSync(
             val scope = mine(scopes, conn).firstOrNull { it.idHex == hex(sig.scope) } ?: return
             val opened = ScopeFrames.openSig(scope, selfId(), sig.data) ?: return
             if (!canCarry(opened.wire, opened.env)) return
-            deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
+            val _ = deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
         }
 
         private fun handleScopeError(

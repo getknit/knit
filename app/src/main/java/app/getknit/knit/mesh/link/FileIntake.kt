@@ -93,8 +93,8 @@ internal class FileIntake(
 
         /** Gives the copy up: the prefix closed, the temp deleted. Safe to call more than once. */
         fun abandon() {
-            runCatching { prefix.close() }
-            runCatching { out?.close() }
+            val _ = runCatching { prefix.close() }
+            val _ = runCatching { out?.close() }
             temp.delete()
         }
     }
@@ -294,7 +294,7 @@ internal class FileIntake(
                 dest.delete()
                 error("path escapes cache dir")
             }
-            runCatching { finished.temp.copyTo(dest, overwrite = true) }.onFailure { dest.delete() }.getOrThrow()
+            val _ = runCatching { finished.temp.copyTo(dest, overwrite = true) }.onFailure { dest.delete() }.getOrThrow()
             ReceivedFile(peer, dest.absolutePath, meta.kind, meta.key, meta.mime, resumedFrom = meta.offset)
         }.onFailure {
             log("Failed saving ${meta.kind} from $peer: ${it.message}")
@@ -413,7 +413,7 @@ internal class FileIntake(
     private fun discard() {
         val current = state
         if (current is State.Keeping) {
-            runCatching { current.out.close() }
+            val _ = runCatching { current.out.close() }
             current.temp.delete()
         } else if (current is State.Opening) {
             current.resume.abandon()
@@ -423,7 +423,7 @@ internal class FileIntake(
     }
 
     private fun abort(keeping: State.Keeping) {
-        runCatching { keeping.out.close() }
+        val _ = runCatching { keeping.out.close() }
         keeping.temp.delete()
         skip()
     }

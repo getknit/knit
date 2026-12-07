@@ -64,7 +64,7 @@ class BackupWriter(
             runCatching { storage?.getAllocatableBytes(StorageManager.UUID_DEFAULT) }.getOrNull()
                 ?: context.noBackupFilesDir.usableSpace
         if (room < needed) throw BackupException(BackupProblem.NO_SPACE, "need $needed B free")
-        runCatching { storage?.allocateBytes(StorageManager.UUID_DEFAULT, needed) }
+        val _ = runCatching { storage?.allocateBytes(StorageManager.UUID_DEFAULT, needed) }
         val passphrase = secretBytes(databaseKey.current(), "database passphrase")
         try {
             val nodeId = keystoreRead("identity keys") { identity.nodeId() } // mints the identity if this phone never had one

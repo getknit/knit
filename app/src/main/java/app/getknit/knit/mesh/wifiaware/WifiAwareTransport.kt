@@ -1024,7 +1024,7 @@ class WifiAwareTransport(
     }
 
     private fun closeClaimHooks() {
-        claimHooks.forEach { runCatching { it.close() } }
+        claimHooks.forEach { val _ = runCatching { it.close() } }
         claimHooks = emptyList()
     }
 
@@ -1371,9 +1371,9 @@ class WifiAwareTransport(
         peers.keys.toList().forEach { teardownPeer(it) }
         landing.clear()
         stopResponder()
-        runCatching { publishSession?.close() }
-        runCatching { subscribeSession?.close() }
-        runCatching { session?.close() }
+        val _ = runCatching { publishSession?.close() }
+        val _ = runCatching { subscribeSession?.close() }
+        val _ = runCatching { session?.close() }
         publishSession = null
         subscribeSession = null
         session = null
@@ -1436,9 +1436,9 @@ class WifiAwareTransport(
         onHandler {
             ++attachGen
             stopResponder()
-            runCatching { publishSession?.close() }
-            runCatching { subscribeSession?.close() }
-            runCatching { session?.close() }
+            val _ = runCatching { publishSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
+            val _ = runCatching { session?.close() }
             publishSession = null
             subscribeSession = null
             session = null
@@ -1495,9 +1495,9 @@ class WifiAwareTransport(
         onHandler {
             peers.keys.toList().forEach { teardownPeer(it) }
             stopResponder()
-            runCatching { publishSession?.close() }
-            runCatching { subscribeSession?.close() }
-            runCatching { session?.close() }
+            val _ = runCatching { publishSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
+            val _ = runCatching { session?.close() }
             publishSession = null
             subscribeSession = null
             session = null
@@ -1814,7 +1814,7 @@ class WifiAwareTransport(
                         attaching.set(false)
                         noteAttachSucceeded() // before the supersede check: the radio opened, which is all that counts
                         if (gen != attachGen || session != null) { // superseded by a newer attach — never orphan it
-                            runCatching { newSession.close() }
+                            val _ = runCatching { newSession.close() }
                             return
                         }
                         session = newSession
@@ -1939,7 +1939,7 @@ class WifiAwareTransport(
     ) {
         attachAbandoned = true
         Log.e(TAG, "$why; no further attaches", cause)
-        scope.launch { runCatching { attachJournal.setAwareGiveUpStamp(giveUpStamp) } }
+        scope.launch { val _ = runCatching { attachJournal.setAwareGiveUpStamp(giveUpStamp) } }
         refreshAwareEvidence() // "won't run here": the advert's flag goes up with the give-up
     }
 
@@ -1960,7 +1960,7 @@ class WifiAwareTransport(
     private fun noteAttachSucceeded() {
         clearAttachBackoff()
         attachFailTotal = 0
-        scope.launch { runCatching { attachJournal.setAwareGiveUpStamp("") } }
+        scope.launch { val _ = runCatching { attachJournal.setAwareGiveUpStamp("") } }
     }
 
     private fun startPublish(gen: Int) {
@@ -1972,7 +1972,7 @@ class WifiAwareTransport(
             object : DiscoverySessionCallback() {
                 override fun onPublishStarted(publish: PublishDiscoverySession) {
                     if (gen != attachGen) {
-                        runCatching { publish.close() }
+                        val _ = runCatching { publish.close() }
                         return
                     }
                     publishSession = publish
@@ -2124,7 +2124,7 @@ class WifiAwareTransport(
             if (offScreenBlocked) return@onHandler // keep whatever subscribe survived; the re-file would only throw
             synchronized(lock) { discovered.clear() }
             forgetSendsOn(subscribeSession)
-            runCatching { subscribeSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
             subscribeSession = null
             startSubscribe()
         }
@@ -2187,9 +2187,9 @@ class WifiAwareTransport(
         reattaching.set(false)
         offScreenBlocked = false
         ++attachGen // invalidate any in-flight discovery callbacks from the dead generation
-        runCatching { publishSession?.close() }
-        runCatching { subscribeSession?.close() }
-        runCatching { session?.close() }
+        val _ = runCatching { publishSession?.close() }
+        val _ = runCatching { subscribeSession?.close() }
+        val _ = runCatching { session?.close() }
         session = null
         publishSession = null
         subscribeSession = null
@@ -2217,9 +2217,9 @@ class WifiAwareTransport(
             if (!reattaching.compareAndSet(false, true)) return@onHandler // collapse concurrent re-attach triggers
             Log.w(TAG, "re-attaching to recover wedged discovery/responder")
             stopResponder()
-            runCatching { publishSession?.close() }
-            runCatching { subscribeSession?.close() }
-            runCatching { session?.close() }
+            val _ = runCatching { publishSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
+            val _ = runCatching { session?.close() }
             publishSession = null
             subscribeSession = null
             session = null
@@ -2401,9 +2401,9 @@ class WifiAwareTransport(
             // flight from the generation we are tearing down must not repopulate the map we just cleared.
             ++attachGen
             synchronized(lock) { discovered.clear() }
-            runCatching { publishSession?.close() }
-            runCatching { subscribeSession?.close() }
-            runCatching { session?.close() }
+            val _ = runCatching { publishSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
+            val _ = runCatching { session?.close() }
             publishSession = null
             subscribeSession = null
             session = null
@@ -2572,9 +2572,9 @@ class WifiAwareTransport(
                 discovered.clear() // handles die with their sessions (ADR 2026-09.9dnk)
                 accepting = 0
             }
-            runCatching { publishSession?.close() }
-            runCatching { subscribeSession?.close() }
-            runCatching { session?.close() }
+            val _ = runCatching { publishSession?.close() }
+            val _ = runCatching { subscribeSession?.close() }
+            val _ = runCatching { session?.close() }
             publishSession = null
             subscribeSession = null
             session = null
@@ -3863,9 +3863,9 @@ class WifiAwareTransport(
             runCatching { network.socketFactory.createSocket(ip, port) }.getOrNull()
                 ?: return failConnect(peerNodeId, cb, staleHandle = false) // NDP came up; socket issue, not a handle problem
         val link = NetSocketLink(socket)
-        runCatching { socket.soTimeout = ACCEPT_HELLO_TIMEOUT_MS }
+        val _ = runCatching { socket.soTimeout = ACCEPT_HELLO_TIMEOUT_MS }
         val verdict = dialHandshake(peerNodeId, advert, link)
-        runCatching { socket.soTimeout = 0 } // back to blocking reads for the normal loop
+        val _ = runCatching { socket.soTimeout = 0 } // back to blocking reads for the normal loop
         val linked =
             when (verdict) {
                 is NanHandshakePolicy.DialVerdict.Register -> {
@@ -4106,7 +4106,7 @@ class WifiAwareTransport(
             val socket = runCatching { ss.accept() }.getOrNull() ?: break
             Log.i(TAG, "responder accept() returned a socket")
             if (!beginAccept()) { // single NDI busy (a link/handshake is up, or SETTLE not elapsed)
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 continue
             }
             scope.launch(Dispatchers.IO) { handleAcceptedSocket(socket) }
@@ -4133,17 +4133,17 @@ class WifiAwareTransport(
             val remote = socket.inetAddress
             if (remote !is java.net.Inet6Address || !remote.isLinkLocalAddress) {
                 Log.w(TAG, "rejecting responder connection from non-link-local $remote")
-                runCatching { socket.close() }
+                val _ = runCatching { socket.close() }
                 return
             }
             val link = NetSocketLink(socket)
-            runCatching { socket.soTimeout = ACCEPT_HELLO_TIMEOUT_MS } // bound the identity read so a stall can't pin the slot
+            val _ = runCatching { socket.soTimeout = ACCEPT_HELLO_TIMEOUT_MS } // bound the identity read so a stall can't pin the slot
             val admitted =
                 when (val outcome = admitAndAnswer(link)) {
                     is AcceptOutcome.Admitted -> outcome
                     is AcceptOutcome.Refused -> return refuseAccept(link, outcome.dialerAlive)
                 }
-            runCatching { socket.soTimeout = 0 } // back to blocking reads for the normal loop, on the raw socket
+            val _ = runCatching { socket.soTimeout = 0 } // back to blocking reads for the normal loop, on the raw socket
             val hello = admitted.hello
             val proven = admitted.linked.proven
             val clientNodeId = hello.wire.nodeId
@@ -4324,9 +4324,9 @@ class WifiAwareTransport(
         responderRefile = null
         acceptJob?.cancel()
         acceptJob = null
-        responderCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        responderCallback?.let { val _ = runCatching { connectivity.unregisterNetworkCallback(it) } }
         responderCallback = null
-        responderSocket?.let { runCatching { it.close() } } // unblocks acceptLoop's accept()
+        responderSocket?.let { val _ = runCatching { it.close() } } // unblocks acceptLoop's accept()
         responderSocket = null
     }
 
@@ -4369,7 +4369,7 @@ class WifiAwareTransport(
         if (prev != null) {
             prev.close()
             prev.callback?.let { cb ->
-                handler.postDelayed({ runCatching { connectivity.unregisterNetworkCallback(cb) } }, INITIATOR_RELEASE_GRACE_MS)
+                handler.postDelayed({ val _ = runCatching { connectivity.unregisterNetworkCallback(cb) } }, INITIATOR_RELEASE_GRACE_MS)
             }
             if (displaced) Log.i(TAG, "link displaced: $peerNodeId (unproven, by a proven link)")
         }
@@ -4544,9 +4544,9 @@ class WifiAwareTransport(
         releaseGrace: Boolean = false,
     ) {
         if (releaseGrace) {
-            handler.postDelayed({ runCatching { connectivity.unregisterNetworkCallback(callback) } }, INITIATOR_RELEASE_GRACE_MS)
+            handler.postDelayed({ val _ = runCatching { connectivity.unregisterNetworkCallback(callback) } }, INITIATOR_RELEASE_GRACE_MS)
         } else {
-            runCatching { connectivity.unregisterNetworkCallback(callback) }
+            val _ = runCatching { connectivity.unregisterNetworkCallback(callback) }
         }
         val streak =
             synchronized(lock) {
@@ -4636,7 +4636,7 @@ class WifiAwareTransport(
             // side can recycle-while-alive (see recycleResponder); SETTLE_MS (> the grace) still gates this
             // node's own next requestNetwork. P0-validated: FIN delivery 8/8.
             handler.postDelayed(
-                { runCatching { connectivity.unregisterNetworkCallback(cb) } },
+                { val _ = runCatching { connectivity.unregisterNetworkCallback(cb) } },
                 INITIATOR_RELEASE_GRACE_MS,
             )
         }
@@ -4942,9 +4942,9 @@ class WifiAwareTransport(
                 peers.keys.toList().forEach { teardownPeer(it) }
                 ++attachGen // invalidate in-flight discovery callbacks from the torn-down generation
                 stopResponder()
-                runCatching { publishSession?.close() }
-                runCatching { subscribeSession?.close() }
-                runCatching { session?.close() }
+                val _ = runCatching { publishSession?.close() }
+                val _ = runCatching { subscribeSession?.close() }
+                val _ = runCatching { session?.close() }
                 session = null
                 publishSession = null
                 subscribeSession = null
@@ -4997,7 +4997,7 @@ class WifiAwareTransport(
 
     private fun unregisterAvailability() {
         if (!availabilityRegistered) return
-        runCatching { appContext.unregisterReceiver(availabilityReceiver) }
+        val _ = runCatching { appContext.unregisterReceiver(availabilityReceiver) }
         availabilityRegistered = false
     }
 
@@ -5041,7 +5041,7 @@ class WifiAwareTransport(
 
     private fun unregisterIdleWatch() {
         if (!idleRegistered) return
-        runCatching { appContext.unregisterReceiver(idleReceiver) }
+        val _ = runCatching { appContext.unregisterReceiver(idleReceiver) }
         idleRegistered = false
     }
 
@@ -5063,7 +5063,7 @@ class WifiAwareTransport(
 
     private fun unregisterWifiWatch() {
         if (!wifiWatchRegistered) return
-        runCatching { connectivity.unregisterNetworkCallback(wifiWatch) }
+        val _ = runCatching { connectivity.unregisterNetworkCallback(wifiWatch) }
         wifiWatchRegistered = false
         wifiWatchRegisteredAt = 0L
         staFrequencies.clear()
@@ -5116,7 +5116,7 @@ class WifiAwareTransport(
     }
 
     private fun journalInitiatorLatch(latch: NanInitiatorLatch) {
-        scope.launch { runCatching { initiatorJournal.setInitiatorLatch(latch) } }
+        scope.launch { val _ = runCatching { initiatorJournal.setInitiatorLatch(latch) } }
     }
 
     /** Diagnostics' "Try again" ([MeshTransport.releaseInitiatorHold]): everything to zero, memory and journal. */

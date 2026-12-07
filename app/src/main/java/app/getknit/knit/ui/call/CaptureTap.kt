@@ -221,13 +221,13 @@ internal class CaptureTap(
                     )
                 }.getOrNull()
             if (opened?.state == AudioRecord.STATE_INITIALIZED) {
-                runCatching { opened.startRecording() }
+                val _ = runCatching { opened.startRecording() }
                 if (opened.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     log("call capture: own recorder on source $source, ${sampleRate}Hz x$channelCount")
                     return opened
                 }
             }
-            opened?.let { runCatching { it.release() } }
+            opened?.let { val _ = runCatching { it.release() } }
         }
         log("call capture: own recorder would not open")
         return null
@@ -236,8 +236,8 @@ internal class CaptureTap(
     private fun closeRecord() {
         val own = record ?: return
         record = null
-        runCatching { own.stop() }
-        runCatching { own.release() }
+        val _ = runCatching { own.stop() }
+        val _ = runCatching { own.release() }
     }
 
     /** Asked as a silent run completes: a microphone the platform muted or silenced is not a dead one. */

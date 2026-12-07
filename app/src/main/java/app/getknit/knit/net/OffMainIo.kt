@@ -21,13 +21,13 @@ internal class OffMainIo(
     fun send(send: () -> Boolean): Boolean {
         if (!onMain()) return send()
         // Guarded like the close: the thread is every port's, and the port promises never to throw.
-        executor.execute { runCatching(send) }
+        executor.execute { val _ = runCatching(send) }
         return true
     }
 
     /** Runs [close] here, or on the main thread queues it behind every send queued before it. */
     fun close(close: () -> Unit) {
-        if (onMain()) executor.execute { runCatching(close) } else close()
+        if (onMain()) executor.execute { val _ = runCatching(close) } else close()
     }
 
     companion object {

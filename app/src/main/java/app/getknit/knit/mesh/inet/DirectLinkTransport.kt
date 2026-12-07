@@ -336,7 +336,7 @@ class DirectLinkTransport(
         if (!ok) {
             refused.incrementAndGet()
             landing.take(file.fromNodeId, file.key)
-            runCatching { File(file.path).delete() }
+            val _ = runCatching { File(file.path).delete() }
             return
         }
         onUse(file.fromNodeId)

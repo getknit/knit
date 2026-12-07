@@ -109,7 +109,7 @@ class VoicePlayer(
             lock.withLock {
                 val p = player ?: return@withLock
                 if (_nowPlaying.value?.hash != hash) return@withLock
-                runCatching { p.seekTo(positionMs.coerceAtLeast(0)) }
+                val _ = runCatching { p.seekTo(positionMs.coerceAtLeast(0)) }
                 _nowPlaying.value = _nowPlaying.value?.copy(positionMs = positionMs)
             }
         }
@@ -157,7 +157,7 @@ class VoicePlayer(
             }.isSuccess
         if (!ok) {
             Log.w(TAG, "voice playback failed to start")
-            runCatching { p.release() }
+            val _ = runCatching { p.release() }
             abandonFocus()
             return
         }
@@ -172,14 +172,14 @@ class VoicePlayer(
     private fun resumeLocked() {
         val p = player ?: return
         if (!requestFocus()) return
-        runCatching { p.start() }
+        val _ = runCatching { p.start() }
         _nowPlaying.value = _nowPlaying.value?.copy(playing = true)
         startTicker()
     }
 
     private fun pauseLocked() {
         val p = player ?: return
-        runCatching { p.pause() }
+        val _ = runCatching { p.pause() }
         ticker?.cancel()
         ticker = null
         _nowPlaying.value = _nowPlaying.value?.copy(playing = false)
@@ -189,8 +189,8 @@ class VoicePlayer(
     private fun stopLocked() {
         ticker?.cancel()
         ticker = null
-        runCatching { player?.stop() }
-        runCatching { player?.release() }
+        val _ = runCatching { player?.stop() }
+        val _ = runCatching { player?.release() }
         player = null
         _nowPlaying.value = null
         abandonFocus()
@@ -232,7 +232,7 @@ class VoicePlayer(
 
     private fun abandonFocus() {
         val manager = audioManager ?: return
-        focusRequest?.let { runCatching { manager.abandonAudioFocusRequest(it) } }
+        focusRequest?.let { val _ = runCatching { manager.abandonAudioFocusRequest(it) } }
         focusRequest = null
     }
 

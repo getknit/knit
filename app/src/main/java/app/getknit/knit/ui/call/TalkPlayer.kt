@@ -83,16 +83,16 @@ internal class TalkPlayer(
 
     /** Releases the decoder and the track; nothing if no burst is open. */
     fun close() {
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
+        val _ = runCatching { codec?.stop() }
+        val _ = runCatching { codec?.release() }
         codec = null
         synchronized(trackLock) {
             track?.let {
                 // Where the burst played: the route is Telecom's, so this is the one place it shows (§3.13).
                 Log.i(TAG, "walkie out: ${it.routedDevice?.type?.let(::deviceName) ?: "unrouted"}")
-                runCatching { it.pause() }
-                runCatching { it.flush() }
-                runCatching { it.release() }
+                val _ = runCatching { it.pause() }
+                val _ = runCatching { it.flush() }
+                val _ = runCatching { it.release() }
             }
             track = null
         }

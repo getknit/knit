@@ -185,8 +185,8 @@ internal class BleLinkTuner(
             released = true
             gatt?.let {
                 // disconnect() drops this client's hold on the link (the channel keeps the ACL); close() unregisters it.
-                runCatching { it.disconnect() }
-                runCatching { it.close() }
+                val _ = runCatching { it.disconnect() }
+                val _ = runCatching { it.close() }
                 if (!everAttached) closeAgainLater(it)
             }
             gatt = null
@@ -208,8 +208,8 @@ internal class BleLinkTuner(
             // stretch it (ADR 2026-10.pj9w). The transport's scope is the app's and outlives a stop; were it cancelled,
             // the connect callback's let-go still holds, and a registration dies with the process's binder.
             ElapsedWait(now).sleep(SECOND_CLOSE_MS)
-            runCatching { g.disconnect() }
-            runCatching { g.close() }
+            val _ = runCatching { g.disconnect() }
+            val _ = runCatching { g.close() }
         }
     }
 
@@ -313,8 +313,8 @@ internal class BleLinkTuner(
                         if (released) {
                             // Registered after the loop let go (the Android 12 race in closeAgainLater): let go again.
                             Log.i(TAG, "$label $nodeId: late attach let go")
-                            runCatching { g.disconnect() }
-                            runCatching { g.close() }
+                            val _ = runCatching { g.disconnect() }
+                            val _ = runCatching { g.close() }
                         }
                         attachedSignal.complete(true)
                     }

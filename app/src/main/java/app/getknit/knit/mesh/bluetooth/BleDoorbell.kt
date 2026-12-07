@@ -324,8 +324,8 @@ internal class BleDoorbell(
             gatt = null
             // disconnect() drops this client's hold on the link (or cancels a dial the attach turned into); close()
             // unregisters it. The adapter may be off and the service unbound, so neither may throw out of here.
-            runCatching { g.disconnect() }
-            runCatching { g.close() }
+            val _ = runCatching { g.disconnect() }
+            val _ = runCatching { g.close() }
         }
 
         override fun onConnectionStateChange(

@@ -63,6 +63,6 @@ object StatusRefresh {
     }
 
     fun requestTileUpdate(context: Context) {
-        runCatching { TileService.getUpdater(context).requestUpdate(MeshTileService::class.java) }
+        val _ = runCatching { TileService.getUpdater(context).requestUpdate(MeshTileService::class.java) }
     }
 }

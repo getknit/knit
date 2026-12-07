@@ -180,7 +180,9 @@ internal class FakeMeshcoreAir(
         vararg neighbours: String,
     ) {
         repeaters += name
-        if (channel != null) radios.getOrPut(name) { FakeRadio(name, keyOf(name), repeater = true, pool = REPEATER_POOL) }
+        if (channel != null) {
+            val _ = radios.getOrPut(name) { FakeRadio(name, keyOf(name), repeater = true, pool = REPEATER_POOL) }
+        }
         neighbours.forEach { link(name, it) }
     }
 

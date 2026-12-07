@@ -106,8 +106,8 @@ internal class BleGattPayloadReader(
             gatt = null
             // disconnect() cancels a dial still out or drops the link the read made; close() unregisters the client.
             // The adapter may be off and the service unbound, so neither may throw out of here.
-            runCatching { g.disconnect() }
-            runCatching { g.close() }
+            val _ = runCatching { g.disconnect() }
+            val _ = runCatching { g.close() }
         }
 
         override fun onConnectionStateChange(

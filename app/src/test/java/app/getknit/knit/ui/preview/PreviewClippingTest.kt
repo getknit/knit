@@ -412,10 +412,11 @@ class PreviewClippingTest(
         private fun textLayout(node: SemanticsNode): TextLayoutResult? {
             if (SemanticsActions.SetText in node.config) return null
             val layouts = mutableListOf<TextLayoutResult>()
-            node.config
-                .getOrNull(SemanticsActions.GetTextLayoutResult)
-                ?.action
-                ?.invoke(layouts)
+            val _ =
+                node.config
+                    .getOrNull(SemanticsActions.GetTextLayoutResult)
+                    ?.action
+                    ?.invoke(layouts)
             return layouts.firstOrNull()
         }
 

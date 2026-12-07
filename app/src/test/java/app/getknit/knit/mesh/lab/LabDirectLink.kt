@@ -44,7 +44,7 @@ class LabDirectLink internal constructor(
     /** From now on, every datagram [from] sends on this link is parked until the link is cut, which drops it. */
     fun hold(from: LabNode) {
         require(from === a || from === b) { "${from.name} is not an end of this link" }
-        synchronized(lock) { parked.getOrPut(from.nodeId) { mutableListOf() } }
+        val _ = synchronized(lock) { parked.getOrPut(from.nodeId) { mutableListOf() } }
     }
 
     /** How many datagrams [from] sent that this link parked. */

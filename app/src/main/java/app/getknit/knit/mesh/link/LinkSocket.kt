@@ -34,6 +34,6 @@ class NetSocketLink(
     override val output: OutputStream get() = socket.getOutputStream()
 
     override fun close() {
-        runCatching { socket.close() }
+        val _ = runCatching { socket.close() }
     }
 }

@@ -151,8 +151,8 @@ class LinkInboundTest {
 
                 // Both ends of the pipe, as a socket's close ends its read: a reader blocked in `read` returns.
                 override fun close() {
-                    runCatching { toLink.close() }
-                    runCatching { input.close() }
+                    val _ = runCatching { toLink.close() }
+                    val _ = runCatching { input.close() }
                 }
             }
         val plane = Plane(nodeId, into)

@@ -72,7 +72,7 @@ class TransferListenerTest {
                 val reset = CompletableDeferred<Unit>()
                 clients.forEach { client ->
                     launch(Dispatchers.IO) {
-                        runCatching { client.getInputStream().read() }
+                        val _ = runCatching { client.getInputStream().read() }
                         reset.complete(Unit)
                     }
                 }
@@ -83,7 +83,7 @@ class TransferListenerTest {
                 socket?.close()
             } finally {
                 closed.countDown()
-                clients.forEach { runCatching { it.close() } }
+                clients.forEach { val _ = runCatching { it.close() } }
                 listener.close()
             }
         }

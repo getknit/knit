@@ -34,7 +34,7 @@ fun openUrl(
     val intent =
         Intent(Intent.ACTION_VIEW, url.toUri())
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
+    val _ = runCatching { context.startActivity(intent) }
 }
 
 /**
@@ -55,7 +55,7 @@ fun shareText(
         Intent
             .createChooser(send, chooserTitle)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(chooser) }
+    val _ = runCatching { context.startActivity(chooser) }
 }
 
 /**
@@ -79,5 +79,5 @@ fun openLocation(
 /** Opens the system's location toggle — the only way out of a staged tile that says location is off. */
 fun openLocationSettings(context: Context) {
     val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
+    val _ = runCatching { context.startActivity(intent) }
 }

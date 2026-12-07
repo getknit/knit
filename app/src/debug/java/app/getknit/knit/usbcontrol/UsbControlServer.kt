@@ -381,11 +381,11 @@ internal object UsbControlServer : KoinComponent {
 
         fun shutdown() {
             closed = true
-            runCatching { app.unregisterReceiver(receiver) }
+            val _ = runCatching { app.unregisterReceiver(receiver) }
             inbound.close()
             control.close()
             jobs.forEach { it.cancel() }
-            runCatching { pfd.close() }
+            val _ = runCatching { pfd.close() }
         }
 
         /** Hands the worker the handles just forgotten, so a session under one of them ends. */

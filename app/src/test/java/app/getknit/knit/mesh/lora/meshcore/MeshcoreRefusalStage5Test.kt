@@ -113,7 +113,7 @@ class MeshcoreRefusalStage5Test {
             assertEquals("ran", started.reply.await())
 
             val threw = SessionOp<Unit, String>({ error("the op threw") }, { "notReady" })
-            runCatching { threw.run(Unit) }
+            val _ = runCatching { threw.run(Unit) }
             threw.refuse()
             assertEquals("a started op that threw is answered notReady", "notReady", threw.reply.await())
         }

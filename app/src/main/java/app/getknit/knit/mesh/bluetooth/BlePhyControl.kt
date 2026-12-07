@@ -155,7 +155,7 @@ internal class BlePhyControl(
                 return
             }
             attached = true
-            runCatching { g.readPhy() }
+            val _ = runCatching { g.readPhy() }
             while (currentCoroutineContext().isActive && !disconnected) {
                 if (drives) act(g, stepper.decide(mode(), now()))
                 // stretches: the RSSI cadence (yvn6, dark): step-down counts reads, but a step-up hold spans a sleep on two reads (open).
@@ -167,8 +167,8 @@ internal class BlePhyControl(
             attached = false
             gatt?.let {
                 // disconnect() drops this client's hold on the link (the channel keeps the ACL); close() unregisters it.
-                runCatching { it.disconnect() }
-                runCatching { it.close() }
+                val _ = runCatching { it.disconnect() }
+                val _ = runCatching { it.close() }
             }
             gatt = null
         }
@@ -271,7 +271,7 @@ internal class BlePhyControl(
         what: String,
     ) {
         Log.i(TAG, "bt phy $nodeId ask $what (rssi=${stepper.smoothedRssi?.toInt()} ${mode().wire})")
-        runCatching { g.setPreferredPhy(mask, mask, option) }
+        val _ = runCatching { g.setPreferredPhy(mask, mask, option) }
     }
 
     private fun onReport(

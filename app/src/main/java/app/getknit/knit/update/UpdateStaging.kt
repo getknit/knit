@@ -43,7 +43,7 @@ class UpdateStaging(
     fun markCommitted(transferId: String): Boolean {
         val marker = dirFor(transferId)?.let { File(it, COMMITTED) } ?: return false
         // The commit's own time, read by the sweep: a file's mtime follows the wall clock of whoever last touched it.
-        runCatching { marker.writeText(clock().toString()) }
+        val _ = runCatching { marker.writeText(clock().toString()) }
         return marker.isFile
     }
 

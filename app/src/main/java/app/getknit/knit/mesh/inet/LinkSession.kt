@@ -249,7 +249,7 @@ class LinkSession(
         if (sayBye && was == State.UP) sendTo(endpoint, byteArrayOf(BYE))
         outcome.complete(Outcome.Failed(clock() - started))
         jobs.forEach { it.cancel() }
-        runCatching { port.close() }
+        val _ = runCatching { port.close() }
     }
 
     private suspend fun punch() {

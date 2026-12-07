@@ -117,10 +117,12 @@ Two rules that follow from this, when a warning has no clean fix:
   so `@Suppress("DEPRECATION")` covers one platform call instead of all of `onCreate`; `BoardGatt`
   carries one on `connect` because every `connectGatt(Context, …)` overload is deprecated in
   compileSdk 37 in favour of an API-37-only replacement, eight releases above minSdk 29.
-- **Kotlin 2.5's unused-return-value checker is off** (`-Xreturn-value-checker=disable` in `app/build.gradle.kts`'s
-  `compilerOptions`). 2.5.0 turns it on by default, and under this flag it failed ~310 call sites, nearly all
-  fire-and-forget `runCatching { … }`. KGP's `kotlin { returnValueCheckerMode }` does not reach AGP's built-in Kotlin
-  tasks, hence the raw flag. Turning the checker on means fixing those sites first, as its own change.
+- **Kotlin 2.5's unused-return-value checker is on** (its default), so dropping the result of a marked function, which
+  is most of the stdlib, is a build error. A deliberate discard says so with `val _ = …`: `val _ = runCatching { … }`
+  for a best-effort call whose failure is ignored, `val _ = map.getOrPut(k) { … }` for an insert. Before writing one,
+  ask whether the result should be handled instead (a send's `Boolean`, a `Result` worth an `onFailure` log). To opt
+  out, KGP's `kotlin { returnValueCheckerMode }` does not reach AGP's built-in Kotlin tasks; only the raw
+  `-Xreturn-value-checker` flag in `compilerOptions.freeCompilerArgs` does.
 - **A no-op `when` branch is `-> {}`, never `-> { Unit }`.** The lone `Unit` inside a block is an unused
   expression; the braces themselves are required by ktlint whenever a sibling entry is braced.
 

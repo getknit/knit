@@ -18917,7 +18917,7 @@ class InboundPipelineTest {
             rig.dmReAcks.release(alice.nodeId, listOf("v2-gave-up"))
 
             coEvery { rig.peers.find(alice.nodeId) } throws IllegalStateException("store gone")
-            runCatching { rig.pipeline.claimUnansweredDmAcks(alice.nodeId, listOf("v2-gave-up")) }
+            val _ = runCatching { rig.pipeline.claimUnansweredDmAcks(alice.nodeId, listOf("v2-gave-up")) }
             assertTrue("a read that threw kept no claim", rig.dmReAcks.claim(alice.nodeId, "v2-gave-up"))
         }
 

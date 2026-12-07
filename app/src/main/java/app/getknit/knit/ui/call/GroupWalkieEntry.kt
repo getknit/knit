@@ -99,7 +99,7 @@ class GroupWalkieEntry(
      */
     suspend fun leaveGroup(groupId: String) {
         val left = calls.leaveGroup(groupId) ?: return
-        runCatching { sendLeave(left.groupId, left.sid, left.kid) }
+        val _ = runCatching { sendLeave(left.groupId, left.sid, left.kid) }
     }
 
     // While this join lasts, the group's roster, the block list and who is accepted as they move: a member gone from any is

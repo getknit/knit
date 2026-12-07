@@ -499,7 +499,7 @@ class LinkHandshakeTest {
     }
 
     private fun closeAll(vararg streams: Closeable) {
-        streams.forEach { runCatching { it.close() } }
+        streams.forEach { val _ = runCatching { it.close() } }
     }
 
     // --- the HELLO read ---

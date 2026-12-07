@@ -544,9 +544,9 @@ class ReadSync(
         scope
             .launch {
                 delay(quickDelayMs)
-                disarm()
+                val _ = disarm()
                 quickFlush(authorId)
-            }.invokeOnCompletion { disarm() }
+            }.invokeOnCompletion { val _ = disarm() }
     }
 
     /** The quick wake's work: the best-effort copy toward a near author, then the spool push toward a covered one. */

@@ -167,7 +167,7 @@ class AttachmentExport(
         if (FileTypes.isRisky(pending.mime, pending.name)) return FileWrite(R.string.chat_file_saved, null)
         // Without the persisted grant the URI works until this process dies; the next tap then finds it
         // unreadable, forgets it and asks again, so a refused take costs one prompt and nothing else.
-        runCatching { context.contentResolver.takePersistableUriPermission(dest, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val _ = runCatching { context.contentResolver.takePersistableUriPermission(dest, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         blobs.rememberSavedCopy(pending.hash, dest.toString(), System.currentTimeMillis())
         val type = pending.mime ?: withContext(Dispatchers.IO) { context.contentResolver.typeOf(dest) }
         return FileWrite(R.string.chat_file_saved, SavedFile(dest, type))

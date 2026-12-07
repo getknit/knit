@@ -28,16 +28,17 @@ class TransferDialerTest {
         gapMs: Long,
         chunk: Int,
     ) = thread(name = "host") {
-        runCatching {
-            server.accept().use { s ->
-                verdict[0] = s.getInputStream().read()
-                val bytes = ByteArray(chunk)
-                while (true) {
-                    s.getOutputStream().write(bytes)
-                    if (gapMs > 0) Thread.sleep(gapMs)
+        val _ =
+            runCatching {
+                server.accept().use { s ->
+                    verdict[0] = s.getInputStream().read()
+                    val bytes = ByteArray(chunk)
+                    while (true) {
+                        s.getOutputStream().write(bytes)
+                        if (gapMs > 0) Thread.sleep(gapMs)
+                    }
                 }
             }
-        }
     }
 
     private fun runAgainst(

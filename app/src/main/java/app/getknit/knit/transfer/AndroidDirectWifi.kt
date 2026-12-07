@@ -129,8 +129,9 @@ class AndroidDirectWifi(
                         // creating it, and the next createGroup answers BUSY (a Redmi Note 13 on Device Farm,
                         // 2026-11-21). removeGroup does not stop a creation, cancelConnect does; then remove what it
                         // may already have raised.
-                        runCatching { withTimeoutOrNull(RELEASE_MS) { act("cancelConnect(pinned)") { manager.cancelConnect(ch, it) } } }
-                        runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup(pinned)") { manager.removeGroup(ch, it) } } }
+                        val _ =
+                            runCatching { withTimeoutOrNull(RELEASE_MS) { act("cancelConnect(pinned)") { manager.cancelConnect(ch, it) } } }
+                        val _ = runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup(pinned)") { manager.removeGroup(ch, it) } } }
                     },
                     log = { Log.w(TAG, it) },
                 ) ?: throw DirectWifiException("group did not form within ${timeoutMs}ms", TransferRefusal.NoWifiDirect)
@@ -176,7 +177,7 @@ class AndroidDirectWifi(
                     }
                 }
             if (formed == null) {
-                runCatching { act("cancelConnect") { manager.cancelConnect(ch, it) } }
+                val _ = runCatching { act("cancelConnect") { manager.cancelConnect(ch, it) } }
                 throw DirectWifiException("no group formed within ${attemptMs}ms")
             }
             val name = formed.group.`interface`
@@ -195,11 +196,15 @@ class AndroidDirectWifi(
             val ch = channel
             if (manager != null && ch != null) {
                 // BUSY here means "no group to remove", which is the state we want.
-                runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup") { manager.removeGroup(ch, it) } } }
-                runCatching { ch.close() }
+                val _ = runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup") { manager.removeGroup(ch, it) } } }
+                val _ = runCatching { ch.close() }
             }
             channel = null
-            wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+            wakeLock?.let {
+                if (it.isHeld) {
+                    val _ = runCatching { it.release() }
+                }
+            }
             wakeLock = null
             if (lent) {
                 lent = false
@@ -219,12 +224,12 @@ class AndroidDirectWifi(
                 val leftover = groupInfo(manager, ch)
                 if (leftover != null && GroupCredentials.isOurs(leftover.networkName)) {
                     Log.w(TAG, "removing ${leftover.networkName}, left on air by a previous run")
-                    runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup(stale)") { manager.removeGroup(ch, it) } } }
+                    val _ = runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup(stale)") { manager.removeGroup(ch, it) } } }
                     // No mesh.resume() here: nothing paused the transport this run, so its own attach loop
                     // is already running and picks the radio up now that the group is gone.
                 }
             } finally {
-                runCatching { ch.close() }
+                val _ = runCatching { ch.close() }
             }
         }
     }
@@ -245,7 +250,7 @@ class AndroidDirectWifi(
             step()
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                runCatching { withTimeoutOrNull(RELEASE_MS) { act("cancelConnect") { manager.cancelConnect(ch, it) } } }
+                val _ = runCatching { withTimeoutOrNull(RELEASE_MS) { act("cancelConnect") { manager.cancelConnect(ch, it) } } }
                 runCatching { withTimeoutOrNull(RELEASE_MS) { act("removeGroup(cancelled)") { manager.removeGroup(ch, it) } } }
             }
             throw e
@@ -299,7 +304,7 @@ class AndroidDirectWifi(
         val leftover = groupInfo(manager, ch)
         if (leftover != null && GroupCredentials.isOurs(leftover.networkName)) {
             Log.w(TAG, "removing a leftover group ${leftover.networkName}")
-            runCatching { act("removeGroup(leftover)") { manager.removeGroup(ch, it) } }
+            val _ = runCatching { act("removeGroup(leftover)") { manager.removeGroup(ch, it) } }
         }
         return ch
     }
@@ -425,7 +430,11 @@ class AndroidDirectWifi(
                     )
                 }.isSuccess
             trySend(Unit)
-            awaitClose { if (registered) runCatching { app.unregisterReceiver(receiver) } }
+            awaitClose {
+                if (registered) {
+                    val _ = runCatching { app.unregisterReceiver(receiver) }
+                }
+            }
         }.map { readFormation(manager, ch) }
 
     private suspend fun readFormation(

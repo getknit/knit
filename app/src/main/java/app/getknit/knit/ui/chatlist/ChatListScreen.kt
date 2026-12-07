@@ -590,7 +590,7 @@ private fun openRadioSettings(
                 }
             }
         }
-    runCatching { context.startActivity(Intent(action)) }
+    val _ = runCatching { context.startActivity(Intent(action)) }
 }
 
 private fun isAirplaneModeOn(context: Context): Boolean =

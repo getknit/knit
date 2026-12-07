@@ -41,7 +41,7 @@ internal class DefaultPath(
                 override fun onAvailable(network: Network) = onChange(network)
             }
         runCatching { manager.registerDefaultNetworkCallback(callback) }.onFailure { return AutoCloseable {} }
-        return AutoCloseable { runCatching { manager.unregisterNetworkCallback(callback) } }
+        return AutoCloseable { val _ = runCatching { manager.unregisterNetworkCallback(callback) } }
     }
 
     companion object {

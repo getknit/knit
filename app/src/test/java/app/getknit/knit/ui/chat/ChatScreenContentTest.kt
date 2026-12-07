@@ -329,7 +329,7 @@ class ChatScreenContentTest {
 
         compose.onNodeWithTag("chat_staged_video").assertWidthIsAtLeast(72.dp)
         val layouts = mutableListOf<TextLayoutResult>()
-        compose.onNodeWithText("1:01").performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        compose.onNodeWithText("1:01").performSemanticsAction(SemanticsActions.GetTextLayoutResult) { val _ = it(layouts) }
         // The clock's one-line width against the room the badge gives it: past it, "1:01" wraps or is cut off.
         val clock = layouts.single()
         assertTrue(

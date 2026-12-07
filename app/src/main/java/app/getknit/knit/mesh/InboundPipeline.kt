@@ -3094,31 +3094,32 @@ class InboundPipeline(
     ): suspend (MessageEntity) -> Boolean =
         { row ->
             var ours = true
-            commit {
-                val holder = messages.senderOf(env.id)
-                ours = holder == null || holder == env.senderId
-                if (ours) {
-                    val mark = loraSeen.find(env.id)?.takeIf { seen -> seen.peerId == env.senderId }
-                    when {
-                        // A sibling signed copy committed first: its row and its step stand.
-                        holder != null && (mark == null || mark.ratchetDone) -> {
-                            ours = false
-                        }
+            val _ =
+                commit {
+                    val holder = messages.senderOf(env.id)
+                    ours = holder == null || holder == env.senderId
+                    if (ours) {
+                        val mark = loraSeen.find(env.id)?.takeIf { seen -> seen.peerId == env.senderId }
+                        when {
+                            // A sibling signed copy committed first: its row and its step stand.
+                            holder != null && (mark == null || mark.ratchetDone) -> {
+                                ours = false
+                            }
 
-                        // A compact copy's row (or a deleted one's mark): the step only. Its thumb, if the compact copy shed
-                        // it, is back-filled by deliverChat after this commit, from this copy's plaintext.
-                        mark != null -> {
-                            loraSeen.markRatchetDone(env.id)
-                        }
+                            // A compact copy's row (or a deleted one's mark): the step only. Its thumb, if the compact copy shed
+                            // it, is back-filled by deliverChat after this commit, from this copy's plaintext.
+                            mark != null -> {
+                                loraSeen.markRatchetDone(env.id)
+                            }
 
-                        else -> {
-                            messages.save(row)
-                            if (markSeen) loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = true)
+                            else -> {
+                                messages.save(row)
+                                if (markSeen) loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = true)
+                            }
                         }
                     }
+                    applyInlineAcks(env, plain, plane)
                 }
-                applyInlineAcks(env, plain, plane)
-            }
             ours
         }
 
@@ -4029,11 +4030,12 @@ class InboundPipeline(
             // holds under this id, landed since the gate, keeps it; the chain step still commits.
             persist = { row ->
                 var ours = true
-                commit {
-                    val holder = messages.senderOf(row.id)
-                    ours = holder == null || holder == env.senderId
-                    if (ours) messages.save(row)
-                }
+                val _ =
+                    commit {
+                        val holder = messages.senderOf(row.id)
+                        ours = holder == null || holder == env.senderId
+                        if (ours) messages.save(row)
+                    }
                 ours
             },
             persistDecides = true,

@@ -132,7 +132,7 @@ class UpdateInstaller(
         if (written) {
             log("update: committed session $sessionId for ${record.versionCode}")
         } else {
-            runCatching { installer.abandonSession(sessionId) }
+            val _ = runCatching { installer.abandonSession(sessionId) }
             staging.clearPending()
         }
         return written

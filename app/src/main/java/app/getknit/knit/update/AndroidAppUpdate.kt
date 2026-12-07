@@ -253,7 +253,7 @@ class AndroidAppUpdateFiles(
 
         override suspend fun discard() {
             withContext(Dispatchers.IO) {
-                runCatching { out?.close() }
+                val _ = runCatching { out?.close() }
                 out = null
                 staging.discard(transferId)
             }

@@ -76,7 +76,7 @@ class CborShapeTest {
         val lost = blob.copyOfRange(0, 10) + blob.copyOfRange(12, blob.size)
 
         // The 2.9.0 crash: the decoder reads the next key's text where the array promised an integer.
-        assertThrows(SerializationException::class.java) { cryptoCbor.decodeFromByteArray<Sample>(lost) }
+        assertThrows(SerializationException::class.java) { val _ = cryptoCbor.decodeFromByteArray<Sample>(lost) }
         assertEquals("19 B {first:[i×2 second:[i]@10 !@19", shape(lost))
     }
 

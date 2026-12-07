@@ -49,5 +49,5 @@ fun openUnusedAppPauseSettings(context: Context) {
             Intent.ACTION_AUTO_REVOKE_PERMISSIONS,
             "package:${context.packageName}".toUri(),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
+    val _ = runCatching { context.startActivity(intent) }
 }

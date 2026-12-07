@@ -51,7 +51,7 @@ object StorageAlert {
                 .setContentIntent(openApp)
                 .setAutoCancel(true)
                 .build()
-        runCatching { manager.notify(ID, notification) }
+        val _ = runCatching { manager.notify(ID, notification) }
     }
 
     fun cancel(context: Context) {

@@ -130,7 +130,7 @@ internal class BleAdvertiser(
                         // A start [retire] raced: the set must not stay on the air beside the instance that replaced it.
                         if (status == ADVERTISE_SUCCESS && set != null) {
                             log("advertising set started after retire, stopping it")
-                            retiredOn?.let { adv -> runCatching { adv.stopAdvertisingSet(this) } }
+                            retiredOn?.let { adv -> val _ = runCatching { adv.stopAdvertisingSet(this) } }
                         }
                         return
                     }
@@ -394,7 +394,9 @@ internal class BleAdvertiser(
     override fun stop() {
         synchronized(lock) {
             val adv = current
-            if (adv != null && (advertisingSet != null || starting)) runCatching { adv.stopAdvertisingSet(callback) }
+            if (adv != null && (advertisingSet != null || starting)) {
+                val _ = runCatching { adv.stopAdvertisingSet(callback) }
+            }
             advertisingSet = null
             starting = false
             pendingData = null
