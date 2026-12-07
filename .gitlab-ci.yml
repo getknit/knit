@@ -527,6 +527,7 @@ verify:doc-lint:
     - apk add --no-cache git
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - python3 -m unittest scripts/test_doc_lint.py
+    - python3 -m unittest scripts/test_fdroid_repo.py
     - python3 scripts/doc-lint.py
 
 # Each translation matches the English (scripts/translation-check.py): a missing or extra string, a placeholder that
@@ -743,3 +744,61 @@ release:mapping:
     paths:
       - mapping-*.txt.gz
     expire_in: never
+
+# Publish Knit's own F-Droid repositories, fdroid.getknit.app/repo (full) and /slim/repo (slim), from the published
+# GitHub Releases (scripts/fdroid-repo.py; .agents/context/distribution.md, "Our own F-Droid repository"). Manual,
+# because the Release must be public first: the release skill plays it after it publishes a stable Release, and the
+# pre-release recipe plays it once the GitHub pre-release is up. The script refuses any tag but the newest stable or
+# the newest pre-release, so re-running an old pipeline cannot put old metadata back.
+#
+# On skuld only, so the index key and the upload key never unseal on a datacenter runner: `skuld-protected` is a
+# project runner of its own on skuld (runner 12), protected (it takes protected refs only) and locked to this project,
+# so a branch or MR pipeline, or another project's, never lands on it or on its cache. skuld's shared runner stays
+# unprotected for everything else. `v*` tags are protected and only Maintainers create them. The variables are
+# Protected (exposed on protected refs only) and masked where GitLab allows:
+#   FDROID_REPO_KEYSTORE_B64  File: base64 of the RSA-4096 index keystore (PKCS12)
+#   FDROID_REPO_STORE_PASS / FDROID_REPO_KEY_PASS / FDROID_REPO_KEY_ALIAS
+#   FDROID_REPO_FINGERPRINT   the index key certificate's SHA-256 (hex): the pin every client that added the repo holds
+#   FDROID_SSH_KEY            File: the upload key, which the server confines to the docroot (rrsync -wo)
+#   FDROID_SSH_KNOWN_HOSTS    `ssh-keyscan fdroid.getknit.app`, pinned
+#   FDROID_WEBROOT            <user>@fdroid.getknit.app:/ (the login stays out of the public tree)
+#   FDROID_BASE_URL           optional, https://fdroid.getknit.app by default (a staging trial overrides both)
+# The cache keeps only fdroidserver's tmp/ (each APK's `added` date); the APKs are fetched from GitHub every run.
+release:fdroid-repo:
+  # F-Droid's own image: androguard 4.1.4 (Debian's 3.4.0a1 cannot read Knit's resources.arsc), apksigner, the JDK's
+  # jarsigner/keytool, rsync and ssh. Pinned by digest, since this job holds the index key.
+  image: registry.gitlab.com/fdroid/fdroidserver:buildserver@sha256:dee12d536b891127ee984a699ce6542486f652b740f9f8ed56a9fa5b9c8a2bf2
+  stage: release
+  tags: [skuld-protected]
+  needs: []
+  resource_group: fdroid-repo
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d/
+      when: manual
+      allow_failure: true
+  variables:
+    FDROIDSERVER_COMMIT: cdfdce835a8231996b02392bc79c1879e6bef501 # master, 2026-11-08, as release.yml's fdroid-scan
+  cache:
+    key: fdroid-repo-state
+    paths:
+      - .fdroid-repo/full/tmp/
+      - .fdroid-repo/slim/tmp/
+  environment:
+    name: fdroid-repo
+    url: https://fdroid.getknit.app/repo/
+  script:
+    - |
+      set -euo pipefail
+      keys="$(mktemp -d)"
+      trap 'shred -u "$keys"/* 2>/dev/null; rm -rf "$keys"' EXIT
+      base64 -d < "$FDROID_REPO_KEYSTORE_B64" > "$keys/index.p12"
+      install -m 600 "$FDROID_SSH_KEY" "$keys/upload"
+      mkdir -p ~/.ssh && chmod 700 ~/.ssh
+      printf '%s\n' "$FDROID_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      git init -q /tmp/fdroidserver
+      git -C /tmp/fdroidserver fetch -q --depth 1 https://gitlab.com/fdroid/fdroidserver.git "$FDROIDSERVER_COMMIT"
+      git -C /tmp/fdroidserver checkout -q FETCH_HEAD
+      test "$(git -C /tmp/fdroidserver rev-parse HEAD)" = "$FDROIDSERVER_COMMIT"
+      export FDROID_REPO_KEYSTORE="$keys/index.p12" FDROID_CMD="python3 /tmp/fdroidserver/fdroid"
+      python3 scripts/fdroid-repo.py --tag "$CI_COMMIT_TAG" --work .fdroid-repo \
+        --url "${FDROID_BASE_URL:-https://fdroid.getknit.app}" --webroot "$FDROID_WEBROOT" --ssh-key "$keys/upload"

@@ -317,6 +317,8 @@ To cut one:
    a current emulator (ADR 2026-11.zmc6). The smoke test ends by sharing `scripts/fixtures/smoke-video.mp4` into
    Nearby, which is the path that crash was on.
 5. Tag `v<versionName>` and push. The Release is published (not drafted) as soon as CI is green.
+6. Once the GitHub pre-release is up, play `release:fdroid-repo` on the tag's GitLab pipeline. It puts the
+   pre-release into fdroid.getknit.app/repo as Beta ("Our own F-Droid repository" below).
 
 **Before the first pre-release tag ever lands, the `UpdateCheckMode` filter must be merged into
 fdroiddata.** Preflight reads `.fdroid.yml`, but `fdroid checkupdates` runs against the merged
@@ -351,8 +353,9 @@ Dropping calls drops WebRTC, which is most of the difference: 124.1 MB full agai
   because every flag it turns off is a visibility switch over data that stays in the database. The versionName gets
   a `-slim` suffix, so About, crash reports, a mesh-shared APK's file name and the mapping file
   (`mapping-X.Y.Z-slim.txt.gz`) all say which build it is.
-- **F-Droid never sees it.** `Binaries:` names the full APK. The cost: an F-Droid client on a slim phone offers the
-  full build at the next version, so the Release notes tell slim users to update from GitHub.
+- **f-droid.org never sees it.** `Binaries:` names the full APK, so an F-Droid client following f-droid.org on a slim
+  phone offers the full build at the next version. Our own slim repo, fdroid.getknit.app/slim/repo, carries the slim
+  APK (below), and the Release notes send slim users there.
 - **Same gates as the full APK.** `build-signed` builds it second (with the keystore still present), verifies key,
   ABIs and the VCS stamp, and refuses an APK that still carries `libjingle_peerconnection_so.so`. `build-fdroid` is a
   matrix over preflight's `variants` output, so the slim APK gets its own cold rebuild in F-Droid's image, and
@@ -361,6 +364,37 @@ Dropping calls drops WebRTC, which is most of the difference: 124.1 MB full agai
   existing `dependencyLocking` carve-out for a release whose runtime differs from the default's. It only removes libraries, and
   `gradle/verification-metadata.xml` still pins the bytes of everything it resolves.
 - **Pre-releases ship no slim APK.** `variants` is `["full"]` for them, and the slim build step is skipped.
+
+### Our own F-Droid repository: fdroid.getknit.app
+
+Beside f-droid.org, Knit publishes two F-Droid binary repositories of its own (ADR 2026-12.qu5z):
+`https://fdroid.getknit.app/repo` (full: the newest three stable Releases, plus up to three pre-releases above them as
+Beta) and `https://fdroid.getknit.app/slim/repo` (the newest three stable slim APKs). They hold the GitHub Releases'
+APKs, unchanged, indexed by `fdroid update`. Nothing is rebuilt, so every install updates from any channel.
+
+- **How it is published.** `scripts/fdroid-repo.py`, run by the manual GitLab job `release:fdroid-repo` on skuld,
+  rebuilds both indexes from the published Releases on every run and uploads them with `fdroid deploy` (APKs first,
+  the index last), then `fdroid-repo/htdocs/.htaccess` to the webroot. Play it after the GitHub Release is public:
+  the release skill does for a stable Release, and the pre-release recipe above for an alpha. The script refuses any
+  tag but the newest stable or the newest pre-release.
+- **The runner is `skuld-protected`** (GitLab runner 12): a project runner on skuld, protected and locked to this
+  project, so only protected refs reach the secrets. skuld's shared runner stays unprotected for every other job.
+  `v*` tags are protected, created by Maintainers only, and the project keeps protected refs' caches apart.
+- **`CurrentVersionCode` is the newest stable Release**, set by the script, never left to fdroidserver, which would
+  make the newest APK current, alphas included. Versions above it are Beta, which the F-Droid client offers only with
+  unstable updates on.
+- **The index key is RSA-4096** (`FDROID_REPO_*` Protected variables, two offline copies) and cannot rotate
+  (fdroidserver#1296): a new key means every user re-adds the repo. Its certificate SHA-256 is
+  `FDROID_REPO_FINGERPRINT`, and the script refuses a keystore or an index signed by anything else. Neither EC nor a
+  post-quantum key will do (ADR 2026-12.qu5z has the emulator results).
+- **The upload key** is confined to `~/fdroid.getknit.app` on the server (`rrsync -wo` in `authorized_keys`), a
+  DreamHost user of its own, apart from getknit.app's, whose `rsync --delete` deploy never reaches it.
+- **`AllowedAPKSigningKeys` comes from `.fdroid.yml`.** The repo adds no fingerprint of its own, so a key rotation
+  (ADR 2026-11.spw6) changes it in one place. Step 2's v3.0 rotation also needs the job's `FDROIDSERVER_COMMIT` moved
+  to a lineage-aware fdroidserver first.
+- **Dry run locally.** Use F-Droid's buildserver image, which has androguard 4.1.4. Debian's 3.4.0a1 fails on Knit's
+  `resources.arsc` with `res1 must be zero!`. Use a throwaway keystore in the `FDROID_REPO_*` variables:
+  `python3 scripts/fdroid-repo.py --tag <newest tag> --expect-fingerprint <its SHA-256> --work <dir> --dry-run`.
 
 ### Keeping `.fdroid.yml` and fdroiddata in sync
 

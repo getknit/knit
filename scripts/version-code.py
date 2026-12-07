@@ -25,7 +25,7 @@ PROPERTIES = Path(__file__).resolve().parent.parent / "gradle.properties"
 
 STAGES = {"alpha": 0, "beta": 1, "rc": 2}
 STABLE = 9
-VERSION_NAME = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?")
+VERSION_NAME = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?", re.ASCII)
 
 # Major stops at 99, not at Play's 2 100 000 000 cap (major 209): the watch APKs take 1 000 000 000 + this code
 # (wear/, watchface/), and a phone code at or above 10^9 would land in the watch range.
