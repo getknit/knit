@@ -171,6 +171,13 @@ doc). **Don't start a deferred item without explicit direction.**
   - the **slim APK**, which still wires no links though the radio now carries their offer;
   - a `FrameTranscoder` code for `link`, which crosses a radio link as text.
 
+- **A set of DM sessions for a pair, in place of one root** (2026-12-07; ADR 2026-12.p57z, Proposed). The race,
+  replacement, reset and re-root rules of FSR §7 and the pqxdh contract keep producing defects where two of them meet
+  (#184, #392, #395). The proposal: a pair holds up to four sessions, a frame opens under any of them, the send
+  session is recomputed from the set, and only the peer's declared loss retires one. Nothing is built. It waits on a
+  two-phone model of the rules and a knit-pair contract, and it is cheapest decided before a release turns
+  post-quantum on. Handshake state read as consent (#387 and its siblings) is a separate decision it does not make.
+
 - **Stories, and the stitched ring that marks them** (2026-11-09; designed 2026-11-14 in ADR 2026-11.7527, Proposed,
   for GitHub #20). Knit has no stories or status posts yet. The design: a story to contacts is one DM-form `chat`
   frame addressed to an audience tag and sealed under an audience sender key, which the poster hands each member

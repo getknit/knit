@@ -22,6 +22,11 @@ LoRa plane (2026-09.ggq4).
 
 ## Entries
 
+- **Before adding a rule to `RatchetEngine.resolveSession` / `resolveRace`, a reset or re-root path, or the pqxdh
+  contract's §7 to §9:** READ ADR 2026-12.p57z (Proposed, not law). It proposes replacing those rules with a set of
+  sessions for a pair, and lists the issues it reads as one family. The rules below stay the law until it is accepted;
+  a fix that adds a repair rule says in its ADR why the proposal would not have covered it.
+
 - **When touching `CryptoScheme`, `EncEnvelope.v`, `Protocol.CAP_RATCHET` / `CAP_CRYPTO_V3`, `RatchetCrypto.messageNonce`,
   `MessageContentV2`, `MessageCrypto`, or `InboundPipeline.verifyInbound` / `canCarry`:** READ ADR 005, ADR 016,
   ADR 059, FSR §5 and `docs/WIRE_COMPAT.md`. One Ed25519 signature authenticates every flooded frame, verified
