@@ -1,0 +1,52 @@
+# fdroid.getknit.app: Knit's own F-Droid repositories, /repo (full) and /slim/repo (slim).
+# scripts/fdroid-repo.py uploads this file to the webroot after each publish; edit it here, not on the server.
+# See .agents/context/distribution.md, "Our own F-Droid repository".
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # HTTPS only. The F-Droid client pins the index key either way, but a person reading the fingerprint off
+  # repo/index.html does not.
+  RewriteCond %{HTTPS} !=on
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+  # A directory that holds a repo, and no page of its own, opens the repo's page (its QR code and fingerprint):
+  # / -> /repo/, /slim/ -> /slim/repo/. Built from REQUEST_URI, so a copy of this file in a staging directory works
+  # there too.
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteCond %{REQUEST_FILENAME}/index.html !-f
+  RewriteCond %{REQUEST_FILENAME}/repo/index.html -f
+  RewriteCond %{REQUEST_URI} ^(.*?)/?$
+  RewriteRule ^ %1/repo/ [R=302,L]
+
+  # No directory listings: any other directory without an index.html is a 404. Done here rather than with
+  # `Options -Indexes`, which the host may not let .htaccess set (getknit.app's .htaccess does the same).
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteCond %{REQUEST_FILENAME}/index.html !-f
+  RewriteRule ^ - [R=404,L]
+</IfModule>
+
+<IfModule mod_mime.c>
+  AddType application/vnd.android.package-archive .apk
+  AddType application/json .json
+  AddCharset utf-8 .json .html .xml
+</IfModule>
+
+<IfModule mod_headers.c>
+  Header always set Strict-Transport-Security "max-age=31536000" "expr=%{HTTPS} == 'on'"
+  Header always set X-Content-Type-Options "nosniff"
+
+  # The index changes on every publish, under the same names, so caches must revalidate it: a stale entry.jar is a
+  # release nobody is offered. diff/<timestamp>.json is rewritten on every publish too.
+  <FilesMatch "^(entry\.(jar|json)|index-v[12]\.(jar|json)|index\.(jar|xml|html|png|css))$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+  <If "%{REQUEST_URI} =~ m#/diff/#">
+    Header set Cache-Control "no-cache"
+  </If>
+
+  # An APK's name carries its version and is never reused, so its bytes never change.
+  <FilesMatch "\.apk$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+</IfModule>

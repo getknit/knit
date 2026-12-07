@@ -26,8 +26,9 @@ Build, tooling and process:
 - **Before / after running Gradle:** obey `.agents/rules/build-and-test.md`; commands in `.agents/context/commands.md`.
 - **Before touching `baseline-prof.txt`, `:baselineprofile` or `nonMinifiedRelease`:** READ
   `.agents/context/baseline-profile.md`.
-- **Before touching release signing, `packaging`/`ndk`, `.gitattributes` or anything that changes release-APK
-  bytes:** READ `.agents/context/distribution.md` (F-Droid byte-reproduces the release).
+- **Before touching release signing, `packaging`/`ndk`, `.gitattributes`, anything that changes release-APK bytes, or
+  our own F-Droid repo (`scripts/fdroid-repo.py`, `fdroid-repo/`, `release:fdroid-repo`):** READ
+  `.agents/context/distribution.md` (F-Droid byte-reproduces the release).
 - **When editing any Kotlin/Compose/data code:** obey `.agents/rules/coding.md`.
 - **When adding or changing user-facing text, a string resource or a `values-<locale>/` file, or syncing Weblate's
   screenshots:** READ `.agents/context/translations.md`.
