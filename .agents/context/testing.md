@@ -608,6 +608,9 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   So does a scenario that parks a carrier's pipe as a node's only way in (`MaliciousForkLabTest`'s `line`, 2026-11-14):
   the author's compact DM rides the air around the hold, so the fork's copy under its id never lands first (3 of 3
   boards runs), and the carrier's own posts fan out over it in real time, after a jump past the seen window. So does
+  one whose subject is the relay as a DM's only way in (`SpoolBandLabTest`'s squat, GitLab job 15953): the LoRa plane's
+  relay cover needs live evidence of the peer on the relay, which `meetOnTheRelay` never awaits, so without it the DM
+  goes compact to the peer's board and opens ahead of the pull. So does
   a scenario whose subject is one link's crossing memo across a jump
   (`TimeLabTest.aFrameThatCrossedALiveLinkCrossesItAgainPastTheSeenWindow`): the relayed re-fan above crosses the
   lapsed memo, and the post's board copy, queued behind the receiver's own delivery, can arrive past the jump and

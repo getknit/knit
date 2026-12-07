@@ -204,8 +204,11 @@ class SpoolBandLabTest {
     fun aDmIdSquattedAheadOfTheSpoolPullOpensOnTheRestartsRePull() =
         runBlocking {
             val spool = FakeSpool()
-            val alice = lab.node("alice", rounds, spool = spool).apply { setDisplayName("Alice") }
-            val bob = lab.node("bob", rounds, spool = spool).apply { setDisplayName("Bob") }
+            // Board-less in the boards sweep: the scenario's subject is the relay as the real DM's only way in. With a board
+            // each, Alice's DM rides the shared air to Bob's board whenever her relay has not yet heard Bob live (no LoRa
+            // cover), and he opens it before the squat (GitLab job 15953).
+            val alice = lab.node("alice", rounds, spool = spool, board = false).apply { setDisplayName("Alice") }
+            val bob = lab.node("bob", rounds, spool = spool, board = false).apply { setDisplayName("Bob") }
             val mallory = lab.node("mallory").apply { setDisplayName("Mallory") }
             lab.meetOnTheRelay(alice, bob)
             val scope = checkNotNull(bob.dmScopeStatus(alice)).scopeHex
