@@ -1,11 +1,11 @@
 [versions]
-agp = "9.5.2"
+agp = "9.5.3"
 coreKtx = "1.19.1"
 junit = "4.13.2"
 junitVersion = "1.3.0"
 # JVM-only mocking for the InboundPipeline seam test (relaxed mocks of the concrete Room-backed repos
 # the pipeline pulls in, so the test exercises the real DTN services + crypto without the full DB graph).
-mockk = "1.14.12"
+mockk = "1.14.13"
 espressoCore = "3.7.0"
 # 2.11.0's lifecycle-viewmodel-compose AAR requires minCompileSdk=37 (lifecycle-runtime itself is only 34 —
 # when re-testing this group, check the *compose* artifacts, not the base one). compileSdk is 37.1, so it
@@ -16,14 +16,15 @@ activityCompose = "1.13.0"
 # `navigation-compose-android` AAR, minCompileSdk=37 / minAGP 9.1.0 — cleared by compileSdk 37.1 and
 # AGP 9.4.0. It declares androidx.compose.* 1.10.5 floors, well under the Compose BOM's 1.12.1.
 navigationCompose = "2.10.2"
-kotlin = "2.4.21"
-# Compose UI 1.13.0 / Material3 1.5.0. UI, foundation, animation and ui-test 1.13.0 set minCompileSdk=37 with
+kotlin = "2.5.0"
+# Compose UI 1.13.1 / Material3 1.5.0. UI, foundation, animation and ui-test 1.13.1 set minCompileSdk=37 with
 # minCompileMinorSdk=1 — exactly compileSdk 37.1, so a Compose release asking for 37.2 needs compileSdk moved first
 # (Wear Compose 1.8.0-alpha04 already does). material-icons-extended stays 1.7.8.
-composeBom = "2026.11.01"
+composeBom = "2026.12.00"
 # KSP adopted independent (KSP2) versioning at 2.3.0 — no longer the old <kotlin>-<ksp> scheme. It is
-# decoupled from the compiler and supports Kotlin 2.2+, so this single version tracks Kotlin 2.4.x.
-ksp = "2.3.12"
+# decoupled from the compiler and supports Kotlin 2.2+, so this single version tracks Kotlin 2.5.x. 2.3.15 enforces
+# Gradle 8.13+ and KGP 2.2.10+, both far below ours.
+ksp = "2.3.15"
 # Room 3 — a different group and package (`androidx.room3` / `androidx.room3:room3-*`), not a version bump of
 # `androidx.room`. It deletes the SupportSQLite layer from the core API, so `openHelperFactory` is gone and
 # `setDriver(SQLiteDriver)` is the only seam for a custom engine — which is why this waited on SQLCipher
@@ -41,11 +42,14 @@ room3 = "3.0.3"
 # 4.19.0 kept both deps and the alignment identical but raised its OWN aar-metadata minCompileSdk to 37;
 # 4.19.1 drops it back to 36 (upstream now compiles against 36) and adds the common-page-size linker flag —
 # still 0x4000 on all four ABIs. 4.20.0 moves the SQLite baseline to 3.54.1 with the same deps, minCompileSdk 36 and
-# 0x4000 alignment (RELRO filling its first RW LOAD) on all four ABIs.
-sqlcipher = "4.20.0"
+# 0x4000 alignment (RELRO filling its first RW LOAD) on all four ABIs. 4.21.0 keeps the 3.54.1 baseline, both deps,
+# minCompileSdk 36 and 0x4000 on all four ABIs; on Android its read-only transactions now BEGIN DEFERRED (not EXCLUSIVE)
+# and a failed COMMIT rolls back before the connection returns to the pool. Upstream calls it the last SQLCipher 4:
+# 5.0 changes the on-disk defaults (AES-256-GCM, 8 KB pages) and needs its own migration decision.
+sqlcipher = "4.21.0"
 coroutines = "1.11.0"
 # 1.13.0 reverts 1.12.0's wrapping of serializer exceptions in JsonException (nothing here catches JsonException) and
-# is built on Kotlin 2.4.10, under our 2.4.21.
+# is built on Kotlin 2.4.10, under our 2.5.0.
 kotlinxSerializationJson = "1.13.0"
 # 1.3.0 is the first stable line with the fix for the dropped update a `data` collector that subscribes mid-write
 # never sees (b/431787506, work item #97; 1.2.1 still has the race), which is why this sat on the 1.3.0 alphas.
@@ -66,7 +70,7 @@ datastore = "1.3.0"
 # 37 as of 5.5.0 (still in 5.5.1), which compileSdk 37.1 clears. Check okhttp-android, not okhttp, when bumping.
 okhttp = "5.5.1"
 koin = "4.2.2"
-# Coil 3.4.0+ is built with Kotlin 2.4.x. We now compile :app with Kotlin 2.4.21 (built-in Kotlin is
+# Coil 3.4.0+ is built with Kotlin 2.4.x. We now compile :app with Kotlin 2.5.0 (built-in Kotlin is
 # overridden off AGP's bundled 2.2.10 — see the buildscript classpath in the root build.gradle.kts), so
 # the 2.4 metadata is readable again and Coil is free to track latest.
 coil = "3.6.3"
@@ -97,14 +101,16 @@ tink = "1.24.0"
 # BouncyCastle's lightweight API for ML-KEM-1024 and ML-DSA-87 (ADR 2026-11.d97g, Phase 1a and 1e): pure Java,
 # used through its `org.bouncycastle.crypto` classes directly and never installed as a JCE provider, so the platform's
 # own repackaged `com.android.org.bouncycastle` is untouched. Tink has no standalone ML-KEM key type, and Conscrypt
-# registers no raw KEM service. 1.86 was already trusted on the test classpath; 1.87 (2026-11-11) is newer.
-bouncycastle = "1.86"
+# registers no raw KEM service. 1.87's three CVEs (TSP, CMS, X500Name) and its ML-DSA/ML-KEM fixes (KeyFactory
+# private-key forms, MLDSASigner.verifyMu) are all in APIs this app does not call: it uses MLDSASigner's plain
+# sign/verify and MLKEMGenerator/MLKEMExtractor on raw key parameters.
+bouncycastle = "1.87"
 # WebRTC (libwebrtc's Android SDK: Opus over DTLS-SRTP, ICE/TURN) for live calls (docs/VOICE_CALLS.md, ADR
 # 2026-10.3tee). `compileOnly` everywhere and packaged only where `BuildConfig.LIVE_CALLS` is on (every build since
 # 2.10.0-beta.0; `-PliveCalls`, app/build.gradle.kts), so the release APK carries its ~10 MB per ABI and F-Droid's
 # rebuild fetches it. The community build of Google's retired AAR (BSD-3, no transitive deps, no
 # aar-metadata, 16 KB-aligned .so, and no consumer keep rules: `app/src/calls/keepRules` pins it).
-webrtc = "150.7871.08"
+webrtc = "150.7871.09"
 # Jetpack core-telecom: each call (live or walkie) is a self-managed Telecom call, which owns its audio
 # route — earpiece, speaker, wired, Bluetooth HFP/LE Audio — and lets a headset, watch or car answer and hang up
 # (docs/VOICE_CALLS.md §3.13). Packaged only where calls are, like webrtc (its manifest brings an exported
@@ -158,7 +164,7 @@ zxingCore = "3.5.4"
 # its default signer 16 KB-page-aligns uncompressed lib/*.so, matching the app's own 16 KB alignment
 # requirement (see litert).
 arsclib = "1.4.0"
-apksig = "9.5.2"
+apksig = "9.5.3"
 # detekt static analysis, applied as the `dev.detekt` Gradle plugin (see [plugins] below). 2.0.0-alpha.x
 # is the first detekt line that supports Gradle 9 — 1.23.x caps at Gradle 8.12.1, and this build is on
 # 9.7.0 — and it ships the new `dev.detekt` plugin/group id (was io.gitlab.arturbosch.detekt). Runs in its
@@ -359,7 +365,7 @@ androidx-camera-view = { group = "androidx.camera", name = "camera-view", versio
 reandroid-arsclib = { group = "io.github.reandroid", name = "ARSCLib", version.ref = "arsclib" }
 apksig = { group = "com.android.tools.build", name = "apksig", version.ref = "apksig" }
 
-# Put onto the root buildscript classpath so AGP 9's built-in Kotlin compiles with this KGP (2.4.21)
+# Put onto the root buildscript classpath so AGP 9's built-in Kotlin compiles with this KGP (2.5.0)
 # instead of AGP's bundled default (2.2.10). Kotlin 2.4 is supported on AGP 9.1+ per Google's
 # AGP↔Kotlin matrix; this is what lets us read Coil 3.4+/latest Compose's Kotlin-2.4 metadata.
 kotlin-gradle-plugin = { group = "org.jetbrains.kotlin", name = "kotlin-gradle-plugin", version.ref = "kotlin" }

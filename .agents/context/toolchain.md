@@ -1,7 +1,7 @@
 # Toolchain (bleeding-edge — do not "fix" these without reading why)
 
-This project intentionally runs on very new tooling (AGP 9.5.2, Gradle 9.9.0, Kotlin 2.4.21,
-Compose BOM 2026.11.01, compileSdk 37.1). That forces several non-obvious choices. **Read this before
+This project intentionally runs on very new tooling (AGP 9.5.3, Gradle 9.9.3, Kotlin 2.5.0,
+Compose BOM 2026.12.00, compileSdk 37.1). That forces several non-obvious choices. **Read this before
 changing build config, dependencies, or the DI graph.**
 
 ## compileSdk is what gates AAR upgrades — check `minCompileSdk`, not the version number
@@ -35,7 +35,7 @@ Bumping `compileSdk` means installing that exact platform everywhere the build r
 of the package name (`platforms;android-37.1` ≠ `platforms;android-37`), and three files name it
 literally: `.gitlab-ci.yml`'s `ANDROID_COMPILE_SDK`, `qodana.yaml`'s bootstrap `sdkmanager` line, and the
 F-Droid-image reproducibility job in `.github/workflows/release.yml`. Build-tools is pinned next to it
-(`buildToolsVersion = "37.0.0"` in `app/build.gradle.kts`, above AGP 9.5.2's 36.0.0 default — it decides
+(`buildToolsVersion = "37.0.0"` in `app/build.gradle.kts`, above AGP 9.5.3's 36.0.0 default — it decides
 no packaged byte, it is pinned so every builder installs the package the build uses) and the same three
 files carry that pin. Both packages must resolve in F-Droid's buildserver image before either moves;
 `context/distribution.md` has the check.
@@ -50,11 +50,12 @@ notes, the two linter/CI pins and the READMEs are the places to re-grep after an
   (dagger#5083 / #5099). Koin is pure-Kotlin runtime DI with no Gradle plugin / no annotation
   processor, so it can't be broken by AGP. Koin is started in `KnitApplication`; modules live in
   `app/src/main/java/app/getknit/knit/di/`.
-- **Built-in Kotlin is overridden to 2.4.21, not AGP's bundled 2.2.10.** AGP 9.5.2 ships KGP 2.2.10,
+- **Built-in Kotlin is overridden to 2.5.0, not AGP's bundled 2.2.10.** AGP 9.5.3 ships KGP 2.2.10,
   whose Kotlin-2.2 compiler cannot read class metadata produced by Kotlin 2.4 (this is what used to
-  pin Coil to 3.3.0). The root `build.gradle.kts` puts KGP 2.4.21 on the buildscript classpath
-  (`classpath(libs.kotlin.gradle.plugin)`) so built-in Kotlin compiles with 2.4.21 — a supported combo
-  (Kotlin 2.4 requires AGP 9.1+ per Google's AGP/Kotlin matrix). **Bumping AGP does not move Kotlin**:
+  pin Coil to 3.3.0). The root `build.gradle.kts` puts KGP 2.5.0 on the buildscript classpath
+  (`classpath(libs.kotlin.gradle.plugin)`) so built-in Kotlin compiles with 2.5.0 (Kotlin 2.4+ requires AGP 9.1+
+  per Google's AGP/Kotlin matrix). Kotlin's own table lists 2.5.0 as tested up to AGP 9.4.1 and Gradle 9.8.1; newer
+  ones are allowed, with a warning that deprecations and new features may misbehave, and 9.5.3 / 9.9.3 build clean. **Bumping AGP does not move Kotlin**:
   the 9.5 line we now build on still bundles it (9.3 and 9.4 did too), so the override — not an AGP bump — is
   the lever. Keep KGP and the `ksp` version in lockstep with `kotlin`; KSP adopted independent (KSP2)
   versioning at 2.3.0 (decoupled, Kotlin 2.2+), so it no longer uses the old `<kotlin>-<ksp>` scheme.
@@ -116,6 +117,10 @@ Two rules that follow from this, when a warning has no clean fix:
   so `@Suppress("DEPRECATION")` covers one platform call instead of all of `onCreate`; `BoardGatt`
   carries one on `connect` because every `connectGatt(Context, …)` overload is deprecated in
   compileSdk 37 in favour of an API-37-only replacement, eight releases above minSdk 29.
+- **Kotlin 2.5's unused-return-value checker is off** (`-Xreturn-value-checker=disable` in `app/build.gradle.kts`'s
+  `compilerOptions`). 2.5.0 turns it on by default, and under this flag it failed ~310 call sites, nearly all
+  fire-and-forget `runCatching { … }`. KGP's `kotlin { returnValueCheckerMode }` does not reach AGP's built-in Kotlin
+  tasks, hence the raw flag. Turning the checker on means fixing those sites first, as its own change.
 - **A no-op `when` branch is `-> {}`, never `-> { Unit }`.** The lone `Unit` inside a block is an unused
   expression; the braces themselves are required by ktlint whenever a sibling entry is braced.
 
@@ -268,7 +273,7 @@ knowing before you touch the data layer:
 
 - **There is no `openHelperFactory`.** Room 3 deletes the SupportSQLite layer from the core API, so
   `setDriver(SQLiteDriver)` is the only seam for a custom engine. SQLCipher rides in as
-  `SQLCipherDriver` (`net.zetetic:sqlcipher-android` 4.20.0; 4.18.0 was the release that added it) — see
+  `SQLCipherDriver` (`net.zetetic:sqlcipher-android` 4.21.0; 4.18.0 was the release that added it) — see
   ADR 065.
   That is why Room 3 and SQLCipher move together; neither can be bumped past the other alone.
 - **There is no `room3-ktx`.** `withWriteTransaction` / `useWriterConnection` / `immediateTransaction` are in

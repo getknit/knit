@@ -32,14 +32,18 @@ PLUGIN_COORDS = {
 
 def metadata(group, artifact):
     path = f"{group.replace('.', '/')}/{artifact}/maven-metadata.xml"
-    misses = []
+    # Every repository's list, merged: a stale copy in one (Google Maven's KSP plugin marker stops at 1.5.30-1.0.0) must
+    # not hide the newer versions the others serve.
+    misses, versions = [], []
     for repo in REPOS:
         try:
             with urllib.request.urlopen(f"{repo}/{path}", timeout=15) as r:
                 root = ET.fromstring(r.read())
-            return [v.text for v in root.iter("version")]
+            versions += [v.text for v in root.iter("version") if v.text not in versions]
         except (urllib.error.URLError, OSError, ET.ParseError) as e:
             misses.append(f"{repo}: {e}")
+    if versions:
+        return versions
     print(f"{group}:{artifact} not found: " + "; ".join(misses), file=sys.stderr)
     return None
 
