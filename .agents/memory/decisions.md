@@ -358,5 +358,5 @@ carries; never renumber an old one.
 | [2026-11.zpdc](decisions/2026-11-zpdc-a-member-who-left-changes-neither-the-group-s-photo-nor-its-name-until-they-rejo.md) | A member who left changes neither the group's photo nor its name until they rejoin | groups |
 | [2026-12.f92p](decisions/2026-12-f92p-a-group-mesh-call-crosses-a-spool-as-casts-where-a-member-has-no-radio-path.md) | a group mesh call crosses a spool as casts where a member has no radio path | calls, spool, wire, groups |
 | [2026-12.fc65](decisions/2026-12-fc65-a-group-mesh-call-rides-a-wi-fi-direct-group-one-member-hosts.md) | a group mesh call rides a Wi-Fi Direct group one member hosts, and Bluetooth bridges the members off it | calls, wifi, groups, bluetooth |
-| [2026-12.qu5z](decisions/2026-12-qu5z-knit-runs-its-own-f-droid-binary-repository-at-fdroid-getknit-app.md) | Knit runs its own F-Droid binary repository at fdroid.getknit.app | release, fdroid, signing, distribution |
 | [2026-12.k5bq](decisions/2026-12-k5bq-a-picture-fills-its-bubble-edge-to-edge.md) | A picture fills its bubble edge to edge | ui, attachments |
+| [2026-12.qu5z](decisions/2026-12-qu5z-knit-runs-its-own-f-droid-binary-repository-at-fdroid-getknit-app.md) | Knit runs its own F-Droid binary repository at fdroid.getknit.app | release, fdroid, signing, distribution |
