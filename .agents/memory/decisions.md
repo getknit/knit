@@ -360,5 +360,6 @@ carries; never renumber an old one.
 | [2026-12.f92p](decisions/2026-12-f92p-a-group-mesh-call-crosses-a-spool-as-casts-where-a-member-has-no-radio-path.md) | a group mesh call crosses a spool as casts where a member has no radio path | calls, spool, wire, groups |
 | [2026-12.fc65](decisions/2026-12-fc65-a-group-mesh-call-rides-a-wi-fi-direct-group-one-member-hosts.md) | a group mesh call rides a Wi-Fi Direct group one member hosts, and Bluetooth bridges the members off it | calls, wifi, groups, bluetooth |
 | [2026-12.k5bq](decisions/2026-12-k5bq-a-picture-fills-its-bubble-edge-to-edge.md) | A picture fills its bubble edge to edge | ui, attachments |
+| [2026-12.mkne](decisions/2026-12-mkne-a-lora-trunk-joins-two-pockets.md) | a LoRa trunk joins two pockets, and the operator answers for the band | lora, mesh, airtime, custody |
 | [2026-12.p57z](decisions/2026-12-p57z-a-pair-holds-a-set-of-dm-sessions.md) | a pair holds a set of DM sessions, and adding one never destroys another | crypto, pfs, recovery, wire, interop |
 | [2026-12.qu5z](decisions/2026-12-qu5z-knit-runs-its-own-f-droid-binary-repository-at-fdroid-getknit-app.md) | Knit runs its own F-Droid binary repository at fdroid.getknit.app | release, fdroid, signing, distribution |

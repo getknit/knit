@@ -20,6 +20,11 @@ ADR 2026-09.2ajk), and the field log's `FieldEvent.Lora` sample and the link edg
 
 ## Entries
 
+- **Before adding a clause to `LoraFramePolicy.airs`, a region or band to `LoraSlot` / `LoraRegion`, or anything that
+  airs a frame its user did not write:** READ ADR 2026-12.mkne (Proposed, not law). It proposes a paired two-board
+  trunk that carries both pockets' frames, and own-slot setup in every region with the operator answering for the
+  band. ADR 2026-10.rp3s and ADR 067 stay the law until it is accepted.
+
 - **When touching what the plane airs — `LoraFramePolicy.airs`, `LoraFramePolicy.eligible`, `RideGate.authorId`,
   `StaleAtSend.NOT_OWN`, `fastSend`, the one-packet room rule (`loraRoomTooLong`), the fan-out's dedup (`sigSeen`,
   `LoraFanoutSeen`, `SIG_TTL_MS`), `RETIRED_CTL_TAG` / `loraRetiredCtl`, `LoraSizeHint.ROOM_BODY_BYTES`, or a "Forward

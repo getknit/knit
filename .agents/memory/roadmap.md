@@ -178,6 +178,13 @@ doc). **Don't start a deferred item without explicit direction.**
   two-phone model of the rules and a knit-pair contract, and it is cheapest decided before a release turns
   post-quantum on. Handshake state read as consent (#387 and its siblings) is a separate decision it does not make.
 
+- **A LoRa trunk between two pockets** (2026-12-07; ADR 2026-12.mkne, Proposed). Two paired boards carry room,
+  DM-form and group frames for every member of two stationary pockets, as an acknowledged two-party queue over
+  custody, sealed under the owners' pair secret. It runs in any region: the firmware's region table places the slot,
+  the board's duty and an operator cap set the budget, and the operator answers for the law. Nothing is built. It
+  waits on measured frame sizes, a two-pocket lab scenario and a firmware slot read-back. Stage 1 would be Meshtastic
+  on Android behind a build flag, off in release.
+
 - **Stories, and the stitched ring that marks them** (2026-11-09; designed 2026-11-14 in ADR 2026-11.7527, Proposed,
   for GitHub #20). Knit has no stories or status posts yet. The design: a story to contacts is one DM-form `chat`
   frame addressed to an audience tag and sealed under an audience sender key, which the poster hands each member
