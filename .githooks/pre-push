@@ -38,6 +38,40 @@ lfs() {
   exit $?
 }
 
+# The ADR router (`.agents/memory/decisions.md`) must match the decision files in each tip pushed, the check CI's
+# `adr-index` jobs run. pre-commit checks it, but a cherry-pick never runs pre-commit, and `merge=union` appends a
+# picked decision's row after rows the target branch gained in another order: 857ae1362 picked onto release/2.14
+# after 07144a193 left the router stale, and `verify:adr-index` failed on the push (GitLab job 16044). Cheap (no
+# Gradle, no working tree), so `KNIT_PUSH_TESTS=0` does not skip it; `git push --no-verify` does.
+adr_check() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  local stale="" local_sha remote_sha commit tmp
+  while read -r _ local_sha _ remote_sha; do
+    [ -n "${local_sha:-}" ] || continue
+    [[ "$local_sha" =~ ^0+$ ]] && continue
+    [ "$local_sha" = "${remote_sha:-}" ] && continue
+    commit=$(git rev-parse --verify -q "$local_sha^{commit}") || continue
+    tmp=$(mktemp -d)
+    # The commit's own generator and files, as CI sees them. A commit without them has no router to check.
+    if git archive "$commit" scripts/adr.py .agents/memory/decisions.md .agents/memory/decisions 2>/dev/null |
+      tar -x -C "$tmp" 2>/dev/null; then
+      # adr.py finds its root by walking up to settings.gradle.kts.
+      : >"$tmp/settings.gradle.kts"
+      (cd "$tmp" && python3 scripts/adr.py index --check >/dev/null 2>&1) ||
+        stale+="  $(git rev-parse --short "$commit")"$'\n'
+    fi
+    rm -rf "$tmp"
+  done <<<"$refs"
+  [ -z "$stale" ] && return 0
+  {
+    echo "pre-push: .agents/memory/decisions.md is stale on the commit(s) being pushed; nothing was pushed:"
+    printf '%s' "$stale"
+    echo "Run \`python3 scripts/adr.py index\`, commit the router and push again."
+  } >&2
+  return 1
+}
+adr_check || exit 1
+
 [ "${KNIT_PUSH_TESTS:-1}" = 0 ] && lfs "$@"
 
 top=$(git rev-parse --show-toplevel) || lfs "$@"

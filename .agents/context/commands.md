@@ -67,5 +67,6 @@ bash scripts/egress-check.sh --variant debug --control  # ...the debug build, th
   the citation string; `index` rebuilds the router from those files, so the router is never hand-edited and
   two worktrees adding a decision on the same day cannot conflict on a number. Run `index` before
   committing — CI runs `index --check`, and `.githooks/pre-commit` runs it against the *staged* tree so a
-  router left unstaged fails before the push, not after (enable the hooks with
+  router left unstaged fails before the push, not after; `.githooks/pre-push` checks each pushed tip too,
+  since a cherry-pick never runs pre-commit and `merge=union` can append a picked row out of order (enable the hooks with
   `git config core.hooksPath .githooks`).
