@@ -42,18 +42,18 @@ conversation list, bubbles, reactions, attachments.
 Bridgefy, Briar, and Meshtastic go after the same problem. What Knit does differently is run **two
 radios at once** (Wi-Fi Aware + BLE) behind one transport seam, with **no Google Nearby / GMS
 dependency** and **end-to-end encryption** on direct and group messages — and it needs no hardware
-beyond an Android phone, though it will happily use a Meshtastic board if you have one.
+beyond an Android phone, though it will happily use a Meshtastic or MeshCore LoRa board if you have one.
 
 ### At a glance
 
 | | |
 |---|---|
 | **Category** | Offline / off-grid mesh messenger (proximity, peer-to-peer, delay-tolerant) |
-| **Platform** | Android 10+ (API 29), Kotlin + Jetpack Compose (Material 3). An iPhone port, [Knit for iOS](https://github.com/getknit/knit-ios), joins the same mesh over Bluetooth LE and is headed for the App Store |
+| **Platform** | Android 10+ (API 29), Kotlin + Jetpack Compose (Material 3). [Knit for iOS](https://github.com/getknit/knit-ios) joins the same mesh from an iPhone over Bluetooth LE |
 | **Radios** | Wi-Fi Aware (NAN) **and** Bluetooth LE, running simultaneously — no Google Play services |
 | **Encryption** | E2E on 1:1 DMs & group chats, forward-secret between current builds (X3DH-style bootstrap + epoch ratchet, AES-256-GCM, Ed25519); at-rest DB via SQLCipher |
 | **Works without** | Internet, cellular, Wi-Fi routers, accounts, phone numbers, or any server |
-| **Optional extras** | A Meshtastic LoRa board for kilometre-scale hops; Internet relays for when nobody is in range — each off until you turn it on |
+| **Optional extras** | A Meshtastic or MeshCore LoRa board for kilometre-scale hops; Internet relays for when nobody is in range — each off until you turn it on |
 | **Calls** | 1:1 voice calls, over Wi-Fi Direct to someone nearby or the Internet to someone further off, and a walkie-talkie over the mesh when neither path exists — see [Calls](#-calls) |
 | **Watch** | A Wear OS 3+ app, tile, and five complications that read the mesh from your phone — [in preview](#-on-your-watch) |
 | **License** | GPL-3.0-or-later — free and open source |
@@ -110,6 +110,8 @@ same app; pick one and stay on it (see the note below).
 - **Direct APK** — the same F-Droid-verified, self-signed universal APK is attached to every
   [GitHub Release](https://github.com/getknit/knit/releases), for sideloading without any store. Alpha
   pre-releases appear there too, signed with the same key so they update in place; F-Droid skips them.
+  Stable releases also carry a much smaller **slim APK** without Internet relays, calls, transcripts or
+  translation. It shares that key, so you can switch between it and the full app and keep your messages.
 - **From a nearby phone, no store or internet needed** — an installed copy of Knit can hand itself to
   another device: **Install offline** in the app menu merges its installed splits into a universal APK,
   re-signs it on-device, and sends it over Quick Share or Bluetooth. Open the received file on the other
@@ -164,7 +166,10 @@ Knit is built for situations where there's **no reliable network but people are 
   Bluetooth's long-range mode (Coded PHY), they find each other from further apart, and a link drifting
   out of range switches to it to stay up.
 - **Broadcast room, 1:1 DMs, and group chats** — a conversation list and contact picker, message
-  bubbles, relative timestamps, unread badges, and delivery ticks (✓ / ✓✓).
+  bubbles, day headers, unread badges, and delivery ticks (✓ / ✓✓) that turn into a filled circle once
+  the message is read. Read receipts go both ways, and one switch in Settings turns off sending and
+  showing them. Mute a chat for an hour or for good, pin up to three messages in a chat, and make words
+  bold, italic, struck through or monospace.
 - **End-to-end encryption with forward secrecy** for DMs and groups — each message's body, mentions,
   and attachments are sealed with AES-256-GCM and authenticated with an Ed25519 signature, so
   relays only ever carry ciphertext. Between current builds the keys rotate: a DM session bootstraps
@@ -205,18 +210,32 @@ Knit is built for situations where there's **no reliable network but people are 
   mesh**: messages your phone passed along or handed straight to the person they were for, what it is
   carrying right now, and how many people it has met. Every number is counted on the phone and stays
   there, apart from the totals the [watch app](#-on-your-watch) preview reads from it.
-- **Kilometres of range from a Meshtastic radio, if you want them** — pair a LoRa board over Bluetooth
-  and the **Nearby room and your 1:1 messages** get a hop measured in kilometres instead of metres,
-  shared by every phone meshed with yours: one board extends the whole group. LoRa spends speed to buy
-  that distance, so the board carries small frames only — group chats and attachments keep to the phone
-  mesh or an optional relay — and a message that a Wi-Fi or Bluetooth link already delivered never
-  spends airtime on the radio. Nothing leaves over LoRa until you pair a board.
+- **Kilometres of range from a LoRa radio, if you want them** — pair a Meshtastic or MeshCore board over
+  Bluetooth and the **Nearby room and your 1:1 messages** get a hop measured in kilometres instead of
+  metres, shared by every phone meshed with yours: one board extends the whole group. You can also read
+  and post in the board's own public channel. LoRa spends speed to buy that distance, so the board
+  carries small frames only — group chats and attachments keep to the phone mesh or an optional relay —
+  and a message that a Wi-Fi or Bluetooth link already delivered never spends airtime on the radio.
+  Nothing leaves over LoRa until you pair a board.
 - **Link previews and shared locations, each opt-in** — paste a link and *your* phone fetches the
   page's title and picture and sends them with the message, so the people you send to never contact the
-  site. Fetching one shows that site your IP address, which is why it's off until you turn it on. The
-  pin beside the paperclip reads your position once, between the tap and the send, and puts it in the
-  message as a `geo:` line the other phone opens in any maps app — the only place the app ever reads
-  where you are.
+  site. Fetching one shows that site your IP address, which is why it's off until you turn it on.
+  **Send your location**, in the menu at the top of a chat, reads your position once, between the tap
+  and the send, and puts it in the message as a `geo:` line the other phone opens in any maps app — the
+  only place the app ever reads where you are.
+- **Translation and transcripts on the phone** — long-press a message to translate it between English and
+  Spanish, French, Ukrainian, German or Portuguese, or let Knit offer to translate what you write before
+  it goes. Voice messages, calls and walkie bursts can be turned into English text. Each language model
+  and the speech model is a one-time download, and after that the work runs offline and the words never
+  leave your phone.
+- **Privacy you can switch on** — Knit can cover the faces in a photo before you send it (you check the
+  result and can uncover or cover more), and **Block screenshots** blanks screenshots, screen recordings
+  and the recent-apps preview. Picking the **Privacy-first** starting point at setup turns Block
+  screenshots on and sets stricter defaults for relays and read receipts.
+- **In your language** — Knit follows your phone's language in English, German, Spanish (with an
+  Argentine variant), French, Indonesian, Brazilian Portuguese, Ukrainian and Simplified Chinese. Some are
+  machine translations still being checked by native speakers on
+  [Weblate](https://hosted.weblate.org/engage/knit/), where anyone can suggest a fix.
 - **Profiles** — display name, status, and avatar flooded across the mesh; avatars transferred as files
   (re-pushed only when they actually change) and shown next to messages. Supporters can switch on a small
   badge on their photo, which every phone checks offline before it draws it.
@@ -260,7 +279,9 @@ server where it doesn't.
 When neither path exists, Knit places a **mesh call** instead, which works like a walkie-talkie: hold the
 button to talk and your words stream across the mesh in small chunks, playing about a second behind you
 between neighbours. Nothing is stored, and no burst lands in the chat. A contact's profile has a Mesh call
-button too, for when you'd rather start one yourself.
+button too, for when you'd rather start one yourself. From the release after 2.13.0, a group can hold a mesh
+call as well: members in range, or one phone away, hear each other, and members further off can join over an
+Internet relay you share.
 
 Only the two of you hear a call. A live call's audio is encrypted with DTLS-SRTP under keys each phone
 checks against the other's Knit identity, so a TURN server relays only ciphertext. Walkie chunks are sealed
@@ -327,7 +348,8 @@ The watch app is a preview for now, headed for Google Play. The phone app serves
 | Radios | **Wi-Fi Aware + Bluetooth LE** (framework APIs — no external transport dependency) |
 | On-device ML | LiteRT / TFLite (NSFW image + toxicity text classifiers) |
 | Calls | WebRTC (Opus over DTLS-SRTP) · Jetpack core-telecom · Moonshine on-device speech recognition |
-| Networking (opt-in planes only) | OkHttp — WebSocket to relays you configure, the sender-side link-preview fetch, and (debug builds) the ticket key swap; confined to three files |
+| Networking (opt-in features only) | OkHttp — WebSocket to relays you turn on and their tickets, the sender-side link-preview fetch, and the speech-model download |
+| Translation | slimt (Marian inference) for on-device translation · CLD2 language detection |
 | Images & video | Coil 3 · Media3 Transformer (on-device video re-encode) |
 | Verification | ZXing (safety-number QR) |
 | App sharing | ARSCLib + apksig (on-device split-APK merge & re-sign) |
@@ -371,7 +393,7 @@ adb -s <watch-serial> install wear/build/outputs/apk/debug/wear-debug.apk
 
 It shares the phone app's package name, so install it with an explicit `-s` (or `ANDROID_SERIAL`): a
 `./gradlew installDebug -Pknit.wear=true` with a phone attached can replace the phone app with the watch
-build. Debug builds of the phone app serve the watch; release builds don't yet.
+build. Debug builds of the phone app serve the watch, and so do release builds after 2.13.0.
 
 The Knit watch face (Wear OS 6+) is a second module behind the same switch; install it next to the watch app
 and pick "Knit" in the watch's face picker:
@@ -495,7 +517,7 @@ explains it, then lets Android ask.
 **How far can messages travel?**
 Further than any one radio reaches. Each phone relays for the others, so a message hops device to device
 across the mesh, and a store-and-forward layer carries it onward to people who only come into range
-later. Pair a Meshtastic LoRa board and the Nearby room and 1:1 messages get hops measured in
+later. Pair a Meshtastic or MeshCore LoRa board and the Nearby room and 1:1 messages get hops measured in
 kilometres on top of that.
 
 **Are messages encrypted?**
@@ -513,8 +535,8 @@ away, and a walkie-talkie over the mesh when neither path exists. See [Calls](#-
 **What phones does it support?**
 Android 10 (API 29) and newer, with Wi-Fi Aware and/or Bluetooth LE. Almost all phones have BLE; Wi-Fi
 Aware is on Pixel 3+ and many recent devices. A phone with only one of the two radios still meshes over
-it. An iPhone port, [Knit for iOS](https://github.com/getknit/knit-ios), speaks the same protocol and
-links with Android phones over Bluetooth LE; it is headed for the App Store and not released yet.
+it. On an iPhone, [Knit for iOS](https://github.com/getknit/knit-ios) speaks the same protocol and
+links with Android phones over Bluetooth LE.
 
 **Is it free and open source?**
 Yes — Knit is free software under the **GNU General Public License v3.0 or later**. There are no ads and no
@@ -524,7 +546,7 @@ tracking, and Knit is funded by its supporters (see [Support Knit](#-support-kni
 Knit runs **two radios at once** (Wi-Fi Aware + Bluetooth LE) behind a single transport seam, has **no
 Google Play services dependency**, end-to-end encrypts DMs and groups, and needs no hardware beyond an
 Android phone — where Meshtastic needs a LoRa radio. Meshtastic is complementary rather than a rival:
-pair one of its boards over Bluetooth and Knit carries the **Nearby room and 1:1 messages** across it,
+pair one of its boards (or a MeshCore board) over Bluetooth and Knit carries the **Nearby room and 1:1 messages** across it,
 kilometres past phone-to-phone range, for every phone meshed with yours. Group chats and attachments
 stay on the phone mesh or an optional relay, and the radio sits idle until you pair a board.
 
@@ -561,6 +583,8 @@ stay on the phone mesh or an optional relay, and the radio sits idle until you p
   phone carries it, and how every receiver checks it.
 - [`docs/VOICE_CALLS.md`](docs/VOICE_CALLS.md) — voice calls (a draft spec): signaling, TURN from relays,
   the Wi-Fi Direct leg, the walkie-talkie, the audio route, and transcripts.
+- [`docs/DIRECT_LINKS.md`](docs/DIRECT_LINKS.md) — **Connect directly to contacts**: the on-demand link
+  between two contacts over the Internet or a shared Wi-Fi, and what each side learns.
 
 ## 🗺️ Roadmap
 
@@ -573,9 +597,11 @@ delivery · **key-request / retransmit** for messages received before a sender's
 by QR **or** shared link · on-device toxicity + NSFW moderation · offline app sharing · **big files phone
 to phone** over Wi-Fi Direct · **voice calls**, with a walkie-talkie over the mesh and on-device
 transcripts · **search** across chats, contacts and messages · the **Your mesh** screen · drafts ·
-**backup and restore** · **low-power mode**.
+**backup and restore** · **low-power mode** · **read receipts** · muting · **encrypted links** between
+phones · **rotating Bluetooth adverts** · on-device **translation** · face covering and screenshot blocking ·
+eight UI languages.
 
-**Shipped, and off until you turn it on:** a **Meshtastic LoRa bridge** carrying the Nearby room and 1:1
+**Shipped, and off until you turn it on:** a **Meshtastic or MeshCore LoRa bridge** carrying the Nearby room and 1:1
 DMs kilometres past phone range, **Internet relays**, **link previews**, and **sending your location**.
 
 The relay layer is the largest of those. It carries DMs and group messages, and their photos and files,
@@ -592,8 +618,9 @@ vectors; the client implements it, and the reference spool daemon lives in
 [`getknit/knit-spool`](https://github.com/getknit/knit-spool). Knit is built around proximity meshing
 either way.
 
-**In preview, debug builds only:** a **Wear OS app** with a tile and five complications that read the
-mesh from your phone ([On your watch](#-on-your-watch)).
+**In preview:** a **Wear OS app** with a tile and five complications that read the mesh from your phone
+([On your watch](#-on-your-watch)). Debug builds serve it today, and release builds from the release after
+2.13.0.
 
 **Explicitly deferred (don't start without direction):**
 
@@ -644,10 +671,13 @@ build pins a whole group to it, and a group's info screen says which scheme it i
 who is talking to whom and how often, since DMs flood the mesh rather than being routed. On a paired
 **LoRa board** the content stays sealed, but a DM's sender, recipient, timing, and size ride the board's
 shared rendezvous channel at kilometre range — **Private messages over LoRa** on the radio screen turns
-that off while the Nearby room keeps going. A phone's **Bluetooth and Wi-Fi Aware adverts carry its node
-id** in the clear while the mesh runs, so a scanner can recognise the same phone wherever it goes, and anyone
-who has seen the id in the mesh can match it to the name in that person's profile. The at-rest database is
-encrypted with SQLCipher.
+that off while the Nearby room keeps going. A phone's **Bluetooth adverts** carry a code that changes
+regularly and that only its contacts can recognise, but its **Wi-Fi Aware adverts still carry its node id**
+in the clear while the mesh runs, so a Wi-Fi Aware scanner can recognise the same phone wherever it goes, and
+anyone who has seen the id in the mesh can match it to the name in that person's profile. A device posing as
+a Knit phone can also link to one in range and learn its id that way. Links between two current builds are
+encrypted, so a passive listener can't read what crosses them. The at-rest database is encrypted with
+SQLCipher.
 
 To report a vulnerability, see [`SECURITY.md`](SECURITY.md) — please **do not** open a public issue for
 security problems.
