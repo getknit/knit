@@ -719,8 +719,15 @@
     <string name="chat_reply_photo">📷 Foto</string>
     <string name="chat_reply_voice">🎤 Mensagem de voz</string>
     <string name="chat_reply_cancel">Cancelar resposta</string>
+    <string name="chat_action_edit">Editar</string>
+    <string name="chat_edited">Editada</string>
+    <string name="chat_edit_banner">Editar mensagem</string>
+    <string name="chat_edit_cancel">Cancelar edição</string>
+    <string name="chat_edit_save">Salvar edição</string>
+    <string name="chat_edit_refused">Esta mensagem não pode mais ser editada</string>
     <string name="chat_quote_unverified">Não verificada — original não está neste celular</string>
     <string name="chat_quote_unavailable">Mensagem citada indisponível</string>
+    <string name="chat_quote_before_edit">Citada antes de a mensagem ser editada</string>
     <string name="chat_quote_hidden">Mensagem citada oculta</string>
     <string name="chat_quote_hidden_reveal">Mensagem citada oculta — toque para mostrar</string>
     <string name="chat_message_copied">Copiado para a área de transferência</string>
@@ -2090,6 +2097,7 @@
     <string name="message_details_arrived_at">Recebida: %1$s</string>
     <string name="message_details_delivered_at">Entregue: %1$s</string>
     <string name="message_details_read_at">Lida: %1$s</string>
+    <string name="message_details_edited_at">Editada: %1$s</string>
     <string name="message_details_lora_radio_reached_at">Chegou ao rádio LoRa da pessoa: %1$s</string>
     <string name="message_details_lora_waiting_for_phone">Aguardando o celular da pessoa confirmar</string>
     <string name="message_details_hidden_body">Mensagem ocultada pelo filtro de conteúdo</string>

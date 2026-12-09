@@ -46,8 +46,11 @@ import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
+import app.getknit.knit.data.message.EditSeenRepository
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.PendingEditRepository
 import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.isStatusNotice
 import app.getknit.knit.data.message.withReply
@@ -1127,6 +1130,13 @@ class MeshManager(
     /** The DMs a compact LoRa copy delivered (ADR 2026-10.x9fa): written by the pipeline, swept with the ratchet's keys. */
     private val loraSeen = LoraDirectSeenRepository(db)
 
+    /**
+     * Message edits (ADR 2026-12.awwd): an edit held for an original not here yet, and every edit frame opened, per
+     * sender. Written by the pipeline inside each door's commit, read by the replays' gate, swept with the LoRa marks.
+     */
+    private val pendingEdits = PendingEditRepository(db)
+    private val editSeen = EditSeenRepository(db)
+
     /** The presence keys' rows (ADR 2026-11.xp6d): the engine's own keys, and the peers' the inbound arm stores. */
     private val presenceKeyStore = PresenceKeyRepository(db)
 
@@ -1268,6 +1278,8 @@ class MeshManager(
             onDowngradeWantEnded = { downgradeWantSet.remove(it) },
             onResetAskedAgain = ::endRestoreHold,
             resealSince = ::resealSince,
+            pendingEdits = pendingEdits,
+            editSeen = editSeen,
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -2926,6 +2938,9 @@ class MeshManager(
         groupRoots.sweep(clock())
         // The compact LoRa marks (ADR 2026-10.x9fa): 48 h on our own clock, past every copy that can still reach us.
         loraSeen.sweep(clock())
+        // The edits held and seen (ADR 2026-12.awwd): 48 h on our own clock, the spool's retention, like the marks.
+        pendingEdits.sweep(clock())
+        editSeen.sweep(clock())
     }
 
     /**
@@ -3365,6 +3380,8 @@ class MeshManager(
         since: Long,
     ) {
         reseal(unackedToReseal(peerId).filter { it.sentAt >= since }, peerId)
+        // And our unacked edits made since (ADR 2026-12.awwd): sealed under the init the peer refused, like the DMs.
+        resealEdits(unackedEditsToReseal(peerId).filter { (it.editSentAt ?: 0L) >= since })
     }
 
     /**
@@ -3735,6 +3752,135 @@ class MeshManager(
             loraRiding = inlineAcks.dmRiding,
         )
         return true
+    }
+
+    override suspend fun editMessage(
+        messageId: String,
+        text: String,
+        mentions: List<Mention>,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): EditOutcome = sendEdit(messageId, text, mentions, styles, declared, draftTranslatedFrom)
+
+    /**
+     * Edits our own message [messageId] to [text] (ADR 2026-12.awwd). Only one [EditRules.canEdit] allows — ours, a DM's
+     * or a group's words, inside the 24 h window, edited fewer than ten times — to words [EditRules.editableBody] accepts
+     * within [TextLimits.MESSAGE] that differ from what it shows. A DM or group message is never classified on the way out
+     * (ADR 2026-10.9rh6), so neither is its edit: its receivers screen the new words as they screen a message.
+     *
+     * A message that never left ([MessageEntity.pendingKey]) is rewritten in place: nobody saw the old words, so there is
+     * no edit, no mark and no frame. Otherwise our row takes the edit first ([MessageRepository.applyOwnEdit], numbered one
+     * past the row's, guarded so a racing second edit is a no-op), then the edit frame goes out ([sendEditFrame]) under a
+     * fresh id and our clock, the two every re-send of it keeps.
+     */
+    @Suppress("ReturnCount") // a refusal ladder
+    internal suspend fun sendEdit(
+        messageId: String,
+        text: String,
+        mentions: List<Mention>,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): EditOutcome {
+        val me = identity.nodeId()
+        val now = clock()
+        var row = messages.find(messageId) ?: return EditOutcome.Refused
+        if (!EditRules.canEdit(row, me, now)) return EditOutcome.Refused
+        if (!EditRules.editableBody(text) || text.length > TextLimits.MESSAGE) return EditOutcome.Refused
+        val langs = declared.normalized()
+        val spans = StyleStore.encode(StyleSpans.normalize(text, styles))
+        val tagged = MentionStore.encode(mentions)
+        if (text == row.body && spans == row.styles && tagged == row.mentions) return EditOutcome.Unchanged
+        if (row.pendingKey) {
+            if (messages.rewriteUnsent(row, text, spans, tagged, langs.lang, langs.reads, draftTranslatedFrom)) return EditOutcome.Rewritten
+            // It left between the read and the rewrite: an edit like any other.
+            row = messages.find(messageId) ?: return EditOutcome.Refused
+        }
+        val write =
+            MessageRepository.EditWrite(
+                messageId = row.id,
+                senderId = me,
+                body = text,
+                styles = spans,
+                mentions = tagged,
+                bodyLang = langs.lang,
+                authorReads = langs.reads,
+                editSeq = row.editSeq + 1,
+                editSentAt = now,
+                editedAt = now,
+                editId = FrameId.new(),
+            )
+        if (!messages.applyOwnEdit(write, draftTranslatedFrom, row.conversationId)) return EditOutcome.Refused
+        val edited = messages.find(messageId) ?: return EditOutcome.Refused
+        // Replies quoting it keep the words they answered, here as on every receiver (ADR 2026-12.awwd's quote amendment).
+        sendEditFrame(edited, reRoot = true, compact = true)
+        return EditOutcome.Sent
+    }
+
+    /**
+     * The edit frame for [row]'s current edit (ADR 2026-12.awwd): an ordinary sealed `chat` under the edit's own id and
+     * stamp ([MessageEntity.editId], [MessageEntity.editSentAt]), its content [editContent]. A DM seals through
+     * [sealEnvelopeFor] as a message does (v3/v2/v1 per peer; Keyless leaves it for [flushPendingFor]); a group through the
+     * group form or its v1 fallback, to the group as held now. With [compact], a DM's compact LoRa copy goes beside it, as a
+     * message's does; never on a re-send, which repairs the ratchet and never rode the compact leg. No row is written: the
+     * row took the edit before the first send. True when a frame went out.
+     */
+    private suspend fun sendEditFrame(
+        row: MessageEntity,
+        reRoot: Boolean,
+        compact: Boolean,
+    ): Boolean {
+        val me = identity.nodeId()
+        val editId = row.editId ?: return false
+        val sentAt = row.editSentAt ?: return false
+        if (row.senderId != me || row.editSeq !in 1..EditRules.MAX_EDITS) return false
+        val recipientId = row.recipientId
+        val group = if (recipientId == null) heldGroupInfo(row.conversationId) ?: return false else null
+        val content = editContent(row)
+        val sealing = sealEnvelopeFor(editId, me, sentAt, recipientId, group, content, reRoot = reRoot)
+        val seal = (sealing as? ChatSealing.Sealed)?.seal
+        if (seal == null) {
+            // Left unsent ([MessageEntity.editSent]): [flushPendingFor] sends it once someone it can be sealed to is pinned.
+            Log.w(TAG, "edit ${editId.take(GROUP_LOG_CHARS)} of ${row.id.take(GROUP_LOG_CHARS)} not sealed yet")
+            return false
+        }
+        originateSigned(chatEnvelope(editId, me, sentAt, recipientId, group, ChatContent(enc = seal.envelope)))
+        // Marked only once it went, as flushPendingFor's resealAndFlood → clearPending: a crash in between re-sends it, and
+        // the reader absorbs that (same edit id and number).
+        messages.markEditSent(editId, me)
+        if (compact && recipientId != null) offerLoraDirect(recipientId, editId, sentAt, content, DirectKind.MESSAGE)
+        return true
+    }
+
+    /**
+     * What the edit frame of [row]'s current edit seals (ADR 2026-12.awwd): its words, styles, mentions and declared
+     * languages as the row holds them now, a `replyTo` naming the row with an empty author and snippet (what an older
+     * build stores as a reply quoting the message it corrects), and `ed`, the edit's number. Never an attachment, a thumb
+     * or a video. The only builder of an `ed` frame: [sealedContent] never sets it.
+     */
+    private fun editContent(row: MessageEntity): MessageContent {
+        val declared = DeclaredLangs.of(row.bodyLang, row.authorReads)
+        return MessageContent(
+            body = row.body,
+            mentions = MentionStore.decode(row.mentions),
+            replyTo = ReplyRef(messageId = row.id, authorId = row.senderId, author = "", snippet = ""),
+            styles = StyleStore.decode(row.styles),
+            lang = declared.langIndex,
+            reads = declared.readsIndex,
+            ed = row.editSeq.toLong(),
+        )
+    }
+
+    /** Our DMs to [recipientId] whose current edit no receipt acknowledged, edited inside [RESEAL_WINDOW_MS]; none if blocked. */
+    private suspend fun unackedEditsToReseal(recipientId: String): List<MessageEntity> {
+        if (recipientId in settings.blockedNodeIds.first()) return emptyList()
+        return messages.unackedEditsTo(recipientId, identity.nodeId(), since = clock() - RESEAL_WINDOW_MS)
+    }
+
+    /** Re-sends [rows]' current edits to [recipientId] under their own ids and stamps, sealed on the root found now. */
+    private suspend fun resealEdits(rows: List<MessageEntity>) {
+        rows.forEach { row -> sendEditFrame(row, reRoot = false, compact = false) }
     }
 
     /**
@@ -4805,7 +4951,7 @@ class MeshManager(
                 (groupId == null || env.group?.id == groupId) &&
                     (senderId == null || env.senderId == senderId)
             }.forEach { frame ->
-                if (messages.exists(frame.envelope.id)) return@forEach
+                if (delivered(frame.envelope)) return@forEach
                 // Replay bypasses the router (no second flood), exactly like PendingInbound's replay;
                 // onDeliver's verify/custody/ack steps are all idempotent. Each frame runs to completion as a
                 // router-admitted one does (ADR 2026-10.f82h): a stop between its commit and its tick would leave
@@ -4879,7 +5025,7 @@ class MeshManager(
                     true
             }.sortedBy { it.envelope.sentAt }
             .forEach { frame ->
-                if (messages.exists(frame.envelope.id)) return@forEach
+                if (delivered(frame.envelope)) return@forEach
                 // As in [replayCustodiedGroupFrames]: one frame runs to completion, the pass stays cancellable.
                 withContext(NonCancellable) {
                     pipeline.onDeliver(
@@ -5585,6 +5731,9 @@ class MeshManager(
      */
     override suspend fun sendGroupLeave(groupId: String) {
         val me = identity.nodeId()
+        // The thread is left: nothing held for it will fold any more (ADR 2026-12.awwd).
+        runCatchingUnlessCancelled { pendingEdits.forgetConversation(groupId) }
+            .onFailure { Log.w(TAG, "held edits drop failed: ${it.message}") }
         originateSigned(
             RelayEnvelope(
                 type = FrameType.GROUP_LEAVE,
@@ -5901,6 +6050,9 @@ class MeshManager(
      */
     override suspend fun forgetReadsFor(nodeId: String) {
         runCatchingUnlessCancelled { readSync.onAuthorGone(nodeId) }.onFailure { Log.w(TAG, "read marks drop failed: ${it.message}") }
+        // The contact is removed: an edit of theirs still waiting for its original goes too (ADR 2026-12.awwd).
+        runCatchingUnlessCancelled { pendingEdits.forgetSender(nodeId) }
+            .onFailure { Log.w(TAG, "held edits drop failed: ${it.message}") }
     }
 
     override suspend fun onMessagesRead(messageIds: Collection<String>) {
@@ -9864,6 +10016,15 @@ class MeshManager(
                 offerLoraDirect(recipientId, row.id, row.sentAt, row.sealedContent(previewThumbs.get(me, row.id)), DirectKind.MESSAGE)
             }
         }
+        // An edit whose seal found no key (ADR 2026-12.awwd) goes now, under its own id and stamp, its compact copy too: a DM
+        // to this peer, and a group message in a group this peer is in. Persisted ([MessageEntity.editSent]), so a restart
+        // between the edit and the pin loses nothing.
+        messages.unsentEditsFor(recipientId, me).forEach { row ->
+            val forThisPeer =
+                row.recipientId == recipientId ||
+                    (row.recipientId == null && heldGroupInfo(row.conversationId)?.members?.contains(recipientId) == true)
+            if (forThisPeer) sendEditFrame(row, reRoot = row.recipientId != null, compact = true)
+        }
     }
 
     /** One reset's re-seal, owed a second pass once the routers' dedup window has run out ([resealSecondPass]). */
@@ -9898,12 +10059,17 @@ class MeshManager(
      */
     internal suspend fun resealRecentDmsTo(recipientId: String) {
         val rows = unackedToReseal(recipientId)
+        // Our unacked edits too (ADR 2026-12.awwd): an edit writes no row on the peer, so nothing else re-sends it, and one
+        // sealed under the era the reset ended is lost to it for good. Same id and stamp, fresh seal, as the DMs.
+        val edits = unackedEditsToReseal(recipientId)
         // Recorded before the first copy leaves, so whoever sees one (a scenario's oracle) sees the pass owed too. A
         // row that cannot seal now (no key) is owed the second try with the rest; it is still unacked.
-        if (rows.isNotEmpty()) {
-            pendingSecondReseal[recipientId] = SecondPass(clock() + ResetReseal.SECOND_PASS_MS, rows.mapTo(HashSet()) { it.id })
+        if (rows.isNotEmpty() || edits.isNotEmpty()) {
+            val ids = rows.mapTo(HashSet()) { it.id }.apply { edits.mapNotNullTo(this) { it.editId } }
+            pendingSecondReseal[recipientId] = SecondPass(clock() + ResetReseal.SECOND_PASS_MS, ids)
         }
         reseal(rows, recipientId)
+        resealEdits(edits)
     }
 
     /**
@@ -9923,8 +10089,10 @@ class MeshManager(
             // the 60 s loop that runs it.
             try {
                 val rows = unackedToReseal(peer).filter { it.id in pass.ids }
-                Log.d(TAG, "reset re-seal second pass to $peer: ${rows.size} of ${pass.ids.size} still unacked")
+                val edits = unackedEditsToReseal(peer).filter { it.editId in pass.ids }
+                Log.d(TAG, "reset re-seal second pass to $peer: ${rows.size + edits.size} of ${pass.ids.size} still unacked")
                 reseal(rows, peer)
+                resealEdits(edits)
             } catch (e: CancellationException) {
                 throw e
             } catch (
@@ -9999,7 +10167,7 @@ class MeshManager(
                     ?.contentEquals(initEph) == true
             }.sortedBy { it.envelope.sentAt }
             .forEach { frame ->
-                if (messages.exists(frame.envelope.id)) return@forEach
+                if (delivered(frame.envelope)) return@forEach
                 withContext(NonCancellable) {
                     pipeline.onDeliver(
                         WireEnvelope(relay = false, sig = frame.sig, signed = frame.signed),
@@ -10009,6 +10177,13 @@ class MeshManager(
                 }
             }
     }
+
+    /**
+     * Whether [env] already reached the conversation it names, for the custody replays' gate: a row under its id, or an
+     * edit of its sender's under it that a door applied or held (`edit_seen`, ADR 2026-12.awwd), since an edit writes no
+     * row and would otherwise be re-entered on every pass.
+     */
+    private suspend fun delivered(env: RelayEnvelope): Boolean = messages.exists(env.id) || editSeen.seen(env.id, env.senderId)
 
     /** Our unacked DMs of the last [RESEAL_WINDOW_MS] to [recipientId]; none for a blocked peer. */
     private suspend fun unackedToReseal(recipientId: String): List<MessageEntity> {

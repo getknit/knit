@@ -1,10 +1,11 @@
 package app.getknit.knit.data
 
 import app.getknit.knit.data.image.PreviewThumbs
+import app.getknit.knit.data.message.PendingEditRepository
 
 /**
- * Removes one message from this phone only: its row, its reactions, its pin, its per-recipient delivery rows, and its
- * attachment blob once nothing else references it. Sends nothing over the mesh and leaves custody alone.
+ * Removes one message from this phone only: its row, its reactions, its pin, its per-recipient delivery rows, any edit
+ * held for it, and its attachment blob once nothing else references it. Sends nothing over the mesh and leaves custody alone.
  *
  * The chat's long-press Delete and the debug bridge's `PURGE` both call this, so the list of what a message leaves
  * behind lives in one place. When pins landed (#42) the bridge's own copy of the list missed the pin, which only the
@@ -23,6 +24,9 @@ class LocalMessageDelete(
     private val pins: PinRepository?,
     // The in-memory thumbs (ADR 2026-11.sv25): a deleted message's goes with it. Null in a rig that wires none.
     private val thumbs: PreviewThumbs? = null,
+    // Edits held for a message not yet here (ADR 2026-12.awwd): one naming a deleted message has nothing left to edit.
+    // Null in a rig that wires none.
+    private val pendingEdits: PendingEditRepository? = null,
 ) {
     /**
      * Deletes [messageId] and what hangs off it. [attachmentHash] is the message's blob, read by the caller from the
@@ -37,6 +41,7 @@ class LocalMessageDelete(
         pins?.deleteForMessage(messageId)
         receipts.deleteForMessage(messageId)
         thumbs?.forget(listOf(messageId))
+        pendingEdits?.forgetMessage(messageId)
         blobs.deleteIfUnreferenced(attachmentHash)
     }
 }

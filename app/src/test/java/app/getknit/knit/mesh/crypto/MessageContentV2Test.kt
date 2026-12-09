@@ -385,6 +385,47 @@ class MessageContentV2Test {
         assertEquals(thumbed, roundTrip(thumbed))
     }
 
+    /**
+     * ADR 2026-12.awwd in the compact layout: a reply that is not an edit is the bytes it was (pinned, hand-written hex),
+     * and an edit adds label 22 alone, a uint: two bytes up to the 23rd edit. The named layout likewise: `"ed"` absent.
+     */
+    @Test
+    fun anEditTakesLabelTwentyTwoAndAMessageThatIsNotOneIsUnchanged() {
+        val target = FrameId.fromBytes(ByteArray(16) { it.toByte() })
+        val reply = MessageContent(body = "fixed", replyTo = ReplyRef(messageId = target, authorId = nodeId, author = "", snippet = ""))
+        val plain = checkNotNull(MessageContentV2.encodeOrNull(reply))
+        // map(2): {1: "fixed", 6: {1: id, 2: node, 3: "", 4: ""}} — no label 22.
+        assertEquals(
+            "a2" + "01" + "656669786564" + "06" + "a4" + "01" + "50" + hex(ByteArray(16) { it.toByte() }) +
+                "02" + "50" + hex(checkNotNull(NodeId.toBytesOrNull(nodeId))) + "03" + "60" + "04" + "60",
+            hex(plain),
+        )
+        val edit = checkNotNull(MessageContentV2.encodeOrNull(reply.copy(ed = 1L)))
+        assertEquals("a3" + hex(plain).drop(2) + "16" + "01", hex(edit))
+        assertEquals(2, edit.size - plain.size)
+        assertEquals(2, checkNotNull(MessageContentV2.encodeOrNull(reply.copy(ed = 23L))).size - plain.size)
+        assertEquals(reply.copy(ed = 10L), roundTrip(reply.copy(ed = 10L)))
+        assertNull(roundTrip(reply).ed)
+        // The named layout: a message that is not an edit carries no "ed" key, and an edit round-trips it.
+        assertFalse(hex(reply.encode()).contains("626564"))
+        assertTrue(hex(reply.copy(ed = 10L).encode()).endsWith("626564" + "0a"))
+        assertEquals(10L, MessageContent.decode(reply.copy(ed = 10L).encode())?.ed)
+        assertEquals(4, reply.copy(ed = 10L).encode().size - reply.encode().size)
+    }
+
+    /**
+     * `ed` is read whole in both layouts (the security review): kotlinx CBOR would narrow a uint past `Int.MAX_VALUE` into
+     * an `Int` silently, so `2^32 + 3` read as edit 3. Decoded wide, it stays itself, out of range, and is refused.
+     */
+    @Test
+    fun anEditNumberPastAnIntIsReadWholeInBothLayouts() {
+        val huge = (1L shl 32) + 3
+        val compact = MessageContentV2.decode(unhex("a2" + "0160" + "16" + "1b0000000100000003"))
+        assertEquals(huge, checkNotNull(compact).ed)
+        val named = MessageContent.decode(unhex("a2" + "64626f6479" + "60" + "626564" + "1b0000000100000003"))
+        assertEquals(huge, checkNotNull(named).ed)
+    }
+
     /** A name is normalized on the way out of the codec, not trusted from whoever encoded it. */
     @Test
     fun aHostileNameIsRepairedOnDecode() {
@@ -450,6 +491,7 @@ class MessageContentV2Test {
                 rm = -2L,
                 pad = 3,
                 thumb = TestThumbs.LANDSCAPE,
+                ed = 3L,
             )
         val set = JSON.encodeToJsonElement(MessageContent.serializer(), full).jsonObject.keys
         val fields =
@@ -474,6 +516,8 @@ class MessageContentV2Test {
     }
 
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun unhex(text: String): ByteArray = ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     /** The top-level compact layout as an older build models it, reduced to what a profile reads. */
     @OptIn(ExperimentalSerializationApi::class)

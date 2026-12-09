@@ -82,6 +82,10 @@ object BackupTables {
             // The reads owed to their authors (ADR 2026-11.z6jw): a restore re-roots every session, so a read
             // owed or told under the old ones would buy only duplicates.
             "read_marks",
+            // Edits that landed before their original, and every edit frame opened (ADR 2026-12.awwd): ratchet-era
+            // bookkeeping like `lora_direct_seen`, re-derived from nothing; a restore re-roots every session.
+            "pending_edits",
+            "edit_seen",
         )
 
     /**

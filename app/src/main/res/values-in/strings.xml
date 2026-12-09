@@ -693,8 +693,15 @@
     <string name="chat_reply_photo">📷 Foto</string>
     <string name="chat_reply_voice">🎤 Pesan suara</string>
     <string name="chat_reply_cancel">Batalkan balasan</string>
+    <string name="chat_action_edit">Edit</string>
+    <string name="chat_edited">Diedit</string>
+    <string name="chat_edit_banner">Edit pesan</string>
+    <string name="chat_edit_cancel">Batalkan edit</string>
+    <string name="chat_edit_save">Simpan edit</string>
+    <string name="chat_edit_refused">Pesan ini tidak bisa diedit lagi</string>
     <string name="chat_quote_unverified">Belum terverifikasi — pesan asli tidak ada di ponsel ini</string>
     <string name="chat_quote_unavailable">Pesan yang dikutip tidak tersedia</string>
+    <string name="chat_quote_before_edit">Dikutip sebelum pesan diedit</string>
     <string name="chat_quote_hidden">Pesan yang dikutip disembunyikan</string>
     <string name="chat_quote_hidden_reveal">Pesan yang dikutip disembunyikan — ketuk untuk menampilkan</string>
     <string name="chat_message_copied">Disalin ke papan klip</string>
@@ -2004,6 +2011,7 @@
     <string name="message_details_arrived_at">Tiba %1$s</string>
     <string name="message_details_delivered_at">Diterima %1$s</string>
     <string name="message_details_read_at">Dibaca %1$s</string>
+    <string name="message_details_edited_at">Diedit %1$s</string>
     <string name="message_details_lora_radio_reached_at">Sampai di radio LoRa mereka pada %1$s</string>
     <string name="message_details_lora_waiting_for_phone">Menunggu konfirmasi dari ponsel mereka</string>
     <string name="message_details_hidden_body">Pesan disembunyikan oleh filter konten</string>

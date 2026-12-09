@@ -299,6 +299,12 @@ val groupMeshCallsInRelease = (groupMeshCalls ?: true) && meshCallsInRelease
 val groupLane = (project.findProperty("groupLane") as? String)?.toBoolean()
 val groupLaneInDebug = (groupLane ?: true) && groupMeshCallsInDebug
 val groupLaneInRelease = (groupLane ?: true) && groupMeshCallsInRelease
+// Editing a sent message (ADR 2026-12.awwd): the Edit action in a DM or group. ON in debug, OFF in release until its
+// device trial passes, overridable with `-PmessageEdits=true|false`. Receiving an edit is never gated: a release build
+// applies edits before it can send them. No library; the defaults live in source for F-Droid's -P-free rebuild.
+val messageEdits = (project.findProperty("messageEdits") as? String)?.toBoolean()
+val messageEditsInDebug = messageEdits ?: true
+val messageEditsInRelease = messageEdits ?: false
 // A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
 // 2026-12.f92p). ON in every build since 2.14.0-alpha.1 (the ADR's 2026-12-04 amendment; debug-only before),
 // overridable with `-PgroupCasts=true|false`, and never on without group mesh calls. No library of its own; the defaults
@@ -528,6 +534,7 @@ android {
         buildConfigField("boolean", "MESH_CALLS", meshCallsInDebug.toString())
         buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInDebug.toString())
         buildConfigField("boolean", "GROUP_LANE", groupLaneInDebug.toString())
+        buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInDebug.toString())
         buildConfigField("boolean", "GROUP_CASTS", groupCastsInDebug.toString())
         buildConfigField("boolean", "STT", sttInDebug.toString())
         // Translation is ON unless `-Ptranslate=false` or the slim preset; see `translate` above.
@@ -669,6 +676,7 @@ android {
             // APK); see `groupMeshCalls` above. Their Wi-Fi Direct lane follows them since 2.14.0-alpha.0; see `groupLane`.
             buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInRelease.toString())
             buildConfigField("boolean", "GROUP_LANE", groupLaneInRelease.toString())
+            buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInRelease.toString())
             // Group casts (ADR 2026-12.f92p) follow group mesh calls since 2.14.0-alpha.1; see `groupCasts`.
             buildConfigField("boolean", "GROUP_CASTS", groupCastsInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())

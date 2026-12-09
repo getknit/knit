@@ -879,10 +879,25 @@
     <string name="chat_reply_photo">📷 Photo</string>
     <string name="chat_reply_voice">🎤 Voice message</string>
     <string name="chat_reply_cancel">Cancel reply</string>
+    <!-- Long-press menu: change the words of a message you sent (ADR 2026-12.awwd) -->
+    <string name="chat_action_edit">Edit</string>
+    <!-- Beside the time on a message whose author changed its words after sending it, and on a quote of one -->
+    <string name="chat_edited">Edited</string>
+    <!-- Above the composer while it holds a sent message's words for editing -->
+    <string name="chat_edit_banner">Edit message</string>
+    <string name="chat_edit_cancel">Cancel edit</string>
+    <!-- The send button's label while editing: it saves the new words instead of sending a new message -->
+    <string name="chat_edit_save">Save edit</string>
+    <!-- When an edit could not be made: the message is too old (over a day), was edited too often, or is not one that
+         can be edited -->
+    <string name="chat_edit_refused">This message can no longer be edited</string>
     <!-- Under a quote whose original this phone does not hold, so the quoted words are the sender's claim (ADR 2026-10.gpa3). -->
     <string name="chat_quote_unverified">Unverified — original not on this phone</string>
     <!-- In place of a quote that names a different author or thread than the original it points at. -->
     <string name="chat_quote_unavailable">Quoted message unavailable</string>
+    <!-- Under a quote of a message its author edited after this reply quoted it: the quote shows the words the reply
+         answered, which the message no longer has (ADR 2026-12.awwd). -->
+    <string name="chat_quote_before_edit">Quoted before the message was edited</string>
     <!-- In place of the quoted words while content filtering hides the reply; its body already says how to reveal. -->
     <string name="chat_quote_hidden">Quoted message hidden</string>
     <!-- The same, for a reply with no text of its own, so the quote carries the hint. -->
@@ -2528,6 +2543,8 @@
     <string name="message_details_delivered_at">Delivered %1$s</string>
     <!-- When their read receipt for a DM we sent reached this phone (our clock), under the delivered line -->
     <string name="message_details_read_at">Read %1$s</string>
+    <!-- When the message's author last changed its words (ADR 2026-12.awwd), under the sent time -->
+    <string name="message_details_edited_at">Edited %1$s</string>
     <!-- The same middle state on the details screen: when their LoRa radio acked it (our clock), then that their phone
          has not confirmed it yet. Shown only until the delivery receipt lands -->
     <string name="message_details_lora_radio_reached_at">Reached their LoRa radio at %1$s</string>

@@ -305,6 +305,20 @@ enum class DropReason {
     REACTION_OUTSIDE_THREAD,
 
     /**
+     * A message edit (a sealed chat with `MessageContent.ed`, ADR 2026-12.awwd) refused for what it is or what it names
+     * (`EditRules.frameRefusal` / `refusal`, or a group sender off the founding roster): nothing is written, held, recorded
+     * or acknowledged. **Never reset-triggering**: the frame opened, its ratchet or chain step still commits, and the
+     * refusal is about the edit, not the session. Counted only for a frame addressed to us or our group's.
+     */
+    EDIT_REFUSED,
+
+    /**
+     * An edit held for a message we did not hold yet (`PendingEditRepository`) given up to its per-sender or global cap,
+     * one count per entry evicted. Never reset-triggering: the frame that held it committed long ago.
+     */
+    EDIT_EVICTED,
+
+    /**
      * A direct link's OFFER that opened but whose stamp is more than `Protocol.MAX_FUTURE_SKEW_MS` from this phone's
      * clock (ADR 2026-10.a5yj, `docs/DIRECT_LINKS.md` L-2-4). Its offerer sees only a missing answer, so a count climbing
      * here is how a pair stuck dark by a drifted clock shows apart from a pair with no UDP path.

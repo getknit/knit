@@ -9,8 +9,8 @@ import app.getknit.knit.identity.displayNameFor
  * conversation currently on screen. [avatarBytes] are the sender's avatar image bytes (read from the
  * encrypted blob store), or null for the letter fallback — notifications can't go through Coil, so the
  * raw bytes are carried and decoded directly. [key] names a line that a later one replaces rather than
- * stacks under, and that can be withdrawn — a reaction's ([reactionNotificationKey], ADR 2026-10.59fu);
- * null for a message, which is only ever added.
+ * stacks under, and that can be withdrawn — a reaction's ([reactionNotificationKey], ADR 2026-10.59fu), or a message's
+ * own ([messageNotificationKey]), which its author's edit rewrites in place ([Notifier.reviseMessage], ADR 2026-12.awwd).
  */
 data class NotifMessage(
     val senderId: String,
@@ -56,6 +56,18 @@ fun reactionNotificationKey(
     messageId: String,
     reactorNodeId: String,
 ): String = "reaction:$messageId:$reactorNodeId"
+
+/**
+ * The [NotifMessage.key] of a message's own line (ADR 2026-12.awwd): its author's edit rewrites the line in place, or
+ * withdraws it when the edit is hidden here ([Notifier.reviseMessage]). Never a reaction's ([isReactionLine]).
+ */
+fun messageNotificationKey(messageId: String): String = MESSAGE_KEY_PREFIX + messageId
+
+/** The prefix of [messageNotificationKey]; a reaction's key never starts with it. */
+const val MESSAGE_KEY_PREFIX = "msg:"
+
+/** Whether this line is a reaction's rather than somebody's words: keyed, and not under a message's own key. */
+val NotifMessage.isReactionLine: Boolean get() = key != null && !key.startsWith(MESSAGE_KEY_PREFIX)
 
 /**
  * The [NotifMessage.key] of the claimed MeshCore names' reactions to one of our MeshCore room posts (ADR 2026-11.gsqu's
@@ -162,6 +174,19 @@ interface Notifier {
         conversationId: String,
         key: String,
     )
+
+    /**
+     * Rewrites the line [notify] or [notifyMention] posted under [key] ([messageNotificationKey]) in [conversationId]'s
+     * notifications after its author edited the message (ADR 2026-12.awwd): [body] replaces the line's words in place,
+     * silently; null withdraws the line, as an edit hidden on this phone must not keep the shade showing words. A line
+     * that is not showing (never posted, dismissed, cleared, or the process restarted since) is never added: an edit
+     * does not notify. The default does nothing, for a notifier with no shade.
+     */
+    fun reviseMessage(
+        conversationId: String,
+        key: String,
+        body: String?,
+    ) {}
 
     /**
      * Posts the heads-up for a direct file transfer someone is offering (`transfer/TransferManager`).
@@ -323,7 +348,7 @@ fun summaryCounts(perConversationCounts: Collection<Int>): Pair<Int, Int> {
  * collision-aware label (`PeerLabel.text` — `Name (Alias)` when another known peer shares the name,
  * ADR 058) and passes through verbatim; when it is unknown or blank the sender name falls back to the
  * friendly alias derived from the node id, mirroring the chat UI's resolution. [key] is the line's
- * [NotifMessage.key] — a reaction's, null for a message.
+ * [NotifMessage.key] — a reaction's, or a message's own ([messageNotificationKey]).
  */
 fun incomingNotification(
     senderId: String,
@@ -361,4 +386,6 @@ fun mentionNotification(
     peerName: String?,
     peerAvatarBytes: ByteArray?,
     conversationId: String,
-): NotifMessage? = incomingNotification(senderId, body, sentAt, selfId, peerName, peerAvatarBytes, conversationId)
+    // The message's own line key ([messageNotificationKey]), which its author's edit rewrites in place.
+    key: String? = null,
+): NotifMessage? = incomingNotification(senderId, body, sentAt, selfId, peerName, peerAvatarBytes, conversationId, key)

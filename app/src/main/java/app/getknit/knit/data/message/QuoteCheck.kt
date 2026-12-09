@@ -132,9 +132,30 @@ fun settleQuote(
     labels: QuoteLabels,
 ): QuoteSettlement =
     when (quoteVerdict(reply, original)) {
-        MessageEntity.REPLY_VERIFIED -> rebuiltQuote(original, labels)
-        else -> QuoteSettlement(MessageEntity.REPLY_MISMATCH, snippet = "", hasAttachment = false, flagged = false)
+        MessageEntity.REPLY_VERIFIED -> {
+            val rebuilt = rebuiltQuote(original, labels)
+            // An edited original (ADR 2026-12.awwd's quote amendment): a quote of its words now is rebuilt as ever; one
+            // of words it no longer has keeps the reply's own snapshot, the words the reply answered.
+            if (original.editSeq > 0 && reply.replyToSnippet != rebuilt.snippet) claimedQuote(reply) else rebuilt
+        }
+
+        else -> {
+            QuoteSettlement(MessageEntity.REPLY_MISMATCH, snippet = "", hasAttachment = false, flagged = false)
+        }
     }
+
+/**
+ * A quote of an edited original that its words no longer match ([MessageEntity.REPLY_CLAIMED]): the reply's snapshot as
+ * it arrived, with the verdict this phone's screen gave it then. [app.getknit.knit.data.QuoteVerifier.judge] declines
+ * such a quote, so it is screened on arrival like any unverified one.
+ */
+fun claimedQuote(reply: MessageEntity): QuoteSettlement =
+    QuoteSettlement(
+        check = MessageEntity.REPLY_CLAIMED,
+        snippet = reply.replyToSnippet.orEmpty(),
+        hasAttachment = reply.replyToHasAttachment,
+        flagged = reply.replyToFlagged,
+    )
 
 /**
  * A quote rebuilt from [original] as this phone holds it: [settleQuote]'s verified form, and the MeshCore room's quote

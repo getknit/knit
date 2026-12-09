@@ -32,6 +32,36 @@ class QuoteCheckTest {
         assertEquals(0, MessageEntity.REPLY_UNCHECKED)
         assertEquals(1, MessageEntity.REPLY_VERIFIED)
         assertEquals(2, MessageEntity.REPLY_MISMATCH)
+        assertEquals(3, MessageEntity.REPLY_CLAIMED)
+    }
+
+    @Test
+    fun `a quote of words an edited original no longer has keeps the words the reply answered`() {
+        // ADR 2026-12.awwd's quote amendment, Signal's rule: an edit never rewrites a quote of the earlier words.
+        val edited = original.copy(body = "Meet at the car park", editSeq = 1, editSentAt = 5, editId = "e1")
+        val earlier = reply(snippet = "Meet at the trailhead").copy(replyToFlagged = true)
+
+        val settled = settleQuote(earlier, edited, labels)
+
+        assertEquals(MessageEntity.REPLY_CLAIMED, settled.check)
+        assertEquals("Meet at the trailhead", settled.snippet)
+        assertTrue("the arrival screen's verdict on those words stands", settled.flagged)
+    }
+
+    @Test
+    fun `a quote of an edited original's words now verifies as ever`() {
+        val edited = original.copy(body = "Meet at the car park", editSeq = 1, editSentAt = 5, editId = "e1")
+
+        val settled = settleQuote(reply(snippet = "Meet at the car park"), edited, labels)
+
+        assertEquals(MessageEntity.REPLY_VERIFIED, settled.check)
+        assertEquals("Meet at the car park", settled.snippet)
+    }
+
+    @Test
+    fun `an original never edited still rebuilds a quote whatever words it claims`() {
+        // The edit rule must not open the forged-quote door gpa3 closed: only an edited original keeps a claim.
+        assertEquals(MessageEntity.REPLY_VERIFIED, settleQuote(reply(snippet = "words she never wrote"), original, labels).check)
     }
 
     @Test

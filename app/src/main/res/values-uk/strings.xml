@@ -732,8 +732,15 @@
     <string name="chat_reply_photo">📷 Фото</string>
     <string name="chat_reply_voice">🎤 Голосове повідомлення</string>
     <string name="chat_reply_cancel">Скасувати відповідь</string>
+    <string name="chat_action_edit">Редагувати</string>
+    <string name="chat_edited">Змінено</string>
+    <string name="chat_edit_banner">Редагування повідомлення</string>
+    <string name="chat_edit_cancel">Скасувати редагування</string>
+    <string name="chat_edit_save">Зберегти зміни</string>
+    <string name="chat_edit_refused">Це повідомлення вже не можна редагувати</string>
     <string name="chat_quote_unverified">Не перевірено — оригіналу немає на цьому телефоні</string>
     <string name="chat_quote_unavailable">Цитоване повідомлення недоступне</string>
+    <string name="chat_quote_before_edit">Процитовано до зміни повідомлення</string>
     <string name="chat_quote_hidden">Цитоване повідомлення приховано</string>
     <string name="chat_quote_hidden_reveal">Цитоване повідомлення приховано — натисніть, щоб показати</string>
     <string name="chat_message_copied">Скопійовано в буфер обміну</string>
@@ -2133,6 +2140,7 @@
     <string name="message_details_arrived_at">Надійшло %1$s</string>
     <string name="message_details_delivered_at">Доставлено %1$s</string>
     <string name="message_details_read_at">Прочитано %1$s</string>
+    <string name="message_details_edited_at">Змінено %1$s</string>
     <string name="message_details_lora_radio_reached_at">Дійшло до радіо LoRa співрозмовника %1$s</string>
     <string name="message_details_lora_waiting_for_phone">Чекаємо підтвердження від телефона співрозмовника</string>
     <string name="message_details_hidden_body">Повідомлення приховано фільтром вмісту</string>

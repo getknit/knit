@@ -120,6 +120,100 @@ interface MessageDao :
         body: String,
     ): Int
 
+    /**
+     * Applies a received edit to message [id] (ADR 2026-12.awwd): its words, their styles and mentions, the author's
+     * declared languages, this phone's verdict on the new words, and the edit's numbers. Only when [senderId] wrote the
+     * row and the edit beats the one it shows by [EditRules.wins]'s order, `(editSeq, editSentAt, editId)` compared raw —
+     * so two copies of two edits converge whatever order they land in, and a re-delivery changes nothing. The stored
+     * translation described the old words, so it goes. A targeted update, never a whole-row save. Returns the rows
+     * changed: 0 when the edit lost or the row is gone.
+     */
+    @Query(
+        "UPDATE messages SET body = :body, styles = :styles, mentions = :mentions, bodyLang = :bodyLang, " +
+            "authorReads = :authorReads, moderation = :moderation, editSeq = :editSeq, editSentAt = :editSentAt, " +
+            "editedAt = :editedAt, editId = :editId, translation = NULL, translationFrom = NULL, translationTo = NULL, " +
+            "translationFlagged = 0, translationGuessed = 0 " +
+            "WHERE id = :id AND senderId = :senderId AND (editSeq < :editSeq OR (editSeq = :editSeq AND " +
+            "(editSentAt IS NULL OR editSentAt < :editSentAt OR (editSentAt = :editSentAt AND COALESCE(editId, '') < :editId))))",
+    )
+    @Suppress("LongParameterList") // one targeted UPDATE: every column an edit writes is a bound parameter
+    suspend fun applyEdit(
+        id: String,
+        senderId: String,
+        body: String,
+        styles: String?,
+        mentions: String,
+        bodyLang: String?,
+        authorReads: String?,
+        moderation: Int,
+        editSeq: Int,
+        editSentAt: Long,
+        editedAt: Long,
+        editId: String,
+    ): Int
+
+    /**
+     * Applies this phone's own edit to message [id], which [me] wrote and has edited [editSeq] − 1 times: the guard on
+     * the count makes a second edit racing the first a no-op rather than two frames numbered alike. Our clock is both
+     * the order's stamp and the shown time. The edit starts unacknowledged, and the stored translation and the composer
+     * translation's source language described the old words. Returns the rows changed.
+     */
+    @Query(
+        "UPDATE messages SET body = :body, styles = :styles, mentions = :mentions, bodyLang = :bodyLang, " +
+            "authorReads = :authorReads, draftTranslatedFrom = :draftTranslatedFrom, editSeq = :editSeq, " +
+            "editSentAt = :editedAt, editedAt = :editedAt, editId = :editId, editAcked = 0, editSent = 0, translation = NULL, " +
+            "translationFrom = NULL, translationTo = NULL, translationFlagged = 0, translationGuessed = 0 " +
+            "WHERE id = :id AND senderId = :me AND editSeq = :editSeq - 1",
+    )
+    @Suppress("LongParameterList") // one targeted UPDATE: every column an edit writes is a bound parameter
+    suspend fun applyOwnEdit(
+        id: String,
+        me: String,
+        body: String,
+        styles: String?,
+        mentions: String,
+        bodyLang: String?,
+        authorReads: String?,
+        draftTranslatedFrom: String?,
+        editSeq: Int,
+        editedAt: Long,
+        editId: String,
+    ): Int
+
+    /**
+     * Rewrites the words of a message [me] wrote that has not left this phone yet ([MessageEntity.pendingKey]): nobody
+     * read the old words, so this is no edit — no number, no mark, no frame. Returns the rows changed: 0 once it left.
+     */
+    @Query(
+        "UPDATE messages SET body = :body, styles = :styles, mentions = :mentions, bodyLang = :bodyLang, " +
+            "authorReads = :authorReads, draftTranslatedFrom = :draftTranslatedFrom " +
+            "WHERE id = :id AND senderId = :me AND pendingKey = 1",
+    )
+    suspend fun rewriteUnsent(
+        id: String,
+        me: String,
+        body: String,
+        styles: String?,
+        mentions: String,
+        bodyLang: String?,
+        authorReads: String?,
+        draftTranslatedFrom: String?,
+    ): Int
+
+    /** The row whose current edit is [editId], if this phone wrote it: what a receipt for an edit acknowledges. */
+    @Query("SELECT * FROM messages WHERE editId = :editId AND senderId = :me")
+    suspend fun findOwnByEditId(
+        editId: String,
+        me: String,
+    ): MessageEntity?
+
+    /** Marks the edit [editId] on a row [me] wrote acknowledged; a receipt for an older edit names no row and changes none. */
+    @Query("UPDATE messages SET editAcked = 1 WHERE editId = :editId AND senderId = :me AND editAcked = 0")
+    suspend fun markEditAcked(
+        editId: String,
+        me: String,
+    ): Int
+
     /** The stored row for [id], or null — a one-shot read, unlike [observeById]. */
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun findById(id: String): MessageEntity?
@@ -243,6 +337,40 @@ interface MessageDao :
         recipientId: String,
         me: String,
         since: Long,
+    ): List<MessageEntity>
+
+    /**
+     * Our own DMs to [recipientId] whose current edit (ADR 2026-12.awwd) no receipt has acknowledged yet, edited at or after
+     * [since] (our clock): the edits the re-seal paths re-send under their own id and stamp, beside [unackedDmsTo].
+     */
+    @Query(
+        "SELECT * FROM messages WHERE recipientId = :recipientId AND senderId = :me AND editId IS NOT NULL " +
+            "AND editAcked = 0 AND pendingKey = 0 AND editSentAt >= :since",
+    )
+    suspend fun unackedEditsTo(
+        recipientId: String,
+        me: String,
+        since: Long,
+    ): List<MessageEntity>
+
+    /** Marks our own edit [editId] sealed and sent ([MessageEntity.editSent]); a superseded edit's id names no row. */
+    @Query("UPDATE messages SET editSent = 1 WHERE editId = :editId AND senderId = :me AND editSent = 0")
+    suspend fun markEditSent(
+        editId: String,
+        me: String,
+    ): Int
+
+    /**
+     * Our own messages whose current edit has not gone out yet ([MessageEntity.editSent] false): DMs to [recipientId],
+     * and group messages in any group (the caller re-sends those whose group now holds someone to seal to).
+     */
+    @Query(
+        "SELECT * FROM messages WHERE senderId = :me AND editId IS NOT NULL AND editSent = 0 " +
+            "AND (recipientId = :recipientId OR recipientId IS NULL)",
+    )
+    suspend fun unsentEditsFor(
+        recipientId: String,
+        me: String,
     ): List<MessageEntity>
 
     /** Clears the [MessageEntity.pendingKey] flag once a stuck DM has been sealed and flooded. */

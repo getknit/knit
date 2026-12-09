@@ -928,6 +928,43 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v42 → v43 (ADR 2026-12.awwd): message edits. `messages` gains the edit a row shows and its `editId` index; two
+     * new tables hold an edit that landed before its original (`pending_edits`) and every edit frame opened, by id and
+     * author (`edit_seen`). Zero, null and empty on arrival: nothing before this build was ever edited. The SQL must
+     * stay byte-equivalent to what Room generates for `app/schemas/**/43.json`.
+     */
+    val MIGRATION_42_43 =
+        object : Migration(42, 43) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editSeq` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editSentAt` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editedAt` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editId` TEXT DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editAcked` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `editSent` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `index_messages_editId` ON `messages` (`editId`)")
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pending_edits` (`messageId` TEXT NOT NULL, `senderId` TEXT NOT NULL, " +
+                        "`conversationId` TEXT NOT NULL, `editId` TEXT NOT NULL, `editSeq` INTEGER NOT NULL, " +
+                        "`editSentAt` INTEGER NOT NULL, `editedAt` INTEGER NOT NULL, `body` TEXT NOT NULL, `styles` TEXT, " +
+                        "`mentions` TEXT NOT NULL, `bodyLang` TEXT, `authorReads` TEXT, `moderation` INTEGER NOT NULL, " +
+                        "`accepted` INTEGER NOT NULL, `receivedAt` INTEGER NOT NULL, PRIMARY KEY(`messageId`, `senderId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_edits_senderId_receivedAt` ON `pending_edits` (`senderId`, `receivedAt`)",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_edits_receivedAt` ON `pending_edits` (`receivedAt`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `edit_seen` (`editId` TEXT NOT NULL, `senderId` TEXT NOT NULL, " +
+                        "`seenAt` INTEGER NOT NULL, PRIMARY KEY(`editId`, `senderId`))",
+                )
+                connection.execSQL("CREATE INDEX IF NOT EXISTS `index_edit_seen_seenAt` ON `edit_seen` (`seenAt`)")
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -972,5 +1009,6 @@ object KnitMigrations {
             MIGRATION_39_40,
             MIGRATION_40_41,
             MIGRATION_41_42,
+            MIGRATION_42_43,
         )
 }

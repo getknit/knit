@@ -110,6 +110,7 @@ class ChatScreenContentTest {
     private var attaches = 0
     private var cameras = 0
     private var cancelledReply = 0
+    private var cancelledEdits = 0
     private var files = 0
     private var clearedLocations = 0
     private var locationClicks = 0
@@ -128,6 +129,7 @@ class ChatScreenContentTest {
         // Held by a test that needs to read back what the field kept of its keystrokes.
         inputState: TextFieldState = TextFieldState(input),
         replyingTo: ReplyRef? = null,
+        editing: EditingMessage? = null,
         state: ChatUiState = ChatUiState(isRoom = true, myNodeId = "me"),
         pendingAttachment: AttachmentStore.Ingested? = null,
         linkPreviewLoading: Boolean = false,
@@ -184,6 +186,8 @@ class ChatScreenContentTest {
                     onMentionAdded = {},
                     onStartReply = {},
                     onCancelReply = { cancelledReply++ },
+                    editing = editing,
+                    onCancelEdit = { cancelledEdits++ },
                     onReact = { _, _ -> },
                     onDeleteMessage = {},
                     onBlock = {},
@@ -840,6 +844,51 @@ class ChatScreenContentTest {
         compose.onNodeWithTag("reply_preview").assertIsDisplayed()
         compose.onNodeWithTag("reply_cancel").performClick()
         assertEquals(1, cancelledReply)
+    }
+
+    private val editing =
+        EditingMessage(
+            messageId = "m1",
+            original = "see you at five",
+            stashText = "",
+            stashSpans = emptyList(),
+            stashMentions = emptyList(),
+            stashReply = null,
+        )
+
+    @Test
+    fun anEditStandsWhereAReplyWouldAndItsButtonSavesInsteadOfAttaching() {
+        // ADR 2026-12.awwd: the edit's banner, not the reply's, and Save in place of Send or Attach.
+        compose.setContent(
+            content(
+                input = "see you at six",
+                replyingTo = ReplyRef(messageId = "m0", authorId = "bob", author = "Bob", snippet = "earlier", hasAttachment = false),
+                editing = editing,
+            ),
+        )
+
+        compose.onNodeWithTag("edit_preview").assertIsDisplayed()
+        compose.onNodeWithTag("reply_preview").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Save edit").performClick()
+        assertEquals(1, sends)
+        assertEquals(0, attaches)
+    }
+
+    @Test
+    fun anEditEmptiedToNothingSavesNothingAndAttachesNothing() {
+        compose.setContent(content(input = "   ", editing = editing))
+
+        compose.onNodeWithContentDescription("Save edit").performClick()
+        assertEquals(0, sends)
+        assertEquals(0, attaches)
+    }
+
+    @Test
+    fun theEditBannersCrossEndsTheEdit() {
+        compose.setContent(content(input = "see you at six", editing = editing))
+
+        compose.onNodeWithTag("edit_cancel").performClick()
+        assertEquals(1, cancelledEdits)
     }
 
     private val card =

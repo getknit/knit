@@ -3832,6 +3832,10 @@ class ChatViewModelTest {
         val mismatch = quote(reply(MessageEntity.REPLY_MISMATCH))!!
         assertEquals(QuoteView("o1", "", "", hasAttachment = false, state = QuoteState.Unavailable), mismatch)
 
+        // ADR 2026-12.awwd's quote amendment: the words the reply answered, which the edited original no longer has.
+        val beforeEdit = quote(reply(MessageEntity.REPLY_CLAIMED))!!
+        assertEquals(QuoteView("o1", "label:ada", "words", hasAttachment = false, state = QuoteState.BeforeEdit), beforeEdit)
+
         // We hold everything we sent, so an unmatched quote of ours was deleted, swept or forged.
         val selfQuote = quote(reply(MessageEntity.REPLY_UNCHECKED, authorId = "me"))!!
         assertEquals(QuoteState.Unavailable, selfQuote.state)

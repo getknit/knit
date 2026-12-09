@@ -172,6 +172,16 @@ data class MessageContent(
     @SerialName("th")
     @ByteString
     val thumb: Thumb? = null,
+    // The author's edit number for the message [replyTo] names (additive; ADR 2026-12.awwd): set, this frame is an edit
+    // that replaces that message's words in place, counted from 1. A CBOR uint under "ed", label 22 in the compact layout,
+    // absent while null, so a message that is not an edit seals to the bytes it did before the field. Read only off the
+    // plaintext of a frame whose [ctl] is null (`InboundPipeline`'s edit doors), never the cleartext shell. Built only by
+    // `MeshManager.sendEdit` and its re-send, never by [sealedContent]: an edited row re-sent under its own id is an
+    // ordinary message carrying its current words. A build that predates it ignores the key and stores the frame as an
+    // ordinary reply to the message it corrects. Decoded wide (a `Long`): kotlinx CBOR narrows a uint past `Int.MAX_VALUE`
+    // into an `Int` silently, so a fork's `2^32 + 3` would read as edit 3 here and as itself on another port; read whole,
+    // it is out of range on both and refused (`InboundPipeline.planEdit`).
+    val ed: Long? = null,
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     fun encode(): ByteArray = cryptoCbor.encodeToByteArray(this)

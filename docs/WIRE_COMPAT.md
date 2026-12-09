@@ -1149,6 +1149,34 @@ cost:* a `pqkeys` frame names its sender in the clear, as a profile does, about 
 first frames grow by about 1.6 kB until it confirms, which tells a carrier that a new or re-rooted post-quantum session
 exists between a pair it already sees; nothing after that.
 
+**Precedent — an edit is a numbered reply (`MessageContent.ed` under `"ed"`, `MessageContentV2` label 22, ADR
+2026-12.awwd).** An edit of a DM or group message is an ordinary sealed `chat` frame with `ctl = null`, the new words in
+the existing conversational fields, a `replyTo` naming the original with an empty author and snippet, and one new
+nullable field, `ed`: the author's edit number for that message, a CBOR uint counted from 1, read as a 64-bit value and
+range-checked whole (kotlinx CBOR would narrow a uint past `Int.MAX_VALUE` silently, so `2^32 + 3` would read as edit 3 on
+Android and as itself on another port; a port must refuse it). Not a new ctl: a ctl is a
+silent no-op on every older build, so they would never see the correction, and the LoRa compact door refuses an unknown
+ctl. Not a capability bit: the reply shape is the fallback, so an older Android build, knit-ios before its mirror, and a
+pre-ratchet v1 peer skip the key or label and store an ordinary reply whose quote their verifier rebuilds from the
+original they hold — the correction lands quoting what it corrects. Not the target id in `ed` itself (18 B and no
+`replyTo`): an older build would show that as an unexplained duplicate. Rule 1: nullable and absent unless set, so a
+message that is not an edit is the bytes it was in both sealed layouts, pinned by hand-written hex in
+`MessageContentV2Test`. `MessageEntity.sealedContent` never sets it (`MessageContentTest`'s mapping guard lists it as
+machinery), so an edited row re-sent under its own id is an ordinary message carrying its current words; only the edit
+send and its re-send build an `ed` frame. A receiver reads it off the decrypted plaintext of a frame whose `ctl` is null,
+never the cleartext shell. Custody and the spool need nothing: a sealed `chat` is already custodial and scope-eligible.
+`vectors/wire-v1.json` gained `messageContentV2Edit` and `messageContentEditNamed`, and nothing moved. *Byte cost:*
+
+| Form | Bytes over a plain message with the same words |
+|---|---|
+| `ed` (label 22 + a uint ≤ 23), compact | 2 B |
+| `ed` (key `"ed"` + a uint ≤ 23), named | 4 B |
+| `replyTo` with an empty author and snippet, compact (`ReplyRefV2`: 16 B id, 16 B node id, two empty strings, labels) | 42 B |
+| Any message that is not an edit | 0 B |
+
+*Metadata cost:* none beyond a reply's: the seal hides that the reply is an edit. The iOS port reading `ed`, then
+emitting it, is owed (paired).
+
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that
 tests the version (`InboundPipeline.decryptAndDeliver`, `MeshManager`'s inline-ack give-back,

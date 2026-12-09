@@ -1534,12 +1534,70 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 42 to 43 keeps every message unedited and adds the empty edit tables`() =
+        runTest {
+            helper.createDatabase(42).use { c ->
+                c.execSQL(
+                    INSERT_V21.replace(
+                        ") ",
+                        ", originNode, replyCheck, replyToFlagged, attachmentFetchApproved, videoPosterFlagged, " +
+                            "translationFlagged, translationGuessed, sealedConfirmed, attachmentSticker) ",
+                    ) +
+                        "VALUES ('m1','peer-1','peer-1','see you at five',1,1,0,'[]',0,0,0,0,0,0,0,-1,0,0,0,0,0,0,0,0)",
+                )
+            }
+            helper.runMigrationsAndValidate(43, listOf(KnitMigrations.MIGRATION_42_43)).use { c ->
+                val edited = "SELECT body, editSeq, editSentAt, editedAt, editId, editAcked, editSent FROM messages WHERE id = 'm1'"
+                c.prepare(edited).use { s ->
+                    assertTrue(s.step())
+                    assertEquals("see you at five", s.getText(0))
+                    // ADR 2026-12.awwd: nothing before this build was ever edited.
+                    assertEquals(0L, s.getLong(1))
+                    assertTrue(s.isNull(2))
+                    assertTrue(s.isNull(3))
+                    assertTrue(s.isNull(4))
+                    assertEquals(0L, s.getLong(5))
+                    // Unsent: only our own edit's row reads it, and it is written whenever we edit.
+                    assertEquals(0L, s.getLong(6))
+                    assertFalse(s.step())
+                }
+                for (table in listOf("pending_edits", "edit_seen")) {
+                    c.prepare("SELECT COUNT(*) FROM $table").use { s ->
+                        assertTrue(s.step())
+                        assertEquals("no build before this held one", 0L, s.getLong(0))
+                    }
+                }
+                // The writers' shapes: an applied edit found again by its id, a held edit and a seen id.
+                c.execSQL(
+                    "UPDATE messages SET body = 'see you at six', editSeq = 1, editSentAt = 9, editedAt = 9, editId = 'e1' " +
+                        "WHERE id = 'm1'",
+                )
+                c.prepare("SELECT id, body FROM messages WHERE editId = 'e1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("m1", s.getText(0))
+                    assertEquals("see you at six", s.getText(1))
+                }
+                c.execSQL(
+                    "INSERT INTO pending_edits (messageId, senderId, conversationId, editId, editSeq, editSentAt, editedAt, body, " +
+                        "styles, mentions, bodyLang, authorReads, moderation, accepted, receivedAt) " +
+                        "VALUES ('m2','peer-1','peer-1','e2',1,10,10,'later',NULL,'[]',NULL,NULL,0,1,11)",
+                )
+                c.execSQL("INSERT INTO edit_seen (editId, senderId, seenAt) VALUES ('e1','peer-1',9)")
+                c.prepare("SELECT p.body, e.seenAt FROM pending_edits p, edit_seen e WHERE p.senderId = e.senderId").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("later", s.getText(0))
+                    assertEquals(9L, s.getLong(1))
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 42
+        const val CURRENT_VERSION = 43
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

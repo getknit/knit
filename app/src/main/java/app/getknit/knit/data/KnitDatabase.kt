@@ -28,9 +28,13 @@ import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMemberClockEntity
 import app.getknit.knit.data.meshcore.MeshcoreSetupDao
 import app.getknit.knit.data.meshcore.MeshcoreSetupEntity
+import app.getknit.knit.data.message.EditSeenDao
+import app.getknit.knit.data.message.EditSeenEntity
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MessageFtsEntity
+import app.getknit.knit.data.message.PendingEditDao
+import app.getknit.knit.data.message.PendingEditEntity
 import app.getknit.knit.data.peer.MetPeerDao
 import app.getknit.knit.data.peer.MetPeerEntity
 import app.getknit.knit.data.peer.PeerBadgeEntity
@@ -86,7 +90,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 42
+internal const val KNIT_DB_SCHEMA_VERSION = 43
 
 @Database(
     entities = [
@@ -105,6 +109,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 42
         OwnPresenceKeyEntity::class, PeerPresenceKeyEntity::class, LinkOwedResetEntity::class,
         DmScopeAnchorEntity::class, SpoolUploadEntity::class, SpoolAccountedEntity::class, ReadMarkEntity::class,
         MeshcoreSetupEntity::class, StickerEntity::class, PeerPqPinEntity::class, PeerPqKeysEntity::class,
+        PendingEditEntity::class, EditSeenEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -346,6 +351,11 @@ internal const val KNIT_DB_SCHEMA_VERSION = 42
     //     `ratchet_sessions` gains `rootIsPq`, `prevRootIsPq`, `initKpkid`, `initKct` and `lastUnreadableResetAt`, backfilled
     //     from `lastResetSentAt` (every reset before this was a real one, §9; iOS does the same in its v33). Empty or
     //     false on arrival otherwise. Migrated by KnitMigrations.MIGRATION_41_42.
+    // v43: message edits (ADR 2026-12.awwd). `messages` gains the edit it shows (`editSeq`, `editSentAt`, `editedAt`,
+    //     `editId`, and `editAcked` on our own rows) with an `editId` index for the receipt that names it; two new
+    //     tables: `pending_edits`, an edit that landed before its original, and `edit_seen`, every edit frame opened, by
+    //     id and author, for 48 h. Both transient, never in a backup. Zero, null and empty on arrival. Migrated by
+    //     KnitMigrations.MIGRATION_42_43.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -413,6 +423,10 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun stickerDao(): StickerDao
 
     abstract fun peerPqDao(): PeerPqDao
+
+    abstract fun pendingEditDao(): PendingEditDao
+
+    abstract fun editSeenDao(): EditSeenDao
 
     companion object {
         /** The schema version the annotation above declares, for code that must compare against it. */

@@ -53,6 +53,7 @@ import app.getknit.knit.data.emoji.EmojiCatalogLoader
 import app.getknit.knit.data.emoji.EmojiLocales
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.image.PreviewThumbs
+import app.getknit.knit.data.message.PendingEditRepository
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.ratchet.GroupRatchetRepository
@@ -422,7 +423,7 @@ val appModule =
         single { PinRepository(get(), get()) }
         // Delete-for-me: one message's row, reactions, pin, receipt rows and unreferenced blob. The chat and the debug
         // bridge's PURGE share it, so what a deleted message leaves behind cannot differ between them.
-        single { LocalMessageDelete(get(), get(), get(), get(), get(), get()) }
+        single { LocalMessageDelete(get(), get(), get(), get(), get(), get(), PendingEditRepository(get())) }
         // Who has acked each message — the message-details screen's per-recipient delivery split. Owns the
         // delivery write (tick + acker row in one transaction), so it wraps MessageRepository.
         single { MessageReceiptRepository(get(), get(), get()) }

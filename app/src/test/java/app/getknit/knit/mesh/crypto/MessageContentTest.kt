@@ -127,6 +127,9 @@ class MessageContentTest {
         assertNull(row.copy(attachmentMime = "video/mp4").sealedContent(TestThumbs.LANDSCAPE).thumb)
         assertNull(row.copy(attachmentMime = "application/pdf").sealedContent(TestThumbs.LANDSCAPE).thumb)
         assertNull(row.sealedContent(Thumb(ByteArray(3))).thumb)
+        // An edited row re-sent under its own id is an ordinary message with its current words (ADR 2026-12.awwd): `ed`
+        // is the edit frame's alone, never a re-seal's.
+        assertNull(row.copy(editSeq = 3, editSentAt = 2_000L, editedAt = 2_000L, editId = "e1").sealedContent(null).ed)
     }
 
     // --- Declared languages (ADR 2026-10.t2h6's 2026-10-29 amendment): "l" / "r", labels 18 / 19 ---
@@ -914,10 +917,11 @@ class MessageContentTest {
 
         /**
          * The [MessageContent] fields a stored message row never carries: the schema version (elided while it equals
-         * [MessageContent.VERSION]), the ctl machinery and the profile pad (`p`). A new conversational field must be
-         * mapped in [sealedContent]; only a new machinery field belongs here.
+         * [MessageContent.VERSION]), the ctl machinery, the profile pad (`p`) and an edit's number (`ed`, ADR 2026-12.awwd:
+         * built by the edit send alone, never off a row, so a re-seal of an edited row is an ordinary message). A new
+         * conversational field must be mapped in [sealedContent]; only a new machinery field belongs here.
          */
-        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "gt", "rm", "p")
+        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "gt", "rm", "p", "ed")
 
         /** Omits what equals its default, as the CBOR codec does, so the keys left are the fields the row filled. */
         val JSON = Json { encodeDefaults = false }

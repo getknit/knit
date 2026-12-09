@@ -104,6 +104,7 @@ import app.getknit.knit.mesh.ContributionLedger
 import app.getknit.knit.mesh.CustodyPace
 import app.getknit.knit.mesh.DmAckCoalescer
 import app.getknit.knit.mesh.DropReason
+import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.ForwardSync
 import app.getknit.knit.mesh.InboundPipeline
@@ -3782,6 +3783,15 @@ class LabNode internal constructor(
         val recipientId = if (isRoom || group != null) null else conversationId
         spaced { manager.sendReaction(messageId, emoji, recipientId, group) }
     }
+
+    /**
+     * Edits this node's own message [messageId] to [text] as the composer's edit mode does (`ChatViewModel.saveEdit`, ADR
+     * 2026-12.awwd): the row first, then the edit frame.
+     */
+    suspend fun edit(
+        messageId: String,
+        text: String,
+    ): EditOutcome = spaced { manager.editMessage(messageId, text) }
 
     /** Leaves [groupId] as the group screen does: the signed leave floods first, then the local tombstone. */
     suspend fun leaveGroup(groupId: String) {

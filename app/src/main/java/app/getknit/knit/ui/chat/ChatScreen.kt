@@ -83,11 +83,13 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LinkOff
@@ -269,6 +271,7 @@ import app.getknit.knit.mesh.protocol.StyleKey
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.StyleSpans
 import app.getknit.knit.mesh.protocol.Thumb
+import app.getknit.knit.normalizeSingleLine
 import app.getknit.knit.notifications.MuteFor
 import app.getknit.knit.translate.InputLanguageTally
 import app.getknit.knit.translate.TranslateDirection
@@ -357,7 +360,21 @@ private const val SEND_SPINNER_DELAY_MS = 300L
 private const val READ_DWELL_MS = 600L
 
 /** What the composer's trailing button currently is — the three states it crossfades between. */
-private enum class SendAction { Sending, Send, Attach }
+private enum class SendAction { Sending, Send, Attach, Save }
+
+/**
+ * A message of ours whose words the composer holds for editing (ADR 2026-12.awwd), and what the composer held before
+ * the edit began, put back when it ends — saved or cancelled — so an edit never costs the draft.
+ */
+internal data class EditingMessage(
+    val messageId: String,
+    // The words being replaced, for the banner.
+    val original: String,
+    val stashText: String,
+    val stashSpans: List<StyleSpan>,
+    val stashMentions: List<Mention>,
+    val stashReply: ReplyRef?,
+)
 
 // Hold-to-talk gesture slop, in pixels. Generous on purpose: these are one-handed thumb gestures, and an
 // accidental cancel loses a recording the user can't get back, so the thresholds sit well past ordinary
@@ -491,6 +508,19 @@ fun ChatScreen(
     // Lives here (not in the content) because the clearInput collector below must reset it atomically
     // with the input text and pending mentions.
     var replyingTo by remember { mutableStateOf<ReplyRef?>(null) }
+    // A sent message of ours whose words the field holds for editing (ADR 2026-12.awwd), with the draft it displaced.
+    // Screen-local like [replyingTo]: the draft row never sees the edit's words (onDraftChanged is held while it runs).
+    var editing by remember { mutableStateOf<EditingMessage?>(null) }
+    // Ends an edit, saved or cancelled: the field gets back the draft, mentions and reply it held before.
+    val endEdit = {
+        editing?.let { held ->
+            inputState.setTextAndBodySpans(held.stashText, held.stashSpans)
+            pendingMentions.clear()
+            pendingMentions.addAll(held.stashMentions)
+            replyingTo = held.stashReply
+        }
+        editing = null
+    }
     // A ticking clock so each bubble's relative timestamp ("2 min ago") recomposes as time passes;
     // System.currentTimeMillis() alone is not a tracked read and would freeze at first composition.
     val now by rememberCurrentTimeMillis()
@@ -619,6 +649,11 @@ fun ChatScreen(
             null
         }
 
+    // A saved edit hands the field back to the draft it displaced; Back ends an edit before it leaves the chat.
+    LaunchedEffect(Unit) {
+        viewModel.editDone.collect { endEdit() }
+    }
+    BackHandler(enabled = editing != null) { endEdit() }
     // Clear the input only once a message is accepted and sent (not when it's blocked for abuse).
     LaunchedEffect(Unit) {
         viewModel.clearInput.collect {
@@ -741,6 +776,20 @@ fun ChatScreen(
         onSend = {
             val text = inputState.text.toString()
             val applied = mentionsStillIn(text, pendingMentions)
+            val edit = editing
+            if (edit != null) {
+                // The field holds a sent message's new words: they replace that message's, and no message is sent.
+                viewModel.saveEdit(
+                    edit.messageId,
+                    text,
+                    applied,
+                    styles = inputState.bodySpans(),
+                    translatedInto = draftTranslatedTo,
+                    translatedFrom = draftTranslatedFrom?.takeIf { draftTranslatedTo != null },
+                    typedIn = if (TRANSLATE_WIRED) inputLanguages.language(text.trim().length) else null,
+                )
+                return@ChatScreenContent
+            }
             // Don't clear here: a message blocked for abuse must keep the draft. The ViewModel
             // emits clearInput only once a message is actually accepted (see the collector above).
             viewModel.send(
@@ -819,8 +868,9 @@ fun ChatScreen(
         onRetryTransfer = viewModel::retryTransfer,
         onClearAttachment = viewModel::clearAttachment,
         onReceiveImage = { viewModel.attach(it.uri, fromKeyboard = it.fromKeyboard) },
-        onTyping = viewModel::onUserTyping,
-        onDraftChanged = viewModel::onDraftChanged,
+        // An edit is no message being typed and no draft: neither cue nor draft row sees its words.
+        onTyping = { if (editing == null) viewModel.onUserTyping(it) },
+        onDraftChanged = { if (editing == null) viewModel.onDraftChanged(it) },
         draftTranslate =
             translateView?.let { view ->
                 DraftTranslateUi(
@@ -878,6 +928,30 @@ fun ChatScreen(
         onMentionsAdded = { added -> pendingMentions.addAll(added.distinct().filter { it !in pendingMentions }) },
         onStartReply = { replyingTo = it },
         onCancelReply = { replyingTo = null },
+        editing = editing,
+        onStartEdit =
+            if (BuildConfig.MESSAGE_EDITS) {
+                { row ->
+                    // A second Edit while one runs starts over from the draft the first displaced.
+                    val held = editing
+                    editing =
+                        EditingMessage(
+                            messageId = row.id,
+                            original = row.body,
+                            stashText = held?.stashText ?: inputState.text.toString(),
+                            stashSpans = held?.stashSpans ?: inputState.bodySpans(),
+                            stashMentions = held?.stashMentions ?: pendingMentions.toList(),
+                            stashReply = held?.stashReply ?: replyingTo,
+                        )
+                    replyingTo = null
+                    inputState.setTextAndBodySpans(row.body, row.styles)
+                    pendingMentions.clear()
+                    pendingMentions.addAll(row.mentions)
+                }
+            } else {
+                null
+            },
+        onCancelEdit = endEdit,
         onReact = viewModel::react,
         quickReactions = recentReactions,
         onDeleteMessage = viewModel::deleteMessage,
@@ -1179,6 +1253,11 @@ internal fun ChatScreenContent(
     onMentionsAdded: (List<Mention>) -> Unit = {},
     onStartReply: (ReplyRef) -> Unit,
     onCancelReply: () -> Unit,
+    // Editing a sent message (ADR 2026-12.awwd): what the composer holds for editing, and the long-press Edit that
+    // starts it. Defaulted so previews and the content tests keep working.
+    editing: EditingMessage? = null,
+    onStartEdit: ((ChatRow) -> Unit)? = null,
+    onCancelEdit: () -> Unit = {},
     onReact: (messageId: String, emoji: String) -> Unit,
     // The quick-reaction row's emoji (most recent picks). Defaulted so previews and the content tests keep working.
     quickReactions: List<String> = RecentReactions.DEFAULTS,
@@ -1859,7 +1938,7 @@ internal fun ChatScreenContent(
                             MessageInput(
                                 state = inputState,
                                 isSending = isSending,
-                                pendingAttachment = pendingAttachment,
+                                pendingAttachment = pendingAttachment.takeIf { editing == null },
                                 stagedAttachmentRelay = stagedAttachmentRelay,
                                 relayIsCommons = state.isCommons,
                                 candidates = state.mentionCandidates,
@@ -1867,6 +1946,8 @@ internal fun ChatScreenContent(
                                 replyingTo = replyingTo,
                                 myNodeId = state.myNodeId,
                                 onCancelReply = onCancelReply,
+                                editing = editing,
+                                onCancelEdit = onCancelEdit,
                                 mentions = mentions,
                                 onMentionAdded = onMentionAdded,
                                 onMentionsAdded = onMentionsAdded,
@@ -1878,7 +1959,7 @@ internal fun ChatScreenContent(
                                 // The staged position's tile. The offer itself lives in the top bar's overflow, which is
                                 // absent from the bridged room (a channel of one line of text), so no tile can be staged there.
                                 locationScopeIsRoom = state.isRoom,
-                                stagedLocation = stagedLocation,
+                                stagedLocation = stagedLocation.takeIf { editing == null },
                                 onClearLocation = onClearLocation,
                                 onRefreshLocation = onRefreshLocation,
                                 onOpenLocationSettings = onOpenLocationSettings,
@@ -1943,13 +2024,13 @@ internal fun ChatScreenContent(
                                 // Voice notes are DM/group only: the Nearby room floods unencrypted to everyone in range and
                                 // no on-device model can screen speech, so it is the one place unscreenable audio is not
                                 // offered. See docs/CONTENT_MODERATION.md.
-                                attachEnabled = !state.isBridged && !state.commonsTextOnly,
+                                attachEnabled = editing == null && !state.isBridged && !state.commonsTextOnly,
                                 // The tray sends pictures, so it is offered where the keyboard's are taken.
                                 onOpenStickers =
-                                    stickers?.takeIf { !state.isBridged && !state.commonsTextOnly }?.let {
+                                    stickers?.takeIf { editing == null && !state.isBridged && !state.commonsTextOnly }?.let {
                                         { stickerTrayOpen = true }
                                     },
-                                voiceEnabled = !state.isRoom && !state.isBridged && !state.commonsTextOnly,
+                                voiceEnabled = editing == null && !state.isRoom && !state.isBridged && !state.commonsTextOnly,
                                 voiceRecording = voiceRecording,
                                 voicePlayback = voicePlayback,
                                 onStartVoice = onStartVoice,
@@ -2198,6 +2279,7 @@ internal fun ChatScreenContent(
                                                     ),
                                                 )
                                             },
+                                            onEdit = onStartEdit?.takeIf { row.editable },
                                             onQuoteClick = jumpTo,
                                             pinned = pinned.any { it.messageId == row.id },
                                             onSetPinned = onSetPinned,
@@ -3279,6 +3361,8 @@ internal fun MessageBubble(
     onMoreReactions: (messageId: String) -> Unit = {},
     // Reply to this message / tap its quote to jump to the original; defaulted no-ops for previews.
     onReply: (ChatRow) -> Unit = {},
+    // The long-press Edit on our own message (ADR 2026-12.awwd): null where it is not offered. Defaulted for previews.
+    onEdit: ((ChatRow) -> Unit)? = null,
     onQuoteClick: (messageId: String) -> Unit = {},
     // Whether this message is pinned, and the long-press Pin / Unpin (#42); null offers neither. Defaulted for previews.
     pinned: Boolean = false,
@@ -3338,10 +3422,11 @@ internal fun MessageBubble(
     // The bubble's drawing, recorded only while its menu is open, which the menu's layer draws lifted over the scrim.
     val bubbleLayer = rememberGraphicsLayer()
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    // A message flagged by the on-device text moderator is collapsed until the user taps to reveal it.
-    var revealed by remember(row.id) { mutableStateOf(false) }
+    // A message flagged by the on-device text moderator is collapsed until the user taps to reveal it. Keyed on the edit
+    // too (ADR 2026-12.awwd): a reveal was given to the words it showed, and an edit's new words ask again.
+    var revealed by remember(row.id, row.editId) { mutableStateOf(false) }
     // The same for a translation the filter hides, on its own: the original's reveal is not the translation's.
-    var translationRevealed by remember(row.id) { mutableStateOf(false) }
+    var translationRevealed by remember(row.id, row.editId) { mutableStateOf(false) }
     // A translated message shows its translation; this is the reader's tap back to the original.
     var showingOriginal by remember(row.id) { mutableStateOf(false) }
     // Whether the reader can see words in this bubble to translate: a body, not collapsed by the filter.
@@ -3911,6 +3996,13 @@ internal fun MessageBubble(
                             } else {
                                 null
                             },
+                        onEdit =
+                            onEdit?.let { edit ->
+                                {
+                                    edit(row)
+                                    showPicker = false
+                                }
+                            },
                         // Image-only messages have no text to copy, so omit the action; a voice note with none copies
                         // its transcript, where it has one (ADR 2026-10.am8d).
                         onCopy =
@@ -4100,6 +4192,26 @@ private fun QuotedMessage(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (quote.state == QuoteState.BeforeEdit) {
+                Text(
+                    text = stringResource(R.string.chat_quote_before_edit),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontStyle = FontStyle.Italic,
+                    color = muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("chat_quote_before_edit"),
+                )
+            } else if (quote.edited) {
+                Text(
+                    text = stringResource(R.string.chat_edited),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontStyle = FontStyle.Italic,
+                    color = muted,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("chat_quote_edited"),
+                )
+            }
             if (quote.state == QuoteState.Unverified) {
                 Text(
                     text = stringResource(R.string.chat_quote_unverified),
@@ -4135,6 +4247,8 @@ private fun ReactionPicker(
     onMore: () -> Unit,
     // Null where nothing can be posted (a stale commons): no Reply action.
     onReply: (() -> Unit)?,
+    // Edit our own message's words (ADR 2026-12.awwd): null where it is not offered. Defaulted for previews.
+    onEdit: (() -> Unit)? = null,
     onCopy: (() -> Unit)?,
     onDetails: () -> Unit,
     onDelete: () -> Unit,
@@ -4223,6 +4337,13 @@ private fun ReactionPicker(
                         icon = Icons.AutoMirrored.Filled.Reply,
                         label = stringResource(R.string.chat_action_reply),
                         onClick = onReply,
+                    )
+                }
+                if (onEdit != null) {
+                    PickerAction(
+                        icon = Icons.Filled.Edit,
+                        label = stringResource(R.string.chat_action_edit),
+                        onClick = onEdit,
                     )
                 }
                 if (onCopy != null) {
@@ -5155,6 +5276,10 @@ private fun MessageInput(
     replyingTo: ReplyRef? = null,
     myNodeId: String = "",
     onCancelReply: () -> Unit = {},
+    // A sent message whose words the field holds for editing (ADR 2026-12.awwd): its banner stands where a reply's
+    // would, and the send button saves the edit.
+    editing: EditingMessage? = null,
+    onCancelEdit: () -> Unit = {},
     mentions: List<Mention> = emptyList(),
     onMentionAdded: (Mention) -> Unit,
     onMentionsAdded: (List<Mention>) -> Unit = {},
@@ -5493,7 +5618,10 @@ private fun MessageInput(
                 if (linkPreviewLoading && pendingAttachment == null) {
                     LinkPreviewLoadingRow()
                 }
-                if (replyingTo != null) {
+                if (editing != null) {
+                    EditPreview(editing = editing, onCancel = onCancelEdit)
+                    Spacer(Modifier.height(8.dp))
+                } else if (replyingTo != null) {
                     ReplyPreview(replyTo = replyingTo, myNodeId = myNodeId, onCancel = onCancelReply)
                     Spacer(Modifier.height(8.dp))
                 }
@@ -5712,6 +5840,8 @@ private fun MessageInput(
                 // modifier we pass and consumes the gesture, so an outer long-press never fires.
                 // The colours and shape below are FilledIconButton's own defaults, so it looks the same.
                 val takePhotoLabel = stringResource(R.string.action_take_photo)
+                // The long press opens the camera only in attach mode, never while an edit holds the field.
+                val cameraOnLongPress = attachEnabled && editing == null && !canSend && !showSending
                 // The button dips under the finger. graphicsLayer scales the *drawing* only, so the 48.dp
                 // touch target the ATF audit checks for is unaffected.
                 val sendInteraction = remember { MutableInteractionSource() }
@@ -5719,6 +5849,7 @@ private fun MessageInput(
                 val action =
                     when {
                         showSending -> SendAction.Sending
+                        editing != null -> SendAction.Save
                         canSend || !attachEnabled -> SendAction.Send
                         else -> SendAction.Attach
                     }
@@ -5727,6 +5858,7 @@ private fun MessageInput(
                         SendAction.Sending -> stringResource(R.string.chat_sending)
                         SendAction.Send -> stringResource(R.string.action_send)
                         SendAction.Attach -> stringResource(R.string.action_attach_media)
+                        SendAction.Save -> stringResource(R.string.chat_edit_save)
                     }
                 // The byte counter belongs to the button it constrains, not to the thread: it says what the
                 // *send* will carry, so it rides directly over the send button rather than across the width of
@@ -5761,7 +5893,13 @@ private fun MessageInput(
                                     // feeling dead-but-pressable).
                                     onClick = {
                                         if (!showSending) {
-                                            if (canSend || !attachEnabled) {
+                                            if (editing != null) {
+                                                // Blank words are no edit: the button holds until there are some.
+                                                if (state.text.isNotBlank()) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                                                    onSend()
+                                                }
+                                            } else if (canSend || !attachEnabled) {
                                                 // The send itself is the only confirmation the composer gives:
                                                 // the field clears and the bubble is already at the bottom of a
                                                 // list the user may not be looking at.
@@ -5774,9 +5912,9 @@ private fun MessageInput(
                                     },
                                     // Only in attach mode: long-pressing *Send* to open a camera would be
                                     // surprising, and could interrupt the send it looks like it triggers.
-                                    onLongClickLabel = takePhotoLabel.takeIf { attachEnabled && !canSend && !showSending },
+                                    onLongClickLabel = takePhotoLabel.takeIf { cameraOnLongPress },
                                     onLongClick =
-                                        if (attachEnabled && !canSend && !showSending) {
+                                        if (cameraOnLongPress) {
                                             { onCameraClick() }
                                         } else {
                                             null
@@ -5810,6 +5948,14 @@ private fun MessageInput(
                                     SendAction.Send -> {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+
+                                    SendAction.Save -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
                                             contentDescription = null,
                                             modifier = Modifier.size(24.dp),
                                         )
@@ -6228,6 +6374,66 @@ private fun MicButton(
                     modifier = Modifier.size(24.dp),
                 )
             }
+        }
+    }
+}
+
+/**
+ * The banner above the input while it holds a sent message's words for editing (ADR 2026-12.awwd): what is being
+ * edited, the words it replaces, and an ✕ that ends the edit and puts the earlier draft back. [ReplyPreview]'s shape.
+ */
+@Composable
+private fun EditPreview(
+    editing: EditingMessage,
+    onCancel: () -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .testTag("edit_preview")
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .height(IntrinsicSize.Min),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.primary),
+        )
+        Column(
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .padding(start = 10.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_edit_banner),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = normalizeSingleLine(editing.original),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = onCancel,
+            modifier = Modifier.testTag("edit_cancel"),
+        ) {
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = stringResource(R.string.chat_edit_cancel),
+            )
         }
     }
 }

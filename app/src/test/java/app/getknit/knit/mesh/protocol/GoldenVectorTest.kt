@@ -1066,6 +1066,24 @@ class GoldenVectorTest {
                         pq = listOf(PqWant(n = nodeId(40), v = 1_756_100_005_000L), PqWant(n = "b", v = 0L)),
                     ),
                 ),
+            // A message edit (ADR 2026-12.awwd): a reply naming the original with an empty author and snippet, and `ed`, the
+            // edit's number — label 22 in the compact (v3 DM) layout, "ed" in the named one a group seals. Every fixture
+            // above stays byte-identical: the field is absent unless set.
+            "messageContentV2Edit" to
+                compact(
+                    MessageContent(
+                        body = "see you at 7",
+                        replyTo = ReplyRef(messageId = frameId(42), authorId = nodeId(43), author = "", snippet = ""),
+                        ed = 2L,
+                    ),
+                ),
+            "messageContentEditNamed" to
+                MessageContent(
+                    body = "see you at 7",
+                    mentions = listOf(Mention(nodeId(44), "Bob")),
+                    replyTo = ReplyRef(messageId = frameId(42), authorId = nodeId(43), author = "", snippet = ""),
+                    ed = 2L,
+                ).encode(),
         )
 
     private fun laneInvite(): GroupLaneInvite = GroupLaneInvite("DIRECT-kn-abcdefgh", "passphrase0123456789ABCD", 45_000, bytes(32, 27))

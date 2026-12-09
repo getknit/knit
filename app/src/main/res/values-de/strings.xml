@@ -706,8 +706,15 @@
     <string name="chat_reply_photo">📷 Foto</string>
     <string name="chat_reply_voice">🎤 Sprachnachricht</string>
     <string name="chat_reply_cancel">Antwort abbrechen</string>
+    <string name="chat_action_edit">Bearbeiten</string>
+    <string name="chat_edited">Bearbeitet</string>
+    <string name="chat_edit_banner">Nachricht bearbeiten</string>
+    <string name="chat_edit_cancel">Bearbeitung abbrechen</string>
+    <string name="chat_edit_save">Änderung speichern</string>
+    <string name="chat_edit_refused">Diese Nachricht kann nicht mehr bearbeitet werden</string>
     <string name="chat_quote_unverified">Nicht verifiziert – Original nicht auf diesem Smartphone</string>
     <string name="chat_quote_unavailable">Zitierte Nachricht nicht verfügbar</string>
+    <string name="chat_quote_before_edit">Zitiert, bevor die Nachricht bearbeitet wurde</string>
     <string name="chat_quote_hidden">Zitierte Nachricht ausgeblendet</string>
     <string name="chat_quote_hidden_reveal">Zitierte Nachricht ausgeblendet – zum Anzeigen tippen</string>
     <string name="chat_message_copied">In die Zwischenablage kopiert</string>
@@ -2047,6 +2054,7 @@
     <string name="message_details_arrived_at">Angekommen: %1$s</string>
     <string name="message_details_delivered_at">Zugestellt: %1$s</string>
     <string name="message_details_read_at">Gelesen: %1$s</string>
+    <string name="message_details_edited_at">Bearbeitet: %1$s</string>
     <string name="message_details_lora_radio_reached_at">Beim LoRa-Funkgerät angekommen: %1$s</string>
     <string name="message_details_lora_waiting_for_phone">Warten auf Bestätigung vom anderen Smartphone</string>
     <string name="message_details_hidden_body">Nachricht vom Inhaltsfilter ausgeblendet</string>

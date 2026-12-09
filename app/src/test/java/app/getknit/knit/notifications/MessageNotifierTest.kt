@@ -455,6 +455,60 @@ class MessageNotifierTest {
         assertTrue(active().isEmpty())
     }
 
+    private fun receiveKeyed(
+        conversation: NotifConversation,
+        messageId: String,
+        body: String,
+    ) = notifier.notify(
+        message(conversation, body).copy(key = messageNotificationKey(messageId)),
+        conversation,
+        ME,
+        "Me",
+        null,
+    )
+
+    @Test
+    fun anEditRewritesItsMessagesLineInPlace() {
+        // ADR 2026-12.awwd: the line keeps its place among the thread's others and is not counted twice.
+        val alice = dm("alice")
+        receiveKeyed(alice, "m1", "see you at five")
+        receiveKeyed(alice, "m2", "bring water")
+
+        notifier.reviseMessage("alice", messageNotificationKey("m1"), "see you at six")
+
+        assertEquals(listOf("see you at six", "bring water"), lines("alice"))
+    }
+
+    @Test
+    fun anEditHiddenHereWithdrawsTheLineAndTakesANotificationItWasAllOf() {
+        receiveKeyed(dm("alice"), "m1", "see you at five")
+        receiveKeyed(dm("bob"), "b1", "hi")
+
+        notifier.reviseMessage("alice", messageNotificationKey("m1"), null)
+
+        assertEquals(setOf("bob"), conversations().keys)
+    }
+
+    @Test
+    fun anEditOfALineNotShowingAddsNone() {
+        receiveKeyed(dm("alice"), "m1", "see you at five")
+        notifier.onDismissed("alice")
+
+        notifier.reviseMessage("alice", messageNotificationKey("m1"), "see you at six")
+        notifier.reviseMessage("bob", messageNotificationKey("b1"), "never posted")
+
+        assertFalse("an edit never notifies", conversations().containsKey("bob"))
+        assertTrue(lines("alice").none { it == "see you at six" })
+    }
+
+    @Test
+    fun aKeyedMessageLineStillOffersSuggestedReplies() {
+        // Message lines carry a key now; only a reaction's line holds suggestions back.
+        receiveKeyed(dm("alice"), "m1", "lunch?")
+
+        assertTrue(conversations().getValue("alice").replyAllowsSuggestions())
+    }
+
     private companion object {
         const val ME = "me-node"
     }

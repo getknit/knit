@@ -10,6 +10,10 @@ topics: [chat, moderation, security]
 
 Status: Accepted (2026-10-13)
 
+**Amended by ADR 2026-12.awwd (2026-12-08):** an edited original no longer rebuilds a quote of words it no longer
+has. Such a quote keeps the reply's own snapshot, screened on arrival, under `REPLY_CLAIMED`, and an edit rewrites no
+quote already settled.
+
 **What was observed.** A quoted reply carries a snapshot of what it quotes, `ReplyRef(messageId, authorId, author,
 snippet, hasAttachment)`. That way the quote still renders when the original was never received, was swept, or scrolled out
 of history. The receiver stored that snapshot verbatim (`InboundPipeline.deliverChat` → `withReply`), unclamped,

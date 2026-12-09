@@ -261,6 +261,20 @@ class MessageDetailsScreenContentTest {
     }
 
     @Test
+    fun `an edited message shows when it was last edited, under the sent time`() {
+        // ADR 2026-12.awwd: received or ours alike.
+        render(populated().copy(mine = false, senderName = "Sam Rivera", editedAt = 1_700_000_400_000L))
+        compose.onNodeWithTag("message_details_edited_at").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a message never edited shows no edited line`() {
+        render(populated().copy(editedAt = null))
+
+        compose.onNodeWithTag("message_details_edited_at").assertDoesNotExist()
+    }
+
+    @Test
     fun `a message we sent shows no arrival time — we did not receive it`() {
         // Belt and braces: `mine` alone suppresses the line, and the column is null on our sends anyway.
         render(populated().copy(arrivedAt = 1_700_000_300_000L))

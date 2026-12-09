@@ -232,6 +232,15 @@ private fun MessageSummary(state: MessageDetailsUiState) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.testTag("message_details_sent_at"),
         )
+        // When its author last changed its words (ADR 2026-12.awwd): their stamp, like the sent time above it.
+        state.editedAt?.let { editedAt ->
+            Text(
+                text = stringResource(R.string.message_details_edited_at, absoluteTime(context, editedAt)),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("message_details_edited_at"),
+            )
+        }
         // When it got here, on OUR clock — the line above is the author's. Deliberately unclamped against it:
         // sentAt is a peer's wall clock (bounded only by Protocol.MAX_FUTURE_SKEW_MS), so "sent 19:29, arrived
         // 19:24" is a thing a skewed sender can produce, and a details screen is where an odd clock should be

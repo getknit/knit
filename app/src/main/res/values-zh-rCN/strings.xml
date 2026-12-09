@@ -693,8 +693,15 @@
     <string name="chat_reply_photo">📷 照片</string>
     <string name="chat_reply_voice">🎤 语音消息</string>
     <string name="chat_reply_cancel">取消回复</string>
+    <string name="chat_action_edit">编辑</string>
+    <string name="chat_edited">已编辑</string>
+    <string name="chat_edit_banner">编辑消息</string>
+    <string name="chat_edit_cancel">取消编辑</string>
+    <string name="chat_edit_save">保存修改</string>
+    <string name="chat_edit_refused">这条消息已无法编辑</string>
     <string name="chat_quote_unverified">未验证：原消息不在这部手机上</string>
     <string name="chat_quote_unavailable">无法查看引用的消息</string>
+    <string name="chat_quote_before_edit">引用于消息编辑之前</string>
     <string name="chat_quote_hidden">引用的消息已隐藏</string>
     <string name="chat_quote_hidden_reveal">引用的消息已隐藏 · 点按查看</string>
     <string name="chat_message_copied">已复制到剪贴板</string>
@@ -2004,6 +2011,7 @@
     <string name="message_details_arrived_at">%1$s 到达</string>
     <string name="message_details_delivered_at">%1$s 送达</string>
     <string name="message_details_read_at">%1$s 已读</string>
+    <string name="message_details_edited_at">%1$s 已编辑</string>
     <string name="message_details_lora_radio_reached_at">%1$s 到达对方的 LoRa 电台</string>
     <string name="message_details_lora_waiting_for_phone">等待对方手机确认</string>
     <string name="message_details_hidden_body">内容过滤器已隐藏此消息</string>

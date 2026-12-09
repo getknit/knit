@@ -45,6 +45,7 @@ import app.getknit.knit.ui.util.joinedList
  * messages are not notified, and opening it clears its already-posted notification(s). A Koin process
  * singleton; lives as long as MeshService keeps the process alive.
  */
+@Suppress("LargeClass") // the shade's one owner: each thread's lines, mentions, offers, calls and the summary over them
 class MessageNotifier internal constructor(
     private val context: Context,
     // The conversation shortcuts every notification names (`setShortcutId`), and the avatar painter they share.
@@ -189,6 +190,48 @@ class MessageNotifier internal constructor(
             }
         }
         postSummary()
+    }
+
+    override fun reviseMessage(
+        conversationId: String,
+        key: String,
+        body: String?,
+    ) {
+        val self = lastSelf
+        // The line lives under the thread's tag, or under its mention tag when it was posted as a mention.
+        for (tag in listOf(tagFor(conversationId, isMention = false), tagFor(conversationId, isMention = true))) {
+            var cancel = false
+            val render =
+                synchronized(states) {
+                    val state = states[tag] ?: return@synchronized null
+                    if (body == null) {
+                        if (!state.history.removeKey(key)) return@synchronized null
+                        state.count = (state.count - 1).coerceAtLeast(0)
+                        if (state.history.isEmpty()) {
+                            states.remove(tag)
+                            cancel = true
+                            return@synchronized null
+                        }
+                    } else if (!state.history.replaceKey(key) { it.copy(body = body) }) {
+                        return@synchronized null
+                    }
+                    renderOf(state, state.history.snapshot())
+                }
+            when {
+                // The edit was all the notification still said: it goes with the line.
+                cancel -> {
+                    val _ = runCatching { manager.cancel(tag, ID_MESSAGE) }
+                    postSummary()
+                }
+
+                // Re-posted with the line rewritten or gone; setOnlyAlertOnce keeps the update silent. A state implies
+                // a post, which recorded [lastSelf], so the null arm is defensive only.
+                render != null && self != null -> {
+                    buildAndPost(render, self)
+                    postSummary()
+                }
+            }
+        }
     }
 
     override fun onReplied(
@@ -555,7 +598,7 @@ class MessageNotifier internal constructor(
                         // The system's suggested replies answer the newest line, and a reaction's line quotes our
                         // own message: it would offer "You're welcome" to our own thanks. Only a keyed line is a
                         // reaction, so suggestions wait for a real message.
-                        val suggest = r.messages.lastOrNull()?.key == null
+                        val suggest = r.messages.lastOrNull()?.isReactionLine == false
                         addAction(replyAction(r.tag, r.conversationId, suggest))
                     }
                 }.addAction(markReadAction(r.tag, r.conversationId))

@@ -149,6 +149,107 @@ class MessageRepository(
         return updated
     }
 
+    /** One edit to apply to a stored row ([applyEdit], [applyOwnEdit]): the words and the edit's numbers (ADR 2026-12.awwd). */
+    data class EditWrite(
+        val messageId: String,
+        val senderId: String,
+        val body: String,
+        val styles: String?,
+        val mentions: String,
+        val bodyLang: String?,
+        val authorReads: String?,
+        val editSeq: Int,
+        /** The edit frame's raw `sentAt` (ordering); our clock on our own edit. */
+        val editSentAt: Long,
+        /** The shown time: the raw stamp clamped to our skew window on receipt; our clock on our own edit. */
+        val editedAt: Long,
+        val editId: String,
+    )
+
+    /**
+     * Applies a received edit to its row when it wins [app.getknit.knit.data.message.EditRules.wins]'s order and
+     * [EditWrite.senderId] wrote the row; [moderation] is this phone's verdict on the new words. True when it was
+     * written. The caller has checked [app.getknit.knit.data.message.EditRules.refusal] against the row it read.
+     */
+    suspend fun applyEdit(
+        edit: EditWrite,
+        moderation: Int,
+        conversationId: String,
+    ): Boolean {
+        val written =
+            dao.applyEdit(
+                id = edit.messageId,
+                senderId = edit.senderId,
+                body = edit.body,
+                styles = edit.styles,
+                mentions = edit.mentions,
+                bodyLang = edit.bodyLang,
+                authorReads = edit.authorReads,
+                moderation = moderation,
+                editSeq = edit.editSeq,
+                editSentAt = edit.editSentAt,
+                editedAt = edit.editedAt,
+                editId = edit.editId,
+            ) > 0
+        if (written) changes.emit(DataChange.Message(edit.messageId, conversationId))
+        return written
+    }
+
+    /**
+     * Applies this phone's own edit ([EditWrite.senderId] is us, [EditWrite.editSeq] one past the row's); true when it
+     * was written. [draftTranslatedFrom] as for a send: the language the composer translated the new words from.
+     */
+    suspend fun applyOwnEdit(
+        edit: EditWrite,
+        draftTranslatedFrom: String?,
+        conversationId: String,
+    ): Boolean {
+        val written =
+            dao.applyOwnEdit(
+                id = edit.messageId,
+                me = edit.senderId,
+                body = edit.body,
+                styles = edit.styles,
+                mentions = edit.mentions,
+                bodyLang = edit.bodyLang,
+                authorReads = edit.authorReads,
+                draftTranslatedFrom = draftTranslatedFrom,
+                editSeq = edit.editSeq,
+                editedAt = edit.editedAt,
+                editId = edit.editId,
+            ) > 0
+        if (written) changes.emit(DataChange.Message(edit.messageId, conversationId))
+        return written
+    }
+
+    /** Rewrites the words of our own message that has not left yet ([MessageDao.rewriteUnsent]); true when it had not. */
+    suspend fun rewriteUnsent(
+        row: MessageEntity,
+        body: String,
+        styles: String?,
+        mentions: String,
+        bodyLang: String?,
+        authorReads: String?,
+        draftTranslatedFrom: String?,
+    ): Boolean {
+        val written =
+            dao.rewriteUnsent(row.id, row.senderId, body, styles, mentions, bodyLang, authorReads, draftTranslatedFrom) > 0
+        if (written) changes.emit(DataChange.Message(row.id, row.conversationId))
+        return written
+    }
+
+    /** Our own row whose current edit is [editId], or null: what a receipt naming an edit's id acknowledges. */
+    suspend fun findOwnByEditId(
+        editId: String,
+        me: String,
+    ): MessageEntity? = dao.findOwnByEditId(editId, me)
+
+    /** Marks our own edit [editId] acknowledged; true when it was its row's current edit and was not yet. */
+    suspend fun markEditAcked(
+        editId: String,
+        me: String,
+    ): Boolean = dao.markEditAcked(editId, me) > 0
+
     /** The stored row for [id], or null. */
     suspend fun find(id: String): MessageEntity? = dao.findById(id)
 
@@ -204,6 +305,27 @@ class MessageRepository(
 
     /** Outgoing DMs to [recipientId] that are still awaiting the recipient's key before they can be sent. */
     suspend fun pendingForRecipient(recipientId: String): List<MessageEntity> = dao.pendingForRecipient(recipientId)
+
+    /** Marks our own edit [editId] sent ([MessageDao.markEditSent]). */
+    suspend fun markEditSent(
+        editId: String,
+        me: String,
+    ) {
+        val _ = dao.markEditSent(editId, me)
+    }
+
+    /** Our own DMs to [recipientId] and group messages whose current edit has not gone out ([MessageDao.unsentEditsFor]). */
+    suspend fun unsentEditsFor(
+        recipientId: String,
+        me: String,
+    ): List<MessageEntity> = dao.unsentEditsFor(recipientId, me)
+
+    /** Our own DMs to [recipientId] whose current edit is unacknowledged, edited since [since] ([MessageDao.unackedEditsTo]). */
+    suspend fun unackedEditsTo(
+        recipientId: String,
+        me: String,
+        since: Long,
+    ): List<MessageEntity> = dao.unackedEditsTo(recipientId, me, since)
 
     suspend fun unackedDmsTo(
         recipientId: String,

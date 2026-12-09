@@ -30,6 +30,7 @@ import app.getknit.knit.data.group.toFoundingInfo
 import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MissingAttachment
@@ -10573,6 +10574,160 @@ class MeshManagerTest {
         val content = WireCodec.decodePayload<ProfileContent>(env.payload) ?: return false
         return (content.capabilities ?: 0L) and Protocol.CAP_PQ != 0L && content.pqv == version
     }
+
+    // --- message edits (ADR 2026-12.awwd) ---
+
+    /** Backs the edit reads and writes of [Rig.messages] with one row, as the guarded SQL would. */
+    private fun Rig.editableRow(row: MessageEntity): () -> MessageEntity {
+        var current = row
+        coEvery { messages.find(row.id) } answers { current }
+        coEvery { messages.applyOwnEdit(any(), any(), any()) } answers {
+            val e = firstArg<MessageRepository.EditWrite>()
+            if (e.messageId != current.id || e.editSeq != current.editSeq + 1) {
+                false
+            } else {
+                current =
+                    current.copy(
+                        body = e.body,
+                        styles = e.styles,
+                        mentions = e.mentions,
+                        editSeq = e.editSeq,
+                        editSentAt = e.editSentAt,
+                        editedAt = e.editedAt,
+                        editId = e.editId,
+                        editAcked = false,
+                    )
+                true
+            }
+        }
+        return { current }
+    }
+
+    /**
+     * Our edit writes our row first (numbered one past it, on our clock), then sends an ordinary sealed chat under a fresh
+     * id: the new words, a reply naming the original with an empty author and snippet, and `ed`. A reset's re-seal sends
+     * the unacked edit again under that id and stamp, never a new one.
+     */
+    @Test
+    fun anEditIsANumberedReplyAndAResetResealsItUnderItsOwnIdAndStamp() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pin(rig.bob)
+            assertTrue(rig.manager.sendChat("see you at 6", recipientId = rig.bob.nodeId))
+            advanceUntilIdle()
+            val current = rig.editableRow(rig.saved.single().copy(sentAt = rig.clockNow))
+
+            assertEquals(EditOutcome.Unchanged, rig.manager.editMessage(current().id, "see you at 6"))
+            assertEquals(EditOutcome.Refused, rig.manager.editMessage(current().id, "   "))
+            assertEquals(EditOutcome.Sent, rig.manager.editMessage(current().id, "see you at 7"))
+            advanceUntilIdle()
+            val edited = current()
+            assertEquals("see you at 7", edited.body)
+            assertEquals(1, edited.editSeq)
+            assertEquals(rig.clockNow, edited.editSentAt)
+            val editId = checkNotNull(edited.editId)
+            assertEquals("no row of its own", 1, rig.saved.size)
+
+            val frame = rig.sentChatFrames().single { it.id == editId }
+            assertEquals(edited.editSentAt, frame.sentAt)
+            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(frame.payload)?.enc)
+            val header = MessageCrypto.header(editId, rig.me.nodeId, frame.sentAt, rig.bob.nodeId)
+            val opened = checkNotNull(rig.bob.crypto.open(enc, header, rig.bob.nodeId))
+            assertEquals("see you at 7", opened.body)
+            assertEquals(1L, opened.ed)
+            assertEquals(ReplyRef(edited.id, rig.me.nodeId, "", ""), opened.replyTo)
+            assertNull(opened.attachmentHash)
+
+            coEvery { rig.messages.unackedEditsTo(rig.bob.nodeId, rig.me.nodeId, any()) } returns listOf(edited)
+            rig.clockNow += 60_000 // a re-seal stamped on the clock would now differ from the edit's own stamp
+            rig.manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            val again =
+                rig.transport.sent
+                    .mapNotNull { WireCodec.decodeEnvelope(it.first.signed) }
+                    .filter { it.type == FrameType.CHAT && it.id == editId }
+            assertEquals("re-sealed once, under its own id", 2, again.distinctBy { it.payload.toList() }.size)
+            assertTrue("and its own stamp", again.all { it.sentAt == edited.editSentAt })
+        }
+
+    /**
+     * An edit whose seal finds no key stays unsent on its row ([MessageEntity.editSent], persisted, so a restart in between
+     * loses nothing: nothing in memory carries it), a DM's and a group's alike, and goes out under its own id and stamp once
+     * someone it can be sealed to is pinned, and only then is marked sent.
+     */
+    @Test
+    fun aKeylessEditStaysUnsentOnItsRowAndGoesOnceItsPeerIsPinned() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val me = rig.me.nodeId
+            val bob = rig.bob.nodeId
+            val dm =
+                MessageEntity(
+                    id = FrameId.new(),
+                    senderId = me,
+                    recipientId = bob,
+                    conversationId = bob,
+                    body = "hi",
+                    sentAt = rig.clockNow,
+                    received = false,
+                )
+            val dmNow = rig.editableRow(dm)
+            assertEquals(EditOutcome.Sent, rig.manager.editMessage(dm.id, "hello"))
+            val dmEdited = dmNow()
+
+            val gid = Conversations.groupIdFor(listOf(me, bob))
+            coEvery { rig.groups.find(gid) } returns GroupEntity(gid, "G", GroupMembersStore.encode(listOf(me, bob)), me, 0L)
+            val post = dm.copy(id = FrameId.new(), recipientId = null, conversationId = gid, body = "g")
+            val postNow = rig.editableRow(post)
+            assertEquals(EditOutcome.Sent, rig.manager.editMessage(post.id, "g, edited"))
+            val postEdited = postNow()
+            advanceUntilIdle()
+
+            val editIds = listOf(checkNotNull(dmEdited.editId), checkNotNull(postEdited.editId))
+            assertTrue("nothing sealed: no key", rig.sentChatFrames().none { it.id in editIds })
+            coVerify(exactly = 0) { rig.messages.markEditSent(any(), any()) }
+
+            // What a restarted process reads: the rows alone.
+            coEvery { rig.messages.unsentEditsFor(bob, me) } returns listOf(dmEdited, postEdited)
+            rig.pin(rig.bob)
+            rig.clockNow += 60_000 // a flush stamped on the clock would now differ from each edit's own stamp
+            rig.manager.flushPendingFor(bob)
+            advanceUntilIdle()
+            val sent = rig.sentChatFrames().filter { it.id in editIds }
+            assertEquals(editIds.toSet(), sent.map { it.id }.toSet())
+            assertEquals(setOf(dmEdited.editSentAt, postEdited.editSentAt), sent.map { it.sentAt }.toSet())
+            editIds.forEach { id -> coVerify { rig.messages.markEditSent(id, me) } }
+        }
+
+    /** A message that never left is rewritten in place: no edit number, no frame. Past ten edits nothing is edited. */
+    @Test
+    fun anUnsentMessageIsRewrittenAndTheTenthEditIsTheLast() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val unsent =
+                MessageEntity(
+                    id = FrameId.new(),
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "teh",
+                    sentAt = rig.clockNow,
+                    received = false,
+                    pendingKey = true,
+                )
+            rig.editableRow(unsent)
+            coEvery { rig.messages.rewriteUnsent(any(), any(), any(), any(), any(), any(), any()) } returns true
+            assertEquals(EditOutcome.Rewritten, rig.manager.editMessage(unsent.id, "the"))
+            coVerify(exactly = 0) { rig.messages.applyOwnEdit(any(), any(), any()) }
+            assertTrue(rig.sentChatFrames().isEmpty())
+
+            val tenTimes = unsent.copy(id = FrameId.new(), pendingKey = false, editSeq = EditRules.MAX_EDITS)
+            rig.editableRow(tenTimes)
+            assertEquals(EditOutcome.Refused, rig.manager.editMessage(tenTimes.id, "once more"))
+            val stale = unsent.copy(id = FrameId.new(), pendingKey = false, sentAt = rig.clockNow - EditRules.EDIT_WINDOW_MS - 1)
+            rig.editableRow(stale)
+            assertEquals(EditOutcome.Refused, rig.manager.editMessage(stale.id, "too late"))
+        }
 }
 
 /** One compact copy the manager offered the LoRa plane ([LoraDirectSink.offer]). */

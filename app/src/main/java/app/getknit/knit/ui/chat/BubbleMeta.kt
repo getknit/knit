@@ -16,15 +16,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import app.getknit.knit.R
 import app.getknit.knit.ui.theme.KnitMotion
 
 /**
- * The time a message was sent, our own message's delivery tick and the plane its receipt came back over, or the plane
- * a received message reached this phone over. [BubbleMetaStyle.OnMedia] draws it white in [MEDIA_PILL] on a picture
- * that meets the bubble's bottom edge (ADR 2026-12.k5bq), with the read tick in a coral light enough to read on it.
+ * Edited when its author changed its words, the time a message was sent, our own message's delivery tick and the plane
+ * its receipt came back over, or the plane a received message reached this phone over. [BubbleMetaStyle.OnMedia] draws it
+ * white in [MEDIA_PILL] on a picture that meets the bubble's bottom edge (ADR 2026-12.k5bq), with the read tick in a coral
+ * light enough to read on it.
  */
 @Composable
 internal fun BubbleMeta(
@@ -65,6 +68,15 @@ internal fun BubbleMeta(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
+        // Its author changed its words after sending (ADR 2026-12.awwd); when, the details screen says.
+        if (row.editedAt != null) {
+            Text(
+                text = stringResource(R.string.chat_edited),
+                style = MaterialTheme.typography.labelSmall,
+                color = quiet,
+                modifier = Modifier.testTag("chat_bubble_edited"),
+            )
+        }
         Text(
             text = bubbleTime(row.sentAt, now),
             style = MaterialTheme.typography.labelSmall,

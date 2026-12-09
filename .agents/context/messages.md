@@ -131,12 +131,34 @@ lines.
   or `ChatViewModel.quoteViewFor` / `ChatScreen`'s `QuotedMessage`:** READ ADR 2026-10.gpa3. A quote is the sender's
   claim: the receiver judges it against the original it holds (same id, same thread, same author), rebuilds it from that
   original by the composer's own `quoteSnippet`, and stores the verdict, judged on whichever of the two lands second,
-  through a once-only conditional update — never a whole-row upsert. A reply quoting words flagged on this phone is
+  through a once-only conditional update — never a whole-row upsert. A quote of words an edited original no longer has
+  keeps the reply's own snapshot instead, screened on arrival, under `REPLY_CLAIMED` (ADR 2026-12.awwd), and an edit
+  rewrites no settled quote. A reply quoting words flagged on this phone is
   hidden like a flagged body (`hiddenByFilter`, non-transitive). The author is always the reader's own label for the
   id, never `ReplyRef.author`; our own replies are never rewritten. `quoteViewFor` names each `geo:` token in a quote
   by `GeoUri.describe` and never prints it, as every other line that names a message does (#373). Regression:
   `QuoteCheckTest`, `QuoteVerifierTest`, `mesh/lab/QuoteLabTest`,
   `ChatViewModelTest.aReceivedQuoteNamesAPositionAndShowsNoneOfItsQuery`.
+- **When touching message edits — `data/message/EditRules.kt`, `MessageContent.ed` / `MessageContentV2` label 22,
+  `MessageEntity.editSeq` / `editSentAt` / `editedAt` / `editId` / `editAcked` / `editSent`, `MessageDao.applyEdit` /
+  `applyOwnEdit` / `rewriteUnsent`, `pending_edits` / `PendingEditRepository`, `edit_seen` / `EditSeenRepository`,
+  `MeshController.editMessage` / `EditOutcome`, `MessageEntity.REPLY_CLAIMED` / `claimedQuote` / `QuoteState.BeforeEdit`,
+  `Notifier.reviseMessage` / `messageNotificationKey`, `ChatRow.editedAt` / `editable`, `QuoteView.edited`,
+  `EditingMessage` / `EditPreview` / `ChatViewModel.saveEdit`, `MessageDetailsUiState.editedAt`, or
+  `BuildConfig.MESSAGE_EDITS`:** READ ADR 2026-12.awwd. An edit is an ordinary sealed `chat` frame (DMs and groups
+  only) that replies to the original and carries `ed`, the author's edit number: a build with this change applies it
+  in place, an older one stores it as a reply quoting the original, and no capability bit gates it. Every phone keeps
+  the edit `EditRules.wins` names, compared on the author's raw stamps (the ADR's one exception to ADR 2026-09.gdhp),
+  and admits one only from the original's author in its thread, inside the arrival bound on its own clock. An edit is
+  applied inside the door's own commit, held in `pending_edits` when it beats its original, acked by its id, and
+  re-sent by the sender while unacked; `sealedContent` never sets `ed`. The new words are screened again, the stored
+  translation goes, a reveal is keyed on the edit, no quote is rewritten (a quote judged after the edit keeps the words it
+  answered under `REPLY_CLAIMED` when the original no longer has them), and a notification line is rewritten or
+  withdrawn, never added. Sending sits behind `-PmessageEdits` (on in debug,
+  off in release); receiving is never gated. Tests: `EditRulesTest`, `MessageEditDaoTest`, `PendingEditRepositoryTest`,
+  `MessageNotifierTest`'s edit cases, `MessageBubbleMenuTest`, `ChatScreenContentTest`'s edit cases,
+  `MessageDetailsScreenContentTest`, `InboundPipelineTest`'s and `MeshManagerTest`'s edit blocks,
+  `EditLabTest`.
 - **When touching `data/draft/`, what the composer keeps between visits, or the chat list's `Draft: …`
   preview:** READ ADR 2026-09.qtg9. An unsent draft is a row in the encrypted DB (never the DataStore —
   it is message text), written debounced on the *application* scope, and handed to the composer exactly

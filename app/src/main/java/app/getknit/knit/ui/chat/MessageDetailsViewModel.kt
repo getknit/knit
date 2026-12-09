@@ -122,6 +122,9 @@ data class MessageDetailsUiState(
     val senderName: String = "",
     val senderNodeId: String = "",
     val sentAt: Long = 0L,
+    // When its author last edited it (ADR 2026-12.awwd): the edit's own stamp clamped to our skew window, or our clock on
+    // our own edit. Null when it was never edited.
+    val editedAt: Long? = null,
     // Our clock when an inbound message was first persisted (`messages.arrivedAt`) — null for a message we
     // sent, and for one stored before the column existed. The screen renders the absence, never a zero.
     val arrivedAt: Long? = null,
@@ -296,6 +299,7 @@ class MessageDetailsViewModel(
                         senderName = senderNameOf(message, directory, me, hideSensitive),
                         senderNodeId = message.senderId,
                         sentAt = message.sentAt,
+                        editedAt = message.editedAt,
                         arrivedAt = message.arrivedAt,
                         delivery = DeliveryStatus.of(message),
                         plane = shownPlane(message.receivedPlane, message.writtenBy(me), me, message.conversationId, link),

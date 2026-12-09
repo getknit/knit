@@ -44,14 +44,21 @@ class MessageBubbleMenuTest {
 
     private val translated = mutableListOf<String>()
 
-    private fun bubble(offersTranslate: suspend (ChatRow) -> Boolean) {
+    private val edited = mutableListOf<String>()
+
+    private fun bubble(
+        shown: ChatRow = row,
+        onEdit: ((ChatRow) -> Unit)? = null,
+        offersTranslate: suspend (ChatRow) -> Boolean = { false },
+    ) {
         compose.setContent {
             KnitTheme {
                 MessageMenuHost {
                     LazyColumn {
                         item {
                             MessageBubble(
-                                row = row,
+                                row = shown,
+                                onEdit = onEdit,
                                 now = 1_700_000_000_000L,
                                 showSenderName = false,
                                 onImageClick = {},
@@ -122,6 +129,41 @@ class MessageBubbleMenuTest {
         compose.waitForIdle()
         compose.onNodeWithText("Translate").assertDoesNotExist()
         compose.onNodeWithText("Reply").assertExists()
+    }
+
+    @Test
+    fun ourEditableMessageOffersEditWhichHandsTheRowOverAndClosesTheMenu() {
+        // ADR 2026-12.awwd: the screen passes Edit only for a row ChatRow.editable allows.
+        bubble(shown = row.copy(mine = true, editable = true), onEdit = { edited += it.id })
+        openMenu()
+
+        compose.onNodeWithText("Edit").performClick()
+
+        assertEquals(listOf("m1"), edited)
+        compose.onNodeWithTag("chat_message_menu").assertDoesNotExist()
+    }
+
+    @Test
+    fun aMessageWithNoEditPassedOffersNone() {
+        bubble(shown = row.copy(mine = true))
+        openMenu()
+
+        compose.onNodeWithText("Reply").assertExists()
+        compose.onNodeWithText("Edit").assertDoesNotExist()
+    }
+
+    @Test
+    fun anEditedMessageSaysSoBesideItsTime() {
+        bubble(shown = row.copy(editedAt = 1_700_000_000_500L, editId = "e1"))
+
+        compose.onNodeWithTag("chat_bubble_edited", useUnmergedTree = true).assertExists()
+    }
+
+    @Test
+    fun aMessageNeverEditedSaysNothing() {
+        bubble()
+
+        compose.onNodeWithTag("chat_bubble_edited", useUnmergedTree = true).assertDoesNotExist()
     }
 
     private companion object {

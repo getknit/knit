@@ -719,8 +719,15 @@
     <string name="chat_reply_photo">📷 Photo</string>
     <string name="chat_reply_voice">🎤 Message vocal</string>
     <string name="chat_reply_cancel">Annuler la réponse</string>
+    <string name="chat_action_edit">Modifier</string>
+    <string name="chat_edited">Modifié</string>
+    <string name="chat_edit_banner">Modifier le message</string>
+    <string name="chat_edit_cancel">Annuler la modification</string>
+    <string name="chat_edit_save">Enregistrer la modification</string>
+    <string name="chat_edit_refused">Ce message ne peut plus être modifié</string>
     <string name="chat_quote_unverified">Citation non vérifiée — original absent de ce téléphone</string>
     <string name="chat_quote_unavailable">Message cité indisponible</string>
+    <string name="chat_quote_before_edit">Cité avant la modification du message</string>
     <string name="chat_quote_hidden">Message cité masqué</string>
     <string name="chat_quote_hidden_reveal">Message cité masqué — appuyez pour l’afficher</string>
     <string name="chat_message_copied">Copié dans le presse-papiers</string>
@@ -2090,6 +2097,7 @@
     <string name="message_details_arrived_at">Arrivé : %1$s</string>
     <string name="message_details_delivered_at">Distribué : %1$s</string>
     <string name="message_details_read_at">Lu : %1$s</string>
+    <string name="message_details_edited_at">Modifié : %1$s</string>
     <string name="message_details_lora_radio_reached_at">Reçu par sa radio LoRa : %1$s</string>
     <string name="message_details_lora_waiting_for_phone">En attente de la confirmation de son téléphone</string>
     <string name="message_details_hidden_body">Message masqué par le filtrage du contenu</string>

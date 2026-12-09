@@ -22,6 +22,9 @@ document:
 
 ### Added
 
+- When someone edits a message they sent you, the new words now replace the old ones, marked Edited, and
+  Message info shows when it was last edited. Editing your own messages comes in a later release.
+
 - Post-quantum encryption for private messages is built in, and a future release turns it on. Messages
   sent from then on can't be read later with a quantum computer, even by someone who records them. It will
   need both phones on that release and an iPhone on iOS 26 or later, and won't cover LoRa.

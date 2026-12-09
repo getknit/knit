@@ -32,6 +32,7 @@ import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PeerRename
@@ -150,6 +151,7 @@ import app.getknit.knit.notifications.NotifConversation
 import app.getknit.knit.notifications.NotifMessage
 import app.getknit.knit.notifications.Notifier
 import app.getknit.knit.notifications.meshcoreReactionKey
+import app.getknit.knit.notifications.messageNotificationKey
 import app.getknit.knit.notifications.reactionNotificationKey
 import app.getknit.knit.transfer.TransferNotice
 import app.getknit.knit.ui.chat.EVERYONE_NAME
@@ -163,6 +165,7 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21680,6 +21683,522 @@ class InboundPipelineTest {
             (1..3).forEach { rig.deliver(alice, live.dm("live-$it", "unreadable", sentAt = 1_000L, mutateHeader = ::skipped)) }
             assertEquals(6L, rig.drops(DropReason.RATCHET_AEAD_FAIL))
             assertEquals("the live era's failure is the control", before + 1, rig.resetsSent())
+        }
+
+    // --- message edits (ADR 2026-12.awwd) ---
+
+    /** The edit writes the rig's mocked message repository needs, over its fake map, with the guarded SQL's rules. */
+    private fun Rig.stubEdits() {
+        coEvery { messages.applyEdit(any(), any(), any()) } answers {
+            val e = firstArg<MessageRepository.EditWrite>()
+            val row = msgMap[e.messageId]
+            if (row == null || row.senderId != e.senderId || !EditRules.wins(e.editSeq, e.editSentAt, e.editId, row)) {
+                false
+            } else {
+                msgMap[row.id] =
+                    row.copy(
+                        body = e.body,
+                        styles = e.styles,
+                        mentions = e.mentions,
+                        bodyLang = e.bodyLang,
+                        authorReads = e.authorReads,
+                        moderation = secondArg(),
+                        editSeq = e.editSeq,
+                        editSentAt = e.editSentAt,
+                        editedAt = e.editedAt,
+                        editId = e.editId,
+                    )
+                true
+            }
+        }
+        coEvery { messages.findOwnByEditId(any(), any()) } answers {
+            msgMap.values.firstOrNull { row -> row.editId == firstArg<String>() && row.senderId == secondArg<String>() }
+        }
+        coEvery { messages.markEditAcked(any(), any()) } answers {
+            val row = msgMap.values.firstOrNull { held -> held.editId == firstArg<String>() && held.senderId == secondArg<String>() }
+            if (row == null || row.editAcked) {
+                false
+            } else {
+                msgMap[row.id] = row.copy(editAcked = true)
+                true
+            }
+        }
+    }
+
+    /** An edit's plaintext: [author]'s message [target] edited to [body], its [seq]th edit. */
+    private fun editOf(
+        target: String,
+        author: Party,
+        body: String,
+        seq: Int,
+    ): MessageContent = MessageContent(body = body, replyTo = ReplyRef(target, author.nodeId, "", ""), ed = seq.toLong())
+
+    /** [content] sealed by this author as an ordinary DM frame under [id] (v3 when asked, as a capable peer seals it). */
+    private fun V2Author.edit(
+        id: String,
+        content: MessageContent,
+        sentAt: Long = 5L,
+        v3: Boolean = false,
+    ): RelayEnvelope =
+        dm(
+            id,
+            "",
+            sentAt = sentAt,
+            v3 = v3,
+            plaintextOverride = if (v3) checkNotNull(MessageContentV2.encodeOrNull(content)) else content.encode(),
+        )
+
+    private suspend fun Rig.editSeen(
+        id: String,
+        sender: Party,
+    ): Boolean = db.editSeenDao().seen(id, sender.nodeId)
+
+    /**
+     * An edit rewrites its original in place inside the DM commit: no row under its own id, no new notification, the line
+     * that is showing revised, no reply's quote touched, and a receipt under the edit's own id. A re-served copy is taken
+     * at the gate and never applied twice.
+     */
+    @Test
+    fun anEditRewritesItsOriginalInPlaceAndIsAckedUnderItsOwnId() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            val orig = FrameId.new()
+            rig.rowFrom(alice, orig, body = "see you at 6")
+            // A reply already holding a verified quote of the words the edit replaces (ADR 2026-12.awwd: no edit rewrites it).
+            val reply = FrameId.new()
+            rig.msgMap[reply] =
+                MessageEntity(
+                    id = reply,
+                    senderId = alice.nodeId,
+                    recipientId = rig.self.nodeId,
+                    conversationId = alice.nodeId,
+                    body = "or later",
+                    sentAt = 2L,
+                    replyToId = orig,
+                    replyToAuthorId = alice.nodeId,
+                    replyToSnippet = "see you at 6",
+                    replyCheck = MessageEntity.REPLY_VERIFIED,
+                )
+            // And one not judged yet: the one row a re-settle at edit time would reach (`repliesAwaiting`) and rewrite.
+            val awaiting = FrameId.new()
+            rig.msgMap[awaiting] = rig.msgMap.getValue(reply).copy(id = awaiting, replyCheck = MessageEntity.REPLY_UNCHECKED)
+            val editId = FrameId.new()
+            val frame = author.edit(editId, editOf(orig, alice, "see you at 7", 1), v3 = true)
+            val before = rig.originated.size
+
+            rig.deliver(alice, frame)
+
+            val row = rig.msgMap.getValue(orig)
+            assertEquals("see you at 7", row.body)
+            assertEquals(1, row.editSeq)
+            assertEquals(editId, row.editId)
+            assertNull("an edit writes no row of its own", rig.msgMap[editId])
+            assertTrue(rig.editSeen(editId, alice))
+            coVerify(exactly = 0) { rig.notifier.notify(any(), any(), any(), any(), any()) }
+            coVerify(exactly = 0) { rig.notifier.notifyMention(any(), any(), any(), any(), any()) }
+            verify { rig.notifier.reviseMessage(alice.nodeId, messageNotificationKey(orig), "see you at 7") }
+            coVerify(exactly = 0) { rig.messages.applyQuoteVerdict(any(), any()) }
+            assertEquals("the reply keeps the words it answered", "see you at 6", rig.msgMap.getValue(reply).replyToSnippet)
+            assertEquals(MessageEntity.REPLY_VERIFIED, rig.msgMap.getValue(reply).replyCheck)
+            assertEquals("an edit judges no quote", MessageEntity.REPLY_UNCHECKED, rig.msgMap.getValue(awaiting).replyCheck)
+            assertTrue("acked to its author", rig.originated.drop(before).any { it.recipientId == alice.nodeId })
+            assertEquals(0L, rig.drops(DropReason.EDIT_REFUSED))
+
+            val acked = rig.originated.size
+            val skipped = rig.metrics.receipts().receiptsReAckSkipped
+            rig.deliver(alice, frame)
+            coVerify(exactly = 1) { rig.messages.applyEdit(any(), any(), any()) }
+            assertEquals("see you at 7", rig.msgMap.getValue(orig).body)
+            // Re-acked as a held row is: the ledger holds the receipt sealed in this era, so the copy is answered by it
+            // (ADR 2026-10.8hn6), and nothing new is sealed.
+            assertEquals("a re-served copy is answered by the ledger's receipt", skipped + 1, rig.metrics.receipts().receiptsReAckSkipped)
+            assertEquals("and not re-sealed", acked, rig.originated.size)
+        }
+
+    /** Every admission rule refuses before anything is written, held, recorded or acked; the step still commits. */
+    @Test
+    fun anEditIsRefusedForEachRuleAndWritesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            val carol = party()
+            rig.pinRatchetPeer(alice)
+            rig.pin(carol)
+            val author = V2Author(alice, rig)
+            var refused = 0L
+
+            suspend fun refusedWithout(
+                why: String,
+                target: String,
+                content: MessageContent,
+            ) {
+                val before = rig.msgMap[target]
+                val sent = rig.originated.size
+                val id = FrameId.new()
+                rig.deliver(alice, author.edit(id, content))
+                refused++
+                assertEquals(why, refused, rig.drops(DropReason.EDIT_REFUSED))
+                assertEquals(why, before, rig.msgMap[target])
+                assertFalse(why, rig.editSeen(id, alice))
+                assertEquals("$why: a refused edit is not acked", sent, rig.originated.size)
+            }
+
+            val mine = FrameId.new()
+            rig.rowFrom(alice, mine, body = "typo")
+            refusedWithout("ed 0", mine, editOf(mine, alice, "fixed", 0))
+            refusedWithout("ed 11", mine, editOf(mine, alice, "fixed", EditRules.MAX_EDITS + 1))
+            refusedWithout("blank", mine, editOf(mine, alice, "   ", 1))
+            refusedWithout("a position", mine, editOf(mine, alice, "geo:52.5,13.4", 1))
+            refusedWithout("an attachment", mine, editOf(mine, alice, "fixed", 1).copy(attachmentHash = "ab".repeat(32)))
+            refusedWithout("a video", mine, editOf(mine, alice, "fixed", 1).copy(video = VideoInfo(1L, 2, 3, byteArrayOf(4))))
+            refusedWithout("no target", mine, MessageContent(body = "fixed", ed = 1L))
+            refusedWithout("an edit number past an Int", mine, editOf(mine, alice, "fixed", 1).copy(ed = (1L shl 32) + 1))
+            refusedWithout("a 4 KB target", mine, editOf("x".repeat(4096), alice, "fixed", 1))
+            refusedWithout("a target that is no canonical id", mine, editOf("\uFEFF" + mine, alice, "fixed", 1))
+            assertEquals("nothing held for a refused target", 0, rig.db.pendingEditDao().count())
+
+            val carols = FrameId.new()
+            rig.rowFrom(carol, carols, body = "carol's words")
+            refusedWithout("not the author", carols, editOf(carols, carol, "alice's words", 1))
+
+            val elsewhere = FrameId.new()
+            val aGroup = Conversations.groupIdFor(listOf(alice.nodeId, rig.self.nodeId))
+            rig.rowFrom(alice, elsewhere, conversationId = aGroup, recipientId = null)
+            refusedWithout("another conversation", elsewhere, editOf(elsewhere, alice, "fixed", 1))
+
+            val bridged = FrameId.new()
+            rig.rowFrom(alice, bridged)
+            rig.msgMap[bridged] = rig.msgMap.getValue(bridged).copy(originNode = 7L)
+            refusedWithout("a board post", bridged, editOf(bridged, alice, "fixed", 1))
+
+            val position = FrameId.new()
+            rig.rowFrom(alice, position, body = "geo:52.5,13.4")
+            refusedWithout("a position is no words", position, editOf(position, alice, "fixed", 1))
+
+            val old = FrameId.new()
+            rig.rowFrom(alice, old)
+            rig.msgMap[old] = rig.msgMap.getValue(old).copy(arrivedAt = 1L)
+            rig.nowMs = EditRules.arrivalBoundOf(rig.msgMap.getValue(old)) + 1
+            refusedWithout("past every honest copy", old, editOf(old, alice, "fixed", 1))
+
+            coVerify(exactly = 0) { rig.messages.applyEdit(any(), any(), any()) }
+            assertEquals("no ratchet failure: the steps committed", 0L, rig.drops(DropReason.DECRYPT_FAILED))
+        }
+
+    /**
+     * Last writer wins on the author's raw `(ed, sentAt, id)`: an author clock an hour ahead on the first edit, and two
+     * arrival orders of two edits, end on the same words on both phones; the losing copy is still acked.
+     */
+    @Test
+    fun twoEditsLandInEitherOrderOnTheSameWords() =
+        runTest {
+            suspend fun land(reversed: Boolean): MessageEntity {
+                val rig = Rig(backgroundScope)
+                rig.stubEdits()
+                val alice = party()
+                rig.pinRatchetPeer(alice)
+                val author = V2Author(alice, rig)
+                val orig = FrameId.new()
+                rig.rowFrom(alice, orig, body = "v0")
+                val first = author.edit(FrameId.new(), editOf(orig, alice, "v1", 1), sentAt = 5L + 60 * 60_000L)
+                val second = author.edit(FrameId.new(), editOf(orig, alice, "v2", 2), sentAt = 6L)
+                val order = if (reversed) listOf(second, first) else listOf(first, second)
+                order.forEach { rig.deliver(alice, it) }
+                assertEquals(0L, rig.drops(DropReason.EDIT_REFUSED))
+                assertTrue(rig.editSeen(first.id, alice) && rig.editSeen(second.id, alice))
+                return rig.msgMap.getValue(orig)
+            }
+            val inOrder = land(reversed = false)
+            val reversed = land(reversed = true)
+            assertEquals("v2", inOrder.body)
+            assertEquals("v2", reversed.body)
+            assertEquals(2, reversed.editSeq)
+            assertEquals(6L, reversed.editSentAt)
+
+            // A tie on the edit number goes to the later raw stamp, and the row stores that stamp raw even past our future
+            // skew: a clamped stamp would differ per reader's clock and split the order the next edit is judged against.
+            suspend fun tie(reversed: Boolean): MessageEntity {
+                val rig = Rig(backgroundScope)
+                rig.stubEdits()
+                val alice = party()
+                rig.pinRatchetPeer(alice)
+                val author = V2Author(alice, rig)
+                val orig = FrameId.new()
+                rig.rowFrom(alice, orig, body = "v0")
+                val far = rig.nowMs + Protocol.MAX_FUTURE_SKEW_MS + 60_000L
+                val ahead = author.edit(FrameId.new(), editOf(orig, alice, "ahead", 1), sentAt = far)
+                val behind = author.edit(FrameId.new(), editOf(orig, alice, "behind", 1), sentAt = 6L)
+                (if (reversed) listOf(ahead, behind) else listOf(behind, ahead)).forEach { rig.deliver(alice, it) }
+                assertEquals(0L, rig.drops(DropReason.EDIT_REFUSED))
+                return rig.msgMap.getValue(orig)
+            }
+            listOf(false, true).forEach { reversedTie ->
+                val row = tie(reversedTie)
+                assertEquals("ahead", row.body)
+                assertEquals(1, row.editSeq)
+                assertEquals("the raw stamp, not the clamped one", 42L + Protocol.MAX_FUTURE_SKEW_MS + 60_000L, row.editSentAt)
+            }
+        }
+
+    /**
+     * An edit that lands before its original is held with its verdict and folds in when the original's row is written:
+     * the original's first notification shows the edited words, and an abusive edit of a clean original folds flagged, its
+     * line hidden.
+     */
+    @Test
+    fun anEditBeforeItsOriginalFoldsInWithItsVerdict() =
+        runTest {
+            suspend fun fold(edited: String): Pair<MessageEntity, NotifMessage> {
+                val rig = Rig(backgroundScope)
+                rig.stubEdits()
+                rig.flagWhen = { it.contains("abusive") }
+                val alice = party()
+                rig.pinRatchetPeer(alice)
+                rig.settings.accepted.value = setOf(alice.nodeId)
+                val author = V2Author(alice, rig)
+                val orig = FrameId.new()
+                val original = author.dm(orig, "see you at 6")
+                val edit = author.edit(FrameId.new(), editOf(orig, alice, edited, 1))
+                val acks = rig.originated.size
+                rig.deliver(alice, edit)
+                assertNull("nothing to apply yet", rig.msgMap[orig])
+                assertTrue("held, and acked as held", rig.originated.size > acks)
+                assertTrue(rig.editSeen(edit.id, alice))
+                rig.deliver(alice, original)
+                val shown = slot<NotifMessage>()
+                coVerify { rig.notifier.notify(capture(shown), any(), any(), any(), any()) }
+                return rig.msgMap.getValue(orig) to shown.captured
+            }
+            val (clean, cleanLine) = fold("see you at 7")
+            assertEquals("see you at 7", clean.body)
+            assertEquals(1, clean.editSeq)
+            assertEquals("see you at 7", cleanLine.body)
+            assertEquals(messageNotificationKey(clean.id), cleanLine.key)
+
+            val (abusive, abusiveLine) = fold("abusive words")
+            assertEquals("abusive words", abusive.body)
+            assertEquals(MessageEntity.MODERATION_TEXT_FLAGGED, abusive.moderation)
+            assertEquals(NotificationLabels.ENGLISH.hidden, abusiveLine.body)
+        }
+
+    /** A held edit's mentions are stored bounded: the first sixteen distinct ids, each name clamped to a display name. */
+    @Test
+    fun aHeldEditStoresItsMentionsBounded() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val author = V2Author(alice, rig)
+            val flood = (1..500).map { Mention(nodeId = "node-$it", name = "n".repeat(4096)) }
+            val target = FrameId.new()
+            rig.deliver(alice, author.edit(FrameId.new(), editOf(target, alice, "hi all", 1).copy(mentions = flood)))
+            val held = checkNotNull(rig.db.pendingEditDao().find(target, alice.nodeId))
+            val stored = MentionStore.decode(held.mentions)
+            assertEquals(16, stored.size)
+            assertTrue(stored.all { it.name.length <= TextLimits.DISPLAY_NAME })
+            assertEquals((1..16).map { "node-$it" }, stored.map { it.nodeId })
+        }
+
+    /**
+     * Forks: a frame under an honest original's id, or under an honest edit's id, takes the held-by-another step and
+     * writes nothing; an edit of somebody else's message under a fresh id is refused for its author.
+     */
+    @Test
+    fun aForkUnderAnHonestIdOrOfAnotherAuthorsMessageChangesNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            val carol = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinRatchetPeer(carol)
+            val honest = V2Author(alice, rig)
+            val fork = V2Author(carol, rig)
+            val orig = FrameId.new()
+            rig.rowFrom(alice, orig, body = "alice's words")
+            val honestEdit = FrameId.new()
+            rig.deliver(alice, honest.edit(honestEdit, editOf(orig, alice, "alice's fix", 1)))
+            assertEquals("alice's fix", rig.msgMap.getValue(orig).body)
+
+            rig.deliver(carol, fork.edit(orig, editOf(orig, alice, "under her message's id", 2)))
+            rig.deliver(carol, fork.edit(honestEdit, editOf(orig, alice, "under her edit's id", 2)))
+            assertEquals(2L, rig.drops(DropReason.ROW_HELD_BY_OTHER_SENDER))
+            assertFalse(rig.editSeen(honestEdit, carol))
+
+            rig.deliver(carol, fork.edit(FrameId.new(), editOf(orig, alice, "carol's words", 3)))
+            assertEquals(1L, rig.drops(DropReason.EDIT_REFUSED))
+            assertEquals("alice's fix", rig.msgMap.getValue(orig).body)
+            assertEquals(1, rig.msgMap.getValue(orig).editSeq)
+        }
+
+    /** The compact LoRa copy applies the edit and marks its step owed; the signed copy then runs the ratchet alone. */
+    @Test
+    fun aCompactEditAppliesAndItsSignedCopyOnlyStepsTheRatchet() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            rig.pinLoraPeer(alice)
+            val author = V2Author(alice, rig)
+            val orig = FrameId.new()
+            rig.rowFrom(alice, orig, body = "over the air")
+            val editId = FrameId.new()
+            val content = editOf(orig, alice, "over the air, fixed", 1)
+
+            rig.pipeline.deliverLoraDirect(openedFrom(alice, editId, content))
+            assertEquals("over the air, fixed", rig.msgMap.getValue(orig).body)
+            assertFalse("the signed copy's step is still owed", checkNotNull(rig.seen(editId)).ratchetDone)
+
+            rig.deliver(alice, author.edit(editId, content, v3 = true))
+            assertTrue(checkNotNull(rig.seen(editId)).ratchetDone)
+            coVerify(exactly = 1) { rig.messages.applyEdit(any(), any(), any()) }
+            assertEquals(0L, rig.drops(DropReason.LORA_DIRECT_RATCHET_MISSED))
+        }
+
+    /** [content] sealed by [author] as a v1 DM frame to us under [id], as a build without the ratchet seals it. */
+    private fun Rig.v1Dm(
+        author: Party,
+        id: String,
+        content: MessageContent,
+    ): RelayEnvelope {
+        val header = MessageCrypto.header(id, author.nodeId, 5L, self.nodeId)
+        val enc = checkNotNull(author.crypto.seal(content.encode(), header, mapOf(self.nodeId to self.bundle)))
+        return RelayEnvelope(
+            type = FrameType.CHAT,
+            id = id,
+            senderId = author.nodeId,
+            sentAt = 5L,
+            recipientId = self.nodeId,
+            payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+        )
+    }
+
+    /**
+     * A pre-ratchet v1 edit applies in one transaction of its own, and a group edit inside its chain step's commit. A
+     * re-serve of either is taken by `edit_seen`'s same-sender gate: re-acked, never applied twice.
+     */
+    @Test
+    fun aV1EditAndAGroupEditApply() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            rig.pin(alice)
+            val orig = FrameId.new()
+            rig.rowFrom(alice, orig, body = "v1 words")
+            val editId = FrameId.new()
+            val v1Frame = rig.v1Dm(alice, editId, editOf(orig, alice, "v1 fixed", 1))
+            rig.deliver(alice, v1Frame)
+            assertEquals("v1 fixed", rig.msgMap.getValue(orig).body)
+            assertNull(rig.msgMap[editId])
+            assertTrue(rig.editSeen(editId, alice))
+
+            val bob = party()
+            rig.pinRatchetCapable(bob, RatchetCrypto.generateKeyPair().pub)
+            val group = rig.seedRatchetGroup(bob)
+            val member = GroupRatchetAuthor(bob, group.id)
+            rig.deliver(
+                bob,
+                V2Author(bob, rig).dm(
+                    FrameId.new(),
+                    "",
+                    ctl = MessageContent.CTL_GROUP_KEY,
+                    gk = GroupKeyPayload(group.id, keys = listOf(member.seed())),
+                ),
+            )
+            val posted = FrameId.new()
+            rig.rowFrom(bob, posted, body = "group words", conversationId = group.id, recipientId = null)
+            val groupEdit = FrameId.new()
+            val groupFrame = member.groupFrame(group, groupEdit, "", plaintextOverride = editOf(posted, bob, "group fixed", 1).encode())
+            rig.deliver(bob, groupFrame)
+            assertEquals("group fixed", rig.msgMap.getValue(posted).body)
+            assertNull(rig.msgMap[groupEdit])
+            assertTrue(rig.editSeen(groupEdit, bob))
+            assertEquals(0L, rig.drops(DropReason.EDIT_REFUSED))
+
+            // Neither copy has a row or a LoRa mark to stop it: `edit_seen`'s same-sender gate in alreadyDelivered takes
+            // each re-serve, re-acks it and never applies it twice or tries to open it again.
+            // The group tick goes home point to point over a live link (AckSync); the v1 author's ack is a cleartext receipt.
+            val toBob = recordFramesSentTo(rig, bob)
+            rig.deliver(bob, groupFrame)
+            assertTrue(
+                "the group edit's copy re-acked",
+                toBob.any { it.type == FrameType.RECEIPT && WireCodec.decodePayload<ReceiptContent>(it.payload)?.ackId == groupEdit },
+            )
+            val sent = rig.originated.size
+            rig.deliver(alice, v1Frame)
+            assertTrue(
+                "the v1 edit's copy re-acked",
+                rig.originated.drop(sent).any {
+                    it.type == FrameType.RECEIPT && WireCodec.decodePayload<ReceiptContent>(it.payload)?.ackId == editId
+                },
+            )
+            coVerify(exactly = 2) { rig.messages.applyEdit(any(), any(), any()) }
+            assertEquals(0L, rig.drops(DropReason.DECRYPT_FAILED))
+            assertEquals("v1 fixed", rig.msgMap.getValue(orig).body)
+            assertEquals("group fixed", rig.msgMap.getValue(posted).body)
+        }
+
+    /**
+     * An older build's view (ADR 2026-12.awwd): the same frame with `ed` stripped is an ordinary reply, stored under its own
+     * id and quoting the original it corrects, the quote verified against the original held.
+     */
+    @Test
+    fun anEditWithoutItsNumberIsAnOrdinaryReplyToTheMessageItCorrects() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val author = V2Author(alice, rig)
+            val orig = FrameId.new()
+            rig.rowFrom(alice, orig, body = "see you at 6")
+            val stripped = editOf(orig, alice, "see you at 7", 1).copy(ed = null)
+            val id = FrameId.new()
+            rig.deliver(alice, author.edit(id, stripped))
+            val reply = rig.msgMap.getValue(id)
+            assertEquals("see you at 7", reply.body)
+            assertEquals(orig, reply.replyToId)
+            assertEquals(MessageEntity.REPLY_VERIFIED, reply.replyCheck)
+            assertEquals("see you at 6", rig.msgMap.getValue(orig).body)
+        }
+
+    /** A receipt naming our edit's id marks that edit acked only from the message's own recipient. */
+    @Test
+    fun aReceiptForOurEditMarksItAckedOnlyFromItsRecipient() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.stubEdits()
+            val alice = party()
+            val carol = party()
+            rig.pinRatchetPeer(alice)
+            rig.pinRatchetPeer(carol)
+            val mine = FrameId.new()
+            val editId = FrameId.new()
+            rig.msgMap[mine] =
+                MessageEntity(
+                    id = mine,
+                    senderId = rig.self.nodeId,
+                    recipientId = alice.nodeId,
+                    conversationId = alice.nodeId,
+                    body = "edited",
+                    sentAt = 1L,
+                    received = true,
+                    editSeq = 1,
+                    editSentAt = 2L,
+                    editedAt = 2L,
+                    editId = editId,
+                )
+            rig.deliver(carol, V2Author(carol, rig).dm(FrameId.new(), "", ctl = MessageContent.CTL_RECEIPT, ack = editId))
+            assertFalse(rig.msgMap.getValue(mine).editAcked)
+            rig.deliver(alice, V2Author(alice, rig).dm(FrameId.new(), "", ctl = MessageContent.CTL_RECEIPT, ack = editId))
+            assertTrue(rig.msgMap.getValue(mine).editAcked)
         }
 
     private companion object {

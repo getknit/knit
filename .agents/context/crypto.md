@@ -309,6 +309,25 @@ LoRa plane (2026-09.ggq4).
   `CompactCopyTest`, `InboundPipelineTest`'s thumb cases, `GoldenVectorTest`, `CoordinationPlaneSizeBudgetTest`,
   `LoraDirectLabTest.aPictureReplyTooLongForItsThumbOverLoraGetsItFromTheSignedCopy`,
   `MaliciousForkLabTest.aSybilsPhotoDmUnderAliceIdLeavesHerThumbAlone`.
+- **When touching `MessageContent.ed` / `MessageContentV2` label 22, `InboundPipeline.deliverEdit` / `planEdit` /
+  `commitEdit` / `afterEdit` / `foldHeldEdit` / `editSeenHolder` / `noteEditAcked`, the `edit_seen` arm of `alreadyDelivered`,
+  `MeshManager.sendEdit` / `sendEditFrame` / `editContent` / `unackedEditsToReseal` / `resealEdits`, or `DropReason.EDIT_REFUSED`
+  / `EDIT_EVICTED`:** READ ADR 2026-12.awwd and `docs/WIRE_COMPAT.md`'s edit precedent. An edit is an ordinary sealed `chat`
+  (ctl null) whose `replyTo` names the original and whose `ed` is the author's edit number; `ed` is read off the decrypted
+  plaintext only, and `sealedContent` never sets it (`editContent` is its one builder). Each door applies it inside its own
+  commit, beside its ctl arm: the DM ratchet's (`v2Commit`'s follow-ups still run, the LoRa mark is written done), the group
+  chain's, one write transaction on v1, the compact LoRa door's transaction (mark written owed). The target is read off
+  `replyTo`, never a row under the frame's id. Moderation runs before the commit only when a read says the edit can win; the
+  guarded SQL re-checks last-writer-wins `(ed, raw sentAt, id)` inside. An edit before its original is held in `pending_edits`
+  with its verdict and folded in by the persist hook that writes the original. Admitted edits are recorded in `edit_seen` per
+  sender (the gate's stand-in for a row: same sender re-acked, another sender's frame takes `heldByOtherSender`) and acked
+  under their own id; refused ones are counted, never recorded or acked, and never reset evidence. The author re-sends an
+  unacked current edit, same id and stamp, on every DM re-seal path (reset, its second pass, the kind rule's and the re-root's
+  `resealSince`), and an edit whose seal found no key stays `editSent = false` on its row, persisted, until `flushPendingFor`
+  sends it on the pin of its DM peer or of a member of its group. `ed` is decoded wide (`Long`) and range-checked before any
+  narrowing; a held edit's mentions are bounded (16 distinct ids, names clamped to a display name). Regression: `MessageContentTest`'s guard,
+  `MessageContentV2Test.anEditTakesLabelTwentyTwoAndAMessageThatIsNotOneIsUnchanged`, `GoldenVectorTest`, `InboundPipelineTest`'s
+  edit block, `EditLabTest`.
 - **When touching `MessageContent.lang` / `reads` / `MessageContentV2` labels 18 / 19, `MessageEntity.sealedContent`'s
   `DeclaredLangs.of` mapping, or `InboundPipeline.plaintextContent`'s `lang` / `reads`:** READ ADR 2026-10.t2h6's
   2026-10-29 amendment and `docs/WIRE_COMPAT.md`'s declared-languages precedent. A sealed message's declaration comes

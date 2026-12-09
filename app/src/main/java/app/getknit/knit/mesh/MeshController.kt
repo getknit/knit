@@ -201,6 +201,23 @@ interface MeshController {
     suspend fun forceRatchetReset(peerId: String): String? = "mesh not running"
 
     /**
+     * Edits our own message [messageId] to [text] (ADR 2026-12.awwd): its words, their [mentions] and [styles] (indexed
+     * against exactly [text], as for [sendChat]) and the [declared] languages, applied to our row first and then sent as
+     * an edit frame, numbered one past the row's last. [draftTranslatedFrom] as for [sendChat]. A message that has not
+     * left this phone yet is rewritten in place instead ([EditOutcome.Rewritten]). Refused when
+     * [app.getknit.knit.data.message.EditRules.canEdit] says no, or the words are blank, hold a position or are flagged.
+     * The default refuses: a controller with no mesh has nothing to edit.
+     */
+    suspend fun editMessage(
+        messageId: String,
+        text: String,
+        mentions: List<Mention> = emptyList(),
+        styles: List<StyleSpan> = emptyList(),
+        declared: DeclaredLangs = DeclaredLangs.NONE,
+        draftTranslatedFrom: String? = null,
+    ): EditOutcome = EditOutcome.Refused
+
+    /**
      * Composes a chat message (optionally with an ingested image [attachment]), stores it locally, and
      * floods it. [recipientId] null + null [group] is the broadcast room; a node id is a 1:1 DM; a non-null
      * [group] is a group message. Returns false without sending if on-device filtering flags [text].

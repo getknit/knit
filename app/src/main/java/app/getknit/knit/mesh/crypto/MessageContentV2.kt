@@ -113,6 +113,7 @@ internal object MessageContentV2 {
             rm = content.rm,
             pad = content.pad?.let { ByteArray(it.coerceAtLeast(0)) },
             thumb = content.thumb?.bytes,
+            ed = content.ed,
         )
 
     private fun replyRefOf(ref: ReplyRef): ReplyRefV2 =
@@ -184,6 +185,7 @@ internal object MessageContentV2 {
                 pad = w.pad?.size,
                 // Any length decodes; `MessageContent.normalized` drops all but a well-formed hash beside an image.
                 thumb = w.thumb?.let(::Thumb),
+                ed = w.ed,
             )
         }.getOrNull()?.normalized()
 
@@ -210,7 +212,9 @@ internal object MessageContentV2 {
      * list's end mean nothing, spelt so its width depends on the list's length alone (`ReadMask.encode`) — never confuse it
      * with `19`, the language the author reads. `21` is a picture's ThumbHash (`MessageContent.thumb`, ADR 2026-11.sv25), the
      * named layouts' `"th"`: its raw bytes, absent while there is none, and a byte string forever; any length decodes and
-     * [MessageContent.normalized] keeps only a well-formed hash beside an image. Never recycle a label.
+     * [MessageContent.normalized] keeps only a well-formed hash beside an image. `22` is an edit's number
+     * (`MessageContent.ed`, ADR 2026-12.awwd), the named layouts' `"ed"`: a CBOR uint, absent on every frame that is not an
+     * edit, so those encode byte-identically to before it (two bytes up to the 23rd edit). Never recycle a label.
      * The nested layouts are append-only too: `ProfileV2`'s label 5 is the open-to-chat flag (defaulted, so
      * elided while off — a profile without it decodes as before), label 6 the bound LoRa board's node
      * number (nullable, elided while unbound) and label 7 that board's signing key (32 raw bytes here, base64
@@ -271,6 +275,8 @@ internal object MessageContentV2 {
         val rm: Long? = null,
         @CborLabel(21)
         val thumb: ByteArray? = null,
+        @CborLabel(22)
+        val ed: Long? = null,
     )
 
     /** [VideoInfo] (label 16, ADR 2026-10.hmfe): its own layout, like every nested type here. */

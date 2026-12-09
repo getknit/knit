@@ -33,8 +33,12 @@ import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
+import app.getknit.knit.data.message.EditSeenRepository
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.PendingEditEntity
+import app.getknit.knit.data.message.PendingEditRepository
 import app.getknit.knit.data.message.REPLY_SNIPPET_MAX
 import app.getknit.knit.data.message.StatusNotices
 import app.getknit.knit.data.message.StyleStore
@@ -152,6 +156,7 @@ import app.getknit.knit.notifications.Notifier
 import app.getknit.knit.notifications.incomingNotification
 import app.getknit.knit.notifications.mentionNotification
 import app.getknit.knit.notifications.meshcoreReactionKey
+import app.getknit.knit.notifications.messageNotificationKey
 import app.getknit.knit.notifications.reactionNotificationKey
 import app.getknit.knit.transfer.TransferNotice
 import app.getknit.knit.update.UpdateRequest
@@ -468,6 +473,11 @@ class InboundPipeline(
     // The kind rule took a peer's post-quantum init over our own classical one (contract §8, revision 1): re-seal our
     // unacked DMs to it authored at or after [since] (our clock, the abandoned init's), which the locked peer refused.
     private val resealSince: suspend (peerId: String, since: Long) -> Unit = { _, _ -> },
+    // Message edits (ADR 2026-12.awwd): an edit that landed before its original, held until the original's row is written,
+    // and every edit frame opened, per sender, which the pre-decrypt gate reads in place of a row. Over [db] by default,
+    // which is what MeshManager and every rig want.
+    private val pendingEdits: PendingEditRepository = PendingEditRepository(db),
+    private val editSeen: EditSeenRepository = EditSeenRepository(db),
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -1461,6 +1471,8 @@ class InboundPipeline(
     ) {
         val ackId = decodeCounted<ReceiptContent>(env.payload)?.ackId ?: return
         val recipientOfAcked = messages.recipientOf(ackId)
+        // No row's own id: it may name the current edit of a message of ours, a group edit's tick (ADR 2026-12.awwd).
+        if (recipientOfAcked == null) noteEditAcked(env, ackId)
         if (recipientOfAcked != null && recipientOfAcked == env.senderId && answersSealed(ackId, recipientOfAcked)) {
             metrics.onDropped(DropReason.CLEARTEXT_ANSWER_FROM_SEALING_PEER)
         } else if (recipientOfAcked == null || recipientOfAcked == env.senderId) {
@@ -2337,7 +2349,8 @@ class InboundPipeline(
         // Which sender holds this id: the row's when there is one (read first, as `alreadyDelivered` reads it), the
         // mark's only when there is none (a mark with no row is a deleted message, and stays deleted). Only this
         // sender's own row or mark draws the re-ack (the compact ✓✓'s retry); another sender's is not this frame's.
-        val holder = messages.senderOf(env.id) ?: loraSeen.find(env.id)?.peerId
+        // An edit writes no row: an edit some door already opened under this id answers from `edit_seen` (ADR 2026-12.awwd).
+        val holder = messages.senderOf(env.id) ?: loraSeen.find(env.id)?.peerId ?: editSeenHolder(env.id, env.senderId)
         if (holder == env.senderId) {
             // A second copy — a MeshCore retry after a lost board ack is new ciphertext (ADR 2026-11.gsqu §2) — absorbed.
             metrics.onLoraDirectDuplicate()
@@ -2348,6 +2361,20 @@ class InboundPipeline(
             // The inline acks are this sender's, authenticated by the pair seal and idempotent: they still apply.
             metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
             db.withWriteTransaction { applyInlineAcks(env, plain, plane) }
+            return
+        }
+        // An edit (ADR 2026-12.awwd), in this door's one transaction: marked with its step still owed (the signed copy runs
+        // it through loraDirectCopyTaken and marks it done), unless a copy committed since the gate took the id first.
+        plain.ed?.let { seq ->
+            deliverEdit(env, plain, seq, me, plane) { inTxn ->
+                db.withWriteTransaction {
+                    if (loraSeen.find(env.id) == null && inTxn() !is EditStep.Refused) {
+                        loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = false)
+                    }
+                    applyInlineAcks(env, plain, plane)
+                }
+                true
+            }
             return
         }
         deliverChat(
@@ -2364,7 +2391,8 @@ class InboundPipeline(
                     val inside = messages.senderOf(env.id) ?: loraSeen.find(env.id)?.peerId
                     val ours = inside == null || inside == env.senderId
                     if (ours && loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = false)) {
-                        messages.saveIfAbsent(row)
+                        // An edit that landed before this original folds in now, with its verdict (ADR 2026-12.awwd).
+                        if (messages.saveIfAbsent(row)) foldHeldEdit(row)
                     }
                     // The pair seal authenticated these whatever the id names, and they are idempotent: applied here,
                     // since no other copy of this frame will bring them.
@@ -2556,7 +2584,32 @@ class InboundPipeline(
                 Log.w(TAG, "drop encrypted chat ${env.id}: ${it.message}")
                 null
             } ?: return
-        deliverChat(env, plaintextContent(content, plain), me, conversationId, plane, plain, via = source?.fromNodeId)
+        // An edit (ADR 2026-12.awwd): no ratchet step to commit with, so its write is one transaction of its own.
+        val seq = plain.ed
+        if (plain.ctl == null && seq != null) {
+            deliverEdit(env, plain, seq, me, plane) { inTxn ->
+                db.withWriteTransaction { inTxn() }
+                true
+            }
+            return
+        }
+        deliverChat(
+            env,
+            plaintextContent(content, plain),
+            me,
+            conversationId,
+            plane,
+            plain,
+            via = source?.fromNodeId,
+            // The default's insert-if-absent, in one transaction with the fold of an edit held for this row.
+            persist = { row ->
+                db.withWriteTransaction {
+                    val saved = messages.saveIfAbsent(row)
+                    if (saved) foldHeldEdit(row)
+                    saved || !heldByAnother(messages.senderOf(row.id), row.senderId)
+                }
+            },
+        )
     }
 
     /**
@@ -2592,7 +2645,13 @@ class InboundPipeline(
             settleOpened(env)
             return true
         }
-        if (!held) return false
+        if (!held) {
+            // An edit writes no row, so `edit_seen` stands in for one (ADR 2026-12.awwd): an edit this sender's frame under
+            // this id already applied or held is delivered, and re-acked as a held row is; another sender's frame under an
+            // honest edit's id takes the held-by-another step and writes nothing.
+            val editHolder = editSeenHolder(env.id, env.senderId) ?: return false
+            if (editHolder != env.senderId) return heldByOtherSender(env, enc, me, plane)
+        }
         // No mark: a v1 copy, or a row from before the marks. Its receipt's own first seal may have minted our init (a
         // v1 first contact), and a re-seal past the floor rides that init rather than wait on an answer (NB1).
         acknowledge(env, me, plane, reDelivery = true, rideOwnFirstContact = true)
@@ -2842,6 +2901,8 @@ class InboundPipeline(
             // A no-op once settled; otherwise the frame threw or was cancelled past its ticket, the ack's fate unknown.
             seedAck?.settle(SeedAckLedger.Outcome.Failed)
         }
+        // An edit (ADR 2026-12.awwd), beside the ctl arm and through the same commit ([dmEditCommit]).
+        if (plain.ed != null) return deliverEdit(env, plain, plain.ed, me, plane, dmEditCommit(env, plain, plane, commit))
         deliverChat(
             env,
             plaintextContent(content, plain),
@@ -3141,6 +3202,8 @@ class InboundPipeline(
 
                             else -> {
                                 messages.save(row)
+                                // An edit that landed before this original folds in now, with its verdict (ADR 2026-12.awwd).
+                                foldHeldEdit(row)
                                 if (markSeen) loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = true)
                             }
                         }
@@ -3761,6 +3824,8 @@ class InboundPipeline(
     ) {
         ackId ?: return
         val recipientOfAcked = messages.recipientOf(ackId)
+        // No row's own id: it may name the current edit of a message of ours (ADR 2026-12.awwd).
+        if (recipientOfAcked == null) noteEditAcked(env, ackId)
         if (recipientOfAcked == null || recipientOfAcked == env.senderId) {
             val acker = ackerFor(env, ackId, recipientOfAcked)
             val recordsRead = read && acker != null && readable(ackId)
@@ -3811,6 +3876,357 @@ class InboundPipeline(
         }
         val row = ReactionEntity(rp.messageId, env.senderId, rp.emoji, clampFuture(env.sentAt))
         return row.takeIf { reactions.apply(it) }
+    }
+
+    /** What one edit frame did inside its door's commit (ADR 2026-12.awwd); read after the commit by [afterEdit]. */
+    private sealed interface EditStep {
+        /** Written to its original's row; [row] is that row as stored afterwards. */
+        class Applied(
+            val row: MessageEntity,
+        ) : EditStep
+
+        /** Held for an original not here yet ([PendingEditRepository.hold]); [evicted] entries gave way to the caps. */
+        class Held(
+            val evicted: Int,
+        ) : EditStep
+
+        /** Admitted, but the row or the held entry already shows an edit that wins over it: nothing changed. */
+        data object Superseded : EditStep
+
+        /** Refused: nothing written, held, recorded or acknowledged. [why] null when the refusal was already counted. */
+        class Refused(
+            val why: String?,
+        ) : EditStep
+    }
+
+    /**
+     * What [planEdit] settled before the commit: the edit as it would be written, and this phone's verdict on its words
+     * when a read of the row or the held entry said it could win — null when it could not, and then nothing is written.
+     */
+    private class EditPlan(
+        val sealedIn: String,
+        val write: MessageRepository.EditWrite,
+        val moderation: Int?,
+        val accepted: Boolean,
+    )
+
+    /**
+     * The edit arm of every sealed door (ADR 2026-12.awwd, the crypto design pass's finding 1): a frame whose plaintext
+     * opened with `ctl == null` and an `ed` of [seq]. Decided on the plaintext before the commit ([planEdit], where the
+     * moderator runs, outside any transaction), applied or held inside the door's own commit ([commit], which runs the
+     * step and whatever else that door's commit lands — the ratchet or chain step, the inline acks, the LoRa mark — around
+     * [commitEdit]), then answered after it ([afterEdit]). Never a row under the edit's own id, never a new notification,
+     * and the edit's target is read off its `replyTo`, never off a row under the frame's id.
+     */
+    private suspend fun deliverEdit(
+        env: RelayEnvelope,
+        plain: MessageContent,
+        seq: Long,
+        me: String,
+        plane: DeliveryPlane,
+        commit: suspend (inTxn: suspend () -> EditStep) -> Boolean,
+    ) {
+        val plan = planEdit(env, plain, seq, me)
+        var step: EditStep = EditStep.Refused(null)
+        val committed = commit { (plan?.let { commitEdit(env, it) } ?: EditStep.Refused(null)).also { step = it } }
+        if (committed) afterEdit(env, step, me, plane)
+    }
+
+    /**
+     * [decryptAndDeliverV2]'s edit commit: the ratchet's own ([v2Commit]), so its follow-ups (the reopen settle, the kind
+     * rule's re-seal, IntroSync's answer) and the inline acks run as for any DM; marked as a signed DM's first arrival is,
+     * so a compact copy of it is a duplicate and a re-served signed copy meets [loraDirectCopyTaken].
+     */
+    private fun dmEditCommit(
+        env: RelayEnvelope,
+        plain: MessageContent,
+        plane: DeliveryPlane,
+        commit: suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean,
+    ): suspend (suspend () -> EditStep) -> Boolean =
+        { inTxn ->
+            commit {
+                // A compact copy of this edit committed while this copy was being opened (ADR 2026-10.x9fa): it applied the
+                // edit and acked it, so this commit only marks the ratchet step done, as [persistWithInlineAcks] does.
+                if (loraSeen.find(env.id)?.peerId == env.senderId) {
+                    loraSeen.markRatchetDone(env.id)
+                } else if (inTxn() !is EditStep.Refused) {
+                    loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = true)
+                }
+                applyInlineAcks(env, plain, plane)
+            }
+        }
+
+    /** Whether [plain] carries anything but words: an edit changes words only (ADR 2026-12.awwd). */
+    private fun carriesAttachment(plain: MessageContent): Boolean =
+        with(plain) { listOf(attachmentHash, attachmentMime, attachmentKey, attachmentName, attachmentSize, video, thumb) }
+            .any { it != null }
+
+    /**
+     * Whether an edit `(seq, sentAt, id)` from [senderId] can still win against [original] as held, or the entry held for
+     * [target] when [original] is not here: what decides whether the moderator runs for it.
+     */
+    private suspend fun editMayWin(
+        env: RelayEnvelope,
+        seq: Int,
+        target: String,
+        original: MessageEntity?,
+    ): Boolean {
+        if (original != null) return EditRules.wins(seq, env.sentAt, env.id, original)
+        val held = pendingEdits.find(target, env.senderId)
+        return held == null || EditRules.wins(seq, env.sentAt, env.id, held.editSeq, held.editSentAt, held.editId)
+    }
+
+    /**
+     * [deliverEdit]'s read before the commit: the frame's own refusals ([EditRules.frameRefusal]: `ed` out of range, no
+     * target, words that cannot be an edit, attachment fields riding along), a thread that takes no edits, a group sender
+     * off the founding roster ([reactsIn], which a departed member's late edit passes), and, when the original is held,
+     * [EditRules.refusal] against it. The words are clamped and their styles normalised as a delivered message's are, and
+     * classified only when the edit can still win against what this phone shows or holds. Null when refused, counted
+     * here; and for our own edit looping back, uncounted (it was applied when we made it).
+     */
+    @Suppress("ReturnCount") // a refusal ladder, as decryptAndDeliverV2's
+    private suspend fun planEdit(
+        env: RelayEnvelope,
+        plain: MessageContent,
+        wideSeq: Long,
+        me: String,
+    ): EditPlan? {
+        if (env.senderId == me) return null
+        // Read wide, judged whole: never narrowed into range first ([MessageContent.ed]).
+        val seq =
+            wideSeq.takeIf { it in 1L..EditRules.MAX_EDITS.toLong() }?.toInt()
+                ?: return refuseEdit(env, EditRules.Refusal.SEQUENCE.name)
+        val target = plain.replyTo?.messageId
+        EditRules.frameRefusal(seq, target, plain.body, carriesAttachment(plain))?.let { return refuseEdit(env, it.name) }
+        if (target == null) return null
+        val sealedIn = Conversations.idFor(env.senderId, env.recipientId, selfId = env.recipientId.orEmpty(), groupId = env.group?.id)
+        if (!EditRules.takesEdits(sealedIn)) return refuseEdit(env, EditRules.Refusal.SHAPE.name)
+        if (env.group != null && !reactsIn(env.senderId, sealedIn)) return refuseEdit(env, "ROSTER")
+        val body = plain.body.clampToUtf16(TextLimits.MESSAGE)
+        val declared = DeclaredLangs.fromWire(plain.lang, plain.reads)
+        val write =
+            MessageRepository.EditWrite(
+                messageId = target,
+                senderId = env.senderId,
+                body = body,
+                styles = StyleStore.encode(StyleSpans.normalize(body, plain.styles)),
+                mentions = MentionStore.encode(boundedEditMentions(plain.mentions)),
+                bodyLang = declared.lang,
+                authorReads = declared.reads,
+                editSeq = seq,
+                // Raw: the order compares the author's own stamps (the ADR's exception to ADR 2026-09.gdhp).
+                editSentAt = env.sentAt,
+                // Clamped: only the time the details screen shows.
+                editedAt = clampFuture(env.sentAt),
+                editId = env.id,
+            )
+        val original = messages.find(target)
+        original?.let { EditRules.refusal(it, env.senderId, sealedIn, clock()) }?.let { return refuseEdit(env, it.name) }
+        val mayWin = editMayWin(env, seq, target, original)
+        // A row's or a held entry's edit only ever rises, so one that cannot win here cannot win inside the commit either.
+        val moderation = if (mayWin) inboundModeration(isNew = true, body = body, conversationId = sealedIn) else null
+        // Read before the transaction (DataStore cannot enrol in it): a stranger's held edit is evicted first.
+        return EditPlan(sealedIn, write, moderation, accepted = isAccepted(sealedIn, me))
+    }
+
+    /**
+     * The mentions an edit stores, bounded (ADR 2026-12.awwd, the security review): the first [MAX_EDIT_MENTIONS] distinct
+     * well-formed node ids, each name clamped to [TextLimits.DISPLAY_NAME]. An edit can be held for two days before its
+     * original lands, so what a stranger writes into `pending_edits` must have a size; and the bubble vouches for no more
+     * than that many ids anyway (`MAX_VOUCHED_IDS`). Ordinary delivery stores a message's mentions as sent, unbounded: a
+     * follow-up for the maintainer, not changed here.
+     */
+    private fun boundedEditMentions(mentions: List<Mention>): List<Mention> =
+        mentions
+            .asSequence()
+            .filter { it.nodeId.isNotBlank() && it.nodeId.length <= MAX_QUOTED_ID }
+            .distinctBy { it.nodeId }
+            .take(MAX_EDIT_MENTIONS)
+            .map { it.copy(name = normalizeSingleLine(it.name).clampToUtf16(TextLimits.DISPLAY_NAME)) }
+            .toList()
+
+    /** Counts and logs a refused edit (ids and the reason only, never words); null for [planEdit]. */
+    private fun refuseEdit(
+        env: RelayEnvelope,
+        why: String,
+    ): EditPlan? {
+        metrics.onDropped(DropReason.EDIT_REFUSED)
+        Log.i(TAG, "edit ${env.id.take(ID_CHARS)} from ${env.senderId}: refused ($why)")
+        return null
+    }
+
+    /**
+     * [deliverEdit]'s write, inside the door's commit: the original read again and [EditRules.refusal] re-checked on it;
+     * held, the edit is applied through [MessageRepository.applyEdit], whose SQL re-checks last-writer-wins; not held, it
+     * is held ([PendingEditRepository.hold]) with its verdict. Every edit admitted is recorded in `edit_seen` for its
+     * sender, which is what the pre-decrypt gate reads ([alreadyDelivered]) in place of a row.
+     */
+    private suspend fun commitEdit(
+        env: RelayEnvelope,
+        plan: EditPlan,
+    ): EditStep {
+        val now = clock()
+        val write = plan.write
+        val moderation = plan.moderation
+        val original = messages.find(write.messageId)
+        val step =
+            when {
+                original != null -> {
+                    EditRules.refusal(original, env.senderId, plan.sealedIn, now)?.let { return EditStep.Refused(it.name) }
+                    // The shown time is never before the message it edits (display only; the order stays raw).
+                    val shown = write.copy(editedAt = maxOf(write.editedAt, original.sentAt))
+                    if (moderation != null && messages.applyEdit(shown, moderation, plan.sealedIn)) {
+                        EditStep.Applied(messages.find(write.messageId) ?: original)
+                    } else {
+                        EditStep.Superseded
+                    }
+                }
+
+                moderation == null -> {
+                    EditStep.Superseded
+                }
+
+                else -> {
+                    val held = pendingEdits.hold(heldEntry(write, plan.sealedIn, moderation, plan.accepted, now))
+                    if (held.kept || held.evicted > 0) EditStep.Held(held.evicted) else EditStep.Superseded
+                }
+            }
+        editSeen.record(env.id, env.senderId, now)
+        return step
+    }
+
+    private fun heldEntry(
+        write: MessageRepository.EditWrite,
+        conversationId: String,
+        moderation: Int,
+        accepted: Boolean,
+        now: Long,
+    ): PendingEditEntity =
+        PendingEditEntity(
+            messageId = write.messageId,
+            senderId = write.senderId,
+            conversationId = conversationId,
+            editId = write.editId,
+            editSeq = write.editSeq,
+            editSentAt = write.editSentAt,
+            editedAt = write.editedAt,
+            body = write.body,
+            styles = write.styles,
+            mentions = write.mentions,
+            bodyLang = write.bodyLang,
+            authorReads = write.authorReads,
+            moderation = moderation,
+            accepted = accepted,
+            receivedAt = now,
+        )
+
+    /**
+     * After an edit's commit: an applied one rewrites its notification line if one is showing ([reviseEditedLine]), and
+     * leaves every reply's quote of it as it was, the words that reply answered (ADR 2026-12.awwd's quote amendment); every
+     * admitted one, applied, held or superseded, is acknowledged under its own id as a message would be (a sealed receipt
+     * for a DM, the group tick for a group), which is what stops its author's re-sends. A refused one is only counted.
+     */
+    private suspend fun afterEdit(
+        env: RelayEnvelope,
+        step: EditStep,
+        me: String,
+        plane: DeliveryPlane,
+    ) {
+        when (step) {
+            is EditStep.Refused -> {
+                step.why?.let { refuseEdit(env, it) }
+                return
+            }
+
+            is EditStep.Applied -> {
+                reviseEditedLine(step.row)
+            }
+
+            is EditStep.Held -> {
+                repeat(step.evicted) { metrics.onDropped(DropReason.EDIT_EVICTED) }
+            }
+
+            EditStep.Superseded -> {}
+        }
+        acknowledge(env, me, plane)
+    }
+
+    /**
+     * Rewrites the notification line of [row], just edited, where one is still showing (ADR 2026-12.awwd): its words as
+     * [notificationBody] would show them, or the line withdrawn when content filtering hides the edited message. Never
+     * adds a line (a request thread, a muted chat, a dismissed line stay as they are) and never moves one to Mentions.
+     */
+    private suspend fun reviseEditedLine(row: MessageEntity) {
+        val labels = notificationLabels()
+        val text =
+            if (row.hiddenByFilter(settings.contentFilteringEnabled.first())) {
+                null
+            } else {
+                GeoUri.describe(row.body, labels.location).ifBlank {
+                    attachmentLabel(row.attachmentHash, row.attachmentMime, row.attachmentName, video = row.videoDurationMs != null, labels)
+                        ?: row.body
+                }
+            }
+        notifier.reviseMessage(row.conversationId, messageNotificationKey(row.id), text)
+    }
+
+    /**
+     * Inside the commit that just wrote [row], an original (ADR 2026-12.awwd): the edit held for it from its own sender in
+     * its own conversation ([PendingEditRepository.fold], which drops every other entry naming it), applied with the
+     * verdict it was held with, after [EditRules.refusal] against the row as written. So the row's first notification and
+     * its `hidden` test read the edited words and their verdict, never the frame's.
+     */
+    private suspend fun foldHeldEdit(row: MessageEntity) {
+        if (!EditRules.takesEdits(row.conversationId)) return
+        val held = pendingEdits.fold(row.id, row.senderId, row.conversationId) ?: return
+        val fresh = messages.find(row.id) ?: return
+        if (EditRules.refusal(fresh, held.senderId, held.conversationId, clock()) != null) return
+        val _ =
+            messages.applyEdit(
+                MessageRepository.EditWrite(
+                    messageId = held.messageId,
+                    senderId = held.senderId,
+                    body = held.body,
+                    styles = held.styles,
+                    mentions = held.mentions,
+                    bodyLang = held.bodyLang,
+                    authorReads = held.authorReads,
+                    editSeq = held.editSeq,
+                    editSentAt = held.editSentAt,
+                    // The shown time is never before the message it edits, floored against the row as written.
+                    editedAt = maxOf(held.editedAt, fresh.sentAt),
+                    editId = held.editId,
+                ),
+                held.moderation,
+                row.conversationId,
+            )
+    }
+
+    /**
+     * The sender of the edit `edit_seen` holds under [id] (ADR 2026-12.awwd): [senderId] when that sender's is among them,
+     * else another's, else null. An edit writes no row, so this is what stands in for the row's sender at the gates.
+     */
+    private suspend fun editSeenHolder(
+        id: String,
+        senderId: String,
+    ): String? {
+        val senders = editSeen.sendersOf(id)
+        return if (senderId in senders) senderId else senders.firstOrNull()
+    }
+
+    /**
+     * A receipt naming [ackId], which no row holds as its own id: if it is the current edit of a message of ours, and the
+     * receipt's sender is that message's recipient (a DM) or on its group's roster ([ackerFor]), the edit is acknowledged
+     * and its author's re-send paths stop re-sending it (ADR 2026-12.awwd). Anyone else's receipt changes nothing.
+     */
+    private suspend fun noteEditAcked(
+        env: RelayEnvelope,
+        ackId: String,
+    ) {
+        val me = identity.nodeId()
+        val row = messages.findOwnByEditId(ackId, me) ?: return
+        if (ackerFor(env, row.id, row.recipientId) == null) return
+        val _ = messages.markEditAcked(ackId, me)
     }
 
     /**
@@ -4058,6 +4474,8 @@ class InboundPipeline(
             commitGroupCtl(env, plain, groupId, now, commit)
             return
         }
+        // An edit (ADR 2026-12.awwd), beside the ctl arm: applied or held inside the chain step's own commit.
+        if (plain.ed != null) return deliverEdit(env, plain, plain.ed, me, plane) { inTxn -> commit { val _ = inTxn() } }
         deliverChat(
             env,
             plaintextContent(content, plain),
@@ -4074,7 +4492,12 @@ class InboundPipeline(
                     commit {
                         val holder = messages.senderOf(row.id)
                         ours = holder == null || holder == env.senderId
-                        if (ours) messages.save(row)
+                        // Only a row not held yet is written: a sibling copy's row may show its author's edit since
+                        // (ADR 2026-12.awwd), and a whole-row save of the frame's words would take it back.
+                        if (holder == null) {
+                            messages.save(row)
+                            foldHeldEdit(row)
+                        }
                     }
                 ours
             },
@@ -6298,7 +6721,7 @@ class InboundPipeline(
         // above and still acks below — only the interruption is withheld (the Message Requests gate). Custody
         // and relay run outside this dispatch path (before it / after it returns), so mesh convergence is
         // untouched; this is a purely local presentation decision.
-        if (isNew) notifyDelivered(env, content, sealed, video, me, conversationId, hidden, origin)
+        if (isNew) notifyDelivered(env, foldedContent(content, stored), sealed, video, me, conversationId, hidden, origin)
         // Ack every delivery this far, a concurrent copy that lost the commit race included (the pre-decrypt
         // exists-gate answers the later re-deliveries, bounded per era). A cleartext receipt doubles as the
         // vaccine that purges this DM from any carrier that missed the first ack; a sealed one purges nothing
@@ -6343,6 +6766,15 @@ class InboundPipeline(
         if (plain == null || plain.ctl != null) return
         keepThumb(env, Conversations.idFor(env.senderId, me, me), me, plain.thumb, plain.attachmentHash, plain.attachmentMime)
     }
+
+    /**
+     * [content] as its row was stored: an edit held for the message folded in at the persist (ADR 2026-12.awwd), so its
+     * first notification shows the edited words, never the frame's.
+     */
+    private fun foldedContent(
+        content: ChatContent,
+        stored: MessageEntity,
+    ): ChatContent = if (stored.editSeq > 0) content.copy(body = stored.body, mentions = MentionStore.decode(stored.mentions)) else content
 
     /** Whether [holder], the sender of the row under a frame's id, is somebody other than the frame's [senderId]. */
     private fun heldByAnother(
@@ -6969,7 +7401,14 @@ class InboundPipeline(
         hidden: Boolean,
         origin: MeshPostOrigin? = null,
     ) {
-        notifyWithBody(env, conversationId, notificationBody(content, fileName, hidden), shownOrigin(origin, hidden))
+        notifyWithBody(
+            env,
+            conversationId,
+            notificationBody(content, fileName, hidden),
+            shownOrigin(origin, hidden),
+            // The message's own line, which its author's edit rewrites in place (ADR 2026-12.awwd).
+            key = messageNotificationKey(env.id),
+        )
     }
 
     /**
@@ -7253,6 +7692,8 @@ class InboundPipeline(
                 peerName = speaker?.name ?: senderLabel.text,
                 peerAvatarBytes = if (speaker != null) speaker.avatar else peerAvatar,
                 conversationId = conversationId,
+                // The message's own line, which its author's edit rewrites in place (ADR 2026-12.awwd).
+                key = messageNotificationKey(env.id),
             ) ?: return
         val conversation = conversationFaces.resolve(conversationId, me, labels)
         val selfAvatar = settings.ownAvatarHash.first()?.let { blobs.bytes(it) }
@@ -8085,6 +8526,8 @@ class InboundPipeline(
     internal suspend fun onBlocked(nodeId: String) {
         // A blocked peer is no longer locked: no owed downgrade reset goes to it (the stage 3 security review, #329's shape).
         forgetOwedDowngrades(nodeId)
+        // Nothing of theirs is delivered while blocked, so an edit of theirs waiting for its original goes (ADR 2026-12.awwd).
+        val _ = pendingEdits.forgetSender(nodeId)
         val previous: String =
             db.withWriteTransaction {
                 val peer = peers.find(nodeId) ?: return@withWriteTransaction null
@@ -8431,6 +8874,9 @@ class InboundPipeline(
 
         /** Longest message or node id a quote may name; every id this protocol mints is far shorter. */
         private const val MAX_QUOTED_ID = 64
+
+        /** Mentions an edit stores ([boundedEditMentions]): the bubble's own vouching bound. */
+        private const val MAX_EDIT_MENTIONS = 16
 
         // How much of a frame id a log line names: enough to find it in a dump, no more.
         private const val ID_CHARS = 8

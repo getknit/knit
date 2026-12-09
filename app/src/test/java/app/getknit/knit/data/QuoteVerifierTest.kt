@@ -48,6 +48,23 @@ class QuoteVerifierTest : RoomDbTest() {
         }
 
     @Test
+    fun `a quote of words an edited original no longer has is judged on arrival as unverified, then settled claimed`() =
+        runTest {
+            // ADR 2026-12.awwd's quote amendment: judge declines it, so the pipeline screens the claim before the insert,
+            // and the settle after the insert keeps the words the reply answered under the claimed verdict.
+            repo.save(original.copy(body = "Meet at the car park", editSeq = 1, editSentAt = 5, editId = "e1"))
+            val earlier = reply(snippet = "Meet at the trailhead")
+
+            assertNull(quotes.judge(earlier))
+
+            repo.save(earlier.copy(replyToFlagged = true))
+            val settled = quotes.settleAfterInsert("r1", me)!!
+            assertEquals(MessageEntity.REPLY_CLAIMED, settled.replyCheck)
+            assertEquals("Meet at the trailhead", settled.replyToSnippet)
+            assertTrue("the arrival screen's verdict stands", settled.replyToFlagged)
+        }
+
+    @Test
     fun `judge answers null when the original is not held`() =
         runTest {
             assertNull(quotes.judge(reply()))

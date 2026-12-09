@@ -35,7 +35,11 @@ class QuoteVerifier(
      */
     suspend fun judge(reply: MessageEntity): MessageEntity? {
         val original = reply.replyToId?.let { messages.find(it) } ?: return null
-        return reply.settledWith(settleQuote(reply, original, labels()))
+        val settlement = settleQuote(reply, original, labels())
+        // A quote of words an edited original no longer has is the sender's word for them, screened as an unverified
+        // quote is before it is stored; the settle after the insert then marks it claimed (ADR 2026-12.awwd).
+        if (settlement.check == MessageEntity.REPLY_CLAIMED) return null
+        return reply.settledWith(settlement)
     }
 
     /** A quote rebuilt from [original] as held, in the reader's own labels ([rebuiltQuote]). */

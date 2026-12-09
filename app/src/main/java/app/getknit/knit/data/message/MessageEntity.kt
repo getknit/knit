@@ -129,6 +129,9 @@ import java.util.Base64
  *
  * `(attachmentSticker, sentAt)` finds the sticker tray's recents (ADR 2026-11.rk6d) without walking the table: the few
  * sticker rows are read newest first out of the index.
+ *
+ * `editId` finds the row a receipt for an edit names (ADR 2026-12.awwd): the receipt carries the edit frame's id, which
+ * is no row's own.
  */
 @Entity(
     tableName = "messages",
@@ -140,6 +143,7 @@ import java.util.Base64
         Index(value = ["attachmentHash"]),
         Index(value = ["meshcoreTag"]),
         Index(value = ["attachmentSticker", "sentAt"]),
+        Index(value = ["editId"]),
     ],
 )
 data class MessageEntity(
@@ -343,6 +347,29 @@ data class MessageEntity(
      * on every MeshCore post stored before v38. **Local only**.
      */
     val meshcoreTag: String? = null,
+    /**
+     * The edit this row shows (ADR 2026-12.awwd): [editSeq] is the author's edit number for it (the frame's `ed`, 1..
+     * [EditRules.MAX_EDITS]; 0 when the message was never edited), [editSentAt] that edit frame's raw `sentAt` on the
+     * author's clock, [editId] its frame id. The three order competing edits last-writer-wins, in that order, so every
+     * phone keeps the same one whatever order they land in; they are compared raw, never clamped (the ADR's exception
+     * to ADR 2026-09.gdhp). [editedAt] is the time the details screen shows: the edit's `sentAt` clamped to our clock's
+     * skew window on receipt, our own clock on our own edit. Written only by [MessageDao.applyEdit] and
+     * [MessageDao.applyOwnEdit], never by a whole-row save of a stale copy.
+     *
+     * [editAcked] is on a row this phone wrote: a recipient acknowledged the edit [editId] names, so the re-seal paths
+     * stop re-sending it. False on every other row. **Local only**, like the rest: the wire carries `ed` on the edit
+     * frame, never on the row's own re-sends (`sealedContent`).
+     *
+     * [editSent] is on a row this phone wrote too: the edit [editId] names has gone out sealed at least once. False from
+     * [MessageDao.applyOwnEdit] until a seal succeeds, so an edit whose seal found no key (a DM peer not pinned, a group
+     * nobody in it can be sealed to yet) is re-sent once one is pinned, across a restart (`MeshManager.flushPendingFor`).
+     */
+    val editSeq: Int = 0,
+    val editSentAt: Long? = null,
+    val editedAt: Long? = null,
+    val editId: String? = null,
+    val editAcked: Boolean = false,
+    val editSent: Boolean = false,
 ) {
     companion object {
         // [originSigned] values. Append-only like every other registry here: the value is stored on the row.
@@ -385,6 +412,14 @@ data class MessageEntity(
 
         /** [replyCheck]: a held message answers to the quoted id but not to its author or thread; nothing of the quote is shown. */
         const val REPLY_MISMATCH = 2
+
+        /**
+         * [replyCheck]: the original is held, under the author and thread the quote names, but its author has edited it and
+         * the quote's words are not its words now (ADR 2026-12.awwd's quote amendment). The quote keeps the words the reply
+         * answered, as Signal does: the sender's snapshot, screened on arrival as an unverified one is, shown as quoted
+         * before an edit. This phone keeps no earlier words to check it against.
+         */
+        const val REPLY_CLAIMED = 3
 
         /** [kind]: an ordinary chat message, shown as a sender bubble. */
         const val KIND_NORMAL = 0

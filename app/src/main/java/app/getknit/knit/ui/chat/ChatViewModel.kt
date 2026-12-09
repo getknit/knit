@@ -52,6 +52,7 @@ import app.getknit.knit.data.message.CallRecord
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.GroupFace
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
@@ -102,6 +103,7 @@ import app.getknit.knit.location.LocationPrecision
 import app.getknit.knit.location.LocationSource
 import app.getknit.knit.mesh.ArrivingFile
 import app.getknit.knit.mesh.BluetoothFetchGate
+import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.LoraRadioReached
 import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.mesh.MeshcoreMentions
@@ -207,6 +209,12 @@ enum class QuoteState {
     /** The original is not on this phone, so the quote is the sender's word for it. */
     Unverified,
 
+    /**
+     * The original is here but its author edited it since, and the quote holds the words the reply answered, which it no
+     * longer has (ADR 2026-12.awwd's quote amendment): the sender's word for them, shown as quoted before an edit.
+     */
+    BeforeEdit,
+
     /** It names a message that is not what the quote claims — another author, another thread — or one of ours we do not hold. */
     Unavailable,
 }
@@ -223,6 +231,9 @@ data class QuoteView(
     val snippet: String,
     val hasAttachment: Boolean,
     val state: QuoteState,
+    // The quoted message was edited after it was quoted (ADR 2026-12.awwd), as far as the loaded window shows: the card
+    // says so, since a reply's quote may now hold words the reply never answered, or ours the words it did.
+    val edited: Boolean = false,
 )
 
 /**
@@ -299,6 +310,7 @@ internal fun quoteViewFor(
             mine -> QuoteState.Verified
             m.replyCheck == MessageEntity.REPLY_VERIFIED -> QuoteState.Verified
             m.replyCheck == MessageEntity.REPLY_MISMATCH -> QuoteState.Unavailable
+            m.replyCheck == MessageEntity.REPLY_CLAIMED -> QuoteState.BeforeEdit
             authorId == me || authorId.isBlank() -> QuoteState.Unavailable
             else -> QuoteState.Unverified
         }
@@ -500,6 +512,12 @@ data class ChatRow(
     val updateRequest: UpdateRequestRecord? = null,
     // The transfer Send started for [updateRequest], folded into its card (foldAskedTransfers); null until then.
     val askedTransfer: TransferView? = null,
+    // When its author last edited it (ADR 2026-12.awwd): the bubble says Edited beside the time; null when never edited.
+    // [editId] names that edit, so a reveal given to the words before it does not carry over to new ones.
+    val editedAt: Long? = null,
+    val editId: String? = null,
+    // Our own message that [EditRules.canEdit] allows editing as the window was folded; the send side checks again.
+    val editable: Boolean = false,
 ) {
     /**
      * Drawn as a sticker, without a bubble (ADR 2026-11.rk6d): the attachment has a sticker's shape, its bytes are here
@@ -1363,6 +1381,11 @@ class ChatViewModel(
     private val _stickerSent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val stickerSent: SharedFlow<Unit> = _stickerSent.asSharedFlow()
 
+    // An edit the composer held was saved, or turned out to change nothing (ADR 2026-12.awwd): the screen ends the edit
+    // and puts back the draft it held before. A refused edit emits nothing and keeps the words in the field.
+    private val _editDone = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val editDone: SharedFlow<Unit> = _editDone.asSharedFlow()
+
     /** Whether this build wires the sticker tray at all; the screen still hides it where the thread takes no images. */
     val stickersWired: Boolean = stickers != null
 
@@ -1959,6 +1982,8 @@ class ChatViewModel(
                 } else {
                     emptySet()
                 }
+            // Quoted messages in the window that their authors edited: their quote cards say so (ADR 2026-12.awwd).
+            val editedIds = msgs.filter { it.editSeq > 0 }.mapTo(HashSet()) { it.id }
             val mapped =
                 msgs.map { m ->
                     // A heard post's author is the Meshtastic speaker, NOT the row's sender — that is this
@@ -2018,6 +2043,9 @@ class ChatViewModel(
                                 else -> peersByNode[m.senderId]?.avatarHash
                             },
                         sentAt = m.sentAt,
+                        editedAt = m.editedAt,
+                        editId = m.editId,
+                        editable = mine && EditRules.canEdit(m, me, System.currentTimeMillis()),
                         received = m.received,
                         deliveredVia = shownPlane(m.receivedPlane, mine, me, conversationId, m.attachmentHash?.let(linkHolders::get)),
                         // Only our own group sends have a "who has it" answer; the roster excludes us,
@@ -2131,7 +2159,7 @@ class ChatViewModel(
                                     } else {
                                         null
                                     },
-                            ) { label(it).text },
+                            ) { label(it).text }?.let { q -> if (q.messageId in editedIds) q.copy(edited = true) else q },
                         origin = origin,
                         transfer =
                             if (m.kind ==
@@ -3387,6 +3415,47 @@ class ChatViewModel(
                 }
             } finally {
                 if (!accepted) _isSending.value = false
+            }
+        }
+    }
+
+    /**
+     * Saves the composer's [text] as the new words of our own message [messageId] (ADR 2026-12.awwd). [styles] index the
+     * untrimmed [text], as [send]'s do; [translatedInto], [typedIn] and [translatedFrom] declare its languages as they
+     * would a send's. The mesh applies it to our row and sends the edit; a message that has not left yet is rewritten in
+     * place. Refused (past the window or the count, or words the filter blocks) says so and keeps the words in the field.
+     */
+    fun saveEdit(
+        messageId: String,
+        text: String,
+        mentions: List<Mention> = emptyList(),
+        styles: List<StyleSpan> = emptyList(),
+        translatedInto: TranslateLang? = null,
+        typedIn: String? = null,
+        translatedFrom: TranslateLang? = null,
+    ) {
+        val trimmed = text.trim().clampToUtf16(TextLimits.MESSAGE)
+        if (trimmed.isEmpty()) return
+        if (_isSending.value) return
+        _isSending.value = true
+        viewModelScope.launch {
+            try {
+                val spans = spansForBody(text, trimmed, staged = null, styles = styles)
+                val outcome =
+                    meshManager.editMessage(
+                        messageId = messageId,
+                        text = trimmed,
+                        mentions = mentions,
+                        styles = spans,
+                        declared = declaredFor(translatedInto, typedIn),
+                        draftTranslatedFrom = draftFromFor(translatedInto, translatedFrom),
+                    )
+                when (outcome) {
+                    EditOutcome.Sent, EditOutcome.Rewritten, EditOutcome.Unchanged -> _editDone.tryEmit(Unit)
+                    EditOutcome.Refused -> _events.tryEmit(R.string.chat_edit_refused)
+                }
+            } finally {
+                _isSending.value = false
             }
         }
     }
