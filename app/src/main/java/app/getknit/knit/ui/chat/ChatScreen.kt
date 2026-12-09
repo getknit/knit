@@ -3711,6 +3711,7 @@ internal fun MessageBubble(
                                             row.attachmentWait,
                                             arrival = arrival,
                                             imageRatios = imageRatios,
+                                            animated = row.attachmentAnimated,
                                             onImageClick = {
                                                 onImageClick(
                                                     FullscreenImage(it, row.mine, row.senderName, row.sentAt),
@@ -4472,7 +4473,8 @@ private fun ReactionChip(
 /**
  * The image inside a bubble, edge to edge ([mediaSlot], ADR 2026-12.k5bq): the photo/GIF once fetched (tap to open
  * fullscreen), or a loading placeholder. A picked GIF can be tiny in pixel terms, so the slot is a fixed width that
- * scales it up; the bubble's shape rounds it.
+ * scales it up; the bubble's shape rounds it. A photo is cropped into its slot; an [animated] picture is drawn whole
+ * ([animatedSlot]), since a GIF's words sit at its edges.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -4487,6 +4489,8 @@ private fun AttachmentImage(
     imageRatios: MutableMap<String, Float>,
     onImageClick: (BlobImage) -> Unit,
     onLongClick: () -> Unit,
+    // More than one frame: drawn whole in a looser slot rather than cropped. A receiver learns it when the bytes land.
+    animated: Boolean = false,
     // The ThumbHash the message carried (ADR 2026-11.sv25), drawn while the bytes are on their way.
     thumb: Thumb? = null,
     // The row's id: the thumb's shape seeds the ready slot under it, never under the hash another row may also name.
@@ -4565,10 +4569,13 @@ private fun AttachmentImage(
                 // collapse to a sliver during the decode window — and records the ratio on load for next time.
                 val ratio = hash?.let { imageRatios[it] } ?: rowId?.let { imageRatios[thumbSeedKey(it)] }
                 val sizeModifier =
-                    mediaSlot(ratio)?.let { Modifier.size(it) }
+                    (if (animated) animatedSlot(ratio) else mediaSlot(ratio))?.let { Modifier.size(it) }
                         ?: Modifier
                             .width(MEDIA_WIDTH)
-                            .heightIn(min = MEDIA_MIN_HEIGHT, max = MEDIA_MAX_HEIGHT)
+                            .heightIn(
+                                min = if (animated) ANIMATED_MIN_HEIGHT else MEDIA_MIN_HEIGHT,
+                                max = if (animated) ANIMATED_MAX_HEIGHT else MEDIA_MAX_HEIGHT,
+                            )
                 // `ready` only means the blob bytes are in the DB; Coil still runs an off-thread read → decrypt →
                 // (animated) decode before the first frame paints, and repeats it on every scroll-in since
                 // animated WebP isn't memory-cached. Hold the spinner over the reserved slot until that decode
@@ -4580,9 +4587,10 @@ private fun AttachmentImage(
                     AsyncImage(
                         model = image,
                         contentDescription = stringResource(R.string.chat_attachment_image_desc),
-                        // Cropped into the slot: a picture taller or wider than the slot's clamp loses its edges here,
-                        // never in the viewer a tap opens.
-                        contentScale = ContentScale.Crop,
+                        // A photo is cropped into the slot: one taller or wider than the slot's clamp loses its edges
+                        // here, never in the viewer a tap opens. An animated picture is drawn whole, letterboxed in the
+                        // bubble's fill past even its wider clamp.
+                        contentScale = if (animated) ContentScale.Fit else ContentScale.Crop,
                         onSuccess = { state ->
                             val measured = state.result.image
                             if (hash != null && measured.width > 0 && measured.height > 0) {
@@ -4626,7 +4634,7 @@ private fun AttachmentImage(
             }
 
             placeholder != null -> {
-                ThumbPlaceholder(placeholder, ratio = thumb?.let(::thumbRatio), rowId, hash, arrival, wait, imageRatios)
+                ThumbPlaceholder(placeholder, ratio = thumb?.let(::thumbRatio), rowId, hash, arrival, wait, imageRatios, animated)
             }
 
             else -> {
@@ -4682,10 +4690,13 @@ private fun ThumbPlaceholder(
     arrival: ArrivingFile?,
     wait: AttachmentWait,
     imageRatios: MutableMap<String, Float>,
+    animated: Boolean = false,
 ) {
     if (rowId != null && ratio != null) SideEffect { imageRatios.putIfAbsent(thumbSeedKey(rowId), ratio) }
     // The slot the picture will take (a square while the thumb gives no shape), so nothing jumps when it lands.
-    val slot = mediaSlot(ratio) ?: DpSize(MEDIA_WIDTH, MEDIA_WIDTH)
+    // A sender knows it is animated from the start; a receiver only once the bytes land, so its placeholder takes a
+    // photo's slot and a tall GIF grows once when it decodes.
+    val slot = (if (animated) animatedSlot(ratio) else mediaSlot(ratio)) ?: DpSize(MEDIA_WIDTH, MEDIA_WIDTH)
     Box(
         modifier = Modifier.size(slot).testTag("chat_attachment_thumb"),
         contentAlignment = Alignment.Center,

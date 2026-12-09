@@ -19,6 +19,12 @@ internal val MEDIA_WIDTH = 220.dp
 internal val MEDIA_MIN_HEIGHT = 120.dp
 internal val MEDIA_MAX_HEIGHT = 260.dp
 
+// An animated picture (a GIF from a keyboard, a meme) is drawn whole, never cropped: its words are often at its top and
+// bottom edges. Its slot follows its ratio over a wider clamp, and a ratio past even that is letterboxed in the bubble's
+// fill rather than cut.
+internal val ANIMATED_MIN_HEIGHT = 80.dp
+internal val ANIMATED_MAX_HEIGHT = 360.dp
+
 // The flagged, failed and still-arriving boxes, which have no picture to take a shape from.
 internal val MEDIA_PLACEHOLDER_HEIGHT = 160.dp
 
@@ -44,10 +50,14 @@ internal enum class BubbleMetaStyle {
 internal fun mediaSlot(
     ratio: Float?,
     maxHeight: Dp = MEDIA_MAX_HEIGHT,
+    minHeight: Dp = MEDIA_MIN_HEIGHT,
 ): DpSize? {
     if (ratio == null || !(ratio > 0f) || ratio.isInfinite()) return null
-    return DpSize(MEDIA_WIDTH, (MEDIA_WIDTH / ratio).coerceIn(MEDIA_MIN_HEIGHT, maxHeight))
+    return DpSize(MEDIA_WIDTH, (MEDIA_WIDTH / ratio).coerceIn(minHeight, maxHeight))
 }
+
+/** The slot an animated picture of [ratio] takes: [mediaSlot] over the wider clamp it is drawn whole in. */
+internal fun animatedSlot(ratio: Float?): DpSize? = mediaSlot(ratio, ANIMATED_MAX_HEIGHT, ANIMATED_MIN_HEIGHT)
 
 /** Which arm of [MessageBubble] draws a row's attachment: the one dispatch the bubble's layout and its drawing share. */
 internal enum class BubbleArm {

@@ -276,7 +276,8 @@ lines.
   `bubbleArmOf`, `bubbleMediaLayout`, `Modifier.bleedHorizontal`, `onMediaReadTint`, `BubbleMetaStyle`),
   `ui/chat/BubbleMeta.kt`, `MessageBubble`'s padding and attachment `when`, `AttachmentImage`'s slot, `VideoBubble`'s
   `videoSize`, or `LinkPreviewCard`'s band (`LINK_BAND_LIFT`):** READ ADR 2026-12.k5bq. A photo, a video and a link
-  card's picture run edge to edge in one fixed-width slot (pictures of another shape are cropped into it); they meet
+  card's picture run edge to edge in one fixed-width slot (a photo of another shape is cropped into it; an animated
+  picture takes `animatedSlot`'s wider clamp and is drawn whole, the 2026-12-09 amendment); they meet
   the top only with nothing above them and the bottom only with nothing below, and then the time and ticks ride on
   the picture in `MEDIA_PILL`. `bubbleArmOf` is the one dispatch: the layout and the drawing both read it, so a new
   attachment arm is added there, never as a branch of its own. A bubble with flush media is capped at `MEDIA_WIDTH`,
