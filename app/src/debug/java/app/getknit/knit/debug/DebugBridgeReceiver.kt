@@ -105,6 +105,7 @@ import app.getknit.knit.di.loraPlane
 import app.getknit.knit.di.setDemoNearby
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.displayNameFor
+import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.FastPathDrop
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.MeshController
@@ -261,6 +262,8 @@ import java.util.Locale
  *   with `digestVersion`, all/live fingerprints, `expiredIds`, the full `allIds`, and capped per-row detail
  *   (`--ei limit N`, default [DEFAULT_STORE_LIMIT]) — to diff why two devices never converge their digests.
  * - [ACTION_REACT] — `--es id <messageId> --es emoji <emoji>` toggles a reaction.
+ * - [ACTION_EDIT] — `--es id <messageId> --es text <new words>` edits our own message as the composer's Save does
+ *   (ADR 2026-12.awwd), whatever `BuildConfig.MESSAGE_EDITS` says; replies the [app.getknit.knit.mesh.EditOutcome].
  * - [ACTION_TYPING] — `--es conv <id>` (or `--es to <peerNodeId>`; default the broadcast room) fires one
  *   best-effort "now typing" cue; poll a receiver's [ACTION_STATE] `typing` map to confirm it landed.
  * - [ACTION_READ] — `--es conv <id>` marks someone else's newest messages there read, or `--es ids a,b` exactly those,
@@ -585,6 +588,10 @@ class DebugBridgeReceiver :
 
                         ACTION_REACT -> {
                             handleReact(intent)
+                        }
+
+                        ACTION_EDIT -> {
+                            handleEdit(intent)
                         }
 
                         ACTION_READ -> {
@@ -1385,6 +1392,24 @@ class DebugBridgeReceiver :
     }
 
     /**
+     * Edits our own message `--es id` to `--es text` through [MeshController.editMessage], the composer's own door
+     * (ADR 2026-12.awwd): the same rules, the same frame. The reply names the outcome and the row as stored after, the
+     * edit's number and id, so a trial reads the author's side without a second call.
+     */
+    private suspend fun handleEdit(intent: Intent): JSONObject {
+        val messageId = intent.getStringExtra(EXTRA_ID) ?: return reply("error", "missing 'id' extra")
+        val text = intent.getStringExtra(EXTRA_TEXT) ?: return reply("error", "missing 'text' extra")
+        val outcome = mesh.editMessage(messageId, text)
+        val row = messages.find(messageId)
+        return reply(if (outcome == EditOutcome.Refused) "refused" else "ok", "edit of $messageId: $outcome")
+            .put("outcome", outcome.name)
+            .put("body", row?.body ?: JSONObject.NULL)
+            .put("editSeq", row?.editSeq ?: JSONObject.NULL)
+            .put("editId", row?.editId ?: JSONObject.NULL)
+            .put("editSent", row?.editSent ?: JSONObject.NULL)
+    }
+
+    /**
      * Fires one best-effort "now typing" cue for `--es conv <id>` (or the `to` DM shorthand; default the
      * broadcast room), exactly as the chat input's throttle does. Poll a receiver's [ACTION_STATE] `typing`
      * field to confirm it landed. Fire-and-forget: replies `ok` regardless of whether anyone was reachable.
@@ -1601,6 +1626,13 @@ class DebugBridgeReceiver :
                     // whether the quoted words are flagged on this phone.
                     .put("replyCheck", m.replyCheck)
                     .put("replyToFlagged", m.replyToFlagged)
+                    // The edit it shows (ADR 2026-12.awwd): its number (0 never edited), the shown time, the edit frame's
+                    // id, and on our own rows whether that edit went out sealed and came back acked.
+                    .put("editSeq", m.editSeq)
+                    .put("editedAt", m.editedAt ?: JSONObject.NULL)
+                    .put("editId", m.editId ?: JSONObject.NULL)
+                    .put("editSent", m.editSent)
+                    .put("editAcked", m.editAcked)
                     // The attachment's identity (ADR 2026-10.mptm): the hash it travels under, whether it is sealed, the
                     // plaintext's name once known, and whether the bytes are here — what a forward trial compares.
                     .put("attachmentHash", m.attachmentHash ?: JSONObject.NULL)
@@ -5714,6 +5746,7 @@ class DebugBridgeReceiver :
         const val ACTION_STATE = "app.getknit.knit.debug.STATE"
         const val ACTION_STORE = "app.getknit.knit.debug.STORE"
         const val ACTION_REACT = "app.getknit.knit.debug.REACT"
+        const val ACTION_EDIT = "app.getknit.knit.debug.EDIT"
         const val ACTION_TYPING = "app.getknit.knit.debug.TYPING"
         const val ACTION_READ = "app.getknit.knit.debug.READ"
         const val ACTION_SHARE_APK = "app.getknit.knit.debug.SHAREAPK"

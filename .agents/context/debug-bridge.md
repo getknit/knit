@@ -735,6 +735,11 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   (`-PmodelFaultOnLoad=segv|kill`), so `src/main` carries no arming seam. `segv` is the positive test
   (a real fault → latched on the next launch); `kill` is the **negative control** — SIGKILL is recorded
   exactly as a force-stop is, so it must never latch no matter how often it fires.
+- `…debug.EDIT` — `--es id <messageId> --es text <new words>`: edits our own message through
+  `MeshController.editMessage`, the composer's door (ADR 2026-12.awwd), whatever `BuildConfig.MESSAGE_EDITS` says.
+  Replies `outcome` (`Sent`, `Rewritten`, `Refused`, `Unchanged`) and the row after: `body`, `editSeq`, `editId`,
+  `editSent`. Oracles: the receiver's `STATE --es conv` row (`body`, `editSeq`, `editedAt`, `editId`) and the author's
+  (`editSent`, then `editAcked` once the edit's receipt lands).
 - `…debug.REACT` — `--es id <messageId> --es emoji <emoji>`. `…debug.HEAL` — nudge rescan/re-advertise.
 - `…debug.DEMOGO` — cues a **trailer-director scene** that is holding for it: a `-PdemoDirector=true` build launched
   with `--es demo_scene call-out|call-in|walkie-out|walkie-in` seeds, opens the DM and waits, so the recording can
