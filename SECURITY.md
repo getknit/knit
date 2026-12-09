@@ -58,14 +58,20 @@ they are documented and out of scope for reports:
   multi-hop routing is future work, so relays see who is talking to whom and how often.
 - **Trust-on-first-use (TOFU)** key pinning: a relay substituting keys before first contact is
   mitigated by out-of-band safety-number / QR verification, not prevented.
-- **A phone running the mesh can be recognised by its radio adverts.** Its Bluetooth and Wi-Fi Aware
-  adverts carry its node id in the clear, and that id stays the same across places, days, address
-  rotations and restarts. Any Bluetooth scanner can therefore log when the same phone passes, and anyone
-  who has seen that id once in the mesh can put a name to it, because profiles carry the name beside the
-  id unsealed. Even with blinded adverts, a device that advertises itself as a Knit phone gets dialed
-  by the phones in range and reads each one's node id in the link handshake. A phone's own messages,
-  typing cues and receipts sent over Bluetooth's connectionless side channel name it as their author
-  whenever another Knit phone is near.
+- **A phone running the mesh can be recognised by its Wi-Fi Aware advert.** Since 2.13.0 its Bluetooth
+  adverts no longer carry its node id. They carry a tag that changes every 15 minutes and each time the mesh
+  starts, from a fresh Bluetooth address, and only the phone's direct contacts, who hold the presence key it
+  sent them, can match a tag to it
+  ([ADR 2026-11.xp6d](.agents/memory/decisions/2026-11-xp6d-a-bluetooth-advert-names-a-rotating-tag.md)). A
+  Bluetooth scanner still sees that a Knit phone is there, but not which one. Its Wi-Fi Aware advert still
+  carries the node id in the clear, and that id stays the same across places, days and restarts, so a Wi-Fi
+  Aware scanner can log when the same phone passes. Anyone who has seen that id once in the mesh can put a
+  name to it, because profiles carry the name beside the id unsealed. Blinding the Wi-Fi Aware advert waits
+  for the next wire break ([`docs/NEXT_WIRE_BREAK.md`](docs/NEXT_WIRE_BREAK.md) item 13). Phones on 2.12.x or
+  earlier still put the id in their Bluetooth adverts too. Blinding hides a phone from scanners, not from
+  the mesh: a device that advertises itself as a Knit phone gets dialed by the phones in range and reads
+  each one's node id in the link handshake. A phone's own messages, typing cues and receipts sent over
+  Bluetooth's connectionless side channel name it as their author whenever another Knit phone is near.
 - **What a listener reads off a link.** Between two phones on this build or later, a Bluetooth or Wi-Fi
   Aware link is sealed: after two random public keys, everything (the handshake with the node id, every
   frame and file) is AES-256-GCM ciphertext. Once the two phones hold each other's profile, a device
