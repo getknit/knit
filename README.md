@@ -124,6 +124,11 @@ same app; pick one and stay on it (see the note below).
   pre-releases appear there too, signed with the same key so they update in place; F-Droid skips them.
   Stable releases also carry a much smaller **slim APK** without Internet relays, calls, transcripts or
   translation. It shares that key, so you can switch between it and the full app and keep your messages.
+- **Obtainium** — to get those GitHub Release APKs and their updates automatically, tap **Add app** in
+  [Obtainium](https://github.com/ImranR98/Obtainium) and enter `https://github.com/getknit/knit`. Each
+  release has two APKs, so set **Filter APKs by regular expression** to `\d\.apk$` for the full app or
+  `slim\.apk$` for the slim one. Turn on **Include prereleases** for alpha and beta builds of the full app
+  (pre-releases have no slim APK).
 - **From a nearby phone, no store or internet needed** — an installed copy of Knit can hand itself to
   another device: **Install offline** in the app menu merges its installed splits into a universal APK,
   re-signs it on-device, and sends it over Quick Share or Bluetooth. Open the received file on the other
@@ -134,7 +139,8 @@ same app; pick one and stay on it (see the note below).
 > Signing re-signs the app with Google's key, so switching between the Play build and the
 > F-Droid/APK/offline-shared build requires uninstalling first — **which erases your local message history
 > and identity key**. The f-droid.org, fdroid.getknit.app, GitHub-Release, and offline-shared APKs all share
-> one signature, so you can move between them and update in place.
+> one signature (Obtainium installs the GitHub Release APKs), so you can move between them and update in
+> place.
 
 ## How it works
 
