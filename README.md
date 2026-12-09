@@ -107,6 +107,18 @@ same app; pick one and stay on it (see the note below).
   **rebuilds Knit from source and byte-compares** the result against our published release, then
   distributes *our* signed APK verbatim — see [the reproducibility
   contract](.agents/context/distribution.md).
+- **Knit's own F-Droid repository** — updates arrive as soon as Knit publishes them, without waiting for
+  f-droid.org's build queue. It serves the same signed APKs as the GitHub Releases. In the F-Droid client, open
+  **Settings › Repositories**, tap **+**, and add:
+
+  ```
+  https://fdroid.getknit.app/repo?fingerprint=ECDB00CC4D6B86D14F336BDE611106B0E436D9BCBFD3E62D57E27739C2DAE6B5
+  ```
+
+  You can also open [fdroid.getknit.app/repo](https://fdroid.getknit.app/repo) on the phone and scan or tap
+  its QR code. Use `https://fdroid.getknit.app/slim/repo` for the slim APK instead. The fingerprint pins the
+  repository's signing key, so check it matches before you add the repository. Alpha and beta builds show up
+  as Beta versions, which the client offers only with **Unstable updates** on.
 - **Direct APK** — the same F-Droid-verified, self-signed universal APK is attached to every
   [GitHub Release](https://github.com/getknit/knit/releases), for sideloading without any store. Alpha
   pre-releases appear there too, signed with the same key so they update in place; F-Droid skips them.
@@ -121,8 +133,8 @@ same app; pick one and stay on it (see the note below).
 > **Play and non-Play installs carry different signatures and can't upgrade one another.** Play App
 > Signing re-signs the app with Google's key, so switching between the Play build and the
 > F-Droid/APK/offline-shared build requires uninstalling first — **which erases your local message history
-> and identity key**. The F-Droid, GitHub-Release, and offline-shared APKs all share one signature, so
-> those three interoperate and update in place.
+> and identity key**. The f-droid.org, fdroid.getknit.app, GitHub-Release, and offline-shared APKs all share
+> one signature, so you can move between them and update in place.
 
 ## How it works
 
