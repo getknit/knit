@@ -58,6 +58,21 @@ class BubbleMediaTest {
     }
 
     @Test
+    fun anAnimatedPictureTakesItsWholeShapeWhereAPhotoWouldBeCropped() {
+        // A keyboard's 220 × 334 birthday GIF: a photo's slot stops at its cap and would cut the words at both edges.
+        val gif = 220f / 334f
+        assertEquals(MEDIA_MAX_HEIGHT, mediaSlot(gif)!!.height)
+        val whole = animatedSlot(gif)!!
+        assertEquals(MEDIA_WIDTH, whole.width)
+        assertEquals(334f, whole.height.value, 0.01f)
+        // A wide reaction GIF keeps its shape below a photo's floor; past the wider clamp it is letterboxed, not cut.
+        assertEquals(88f, animatedSlot(2.5f)!!.height.value, 0.01f)
+        assertEquals(ANIMATED_MAX_HEIGHT, animatedSlot(9f / 16f)!!.height)
+        assertEquals(ANIMATED_MIN_HEIGHT, animatedSlot(4f)!!.height)
+        assertNull(animatedSlot(null))
+    }
+
+    @Test
     fun aRatioThatSaysNothingLeavesTheSlotToTheFallback() {
         assertNull(mediaSlot(null))
         assertNull(mediaSlot(0f))

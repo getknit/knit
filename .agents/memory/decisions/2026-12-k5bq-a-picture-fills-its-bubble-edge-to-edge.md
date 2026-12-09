@@ -36,12 +36,20 @@ line of their own under the picture, so a photo with no caption still had a foot
   bubble's fill lifted halfway to `surface` (`LINK_BAND_LIFT`), their colours darkened by `readableOn` as far as the
   band needs. Its link is in the body, so it never meets the bottom edge.
 
+**Amendment (2026-12-09): an animated picture is drawn whole.** A keyboard's GIF (Gboard's, 220 × 334) lost half of
+"HAPPY" and "BIRTHDAY!" to the crop: a GIF's words sit at its top and bottom edges, and a photo's rarely do. An animated
+picture (`ChatRow.attachmentAnimated`) takes `animatedSlot`: the same width, its ratio over a wider clamp
+(`ANIMATED_MIN_HEIGHT` 80 dp to `ANIMATED_MAX_HEIGHT` 360 dp), and `ContentScale.Fit`, so a shape past even that clamp
+is letterboxed in the bubble's fill, never cut. A photo keeps the crop. A receiver learns a picture is animated only
+when its bytes land, so its ThumbHash placeholder takes a photo's slot and a tall GIF grows once as it decodes; a
+sender's placeholder takes the animated slot from the start.
+
 Stickers (ADR 2026-11.rk6d), voice notes, files, the tap-to-download card and the location card keep the padding.
 
 **What it costs.** A tall or wide picture loses its edges in the thread. Previews had no picture to show: they now
 wrap loaded media in `PreviewMedia`, a Coil preview handler, and the picture's spinner starts settled under
 `LocalInspectionMode`, since a preview renders before `onSuccess` recomposes. The trap: a new attachment arm added as
 a branch of its own, outside `bubbleArmOf`, would draw without the layout knowing, padded or bled wrongly. Tests:
-`BubbleMediaTest` (the slot, the arm order, the flush matrix, the tick's contrast), `BorderlessMediaBubbleTest` (the
+`BubbleMediaTest` (the slot, the animated slot, the arm order, the flush matrix, the tick's contrast), `BorderlessMediaBubbleTest` (the
 pill on the picture, the caption under it within its width, the name above, the card above the body), and the
 `MessageBubblePhoto*`, `MessageBubbleVideo` and `MessageBubbleLinkCard` screenshots.
