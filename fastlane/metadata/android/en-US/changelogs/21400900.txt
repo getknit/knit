@@ -1,0 +1,18 @@
+Mesh calls for a whole group, updates from a nearby contact, and photos over your Wi-Fi
+
+A group can now hold a mesh call. Members in range of you, or one phone away, hear each other's push-to-talk
+messages without the Internet, and you join from the call's card in the group chat. Phones close together
+carry the call over Wi-Fi, so voices arrive almost at once, and members who are out of range can join over an
+Internet relay you both use. Members on an older version of Knit won't hear it.
+
+Adding someone from their contact link or code now sends them a request to add you back. Knit can update
+itself from a nearby contact who has a newer version, without the Internet, though installs from Google Play
+can't take part. Connect directly to contacts works with Internet relays off, so two phones in Bluetooth range
+on the same Wi-Fi send each other photos and files over it. A picture on its way shows a blurred preview, and
+photos, videos and link previews fill their bubble edge to edge. A Wear OS watch can show the mesh, and a link
+in a contact's status opens in your browser.
+
+Fixed: the microphone staying open after an unanswered call or a walkie press, a voice note that kept
+recording after you left its chat, walkie calls going silent on a Bluetooth headset, Knit downloading messages
+it already had from your relays after every restart, buttons squeezed out of reach on short screens, a crash
+when another app shared data Knit couldn't read, and a member who had left a group changing its photo.
