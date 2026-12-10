@@ -1,7 +1,10 @@
 package app.getknit.knit.ui.stickers
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import app.getknit.knit.data.sticker.StickerPackCaller
 import app.getknit.knit.data.sticker.StickerPackContract
 import app.getknit.knit.data.sticker.StickerPackContract.Reason
@@ -96,4 +99,26 @@ class StickerPackImportViewModel(
             if (_state.value !is State.Done) _state.value = State.Done(Outcome(StickerPackContract.Result.Declined))
         }
     }
+}
+
+/**
+ * The calling package and the request as [StickerPackImportActivity] first read them, kept across a configuration change.
+ * The activity drops the request's extras once it has read them, and a rotation or a resize recreates it on that same
+ * intent; read again, the request would be refused as `bad_request` while the person is still looking at the card. A
+ * process death drops this too, and the system then starts the activity on its original extras, which are read afresh.
+ */
+class FirstRead : ViewModel() {
+    private var kept: Pair<String?, StickerPackContract.Parsed>? = null
+
+    companion object {
+        /**
+         * Built in place rather than through Koin: it holds no dependency, and the read it keeps must not wait on the
+         * graph, since that read comes before anything else can finish the activity (`StickerPackImportActivity`).
+         */
+        val Factory: ViewModelProvider.Factory = viewModelFactory { initializer { FirstRead() } }
+    }
+
+    /** What [read] answered the first time this activity asked, without calling it again. */
+    fun of(read: () -> Pair<String?, StickerPackContract.Parsed>): Pair<String?, StickerPackContract.Parsed> =
+        kept ?: read().also { kept = it }
 }

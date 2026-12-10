@@ -9,6 +9,7 @@ import android.content.pm.ProviderInfo
 import android.content.pm.Signature
 import android.content.pm.SigningInfo
 import android.net.Uri
+import android.os.Looper
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,16 +24,30 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.data.sticker.HeldStickerPack
 import app.getknit.knit.data.sticker.PackStickerItem
+import app.getknit.knit.data.sticker.Replaced
 import app.getknit.knit.data.sticker.StickerPackContract
 import app.getknit.knit.data.sticker.StickerPackContract.Parsed
 import app.getknit.knit.data.sticker.StickerPackContract.Reason
+import app.getknit.knit.data.sticker.StickerPackEntity
+import app.getknit.knit.data.sticker.StickerPackImporter
+import app.getknit.knit.data.sticker.StickerPackItemEntity
+import app.getknit.knit.data.sticker.StickerPackStore
+import app.getknit.knit.data.sticker.StickerSourceRead
+import app.getknit.knit.ui.StorageGate
 import app.getknit.knit.ui.settings.ChatSettingsForm
 import app.getknit.knit.ui.settings.ChatSettingsScreenContent
 import app.getknit.knit.ui.share.OutsideUris
 import app.getknit.knit.ui.stickers.StickerPackImportViewModel.State
 import app.getknit.knit.ui.theme.KnitTheme
+import app.getknit.knit.ui.theme.ThemePreferences
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -40,6 +55,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.core.module.dsl.viewModel
+import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
@@ -162,6 +181,79 @@ class StickerPackImportTest {
         val result = shadowOf(activity).resultIntent
         assertEquals("refused", result.getStringExtra(StickerPackContract.EXTRA_RESULT))
         assertEquals("no_caller", result.getStringExtra(StickerPackContract.EXTRA_REASON))
+    }
+
+    @Test
+    fun aConfigurationChangeGoesOnWithTheRequestTheActivityFirstRead() {
+        // A rotation or a resize recreates the activity on the same intent, whose extras it has dropped. It must go on
+        // with the request it read, not refuse it as bad_request while the person is still looking at the card.
+        // The intent first: its ClipData asks the resolver for a type, which would start the caller's provider class.
+        val intent =
+            request("content://com.example.packs/a", "content://com.example.packs/b")
+                .setClass(context, StickerPackImportActivity::class.java)
+        shadowOf(context.packageManager).installPackage(
+            PackageInfo().apply {
+                packageName = "com.example"
+                applicationInfo =
+                    ApplicationInfo().apply {
+                        packageName = "com.example"
+                        nonLocalizedLabel = "Example Stickers"
+                    }
+                signingInfo = SigningInfo().also { shadowOf(it).setSignatures(arrayOf(Signature(byteArrayOf(8, 8)))) }
+                providers =
+                    arrayOf(
+                        ProviderInfo().apply {
+                            authority = "com.example.packs"
+                            packageName = "com.example"
+                            name = "com.example.PackProvider"
+                        },
+                    )
+            },
+        )
+        val store =
+            object : StickerPackStore {
+                override suspend fun held(packKey: String): StickerPackEntity? = null
+
+                override suspend fun replace(
+                    pack: StickerPackEntity,
+                    items: List<StickerPackItemEntity>,
+                    veto: (held: StickerPackEntity?) -> StickerPackImporter.Outcome?,
+                ): Replaced = Replaced.Stored(previous = null)
+            }
+        val importer =
+            StickerPackImporter(
+                store = store,
+                reader = { uri, _ -> StickerSourceRead.Bytes(uri.toByteArray()) },
+                door = { AttachmentStore.StickerBytes("image/webp", it, animated = false) },
+            )
+        val gate = StorageGate(scope = CoroutineScope(Dispatchers.Main), openStorage = {}, io = Dispatchers.Main)
+        startKoin {
+            modules(
+                module {
+                    single { mockk<ThemePreferences> { every { dynamicColor } returns MutableStateFlow(false) } }
+                    viewModel { params ->
+                        StickerPackImportViewModel(params.get(), params.get(), storage = gate, importer = { importer })
+                    }
+                },
+            )
+        }
+        try {
+            val controller = Robolectric.buildActivity(StickerPackImportActivity::class.java, intent)
+            shadowOf(controller.get()).setCallingPackage("com.example")
+            controller.setup()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(controller.get().intent.extras)
+            assertFalse("the request is asked about", controller.get().isFinishing)
+
+            controller.recreate()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val again = controller.get()
+            assertFalse("recreated, it still asks about the request it read", again.isFinishing)
+            assertNull("and has answered nothing", shadowOf(again).resultIntent)
+        } finally {
+            stopKoin()
+        }
     }
 
     @Test

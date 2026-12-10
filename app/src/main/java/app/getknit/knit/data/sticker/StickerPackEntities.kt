@@ -11,9 +11,11 @@ import kotlinx.coroutines.flow.Flow
 /**
  * A sticker pack another app handed Knit through the import (`docs/STICKER_PACKS.md`, ADR 2026-12.xhy9). Keyed by
  * [packKey], `<callerPackage>/<packId>`: the caller's package as Android named it, never as the request did, so one app
- * can never replace another's pack. [callerCertSha256] is the caller's original signing certificate at the first import;
- * an update signed by another refuses. [callerLabel] is that app's name as Android gave it at the last import, kept so
- * Settings can say where a pack came from after the app is gone.
+ * can never replace another's pack. [callerCertSha256] is the caller's current signing certificate at the last import
+ * that kept the pack: an update must come from a certificate whose rotation history holds it, and each one moves it to
+ * that update's current certificate, so a key the caller rotated away from cannot update the pack later. [callerLabel]
+ * is that app's name as Android gave it at the last import, kept so Settings can say where a pack came from after the
+ * app is gone.
  *
  * [title] and [publisher] are the caller's words, cleaned and bounded at import; the tray and Settings show them as the
  * pack's own. [addedAt] and [updatedAt] are this phone's wall clock.
