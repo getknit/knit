@@ -189,7 +189,7 @@ Builds:
 
   - versionName: 2.14.0
     versionCode: 21400900
-    commit: v2.14.0
+    commit: ce43e6fd40057a6e2f78226716f97f56fbeca5d1
     subdir: app
     gradle:
       - yes
