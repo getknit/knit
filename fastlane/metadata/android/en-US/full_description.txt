@@ -18,7 +18,7 @@ Use any relay, or run knit-spool (AGPL-3.0-or-later), the software behind Knit's
 
 OFF THE GRID
 • Messages wait on the phones carrying them until the person is back in range
-• Voice calls phone to phone, and walkie-talkie calls that hop across the mesh
+• Voice calls phone to phone, and one-to-one or group walkie-talkie calls that hop across the mesh
 • Big files go phone to phone over Wi-Fi, with no network around
 • Install offline hands Knit to a nearby phone, no store or internet needed
 • Pair an optional Meshtastic or MeshCore LoRa radio and direct messages and the Nearby room reach kilometres instead of metres

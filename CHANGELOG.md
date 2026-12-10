@@ -9,7 +9,7 @@ product:
   platforms: [android]
   category: Communication
 document:
-  updated: 2026-11-28T01:27:39Z
+  updated: 2026-12-10T06:16:34Z
   coverage: partial
   canonical: https://whatsnew.fyi/product/knit
   locale: en
@@ -18,16 +18,15 @@ document:
 
 # Knit changelog
 
-## Unreleased
+## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
+
+> Mesh calls for a whole group, updates from a nearby contact, and photos over your Wi-Fi
 
 ### Added
 
-- A group can now hold a mesh call: members in range of you, or one phone away, hear each other's push-to-talk
-  messages without the Internet. Phones close together carry it over Wi-Fi, so voices arrive almost at once.
-  Join from the call's card in the group chat; members on an older version of Knit won't hear it.
-- A group mesh call now reaches members who are out of range, over an Internet relay you both use. They get
-  the call's alert and can talk with everyone in it. On a relay that carries calls only for supporters,
-  someone in the call needs Knit Anywhere.
+- A group can now hold a mesh call: members in range, or one phone away, hear each other's push-to-talk
+  messages without the Internet, and members out of range join over an Internet relay you both use. You join
+  from the call's card in the group chat; members on an older Knit won't hear it.
 - Adding someone from their contact link or code now sends them a request to add you back. It shows in their
   Message requests once your phones can reach each other over Bluetooth or Wi-Fi, directly or through other
   phones, and they tap Add instead of scanning your code.
@@ -42,14 +41,17 @@ document:
   The switch has moved to Settings › Connections, and both phones need this version.
 - A link in a contact's status on their profile now opens in your browser when you tap it. Only links that
   start with https:// work this way; others stay plain text.
+- A photo, GIF or sticker that's still on its way now shows a blurred preview at its own shape instead of an
+  empty box, so the chat doesn't jump when it lands. Pictures sent from older versions of Knit arrive without
+  one.
 
 ### Changed
 
 - Deleting a chat from the chat list now shows which one goes: the row stays highlighted while its menu is
   open, and the confirmation names the chat.
 - Photos, videos and link previews in chats now fill their bubble edge to edge, and a photo or video with no
-  caption shows its time and ticks on the picture. Very tall or wide pictures are cropped to fit; tap one to
-  see all of it.
+  caption shows its time and ticks on the picture. A very tall or wide photo is cropped to fit until you tap
+  it; a GIF always shows whole.
 
 ### Fixed
 
@@ -91,6 +93,10 @@ document:
   now scroll.
 - Another app could crash Knit by sharing to it, or opening it, with data Knit couldn't read. Knit now ignores
   that data and opens as usual (#379).
+- Someone who had left a group could still change its photo for everyone in it. Now a member who has left
+  changes neither the group's photo nor its name unless they rejoin.
+- A reply quoting a location you never received showed the location as raw text, and content filtering never
+  read the words after it. The quote now says Location, like the rest of the chat.
 - The slim APK's version now ends in +slim instead of -slim. Obtainium and other update checkers read the old
   ending as a different version from the release, so they could stop noticing slim updates.
 
