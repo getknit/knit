@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.exifinterface.media.ExifInterface
 import app.getknit.knit.data.image.ThumbFrom
 import app.getknit.knit.data.video.TranscodeResult
@@ -659,15 +660,28 @@ class AttachmentStore(
      * this door again unchanged: a clean lossy WebP and a stripped animation come out as they went in, and a still the
      * door re-encodes comes out as Knit's own WebP, which it never re-encodes twice. CPU work: call it off the main
      * thread.
+     *
+     * The bytes are another app's, so nothing but a sticker's source reaches a decoder: a WebP with alpha or a
+     * transparent PNG, at most [StickerShape.STICKER_MAX_EDGE] on a side, read off the header alone
+     * ([StickerShape.isStickerSource]), as `docs/STICKER_PACKS.md` promises. A JPEG, HEIF, BMP or GIF never meets its
+     * codec here, and a canvas past the edge never meets the photo bound, which subsamples only a picture large on both
+     * sides: a 1279 × 200 000 PNG would decode at full size, a gigabyte.
      */
-    fun stickerBytes(raw: ByteArray): StickerBytes? {
-        if (raw.isEmpty()) return null
+    fun stickerBytes(raw: ByteArray): StickerBytes? = stickerBytes(raw) { decodeOrientedBounded(it, MAX_DIMENSION) }
+
+    /** [stickerBytes] with its decoder as a seam, so a test can see a refused source never reach one. */
+    @VisibleForTesting
+    internal fun stickerBytes(
+        raw: ByteArray,
+        decode: (ByteArray) -> Bitmap?,
+    ): StickerBytes? {
+        if (raw.isEmpty() || !StickerShape.isStickerSource(raw)) return null
         val (mime, bytes) =
             door(
                 kind = FileTypes.imageMimeOf(raw),
                 held = raw,
                 readRaw = { raw },
-                decodeOriented = { decodeOrientedBounded(raw, MAX_DIMENSION) },
+                decodeOriented = { decode(raw) },
                 fitBytes = null,
             ) ?: return null
         if (failureFor(bytes) != null || !StickerShape.isSticker(bytes)) return null

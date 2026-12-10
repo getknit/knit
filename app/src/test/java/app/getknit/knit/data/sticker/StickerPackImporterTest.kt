@@ -191,6 +191,27 @@ class StickerPackImporterTest {
         }
 
     @Test
+    fun aDoorThatThrowsOnAStickerRefusesThatStickerAndKeepsTheProcessUp() =
+        runTest {
+            // A codec that throws on another app's bytes, an OutOfMemoryError included, must not reach the import's
+            // coroutine: nothing there catches it, and the process it would take down is the mesh's.
+            for (thrown in listOf(OutOfMemoryError("a hostile canvas"), IllegalStateException("a codec gave up"))) {
+                val throwing =
+                    StickerPackImporter(
+                        store,
+                        reader,
+                        door = { raw -> if ("star" in String(raw)) throw thrown else door(raw) },
+                        work = UnconfinedTestDispatcher(),
+                    )
+                val outcome = throwing.import(request(), caller)
+                assertEquals(thrown.toString(), Result.Refused, outcome.result)
+                assertEquals(Reason.InvalidSticker, outcome.refusal?.reason)
+                assertEquals(1, outcome.refusal?.index)
+                assertTrue(store.packs.isEmpty())
+            }
+        }
+
+    @Test
     fun aPackThatChangedHandsWhileItsStickersWereReadIsCheckedAgainInTheWrite() =
         runTest {
             // Asked about at version 2 with nothing held; version 3 lands after this import's reads, before its write.

@@ -175,7 +175,11 @@ class StickerPackImporter(
                     StickerSourceRead.TooLarge -> return Read.Refused(Outcome.refused(Reason.TooLarge, i))
                     StickerSourceRead.Unreadable -> return Read.Refused(Outcome.refused(Reason.Unreadable, i))
                 }
-            val kept = withContext(work) { door(raw) } ?: return Read.Refused(Outcome.refused(Reason.InvalidSticker, i))
+            // The door decodes another app's bytes in Knit's own process, the one the mesh runs in. Whatever a codec
+            // throws on them, an OutOfMemoryError included, is that sticker refused, never the process taken down.
+            val kept =
+                withContext(work) { runCatching { door(raw) }.getOrNull() }
+                    ?: return Read.Refused(Outcome.refused(Reason.InvalidSticker, i))
             if (kept.bytes.size > StickerPackContract.MAX_STICKER_BYTES) return Read.Refused(Outcome.refused(Reason.TooLarge, i))
             items +=
                 StickerPackItemEntity(

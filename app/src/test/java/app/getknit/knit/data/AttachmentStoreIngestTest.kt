@@ -325,6 +325,114 @@ class AttachmentStoreIngestTest {
             coVerify(exactly = 0) { blobs.insert(any(), any(), any()) }
         }
 
+    @Test
+    fun aPackStickerSourceOfAnyOtherShapeNeverReachesTheDoor() =
+        runTest {
+            // Another app chose these bytes: each is refused off its header, before the door and every codec behind it.
+            // The first two are the hostile shape: a canvas past the sticker edge that the photo bound would not
+            // subsample. The seam counts only the door's photo decode; the door's GIF, pass-through and animated
+            // decoders are behind the same gate, which each row is also held to directly.
+            var decoded = 0
+            val counting = { _: ByteArray ->
+                decoded++
+                null
+            }
+            val refused =
+                mapOf(
+                    "a palette PNG a sticker's width, taller than any canvas" to pngHeader(width = 512, height = 200_000),
+                    "a palette PNG too thin for the photo bound to subsample" to pngHeader(width = 1279, height = 200_000),
+                    "a JPEG" to noisyPhoto(),
+                    "a BMP" to bmp(),
+                    "a GIF" to gif(),
+                )
+            for ((what, bytes) in refused) {
+                assertFalse("$what passed the gate", StickerShape.isStickerSource(bytes))
+                assertNull(what, store.stickerBytes(bytes, counting))
+                assertEquals("$what reached a decoder", 0, decoded)
+            }
+
+            // The controls: a sticker's own source does reach the seam, so the count above could have moved. The
+            // hand-built PNG at a sticker's size passes too, so the tall ones above are refused for their height alone.
+            assertNull(store.stickerBytes(stickerPng(512), counting))
+            assertEquals(1, decoded)
+            assertTrue(StickerShape.isStickerSource(pngHeader(width = 512, height = 512)))
+            assertNull(store.stickerBytes(pngHeader(width = 512, height = 512), counting))
+            assertEquals(2, decoded)
+        }
+
+    /** A palette PNG with a `tRNS` chunk, [width] × [height] by its header, and almost no pixel data behind it. */
+    private fun pngHeader(
+        width: Int,
+        height: Int,
+    ): ByteArray {
+        fun chunk(
+            type: String,
+            data: ByteArray,
+        ): ByteArray {
+            val body = type.toByteArray(Charsets.US_ASCII) + data
+            val crc =
+                java.util.zip
+                    .CRC32()
+                    .apply { update(body) }
+                    .value
+            return java.nio.ByteBuffer
+                .allocate(4)
+                .putInt(data.size)
+                .array() + body +
+                java.nio.ByteBuffer
+                    .allocate(4)
+                    .putInt(crc.toInt())
+                    .array()
+        }
+        val ihdr =
+            java.nio.ByteBuffer
+                .allocate(13)
+                .putInt(width)
+                .putInt(height)
+                .put(8)
+                .put(3)
+                .put(0)
+                .put(0)
+                .put(0)
+                .array()
+        val signature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        return signature + chunk("IHDR", ihdr) + chunk("PLTE", ByteArray(3)) + chunk("tRNS", ByteArray(1)) +
+            chunk("IDAT", byteArrayOf(0x78, 0x9C.toByte(), 0x03, 0x00, 0x00, 0x00, 0x00, 0x01)) + chunk("IEND", ByteArray(0))
+    }
+
+    /** A 1 × 1 24-bit BMP. */
+    private fun bmp(): ByteArray {
+        val buffer =
+            java.nio.ByteBuffer
+                .allocate(58)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buffer
+            .put('B'.code.toByte())
+            .put('M'.code.toByte())
+            .putInt(58)
+            .putInt(0)
+            .putInt(54)
+        buffer
+            .putInt(40)
+            .putInt(1)
+            .putInt(1)
+            .putShort(1)
+            .putShort(24)
+            .putInt(0)
+            .putInt(4)
+            .putInt(2835)
+            .putInt(2835)
+        buffer.putInt(0).putInt(0)
+        return buffer.array()
+    }
+
+    /** A 1 × 1 GIF with a transparent-index extension, the shape a keyboard's animated sticker often has. */
+    private fun gif(): ByteArray =
+        "GIF89a".toByteArray(Charsets.US_ASCII) +
+            byteArrayOf(1, 0, 1, 0, 0x80.toByte(), 0, 0, 0, 0, 0, -1, -1, -1) +
+            byteArrayOf(0x21, 0xF9.toByte(), 4, 1, 0, 0, 0, 0) +
+            byteArrayOf(0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B)
+
     // --- The ThumbHash a picture carries (ADR 2026-11.sv25) ---
 
     @Test
