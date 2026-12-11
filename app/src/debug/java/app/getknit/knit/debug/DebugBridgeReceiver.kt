@@ -52,6 +52,7 @@ import app.getknit.knit.crash.ProcessExitReasons
 import app.getknit.knit.data.AttachmentIdentities
 import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.data.BlobRepository
+import app.getknit.knit.data.FileTypes
 import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.LocalMessageDelete
@@ -257,6 +258,7 @@ import java.util.Locale
  *   `--ez file true` takes the file picker's door instead (a PDF); `reused` names the identity a pick reused.
  *   `--ez video true` takes the video door (`ingestVideo`): re-encoded, and screened for the room and blocked there
  *   when flagged, as the composer does — the room-send half of a video screening trial.
+ *   `--ez forgeRaw true` sends the picture's bytes unchanged, as a modified client would (#399's receive-side trial).
  * - [ACTION_SAVEATT] — the chat's Save into the app's own storage: `--es id <messageId> --es out <path>` writes
  *   the attachment's plaintext there, so [ACTION_SENDIMG] can pick it again (the forward loop, ADR 2026-10.mptm).
  * - [ACTION_STICKER] — the sticker tray with no UI (ADR 2026-11.rk6d): `--es op list|save|remove|send`. `save --es id
@@ -981,6 +983,15 @@ class DebugBridgeReceiver :
      * extras as [handleSend]. The reply carries the attachment `hash`, so a script can poll the
      * receivers' blob state / logcat for exactly this transfer.
      */
+    /** [file]'s bytes staged unchanged under their sniffed image type, as a modified client would send them; null for a non-picture. */
+    private suspend fun forgeRawPicture(file: File): AttachmentStore.IngestResult? {
+        val bytes = withContext(Dispatchers.IO) { file.readBytes() }
+        val mime = FileTypes.imageMimeOf(bytes) ?: return null
+        val hash = sha256Hex(bytes)
+        blobs.insert(hash, mime, bytes)
+        return AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash, mime, sizeBytes = bytes.size), flagged = false)
+    }
+
     private suspend fun handleSendImg(intent: Intent): JSONObject {
         val path = intent.getStringExtra(EXTRA_PATH) ?: return reply("error", "missing 'path' extra")
         val file = File(path)
@@ -996,6 +1007,9 @@ class DebugBridgeReceiver :
         val asVideo = intent.getBooleanExtra(EXTRA_VIDEO, false)
         // `--ez voice true` sends the file's bytes as a recorded voice note (AAC-LC ADTS), through the composer's door.
         val asVoice = intent.getBooleanExtra(EXTRA_VOICE, false)
+        // `--ez forgeRaw true` sends a picture's bytes as they are, as a modified client would: no decode, no re-encode,
+        // the sniffed image type as its mime. The sender's half of a receive-side decode trial (#399).
+        val forgeRaw = intent.getBooleanExtra(EXTRA_FORGE_RAW, false)
         val isRoom = Conversations.kindFor(conv) == ConversationKind.NEARBY
         // `--ez fit true` fits a photo to the relays' ticket `am` exactly as the composer does (ADR 2026-10.s3ep): the
         // same `FreeUploads.photoChunks`, the same `photoFitBytes`. Off by default, so every older script is unchanged.
@@ -1012,6 +1026,8 @@ class DebugBridgeReceiver :
             }
         val picked =
             when {
+                forgeRaw -> forgeRawPicture(file) ?: return reply("error", "not a picture: $path")
+
                 asVoice -> attachments.ingestVoice(withContext(Dispatchers.IO) { file.readBytes() })
 
                 asVideo -> attachments.ingestVideo(Uri.fromFile(file), screen = isRoom)
@@ -1021,7 +1037,7 @@ class DebugBridgeReceiver :
                 // The room screens a photo as the composer does (`ChatViewModel.stage`), so a flagged one is refused here too.
                 else -> attachments.ingest(Uri.fromFile(file), screen = isRoom, fitBytes = fitBytes)
             }
-        val roomPicture = isRoom && !asFile && !asVoice
+        val roomPicture = isRoom && !asFile && !asVoice && !forgeRaw
         if (roomPicture && picked is AttachmentStore.IngestResult.Success && picked.flagged) {
             blobs.deleteIfUnreferenced(picked.ingested.hash)
             val what = if (asVideo) "video" else "picture"
@@ -5978,6 +5994,7 @@ class DebugBridgeReceiver :
         const val EXTRA_FILE = "file"
         const val EXTRA_VIDEO = "video"
         const val EXTRA_VOICE = "voice"
+        const val EXTRA_FORGE_RAW = "forgeRaw"
         const val EXTRA_OUT = "out"
         const val EXTRA_COUNT = "count"
         const val EXTRA_FROM = "from"

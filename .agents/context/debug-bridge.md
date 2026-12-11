@@ -62,6 +62,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   true` and nothing is sent. The image door never screens; only this one does. A sent video's reply adds
   `videoDurationMs` and `posterBytes`. The room-send half of a video screening trial; the receiver's half is
   `STATE`'s `attachmentFlagged` / `videoPosterFlagged`, and the classifier itself is `VideoScreeningInstrumentedTest`.
+  `--ez forgeRaw true` sends the picture's bytes as they are, as a modified client would: no decode or re-encode, the
+  sniffed image type as the mime, unscreened. The sender's half of a receive-side decode trial (#399); the receiver's
+  oracle is `STATE`'s `attachmentFlagged` / `attachmentScore` and its process staying up.
 - `…debug.SAVEATT` — the chat's Save, into the app's own storage instead of the gallery: `--es id <messageId>
   --es out /data/data/app.getknit.knit/files/<name>` writes the attachment's plaintext (opened with the row's key
   when sealed, recording its plaintext name as a real save does). Pair it with `SENDIMG --es path <out>` for the
