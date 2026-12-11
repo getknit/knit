@@ -81,24 +81,30 @@ internal enum class BubbleArm {
     LinkCard,
     Sticker,
     Photo,
+
+    // The pictures one sender sent in one album, as a grid (ADR 2026-12.tpnz).
+    Album,
     ;
 
     /** Whether this arm runs edge to edge across the bubble. */
-    val bleeds: Boolean get() = this == Photo || this == Video || this == LinkCard
+    val bleeds: Boolean get() = this == Photo || this == Video || this == LinkCard || this == Album
 }
 
 /**
- * The arm a row's attachment takes, in the bubble's order: a video ahead of the tap card and the name (a video is
- * named only so an older build can show it as a file), the tap card while nothing is arriving, then voice, a named
- * file, a link card (by its one MIME, ahead of the picture), a sticker and, last, a picture.
+ * The arm a row's attachment takes, in the bubble's order: an album's grid first, whatever its anchor row holds (each tile
+ * draws its own picture's state), then a video ahead of the tap card and the name (a video is named only so an older
+ * build can show it as a file), the tap card while nothing is arriving, then voice, a named file, a link card (by its one
+ * MIME, ahead of the picture), a sticker and, last, a picture.
  */
 internal fun bubbleArmOf(
     row: ChatRow,
     sticker: Boolean,
     arriving: Boolean,
+    album: Boolean = false,
 ): BubbleArm =
     when {
         row.attachmentHash == null -> BubbleArm.None
+        album -> BubbleArm.Album
         row.videoDurationMs != null && VideoAttachment.isVideo(row.attachmentMime) -> BubbleArm.Video
         row.attachmentAwaitsTap && !arriving && row.attachmentSize != null -> BubbleArm.TapToDownload
         VoiceAudio.isVoice(row.attachmentMime) -> BubbleArm.Voice

@@ -309,6 +309,18 @@ LoRa plane (2026-09.ggq4).
   `CompactCopyTest`, `InboundPipelineTest`'s thumb cases, `GoldenVectorTest`, `CoordinationPlaneSizeBudgetTest`,
   `LoraDirectLabTest.aPictureReplyTooLongForItsThumbOverLoraGetsItFromTheSignedCopy`,
   `MaliciousForkLabTest.aSybilsPhotoDmUnderAliceIdLeavesHerThumbAlone`.
+- **When touching `MessageContent.al` / `ChatContent.al` / `MessageContentV2` label 23, `mesh/protocol/Album.kt` (`Album`,
+  `AlbumTag`, `AlbumSerializer`), `admittedAlbum`, `MessageEntity.album` / `withAlbum` (`albumId`, `albumIndex`,
+  `albumCount`), the `al` arm of `InboundPipeline.plaintextContent` / `deliverChat` / `RoomAttachments.admitted`, or the
+  `album` parameter of `MeshController.sendChat` / `sendCommons`:** READ ADR 2026-12.tpnz and `docs/WIRE_COMPAT.md`'s album
+  precedent. One message per picture, each tagged with the same five bytes (a 4-byte id, then index and `count - 1` in
+  nibbles); absent on anything sent alone. Admitted only as exactly five bytes naming an index inside a count of 2–16 beside
+  an image (`Album.ofWire`, `admittedAlbum`), at both content decoders, room delivery and the sender's own seal; anything
+  else is dropped alone. A sealed tag is read off the plaintext only. `sealedContent` maps it from the row, so re-seals keep
+  it; `compactCopyOf` never sheds it. A drawing hint: never a trust, routing, custody or download input, compared only within
+  one sender's rows. Regression: `AlbumTest`, `MessageContentTest`'s album block and mapping guard, `MessageContentV2Test`,
+  `GoldenVectorTest`, `InboundPipelineTest`'s album block, `MeshManagerTest.aPictureInAnAlbumSealsItsTagAndKeepsItsPlaceAndAnythingElseGoesAlone`,
+  `AlbumLabTest`.
 - **When touching `MessageContent.ed` / `MessageContentV2` label 22, `InboundPipeline.deliverEdit` / `planEdit` /
   `commitEdit` / `afterEdit` / `foldHeldEdit` / `editSeenHolder` / `noteEditAcked`, the `edit_seen` arm of `alreadyDelivered`,
   `MeshManager.sendEdit` / `sendEditFrame` / `editContent` / `unackedEditsToReseal` / `resealEdits`, or `DropReason.EDIT_REFUSED`

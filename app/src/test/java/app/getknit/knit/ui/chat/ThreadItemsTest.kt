@@ -1,5 +1,6 @@
 package app.getknit.knit.ui.chat
 
+import app.getknit.knit.mesh.protocol.Album
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.LocalDate
@@ -28,25 +29,115 @@ class ThreadItemsTest {
     private fun row(
         id: String,
         sentAt: Long,
+        sender: String = "bob",
+        album: Album? = null,
     ) = ChatRow(
         id = id,
-        body = id,
+        body = if (album == null) id else "",
         mine = false,
         senderName = "Bob",
-        senderNodeId = "bob",
+        senderNodeId = sender,
         avatarHash = null,
         sentAt = sentAt,
         received = false,
+        attachmentHash = album?.let { "h-$id" },
+        attachmentMime = album?.let { "image/jpeg" },
+        album = album,
     )
 
-    /** The items as `m:<id>` and `d:<date>`, newest first, as the reversed list holds them. */
+    /** The items as `m:<id>`, `a:<id>,<id>` and `d:<date>`, newest first, as the reversed list holds them. */
     private fun shape(items: List<ThreadItem>): List<String> =
         items.map {
             when (it) {
                 is MessageItem -> "m:${it.row.id}"
+                is AlbumItem -> "a:" + it.rows.joinToString(",") { r -> r.id }
                 is DaySeparator -> "d:${it.day}"
             }
         }
+
+    private fun place(
+        index: Int,
+        count: Int,
+        id: Int = 7,
+    ): Album = checkNotNull(Album.of(id, index, count))
+
+    // --- Albums (ADR 2026-12.tpnz) ---
+
+    /** One sender's pictures in one album fold into one grid, in album order whatever order they landed in. */
+    @Test
+    fun anAlbumsPicturesFoldIntoOneItemInAlbumOrder() {
+        val t = at("2026-11-15T09:00", utc)
+        val rows =
+            listOf(
+                row("before", t),
+                row("p2", t + 1, album = place(2, 3)),
+                row("p0", t + 2, album = place(0, 3)),
+                row("p1", t + 3, album = place(1, 3)),
+                row("after", t + 4),
+            )
+        val items = threadItems(rows, utc)
+        assertEquals(listOf("m:after", "a:p0,p1,p2", "m:before", "d:2026-11-15"), shape(items))
+        val album = items[1] as AlbumItem
+        assertEquals("the caption row is the one furthest in", "p2", album.anchor.id)
+        assertEquals(3, album.count)
+        assertEquals("album_bob_7", album.key)
+        assertEquals(true, album.holds("p1"))
+    }
+
+    /** The grid stands from the first picture to land, shaped by its count, so it does not reshape as the rest do. */
+    @Test
+    fun anAlbumWithOnePictureLandedIsAlreadyAGrid() {
+        val items = threadItems(listOf(row("p1", 5L, album = place(1, 4))), utc)
+        val album = items.first() as AlbumItem
+        assertEquals(listOf("p1"), album.rows.map { it.id })
+        assertEquals(4, album.count)
+    }
+
+    /** Another sender naming the same album id draws its own: the id is compared within one sender's rows only. */
+    @Test
+    fun anotherSendersRowUnderTheSameAlbumIdNeverJoinsTheGrid() {
+        val rows =
+            listOf(
+                row("b0", 1L, album = place(0, 2)),
+                row("e1", 2L, sender = "eve", album = place(1, 2)),
+                row("b1", 3L, album = place(1, 2)),
+            )
+        // Eve's row splits Bob's run; Bob's newer run is his grid, his older one plain, and Eve's is her own grid.
+        assertEquals(listOf("a:b1", "a:e1", "m:b0", "d:1970-01-01"), shape(threadItems(rows, utc)))
+    }
+
+    /**
+     * Nothing a sender sent is swallowed by the grid while it still notifies (the security review): a second row at a place
+     * already taken, and words on any row but the last place's, are drawn as bubbles of their own beside the grid.
+     */
+    @Test
+    fun aRepeatedPlaceAndACaptionOffTheLastPlaceAreDrawnApart() {
+        val rows =
+            listOf(
+                row("p0", 1L, album = place(0, 3)),
+                row("p0-again", 2L, album = place(0, 3)),
+                row("p1-said", 3L, album = place(1, 3)).copy(body = "hidden words?"),
+                row("p2", 4L, album = place(2, 3)).copy(body = ""),
+            )
+        assertEquals(listOf("m:p1-said", "m:p0-again", "a:p0,p2", "d:1970-01-01"), shape(threadItems(rows, utc)))
+    }
+
+    /** Two albums side by side, and a key never emitted twice: a second run of one album is drawn as plain bubbles. */
+    @Test
+    fun twoAlbumsAreTwoGridsAndASplitAlbumNeverRepeatsItsKey() {
+        val rows =
+            listOf(
+                row("x0", 1L, album = place(0, 2, id = 1)),
+                row("x1", 2L, album = place(1, 2, id = 1)),
+                row("y0", 3L, album = place(0, 2, id = 2)),
+                row("y1", 4L, album = place(1, 2, id = 2)),
+                row("note", 5L),
+                row("y-late", 6L, album = place(1, 2, id = 2)),
+            )
+        val items = threadItems(rows, utc)
+        assertEquals(listOf("a:y-late", "m:note", "m:y1", "m:y0", "a:x0,x1", "d:1970-01-01"), shape(items))
+        assertEquals(items.size, items.map { it.key }.toSet().size)
+    }
 
     @Test
     fun anEmptyThreadHasNoItems() {

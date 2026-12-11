@@ -36,9 +36,38 @@ data class DaySeparator(
 }
 
 /**
+ * The pictures one sender sent in one album (ADR 2026-12.tpnz), drawn as one grid: [rows] are the album's rows this window
+ * holds, by their place in it. Keyed by the sender and the album's id, never a row's id, so the item keeps its key while
+ * the album's other pictures land. [anchor] is the row the grid's bubble stands on — the caption, the reply, the
+ * reactions, the menu and the time are its — the one furthest into the album, which is where its sender put the words.
+ */
+data class AlbumItem(
+    val rows: List<ChatRow>,
+) : ThreadItem {
+    val anchor: ChatRow get() = rows.last()
+
+    /** How many pictures the album holds, as its tag says: what the grid is shaped by, whether or not all have landed. */
+    val count: Int get() = anchor.album?.count ?: rows.size
+
+    override val key: String get() = albumKey(anchor)
+
+    /** Whether [messageId] is one of this album's rows. */
+    fun holds(messageId: String): Boolean = rows.any { it.id == messageId }
+}
+
+/** The list key of the album [row] was sent in: by its sender and the album's id. Only for a row with an album. */
+private fun albumKey(row: ChatRow): String = "album_${row.senderNodeId}_${row.album?.id}"
+
+/** Whether [row] goes into the same album as [other]: the same sender's, under the same album id. */
+private fun sameAlbum(
+    row: ChatRow,
+    other: ChatRow,
+): Boolean = row.album != null && other.album != null && row.senderNodeId == other.senderNodeId && row.album.id == other.album.id
+
+/**
  * The thread's items, newest first — the order the reversed list draws bottom up — with a [DaySeparator] after each
- * day's oldest row, so it is drawn above that day's first message. [rows] are oldest first, as the ViewModel emits
- * them, sorted by `sentAt`, which makes every local day one contiguous run.
+ * day's oldest row, so it is drawn above that day's first message, and an album's pictures folded into one [AlbumItem].
+ * [rows] are oldest first, as the ViewModel emits them, sorted by `sentAt`, which makes every local day one contiguous run.
  *
  * A day's header is keyed by the day alone, so a page of older history from the same day moves it up the thread
  * rather than replacing it. Each day is emitted at most once: rows out of `sentAt` order would split a day into two
@@ -50,16 +79,58 @@ fun threadItems(
     zone: ZoneId,
 ): List<ThreadItem> {
     if (rows.isEmpty()) return emptyList()
+    val runs = runsOf(rows)
     val out = ArrayList<ThreadItem>(rows.size + rows.size / 8 + 1)
     val emitted = HashSet<Long>()
-    for (i in rows.indices.reversed()) {
-        val row = rows[i]
-        out += MessageItem(row)
-        val day = localDay(row.sentAt, zone)
-        val olderDay = if (i > 0) localDay(rows[i - 1].sentAt, zone) else null
+    val albums = HashSet<String>()
+    for (i in runs.indices.reversed()) {
+        val run = runs[i]
+        // An album's grid stands from its first picture to land, shaped by its count, so it does not reshape as the rest do.
+        if (run.first().album != null && albums.add(albumKey(run.first()))) {
+            val (tiles, apart) = splitAlbum(run)
+            // A row the grid would not draw stays a bubble of its own, newer ones below the grid (the security review).
+            for (row in apart.asReversed()) out += MessageItem(row)
+            out += AlbumItem(tiles)
+        } else {
+            // A row sent alone, or a second run of an album already drawn (a row of someone else's between them): plain
+            // bubbles, never a second item under one key.
+            for (row in run.asReversed()) out += MessageItem(row)
+        }
+        val day = localDay(run.first().sentAt, zone)
+        val olderDay = if (i > 0) localDay(runs[i - 1].last().sentAt, zone) else null
         if (day != olderDay && emitted.add(day.toEpochDay())) out += DaySeparator(day)
     }
     return out
+}
+
+/**
+ * An album's run as the grid's tiles, by place, and the rows the grid would not show, oldest first: a second row at a place
+ * already taken, and words on any row but the last place's (the grid draws its anchor's words alone). Only a forked sender
+ * writes either; drawn apart, nothing a sender sent is hidden while it still notifies.
+ */
+private fun splitAlbum(run: List<ChatRow>): Pair<List<ChatRow>, List<ChatRow>> {
+    val tiles =
+        run
+            .groupBy { it.album?.index }
+            .values
+            .map { it.first() }
+            .sortedBy { it.album?.index }
+    val anchor = tiles.last()
+    val apart = run.filter { row -> row !in tiles || (row !== anchor && row.body.isNotBlank()) }
+    return tiles.filter { it === anchor || it.body.isBlank() } to apart
+}
+
+/**
+ * [rows], oldest first, cut into runs: each a single row, or the rows of one album next to each other in the thread
+ * (ADR 2026-12.tpnz). An album's pictures go out one after another, so they sit together; a row between them splits it.
+ */
+private fun runsOf(rows: List<ChatRow>): List<List<ChatRow>> {
+    val runs = ArrayList<MutableList<ChatRow>>(rows.size)
+    for (row in rows) {
+        val last = runs.lastOrNull()
+        if (last != null && sameAlbum(row, last.last())) last += row else runs += mutableListOf(row)
+    }
+    return runs
 }
 
 private fun localDay(

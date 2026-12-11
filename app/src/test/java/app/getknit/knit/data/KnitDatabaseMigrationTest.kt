@@ -1619,12 +1619,44 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 44 to 45 keeps every message out of an album`() =
+        runTest {
+            helper.createDatabase(44).use { c ->
+                c.execSQL(
+                    INSERT_V21.replace(
+                        ") ",
+                        ", originNode, replyCheck, replyToFlagged, attachmentFetchApproved, videoPosterFlagged, " +
+                            "translationFlagged, translationGuessed, sealedConfirmed, attachmentSticker, editSeq, editAcked, " +
+                            "editSent) ",
+                    ) +
+                        "VALUES ('m1','peer-1','peer-1','',1,1,0,'[]',0,0,0,0,0,0,0,-1,0,0,0,0,0,0,0,0,0,0,0)",
+                )
+            }
+            helper.runMigrationsAndValidate(45, listOf(KnitMigrations.MIGRATION_44_45)).use { c ->
+                c.prepare("SELECT albumId, albumIndex, albumCount FROM messages WHERE id = 'm1'").use { s ->
+                    assertTrue(s.step())
+                    // Nothing before this build was sent in an album (ADR 2026-12.tpnz).
+                    assertTrue(s.isNull(0))
+                    assertTrue(s.isNull(1))
+                    assertTrue(s.isNull(2))
+                }
+                // The writer's shape: a picture's place, found again by its sender and album.
+                c.execSQL("UPDATE messages SET albumId = -7, albumIndex = 2, albumCount = 4 WHERE id = 'm1'")
+                c.prepare("SELECT albumIndex, albumCount FROM messages WHERE senderId = 'peer-1' AND albumId = -7").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(2L, s.getLong(0))
+                    assertEquals(4L, s.getLong(1))
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 44
+        const val CURRENT_VERSION = 45
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

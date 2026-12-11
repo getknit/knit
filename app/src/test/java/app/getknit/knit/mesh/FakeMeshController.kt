@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh
 
 import app.getknit.knit.data.AttachmentStore
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.Mention
@@ -68,6 +69,7 @@ class FakeMeshController : MeshController {
         val declared: DeclaredLangs = DeclaredLangs.NONE,
         val draftTranslatedFrom: String? = null,
         val frameId: String? = null,
+        val album: Album? = null,
     )
 
     val sentChats = mutableListOf<SentChat>()
@@ -119,6 +121,9 @@ class FakeMeshController : MeshController {
     /** When false, [sendChat] records the call but returns false (simulates the moderator flagging the text). */
     var sendChatResult = true
 
+    /** Answers for the next [sendChat] calls, one each, ahead of [sendChatResult]: a refusal part way through an album. */
+    val sendChatResults = ArrayDeque<Boolean>()
+
     /** The same, for [sendPublicPost]: the room moderator screens a public-channel post too. */
     var publicPostOutcome: PublicPostOutcome = PublicPostOutcome.Queued
 
@@ -164,9 +169,11 @@ class FakeMeshController : MeshController {
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
         frameId: String?,
+        album: Album?,
     ): Boolean {
-        sentChats += SentChat(text, attachment, mentions, recipientId, group, replyTo, styles, declared, draftTranslatedFrom, frameId)
-        return sendChatResult
+        sentChats +=
+            SentChat(text, attachment, mentions, recipientId, group, replyTo, styles, declared, draftTranslatedFrom, frameId, album)
+        return sendChatResults.removeFirstOrNull() ?: sendChatResult
     }
 
     override suspend fun sendPublicPost(
@@ -196,8 +203,10 @@ class FakeMeshController : MeshController {
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
         frameId: String?,
+        album: Album?,
     ): Boolean {
         sentCommons += conversationId to text
+        sentCommonsAlbums += album
         sentCommonsAttachments += attachment
         sentCommonsStyles += listOf(styles)
         sentCommonsDeclared += declared
@@ -212,6 +221,8 @@ class FakeMeshController : MeshController {
 
     /** What each commons post declared about its language (ADR 2026-10.t2h6), in order. */
     val sentCommonsDeclared = mutableListOf<DeclaredLangs>()
+
+    val sentCommonsAlbums = mutableListOf<Album?>()
 
     /** Whether a screen asked the plane to re-derive its scope table (a commons joined or left). */
     var relaysRefreshed = false

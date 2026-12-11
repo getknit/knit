@@ -6,8 +6,11 @@ import app.getknit.knit.data.image.ThumbHash
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.StyleStore
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.replyRef
 import app.getknit.knit.data.message.videoInfo
+import app.getknit.knit.mesh.protocol.Album
+import app.getknit.knit.mesh.protocol.AlbumTag
 import app.getknit.knit.mesh.protocol.AppUpdatePayload
 import app.getknit.knit.mesh.protocol.AttachmentName
 import app.getknit.knit.mesh.protocol.CallPayload
@@ -182,6 +185,16 @@ data class MessageContent(
     // into an `Int` silently, so a fork's `2^32 + 3` would read as edit 3 here and as itself on another port; read whole,
     // it is out of range on both and refused (`InboundPipeline.planEdit`).
     val ed: Long? = null,
+    // The album this picture was sent in (additive; ADR 2026-12.tpnz): one CBOR byte string of exactly five bytes under
+    // "al", label 23 in the compact layout, absent while null, so a picture sent alone, and every other message, seals to
+    // the bytes it did before the field. A byte string forever: a wrong-typed "al" fails this whole content's decode, as
+    // "th" does. Any length decodes ([AlbumTag] wraps what came); [normalized] keeps it only when it is a well-formed tag
+    // ([Album.ofWire]) beside an image attachment. Conversational: mapped by [sealedContent] from the row, never set on a
+    // ctl. Read only off the plaintext, never a sealed frame's shell. A drawing hint, the sender's word: never a trust,
+    // routing, custody or download input. A build that predates it ignores the key and draws the picture alone.
+    @SerialName("al")
+    @ByteString
+    val al: AlbumTag? = null,
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     fun encode(): ByteArray = cryptoCbor.encodeToByteArray(this)
@@ -192,7 +205,8 @@ data class MessageContent(
     /**
      * This content with every open sender-supplied string brought inside its own rules — [attachmentName], the transfer
      * offer's `xf.name` and the sealed profile's `meshcoreSig` ([strictMeshcoreSig]) — and its [thumb] dropped unless it is
-     * one a picture's bubble can draw ([admittedThumb]). Applied by **both** decoders ([decode] and
+     * one a picture's bubble can draw ([admittedThumb]), and its [al] dropped unless it is a well-formed album tag beside a
+     * picture ([admittedAlbum]). Applied by **both** decoders ([decode] and
      * [MessageContentV2.decode]) so the repair happens once, at the boundary, and no call site downstream has to remember it.
      */
     internal fun normalized(): MessageContent {
@@ -200,7 +214,8 @@ data class MessageContent(
         val transfer = xf?.let { it.copy(name = AttachmentName.sanitize(it.name)) }
         val profile = pr?.let(::strictMeshcoreSig)
         val kept = admittedThumb(thumb, attachmentHash, attachmentMime)
-        val repaired = copy(attachmentName = name, xf = transfer, pr = profile, thumb = kept)
+        val album = admittedAlbum(al, attachmentHash, attachmentMime)
+        val repaired = copy(attachmentName = name, xf = transfer, pr = profile, thumb = kept, al = album)
         return if (repaired == this) this else repaired
     }
 
@@ -351,8 +366,25 @@ internal fun MessageEntity.sealedContent(
         lang = declared.langIndex,
         reads = declared.readsIndex,
         thumb = admittedThumb(thumb, attachmentHash, attachmentMime),
+        al = admittedAlbum(album()?.toWire(), attachmentHash, attachmentMime),
     )
 }
+
+/**
+ * [tag] when it names an album place a picture can take (ADR 2026-12.tpnz), else null: exactly a well-formed tag
+ * ([Album.ofWire]) beside an attachment whose MIME is an image. A video, a file, a voice note or a link card is drawn on
+ * its own. The one bound every door applies — both content decoders ([MessageContent.normalized]), the room and commons
+ * delivery, and the sender's own seal — so a malformed drawing hint is dropped alone and never costs the message around
+ * it. Never throws.
+ */
+internal fun admittedAlbum(
+    tag: AlbumTag?,
+    attachmentHash: String?,
+    attachmentMime: String?,
+): AlbumTag? =
+    tag?.takeIf {
+        attachmentHash != null && attachmentMime?.startsWith("image/") == true && Album.ofWire(it) != null
+    }
 
 /**
  * [thumb] when a picture's bubble can draw it (ADR 2026-11.sv25), else null: a well-formed ThumbHash

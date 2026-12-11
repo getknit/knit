@@ -53,6 +53,7 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PendingEditRepository
 import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.isStatusNotice
+import app.getknit.knit.data.message.withAlbum
 import app.getknit.knit.data.message.withReply
 import app.getknit.knit.data.message.withVideo
 import app.getknit.knit.data.message.writtenBy
@@ -121,6 +122,7 @@ import app.getknit.knit.mesh.lora.LoraDirectSource
 import app.getknit.knit.mesh.lora.LoraSizeHint
 import app.getknit.knit.mesh.lora.OpenedDirect
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.AppUpdatePayload
 import app.getknit.knit.mesh.protocol.BadgeEntry
 import app.getknit.knit.mesh.protocol.CallPayload
@@ -3538,8 +3540,10 @@ class MeshManager(
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
         frameId: String?,
+        album: Album?,
     ): Boolean {
         val isRoom = recipientId == null && group == null
+        val place = pictureAlbum(album, attachment)
         // Whoever built it, a frame carries only what the wire does not imply: English by an English reader costs 0.
         val langs = declared.normalized()
         if (isRoom && isTextFlagged(text, "outgoing", isRoom = true)) return false
@@ -3587,7 +3591,8 @@ class MeshManager(
                     // Local only: what the reader's language reads in place of a translated body (ADR 2026-10.t2h6).
                     draftTranslatedFrom = draftTranslatedFrom,
                 ).withReply(replyTo)
-                    .withVideo(attachment?.video),
+                    .withVideo(attachment?.video)
+                    .withAlbum(place),
             )
             // After the row, as a receiver's is (ADR 2026-11.sv25): our own bubble and nothing else reads it.
             keepOwnThumb(me, id, roomThumb, PreviewThumbs.Partition.PUBLIC)
@@ -3609,6 +3614,8 @@ class MeshManager(
                     reads = langs.readsIndex,
                     // Cleartext and signed like the rest of the post (ADR 2026-11.sv25); absent unless it is a picture's.
                     thumb = roomThumb,
+                    // Likewise (ADR 2026-12.tpnz); absent on a picture posted alone.
+                    al = place?.toWire(),
                 )
             originateSigned(chatEnvelope(id, me, sentAt, recipientId = null, group = null, content))
             return true
@@ -3670,6 +3677,8 @@ class MeshManager(
             ).withReply(replyTo)
                 // A video's duration, size and poster, sealed with the rest (ADR 2026-10.hmfe).
                 .withVideo(attachment?.video)
+                // The album this picture went in, sealed with the rest off the row (ADR 2026-12.tpnz).
+                .withAlbum(place)
         // The piggyback (ADR 054): a DM to a peer that reads inline acks carries the receipts we still owe
         // it for DMs that came over the board, in place of a standalone tick that would cost ~3 s of LoRa
         // air. Attached only in the v2 arm of the seal; a v1 fallback or a parked DM gives them back.
@@ -3882,6 +3891,15 @@ class MeshManager(
     private suspend fun resealEdits(rows: List<MessageEntity>) {
         rows.forEach { row -> sendEditFrame(row, reRoot = false, compact = false) }
     }
+
+    /**
+     * [album] when [attachment] is a picture (ADR 2026-12.tpnz), as every receiver's door admits a tag; null otherwise, so
+     * anything else goes as sent alone.
+     */
+    private fun pictureAlbum(
+        album: Album?,
+        attachment: AttachmentStore.Ingested?,
+    ): Album? = album?.takeIf { attachment?.mime?.startsWith("image/") == true }
 
     /**
      * Holds our own message's [thumb] under [id] once its row is saved (ADR 2026-11.sv25): what our bubble draws, and what
@@ -9534,8 +9552,10 @@ class MeshManager(
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
         frameId: String?,
+        album: Album?,
     ): Boolean {
         val room = commons?.find(conversationId) ?: return false
+        val place = pictureAlbum(album, attachment)
         val langs = declared.normalized()
         val spans = StyleSpans.normalize(text, styles)
         val me = identity.nodeId()
@@ -9577,6 +9597,7 @@ class MeshManager(
                                     lang = langs.langIndex,
                                     reads = langs.readsIndex,
                                     thumb = commonsThumb,
+                                    al = place?.toWire(),
                                 ),
                         ),
                     ),
@@ -9611,7 +9632,8 @@ class MeshManager(
                 // Local only, never framed: the frame reads the declared pair alone (ADR 2026-10.t2h6).
                 draftTranslatedFrom = draftTranslatedFrom,
             ).withReply(replyTo)
-                .withVideo(attachment?.video),
+                .withVideo(attachment?.video)
+                .withAlbum(place),
             sig = wire.sig,
             signed = wire.signed,
         )

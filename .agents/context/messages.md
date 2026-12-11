@@ -325,6 +325,23 @@ lines.
   picture's spinner starts settled under `LocalInspectionMode`. Tests: `BubbleMediaTest`, `BorderlessMediaBubbleTest`,
   the `MessageBubblePhoto*` (`MessageBubblePhotoScreenshot` among them) / `MessageBubbleVideo` / `MessageBubbleLinkCard`
   screenshots; `PreviewMedia` draws a picture at the shape its hash names (`preview-shot@216x485`).
+- **When touching photo albums — `ui/chat/AlbumBubble.kt` (`AlbumGrid`), `ui/chat/AlbumLayout.kt` (`albumGrid`,
+  `ALBUM_MAX_TILES`), `AlbumItem` / `threadItems`' album fold, `BubbleArm.Album`, `MessageBubble`'s `album`, `ChatRow.album`,
+  `FullscreenImage.pages` / `FullscreenImageViewer`'s pager, `ChatViewModel.attachMany` / `pendingAlbum` / `stageInAlbum` /
+  `removeFromAlbum` / `clearAlbum` / `routeAlbum`, `PhotoReview.Purpose.AlbumAttach`, the composer's `StagedAlbumStrip`,
+  `InboundPipeline.firstOfAlbum`, `NotificationLabels.album`, `R.plurals.chat_list_preview_album`, or
+  `BuildConfig.PHOTO_ALBUMS` / `-PphotoAlbums`:** READ ADR 2026-12.tpnz (the wire half is in `.agents/context/crypto.md`).
+  Several photos picked at once (up to `Album.MAX_PICK`, 10) go as one message per picture under one random album id, in
+  order; the caption, mentions, styles, languages and reply ride on the last. Videos are never tiles: a multiple pick
+  leaves them out, with a word. With Cover faces on, each still is reviewed in turn before it joins. The thread folds a
+  sender's adjacent rows sharing an id into one `AlbumItem`, keyed by sender and id and emitted once; the grid is shaped by
+  the album's count, not by what has landed, and stands on its last row (the caption's): its menu, reactions, quote and
+  time are that row's, and Delete removes every picture. Tiles are cropped, the one exception to ADR 2026-12.k5bq's whole
+  picture; the viewer swipes the held pictures whole. A jump, a highlight and read receipts treat the grid as every row in
+  it. One notification per album (its first picture to land says how many; a later one only for its caption), and the
+  chat list names a body-less album row "📷 N photos". Sending sits behind `-PphotoAlbums` (on in debug, off in release);
+  receiving and drawing are never gated. Tests: `ThreadItemsTest`'s album block, `AlbumLayoutTest`, `BubbleMediaTest`,
+  `ChatViewModelTest`'s album block, `InboundPipelineTest.anAlbumNotifiesOnceAndItsCaptionOnce`.
 - **When touching the sticker-pack import — `data/sticker/StickerPackContract`, `StickerPackImporter`
   (`StickerPackCaller.lineage`), `StickerPackRepository` (`StickerPackSource`, `StickerPackStore`, `Replaced`,
   `HeldStickerPack`, `PackStickerItem`), `StickerPackEntities.kt` (`sticker_packs`, `sticker_pack_items`),
@@ -407,7 +424,7 @@ lines.
   with lab phones attached).
 - **When touching `BlobDao.observeSizes`, `BlobRepository.observeSizes`, or `ChatViewModel`'s `heldHashes` /
   `heldSizes`:** READ ADR 2026-09.fjcw. The chat's one blob-table subscription is keyed to the window's
-  attachment hashes plus the staged one (`IN (:hashes)`, primary-key seeks), and an empty ask never builds a
+  attachment hashes plus the staged one and a staged album's (`IN (:hashes)`, primary-key seeks), and an empty ask never builds a
   query — don't bring back the whole-table `observeSizes()` or a second subscriber; Room invalidates per table,
   so either one re-runs on every blob write anywhere while a chat is open. Regression:
   `ChatViewModelTest.blobSizesAreAskedForTheWindowsAttachmentsAndTheStagedOneOnly`.

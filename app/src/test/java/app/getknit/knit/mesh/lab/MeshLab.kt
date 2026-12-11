@@ -64,6 +64,7 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.StatusNotices
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.peer.PeerPqKeysEntity
@@ -184,6 +185,7 @@ import app.getknit.knit.mesh.lora.meshcore.NusChannel
 import app.getknit.knit.mesh.lora.meshcore.NusDialResult
 import app.getknit.knit.mesh.lora.meshcore.meshcorePlane
 import app.getknit.knit.mesh.lora.node
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.EncEnvelope
@@ -3895,6 +3897,8 @@ class LabNode internal constructor(
         text: String = "",
         to: LabNode? = null,
         groupId: String? = null,
+        // The picture's place in an album (ADR 2026-12.tpnz), as the composer's album send tags each picture.
+        album: Album? = null,
     ): Boolean {
         val group = groupId?.let { checkNotNull(groups.find(it)) { "$name holds no group $it" }.toGroupInfo() }
         return spaced {
@@ -3905,6 +3909,7 @@ class LabNode internal constructor(
                 recipientId = to?.nodeId,
                 group = group,
                 replyTo = null,
+                album = album,
             )
         }
     }
@@ -4248,7 +4253,8 @@ class LabNode internal constructor(
             .observeNewestMessages(conversationId, MeshLab.WINDOW)
             .first()
             .filter { it.kind == MessageEntity.KIND_NORMAL && !it.pendingKey }
-            .map { it.id to it.body }
+            // A picture's album place rides beside its words (ADR 2026-12.tpnz), so a node that lost it fails the oracle.
+            .map { it.id to it.body + it.album()?.let { a -> " [album ${a.id} ${a.index}/${a.count}]" }.orEmpty() }
             .toSet()
 
     /**

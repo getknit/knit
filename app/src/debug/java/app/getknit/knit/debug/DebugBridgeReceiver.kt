@@ -74,6 +74,7 @@ import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.hiddenByFilter
 import app.getknit.knit.data.message.quoteHasAttachment
 import app.getknit.knit.data.message.quoteSnippet
@@ -157,6 +158,7 @@ import app.getknit.knit.mesh.power.BatterySaverState
 import app.getknit.knit.mesh.power.LOW_POWER_OFFERED
 import app.getknit.knit.mesh.power.LowPowerSource
 import app.getknit.knit.mesh.power.PowerStateSource
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.ReplyRef
@@ -1010,6 +1012,12 @@ class DebugBridgeReceiver :
         // `--ez forgeRaw true` sends a picture's bytes as they are, as a modified client would: no decode, no re-encode,
         // the sniffed image type as its mime. The sender's half of a receive-side decode trial (#399).
         val forgeRaw = intent.getBooleanExtra(EXTRA_FORGE_RAW, false)
+        val album =
+            intent.getStringExtra(EXTRA_ALBUM)?.let { spec ->
+                val parts = spec.split(',').mapNotNull { it.trim().toIntOrNull() }
+                parts.takeIf { it.size == 3 }?.let { (id, index, count) -> Album.of(id, index, count) }
+                    ?: return reply("error", "album wants <id>,<index>,<count> with 0 <= index < count, 2 <= count <= 16: $spec")
+            }
         val isRoom = Conversations.kindFor(conv) == ConversationKind.NEARBY
         // `--ez fit true` fits a photo to the relays' ticket `am` exactly as the composer does (ADR 2026-10.s3ep): the
         // same `FreeUploads.photoChunks`, the same `photoFitBytes`. Off by default, so every older script is unchanged.
@@ -1058,15 +1066,15 @@ class DebugBridgeReceiver :
         val sent =
             when (Conversations.kindFor(conv)) {
                 ConversationKind.NEARBY -> {
-                    mesh.sendChat(text, attachment = ingested, recipientId = null, group = null)
+                    mesh.sendChat(text, attachment = ingested, recipientId = null, group = null, album = album)
                 }
 
                 ConversationKind.DM -> {
-                    mesh.sendChat(text, attachment = ingested, recipientId = conv)
+                    mesh.sendChat(text, attachment = ingested, recipientId = conv, album = album)
                 }
 
                 ConversationKind.GROUP -> {
-                    groups.find(conv)?.let { mesh.sendChat(text, attachment = ingested, group = it.toGroupInfo()) }
+                    groups.find(conv)?.let { mesh.sendChat(text, attachment = ingested, group = it.toGroupInfo(), album = album) }
                 }
 
                 // The radio channel carries text only.
@@ -1080,7 +1088,7 @@ class DebugBridgeReceiver :
 
                 // Keyed and relay-only (ADR 2026-10.xhfr); false when the room is not joined or the seal failed.
                 ConversationKind.COMMONS -> {
-                    mesh.sendCommons(conv, text, emptyList(), replyTo = null, attachment = ingested)
+                    mesh.sendCommons(conv, text, emptyList(), replyTo = null, attachment = ingested, album = album)
                 }
             }
         return when (sent) {
@@ -1795,6 +1803,8 @@ class DebugBridgeReceiver :
                     .put("attachmentAnimated", m.attachmentAnimated)
                     // Read off the bytes as a sticker's shape (ADR 2026-11.rk6d): drawn without a bubble when alone.
                     .put("attachmentSticker", m.attachmentSticker)
+                    // The album the picture went in, as "<id>,<index>,<count>" (ADR 2026-12.tpnz); null when sent alone.
+                    .put("album", m.album()?.let { "${it.id},${it.index},${it.count}" } ?: JSONObject.NULL)
                     // The ThumbHash the message carried, by its length (ADR 2026-11.sv25): held in memory under the row's
                     // own sender, null when none came or the process has restarted since. A preview trial reads it
                     // non-null while attachmentHeld is false.
@@ -5995,6 +6005,9 @@ class DebugBridgeReceiver :
         const val EXTRA_VIDEO = "video"
         const val EXTRA_VOICE = "voice"
         const val EXTRA_FORGE_RAW = "forgeRaw"
+
+        // SENDIMG's album place (ADR 2026-12.tpnz): "<id>,<index>,<count>", sent as the composer tags each picture of an album.
+        const val EXTRA_ALBUM = "album"
         const val EXTRA_OUT = "out"
         const val EXTRA_COUNT = "count"
         const val EXTRA_FROM = "from"

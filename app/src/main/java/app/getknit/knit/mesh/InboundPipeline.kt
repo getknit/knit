@@ -45,6 +45,7 @@ import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.hiddenByFilter
 import app.getknit.knit.data.message.reactionSnippet
 import app.getknit.knit.data.message.videoInfo
+import app.getknit.knit.data.message.withAlbum
 import app.getknit.knit.data.message.withReply
 import app.getknit.knit.data.message.withVideo
 import app.getknit.knit.data.message.writtenBy
@@ -80,6 +81,7 @@ import app.getknit.knit.mesh.crypto.PresenceKeyPolicy
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
 import app.getknit.knit.mesh.crypto.ReadMask
 import app.getknit.knit.mesh.crypto.XeddsaVerify
+import app.getknit.knit.mesh.crypto.admittedAlbum
 import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
@@ -100,6 +102,7 @@ import app.getknit.knit.mesh.link.FileIntake
 import app.getknit.knit.mesh.link.LinkClaims
 import app.getknit.knit.mesh.lora.MeshtasticProto
 import app.getknit.knit.mesh.lora.OpenedDirect
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.AppUpdatePayload
 import app.getknit.knit.mesh.protocol.BadgeEntry
 import app.getknit.knit.mesh.protocol.BlobCancelContent
@@ -2826,6 +2829,8 @@ class InboundPipeline(
             // Nor a shell's thumb (ADR 2026-11.sv25): a sealed message's rides in its plaintext ([deliverChat] reads
             // `sealed.thumb`), and the cleartext half is a carrier's to write.
             thumb = null,
+            // Nor a shell's album tag (ADR 2026-12.tpnz): only the plaintext's, which its decoder already admitted.
+            al = plain.al,
         )
 
     /**
@@ -3958,7 +3963,7 @@ class InboundPipeline(
 
     /** Whether [plain] carries anything but words: an edit changes words only (ADR 2026-12.awwd). */
     private fun carriesAttachment(plain: MessageContent): Boolean =
-        with(plain) { listOf(attachmentHash, attachmentMime, attachmentKey, attachmentName, attachmentSize, video, thumb) }
+        with(plain) { listOf(attachmentHash, attachmentMime, attachmentKey, attachmentName, attachmentSize, video, thumb, al) }
             .any { it != null }
 
     /**
@@ -6699,8 +6704,9 @@ class InboundPipeline(
                 authorReads = DeclaredLangs.fromWire(content.lang, content.reads).reads,
             ).withReply(admitReply(content.replyTo))
                 .withMeshcoreQuote(meshcoreQuoted)
-        // Null when another sender's row landed between the read above and the persist: the same refusal, after it.
-        val stored = persistQuoted(built.withVideo(video), isNew, me, conversationId, persist)
+        // Null when another sender's row landed between the read above and the persist: the same refusal, after it. The
+        // album a picture went in rides the row ([albumOf]).
+        val stored = persistQuoted(built.withVideo(video).withAlbum(albumOf(content)), isNew, me, conversationId, persist)
         if (stored == null) {
             // Or a sibling copy from the same sender committed first (persistWithInlineAcks): it saved, showed and acked.
             if (heldByAnother(messages.senderOf(env.id), env.senderId)) metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
@@ -6806,6 +6812,10 @@ class InboundPipeline(
         origin: MeshPostOrigin?,
     ) {
         val (shown, fileName) = notificationSubject(content, sealed, video)
+        // One line per album (ADR 2026-12.tpnz): its first picture to land says how many it holds, and a later one notifies
+        // only for its caption. Keyed under the sender, so another sender's id never silences this one's album.
+        val album = albumOf(content)
+        if (album != null && !firstOfAlbum(env.senderId, album) && content.body.isBlank()) return
         if (isAccepted(conversationId, me)) {
             // A heard post sits in our sender column by convention: its origin, not the sender test, says it is not ours.
             val othersWords = env.senderId != me || origin != null
@@ -6820,6 +6830,27 @@ class InboundPipeline(
             notifyPendingRequests(me)
         }
     }
+
+    /**
+     * The album [content]'s picture went in, only when its tag is well formed beside a picture (ADR 2026-12.tpnz): a sealed
+     * message's from its plaintext ([plaintextContent]), a room or commons post's from the post. A drawing hint keyed under
+     * its sender alone, so it never joins another sender's album.
+     */
+    private fun albumOf(content: ChatContent): Album? =
+        Album.ofWire(admittedAlbum(content.al, content.attachmentHash, content.attachmentMime))
+
+    // The albums a notification already named, by sender and id (ADR 2026-12.tpnz): memory only, so a restart costs at
+    // most one more line for an album still landing. Bounded, oldest out.
+    private val albumsNotified =
+        object : LinkedHashMap<String, Unit>(ALBUMS_NOTIFIED_MAX, LOAD_FACTOR, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean = size > ALBUMS_NOTIFIED_MAX
+        }
+
+    /** Whether [album] from [senderId] has not been notified yet, marking it so. */
+    private fun firstOfAlbum(
+        senderId: String,
+        album: Album,
+    ): Boolean = synchronized(albumsNotified) { albumsNotified.put("$senderId/${album.id}", Unit) == null }
 
     /**
      * The declared size and video description a delivered message carries (ADR 2026-10.hmfe): a sealed frame's from
@@ -7538,7 +7569,9 @@ class InboundPipeline(
         fileName: String?,
         labels: NotificationLabels,
     ): String =
-        attachmentLabel(content.attachmentHash, content.attachmentMime, fileName, video = content.video != null, labels)
+        // A picture sent in an album is named by its album (ADR 2026-12.tpnz), as the chat list names it.
+        albumOf(content)?.let { labels.album(it.count) }
+            ?: attachmentLabel(content.attachmentHash, content.attachmentMime, fileName, video = content.video != null, labels)
             ?: content.body
 
     /**
@@ -8836,6 +8869,11 @@ class InboundPipeline(
     internal companion object {
         /** How many of our own queued MeshCore reactions' keys [noteOwnMeshcoreReaction] keeps: hours of the 30 s floor. */
         private const val OWN_MESHCORE_REACTIONS_MAX = 64
+
+        /** How many albums' first notification [firstOfAlbum] remembers: far more than land at once. */
+        private const val ALBUMS_NOTIFIED_MAX = 256
+
+        private const val LOAD_FACTOR = 0.75f
 
         /** An Ed25519 signature's length: a `pqkeys` frame's `kem.sig` (the pqxdh contract §4, step 3). */
         private const val ED25519_SIG_BYTES = 64

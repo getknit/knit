@@ -106,6 +106,9 @@ class BubbleMediaTest {
     @Test
     fun theArmFollowsTheBubblesOrder() {
         assertEquals(BubbleArm.None, bubbleArmOf(row(hash = null), sticker = false, arriving = false))
+        // An album's grid comes first (ADR 2026-12.tpnz): each tile draws its own picture's tap card, sticker shape or arrival.
+        assertEquals(BubbleArm.Album, bubbleArmOf(row(awaitsTap = true, size = 9_000_000L), sticker = true, arriving = false, album = true))
+        assertTrue(BubbleArm.Album.bleeds)
         assertEquals(BubbleArm.Photo, bubbleArmOf(row(), sticker = false, arriving = false))
         assertEquals(BubbleArm.Sticker, bubbleArmOf(row(mime = "image/webp"), sticker = true, arriving = false))
         assertEquals(BubbleArm.Voice, bubbleArmOf(row(mime = VoiceAudio.MIME), sticker = false, arriving = false))

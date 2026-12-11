@@ -987,6 +987,20 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v44 → v45 (ADR 2026-12.tpnz): photo albums. `messages` gains the album a picture was sent in: its id, its place and
+     * how many it holds. Null on arrival: nothing before this build was sent in one. The SQL must stay byte-equivalent to
+     * what Room generates for `app/schemas/**/45.json`.
+     */
+    val MIGRATION_44_45 =
+        object : Migration(44, 45) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `albumId` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `albumIndex` INTEGER DEFAULT NULL")
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `albumCount` INTEGER DEFAULT NULL")
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -1033,5 +1047,6 @@ object KnitMigrations {
             MIGRATION_41_42,
             MIGRATION_42_43,
             MIGRATION_43_44,
+            MIGRATION_44_45,
         )
 }

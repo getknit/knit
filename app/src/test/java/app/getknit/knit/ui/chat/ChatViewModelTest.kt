@@ -94,6 +94,7 @@ import app.getknit.knit.mesh.lora.LoraFacts
 import app.getknit.knit.mesh.lora.LoraPlane
 import app.getknit.knit.mesh.lora.PublicPostPolicy
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.LinkCard
@@ -4328,6 +4329,121 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             assertEquals(ingested, vm.pendingAttachment.value)
+        }
+
+    // --- Photo albums (ADR 2026-12.tpnz) ---
+
+    private fun pickedPictures(count: Int): List<Uri> =
+        List(count) { i ->
+            val uri = Uri.parse("content://images/album-$i")
+            coEvery { attachments.ingest(uri, any()) } returns
+                AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash = "a$i", mime = "image/jpeg"), flagged = false)
+            uri
+        }
+
+    /** A multiple pick stages its pictures as one album, in the order picked; one left goes back to being a single photo. */
+    @Test
+    fun aMultiplePickStagesAnAlbumAndOneLeftIsASinglePhotoAgain() =
+        runTest {
+            val vm = vm("bob")
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+            assertEquals(listOf("a0", "a1", "a2"), vm.pendingAlbum.value.map { it.hash })
+            assertNull(vm.pendingAttachment.value)
+
+            vm.removeFromAlbum("a1")
+            advanceUntilIdle()
+            assertEquals(listOf("a0", "a2"), vm.pendingAlbum.value.map { it.hash })
+            coVerify { blobs.deleteIfUnreferenced("a1") }
+            vm.removeFromAlbum("a0")
+            advanceUntilIdle()
+            assertTrue(vm.pendingAlbum.value.isEmpty())
+            assertEquals("a2", vm.pendingAttachment.value?.hash)
+        }
+
+    /** A photo already staged on its own joins the album; past ten the rest are let go, with a word. */
+    @Test
+    fun aStagedPhotoJoinsTheAlbumAndTheAlbumStopsAtTen() =
+        runTest {
+            val vm = vm("bob")
+            val picked = pickedPictures(12)
+            vm.attach(picked.first())
+            advanceUntilIdle()
+            assertEquals("a0", vm.pendingAttachment.value?.hash)
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.attachMany(picked.drop(1))
+            advanceUntilIdle()
+
+            assertEquals(List(Album.MAX_PICK) { "a$it" }, vm.pendingAlbum.value.map { it.hash })
+            assertNull(vm.pendingAttachment.value)
+            assertEquals(R.string.chat_album_full, said.await())
+            coVerify { blobs.deleteIfUnreferenced("a10") }
+            coVerify { blobs.deleteIfUnreferenced("a11") }
+        }
+
+    /** A video in a multiple pick is left out with a word: it is sent on its own, never as a tile. */
+    @Test
+    fun aVideoInAMultiplePickIsLeftOut() =
+        runTest {
+            val vm = vm("bob")
+            val (photos, video) = pickedPictures(2) to Uri.parse("content://videos/1")
+            coEvery { attachments.isVideo(video) } returns true
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.attachMany(photos + video)
+            advanceUntilIdle()
+
+            assertEquals(R.string.chat_album_videos_left_out, said.await())
+            assertEquals(listOf("a0", "a1"), vm.pendingAlbum.value.map { it.hash })
+            coVerify(exactly = 0) { attachments.ingest(video, any()) }
+        }
+
+    /**
+     * Sending an album sends one message per picture, in order, under one album id, with the caption, its mentions and the
+     * reply on the last alone; the composer is clear after.
+     */
+    @Test
+    fun anAlbumSendsOneMessagePerPictureWithTheCaptionOnTheLast() =
+        runTest {
+            val vm = vm("bob")
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+            val reply = ReplyRef(messageId = "m1", authorId = "bob", author = "Bob", snippet = "where?")
+
+            vm.send("the beach", mentions = listOf(Mention("bob", "Bob")), replyTo = reply)
+            advanceUntilIdle()
+
+            val sent = mesh.sentChats
+            assertEquals(listOf("a0", "a1", "a2"), sent.map { it.attachment?.hash })
+            assertEquals(listOf("", "", "the beach"), sent.map { it.text })
+            assertEquals(listOf(0, 1, 2), sent.map { it.album?.index })
+            assertTrue(sent.all { it.album?.count == 3 })
+            assertEquals(1, sent.map { it.album?.id }.toSet().size)
+            assertEquals(listOf(null, null, "m1"), sent.map { it.replyTo?.messageId })
+            assertEquals(listOf(0, 0, 1), sent.map { it.mentions.size })
+            assertTrue(vm.pendingAlbum.value.isEmpty())
+            assertNull(vm.pendingAttachment.value)
+        }
+
+    /**
+     * A refusal part way through an album (the room's filter refusing the caption on the last picture) keeps only the
+     * pictures not yet sent staged: the ones already away are never staged again, so a retry cannot send them twice.
+     */
+    @Test
+    fun aRefusalPartWayKeepsOnlyTheUnsentPicturesStaged() =
+        runTest {
+            mesh.sendChatResults.addAll(listOf(true, true, false))
+            val vm = vm("bob")
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("caption")
+            advanceUntilIdle()
+
+            assertEquals(3, mesh.sentChats.size)
+            assertEquals("a2", vm.pendingAttachment.value?.hash)
+            assertTrue(vm.pendingAlbum.value.isEmpty())
         }
 
     @Test

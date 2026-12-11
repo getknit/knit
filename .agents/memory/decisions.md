@@ -364,4 +364,5 @@ carries; never renumber an old one.
 | [2026-12.mkne](decisions/2026-12-mkne-a-lora-trunk-joins-two-pockets.md) | a LoRa trunk joins two pockets, and the operator answers for the band | lora, mesh, airtime, custody |
 | [2026-12.p57z](decisions/2026-12-p57z-a-pair-holds-a-set-of-dm-sessions.md) | a pair holds a set of DM sessions, and adding one never destroys another | crypto, pfs, recovery, wire, interop |
 | [2026-12.qu5z](decisions/2026-12-qu5z-knit-runs-its-own-f-droid-binary-repository-at-fdroid-getknit-app.md) | Knit runs its own F-Droid binary repository at fdroid.getknit.app | release, fdroid, signing, distribution |
+| [2026-12.tpnz](decisions/2026-12-tpnz-photo-albums.md) | Photo albums: one message per picture, tagged | messages, wire |
 | [2026-12.xhy9](decisions/2026-12-xhy9-sticker-packs-come-from-other-apps-through-a-consented-import.md) | Sticker packs come from other apps through a consented import | attachments, ui, distribution |

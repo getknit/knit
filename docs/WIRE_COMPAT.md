@@ -1177,6 +1177,36 @@ never the cleartext shell. Custody and the spool need nothing: a sealed `chat` i
 *Metadata cost:* none beyond a reply's: the seal hides that the reply is an edit. The iOS port reading `ed`, then
 emitting it, is owed (paired).
 
+**Precedent — an album is a tag on each picture (`MessageContent.al` / `ChatContent.al` under `"al"`, `MessageContentV2`
+label 23, ADR 2026-12.tpnz).** Several photos picked at once go as one ordinary message per picture, each carrying the same
+five-byte tag: a 4-byte album id (random per album, big-endian), then one byte with the picture's index in its high nibble
+and `count - 1` in its low one. A receiver folds a sender's rows sharing an id into one grid; the caption, reply and
+mentions ride on the last picture. Not one message holding several attachments: custody, the blob exchange, screening,
+Cover faces, ThumbHash, LoRa references and receipts are all per message and per blob, and an older build — and knit-ios
+before its mirror — would show the first picture and lose the rest; with a tag per picture it shows every picture as its
+own bubble. Not a capability bit, for the same reason. Not a client-side guess from timing alone: the mesh delivers out of
+order and two separate sends seconds apart would merge. Rule 1: nullable and absent unless set, so a picture sent alone,
+and every other message, is the bytes it was in both sealed layouts and in a room post, pinned by hand-written hex in
+`MessageContentTest`. A byte string forever: any length decodes, and `MessageContent.normalized` (and room delivery,
+through `admittedAlbum`) keeps it only when it is exactly five bytes naming an index inside a count of 2–16 beside an image
+attachment; anything else is dropped alone, never the message. A wrong CBOR type fails the content's decode as `"th"`
+does. A sealed message's tag is read off its plaintext only, never the shell. It is a drawing hint, never a trust,
+routing, custody or download input, and a receiver compares ids only within one sender's rows, so a forged tag can only
+rearrange its own sender's pictures. `MessageEntity.sealedContent` maps it from the row's `albumId` / `albumIndex` /
+`albumCount` (DB v45), so every re-seal keeps it, and the LoRa compact copy keeps it too (seven bytes, never shed), so a
+compact copy that lands first stores the same place. `vectors/wire-v1.json` gained `messageContentAlbum`,
+`messageContentV2Album` and `chatContentAlbum`, and nothing moved. *Byte cost:*
+
+| Form | Bytes over the same picture sent alone |
+|---|---|
+| `al` (label 23 + a 5-byte string), compact | 7 B |
+| `al` (key `"al"` + a 5-byte string), named or room | 9 B |
+| A picture sent alone, or any other message | 0 B |
+
+*Metadata cost:* in the room, a listener learns which posts one person sent together, which their timing already told.
+Sealed, nothing: the tag is inside the seal. The id is drawn fresh per album from `SecureRandom`, so it links nothing across
+albums. The iOS port reading `al` and drawing the grid, then emitting it, is owed (paired).
+
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that
 tests the version (`InboundPipeline.decryptAndDeliver`, `MeshManager`'s inline-ack give-back,

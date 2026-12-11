@@ -221,6 +221,18 @@
     <string name="chat_link_staged_desc">Prévia do link: %1$s, %2$s. Toque no X para enviar sem ela</string>
     <string name="chat_view_photo">Ver foto</string>
     <string name="chat_image_viewer_desc">Foto</string>
+    <string name="chat_album_page">%1$d de %2$d</string>
+    <string name="chat_album_more">+%1$d</string>
+    <plurals name="chat_album_desc">
+        <item quantity="one">Álbum com %d foto</item>
+        <item quantity="many">Álbum com %d fotos</item>
+        <item quantity="other">Álbum com %d fotos</item>
+    </plurals>
+    <string name="chat_album_photo_waiting">A foto ainda está chegando</string>
+    <string name="chat_album_remove_photo">Remover foto</string>
+    <string name="chat_album_add_photos">Adicionar fotos</string>
+    <string name="chat_album_videos_left_out">Vídeos são enviados um de cada vez, então os que você escolheu ficaram de fora</string>
+    <string name="chat_album_full">Você pode enviar até 10 fotos de uma vez</string>
     <string name="chat_image_saved">Salva em Pictures/Knit</string>
     <string name="chat_image_save_failed">Não foi possível salvar a imagem</string>
     <string name="chat_image_capture_failed">Não foi possível anexar essa foto</string>
@@ -949,6 +961,11 @@
     <string name="chat_list_preview_photo">📷 Foto</string>
     <string name="chat_list_preview_video">🎬 Vídeo</string>
     <string name="chat_list_preview_gif">🎞️ GIF</string>
+    <plurals name="chat_list_preview_album">
+        <item quantity="one">📷 %d foto</item>
+        <item quantity="many">📷 %d fotos</item>
+        <item quantity="other">📷 %d fotos</item>
+    </plurals>
     <string name="chat_list_preview_sticker">🏷️ Figurinha</string>
     <string name="chat_list_preview_voice">🎤 Mensagem de voz</string>
     <string name="chat_list_preview_file">📎 %1$s</string>

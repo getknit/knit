@@ -34,6 +34,7 @@ import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MissingAttachment
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.replyRef
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.peer.PeerAdvertised
@@ -85,6 +86,7 @@ import app.getknit.knit.mesh.lora.LoraDirectRouter
 import app.getknit.knit.mesh.lora.LoraDirectSink
 import app.getknit.knit.mesh.lora.LoraSizeHint
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BlobReqContent
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.CallPayload
@@ -4464,6 +4466,46 @@ class MeshManagerTest {
             assertNull(room.enc)
             assertEquals("card-plain", room.attachmentHash)
             assertEquals(LinkPreviewBlob.MIME, room.attachmentMime)
+        }
+
+    /**
+     * A picture sent in an album (ADR 2026-12.tpnz): the DM seals its tag (never on the shell) and our row keeps the place,
+     * the room post carries it in the clear and signed, and a non-picture sent with one goes as sent alone.
+     */
+    @Test
+    fun aPictureInAnAlbumSealsItsTagAndKeepsItsPlaceAndAnythingElseGoesAlone() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pin(rig.bob)
+            coEvery { rig.blobs.bytes("photo-plain") } returns ByteArray(64) { it.toByte() }
+            val photo = AttachmentStore.Ingested(hash = "photo-plain", mime = "image/jpeg")
+            val place = checkNotNull(Album.of(id = 1234, index = 2, count = 3))
+
+            assertTrue(rig.manager.sendChat("", attachment = photo, recipientId = rig.bob.nodeId, album = place))
+            advanceUntilIdle()
+            val frame = rig.sentChatFrames().single()
+            val dm = WireCodec.decodePayload<ChatContent>(frame.payload)!!
+            assertNull("the tag never rides the cleartext shell", dm.al)
+            val opened =
+                rig.bob.crypto.open(
+                    dm.enc!!,
+                    MessageCrypto.header(frame.id, rig.me.nodeId, frame.sentAt, rig.bob.nodeId),
+                    rig.bob.nodeId,
+                )!!
+            assertEquals(place, Album.ofWire(opened.al))
+            assertEquals(place, rig.saved.last().album())
+
+            assertTrue(rig.manager.sendChat("", attachment = photo, album = place))
+            advanceUntilIdle()
+            val room = WireCodec.decodePayload<ChatContent>(rig.sentChatFrames().last().payload)!!
+            assertEquals(place, Album.ofWire(room.al))
+            assertEquals(place, rig.saved.last().album())
+
+            val voice = AttachmentStore.Ingested(hash = "photo-plain", mime = "audio/ogg")
+            assertTrue(rig.manager.sendChat("", attachment = voice, album = place))
+            advanceUntilIdle()
+            assertNull(WireCodec.decodePayload<ChatContent>(rig.sentChatFrames().last().payload)!!.al)
+            assertNull(rig.saved.last().albumId)
         }
 
     @Test

@@ -316,6 +316,14 @@ data class ChatContent(
     @SerialName("th")
     @ByteString
     val thumb: Thumb? = null,
+    // A room or commons picture's album tag (additive; ADR 2026-12.tpnz): one CBOR byte string of five bytes under "al",
+    // left off on a picture posted alone, so every other post is the bytes it was before the field; signed with the rest of
+    // the post. A byte string forever. Room and commons only, as [thumb]: a sealed frame's shell never sets it (it rides
+    // sealed in `MessageContent.al`), and `plaintextContent` never reads it off one. Any length decodes ([AlbumTag] wraps
+    // what came); delivery keeps it only when it is a well-formed tag beside an image the room admits.
+    @SerialName("al")
+    @ByteString
+    val al: AlbumTag? = null,
 )
 
 /**

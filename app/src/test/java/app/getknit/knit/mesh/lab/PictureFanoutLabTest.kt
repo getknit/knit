@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -231,6 +232,39 @@ class PictureFanoutLabTest {
             alice.transport.releaseFiles(bob.transport)
             lab.assertConverged(listOf(alice, bob, carol), atLeast = 2) { groupId }
             assertEquals("Bob was fed once", 1, alice.filesTo(bob, hash))
+        }
+
+    /**
+     * A group member two hops from the author, behind a carrier (#406). The order is pinned: Alice's file to Bob is held
+     * until Carol has asked Bob and Bob has handled that ask without the bytes. Bob does not serve an ask that came before
+     * his copy (ADR 2026-09.4tx5), so Carol's picture waits for her next re-ask, a 60 s round past the lab's await.
+     */
+    @Test
+    @Ignore("#406: a carrier never serves an ask that beat its own copy, so a member two hops out waits for its 60 s re-ask")
+    fun aGroupPictureReachesAMemberTwoHopsOutThroughItsCarrier() =
+        runBlocking {
+            val alice = lab.node("alice").apply { setDisplayName("Alice") }
+            val bob = lab.node("bob").apply { setDisplayName("Bob") }
+            val carol = lab.node("carol").apply { setDisplayName("Carol") }
+            lab.linkAll(alice to bob, bob to carol)
+            lab.awaitAcquainted(alice, bob, carol)
+            lab.befriend(alice, bob, carol)
+            val groupId = alice.createGroup(bob, carol)
+            assertTrue(alice.sendGroup(groupId, "founded"))
+            lab.assertConverged(listOf(alice, bob, carol), atLeast = 1) { groupId }
+
+            alice.transport.holdFiles(bob.transport) // Bob reads the header and waits on the bytes
+            val asksAtBob = bob.metrics.files().blobAsksHandled
+            assertTrue(alice.sendImage(Random(406).nextBytes(4_096), "two hops out", groupId = groupId))
+            val id = alice.ownMessageId(groupId, "two hops out")
+            val hash = checkNotNull(alice.attachmentHash(groupId, id))
+            lab.await(1) { alice.transport.heldFiles(bob.transport).count { it == hash } }
+            // Carol asks Bob, the hop the frame came from, and Bob handles that ask while he lacks the bytes.
+            lab.await(1) { carol.asksFor(hash).size }
+            lab.await(1) { if (bob.metrics.files().blobAsksHandled > asksAtBob) 1 else 0 }
+
+            alice.transport.releaseFiles(bob.transport)
+            lab.assertConverged(listOf(alice, bob, carol), atLeast = 2) { groupId }
         }
 
     private companion object {

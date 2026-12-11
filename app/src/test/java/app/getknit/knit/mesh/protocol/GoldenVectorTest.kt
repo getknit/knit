@@ -1056,6 +1056,36 @@ class GoldenVectorTest {
                         thumb = TestThumbs.LARGEST,
                     ),
                 ),
+            // A picture sent in an album (ADR 2026-12.tpnz): `al`, five raw bytes — the album's id big-endian, then the index in
+            // the high nibble and `count - 1` in the low one. Label 23 in the compact (v3 DM) layout, "al" in the named one a
+            // group seals and in a room post. Every fixture above stays byte-identical: the field is absent unless set.
+            "messageContentAlbum" to
+                MessageContent(
+                    body = "",
+                    attachmentHash = hex(bytes(32, 4)),
+                    attachmentMime = "image/webp",
+                    attachmentKey = b64(bytes(32, 5)),
+                    al = checkNotNull(Album.of(id = 0x5eed0a1b, index = 2, count = 4)).toWire(),
+                ).encode(),
+            "messageContentV2Album" to
+                compact(
+                    MessageContent(
+                        body = "",
+                        attachmentHash = hex(bytes(32, 4)),
+                        attachmentMime = "image/webp",
+                        attachmentKey = b64(bytes(32, 5)),
+                        al = checkNotNull(Album.of(id = 0x5eed0a1b, index = 2, count = 4)).toWire(),
+                    ),
+                ),
+            "chatContentAlbum" to
+                WireCodec.encodePayload(
+                    ChatContent(
+                        body = "beach",
+                        attachmentHash = hex(bytes(32, 4)),
+                        attachmentMime = "image/jpeg",
+                        al = checkNotNull(Album.of(id = 0x5eed0a1b, index = 3, count = 4)).toWire(),
+                    ),
+                ),
             // A key request carrying post-quantum asks (ADR 2026-11.d97g, the pqxdh contract §5): `pq` after `nodeIds`, each
             // want a node id and the lowest `pqkeys` version that answers it; `nodeIds` still written, empty. The pq-less
             // "keyReqContent" above stays byte-identical: the field is absent unless set.

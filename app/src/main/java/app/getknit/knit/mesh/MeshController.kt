@@ -2,6 +2,7 @@ package app.getknit.knit.mesh
 
 import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.GroupInfo
 import app.getknit.knit.mesh.protocol.Mention
@@ -232,6 +233,10 @@ interface MeshController {
      * [frameId] is the message's id when the caller minted it ([app.getknit.knit.mesh.protocol.FrameId.new]) so it
      * knows the row it will read back — the debug USB control's `send` — and is minted here when null. It must be a
      * canonical frame id this phone minted for this send, never one a peer or a host chose.
+     *
+     * [album] is this picture's place in the album one pick sent (ADR 2026-12.tpnz): each picture is its own message,
+     * sent in index order, and the tag rides with it (sealed, or cleartext in the room) only beside an image attachment;
+     * null for anything sent alone.
      */
     suspend fun sendChat(
         text: String,
@@ -244,6 +249,7 @@ interface MeshController {
         declared: DeclaredLangs = DeclaredLangs.NONE,
         draftTranslatedFrom: String? = null,
         frameId: String? = null,
+        album: Album? = null,
     ): Boolean
 
     /**
@@ -278,7 +284,7 @@ interface MeshController {
      * to the Internet plane for the one relay that runs the room — never the radios. An [attachment] goes key-less,
      * its bytes sealed under the room's key chunk by chunk (§4.5) and pushed by the room's own pass. False when the
      * room is not one this device has joined. [styles], [declared] and [draftTranslatedFrom] as [sendChat] takes them,
-     * [styles] indexed against [text].
+     * [styles] indexed against [text]. [album] as [sendChat] takes it.
      */
     suspend fun sendCommons(
         conversationId: String,
@@ -290,6 +296,7 @@ interface MeshController {
         declared: DeclaredLangs = DeclaredLangs.NONE,
         draftTranslatedFrom: String? = null,
         frameId: String? = null,
+        album: Album? = null,
     ): Boolean = false
 
     /**

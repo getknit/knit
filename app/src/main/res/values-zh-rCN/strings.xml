@@ -207,6 +207,16 @@
     <string name="chat_link_staged_desc">链接预览：%1$s，%2$s。轻点叉号即可不带预览发送</string>
     <string name="chat_view_photo">查看照片</string>
     <string name="chat_image_viewer_desc">照片</string>
+    <string name="chat_album_page">第 %1$d 张，共 %2$d 张</string>
+    <string name="chat_album_more">+%1$d</string>
+    <plurals name="chat_album_desc">
+        <item quantity="other">相册，共 %d 张照片</item>
+    </plurals>
+    <string name="chat_album_photo_waiting">照片仍在传送中</string>
+    <string name="chat_album_remove_photo">移除照片</string>
+    <string name="chat_album_add_photos">添加照片</string>
+    <string name="chat_album_videos_left_out">视频只能逐个发送，你选的视频没有加入</string>
+    <string name="chat_album_full">一次最多可发送 10 张照片</string>
     <string name="chat_image_saved">已保存到 Pictures/Knit</string>
     <string name="chat_image_save_failed">无法保存图片</string>
     <string name="chat_image_capture_failed">无法添加这张照片</string>
@@ -911,6 +921,9 @@
     <string name="chat_list_preview_photo">📷 照片</string>
     <string name="chat_list_preview_video">🎬 视频</string>
     <string name="chat_list_preview_gif">🎞️ GIF</string>
+    <plurals name="chat_list_preview_album">
+        <item quantity="other">📷 %d 张照片</item>
+    </plurals>
     <string name="chat_list_preview_sticker">🏷️ 贴纸</string>
     <string name="chat_list_preview_voice">🎤 语音消息</string>
     <string name="chat_list_preview_file">📎 %1$s</string>

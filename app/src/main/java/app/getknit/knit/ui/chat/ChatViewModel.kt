@@ -61,6 +61,7 @@ import app.getknit.knit.data.message.PeerRename
 import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.TransferRecord
 import app.getknit.knit.data.message.UpdateRequestRecord
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.groupFaces
 import app.getknit.knit.data.message.groupTitle
 import app.getknit.knit.data.message.hiddenByFilter
@@ -125,6 +126,7 @@ import app.getknit.knit.mesh.lora.PublicPostPolicy
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreHandle
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreTraits
 import app.getknit.knit.mesh.meshNodeLabel
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.DeclaredLangs
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
@@ -202,6 +204,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.security.SecureRandom
 import java.util.Locale
 
 /** How far a received quote could be checked against the original it names (ADR 2026-10.gpa3). */
@@ -521,6 +524,9 @@ data class ChatRow(
     val editId: String? = null,
     // Our own message that [EditRules.canEdit] allows editing as the window was folded; the send side checks again.
     val editable: Boolean = false,
+    // The album this picture was sent in (ADR 2026-12.tpnz): the thread folds a sender's rows naming one id into one grid
+    // (`threadItems`). Null for anything sent alone, and for a picture drawn as a sticker, which is never a grid's tile.
+    val album: Album? = null,
 ) {
     /**
      * Drawn as a sticker, without a bubble (ADR 2026-11.rk6d): the attachment has a sticker's shape, its bytes are here
@@ -996,6 +1002,21 @@ class ChatViewModel(
     private val _pendingAttachment = MutableStateFlow<AttachmentStore.Ingested?>(null)
     val pendingAttachment: StateFlow<AttachmentStore.Ingested?> = _pendingAttachment.asStateFlow()
 
+    /**
+     * The pictures staged as one album (ADR 2026-12.tpnz), in the order they will go: two or more, and empty otherwise.
+     * While it holds any, [pendingAttachment] holds none: a picture already staged joins the album, and an album that
+     * drops to one picture goes back to being that one picture.
+     */
+    private val _pendingAlbum = MutableStateFlow<List<AttachmentStore.Ingested>>(emptyList())
+    val pendingAlbum: StateFlow<List<AttachmentStore.Ingested>> = _pendingAlbum.asStateFlow()
+
+    // The picks still waiting on the Cover faces review, opened one at a time; each joins the album once it is covered.
+    private val albumReviews = ArrayDeque<Uri>()
+
+    // Where a sent album's id comes from: unpredictable, so the id a room post carries in the clear says nothing about the
+    // sender's other albums or this phone (ADR 2026-12.tpnz).
+    private val albumIds = SecureRandom()
+
     /** The composer's text as typed, fed by the screen so a link in it can grow a card. */
     private val draft = MutableStateFlow("")
 
@@ -1451,7 +1472,9 @@ class ChatViewModel(
         combine(
             windowed.filterNotNull().map { window -> window.messages.mapNotNull { it.attachmentHash }.toSet() },
             _pendingAttachment.map { it?.hash },
-        ) { window, staged -> if (staged == null) window else window + staged }.distinctUntilChanged()
+            // An album's staged pictures, as the one staged picture is (ADR 2026-12.tpnz).
+            _pendingAlbum.map { album -> album.map { it.hash } },
+        ) { window, staged, album -> window + listOfNotNull(staged) + album }.distinctUntilChanged()
 
     /**
      * Hash → held byte length for [heldHashes]. **The screen's only subscription to the blobs table** — the
@@ -2135,6 +2158,7 @@ class ChatViewModel(
                                 AttachmentWait.Nearby
                             },
                         linkCard = linkCardFor(m, cards),
+                        album = m.album()?.takeIf { !m.attachmentSticker && m.kind == MessageEntity.KIND_NORMAL },
                         location = GeoUri.find(m.body),
                         mentions = received,
                         styledMentions =
@@ -2829,8 +2853,8 @@ class ChatViewModel(
                 draft.map(LinkPreviewPolicy::firstEligible),
                 draftEpoch,
                 linkPreviews.online,
-                // Whether the one attachment slot is free: clearing a staged photo re-arms the link under it.
-                _pendingAttachment.map { it == null },
+                // Whether the one attachment slot is free: clearing a staged photo or album re-arms the link under it.
+                combine(_pendingAttachment, _pendingAlbum) { single, album -> single == null && album.isEmpty() },
             ) { url, epoch, online, free -> DraftKey(url, epoch, online, free) }
                 .distinctUntilChanged()
                 .debounce(PREVIEW_DEBOUNCE_MS)
@@ -2870,6 +2894,8 @@ class ChatViewModel(
      */
     private suspend fun attachmentForSend(body: String): AttachmentStore.Ingested? {
         _pendingAttachment.value?.let { return it }
+        // An album's pictures carry no card: the link stays a link in the caption.
+        if (_pendingAlbum.value.isNotEmpty()) return null
         val url = LinkPreviewPolicy.firstEligible(body) ?: return null
         withTimeoutOrNull(SEND_CARD_HOLD_MS) {
             if (_linkPreviewLoading.value) {
@@ -2888,6 +2914,7 @@ class ChatViewModel(
         online: Boolean,
     ): Boolean =
         staged == null &&
+            _pendingAlbum.value.isEmpty() &&
             !_linkPreviewLoading.value &&
             url != dismissedUrl &&
             url !in failedUrls &&
@@ -3354,7 +3381,7 @@ class ChatViewModel(
         val whole = text.trim()
         val trimmed = whole.clampToUtf16(TextLimits.MESSAGE)
         val staged = _stagedLocation.value
-        if (trimmed.isEmpty() && _pendingAttachment.value == null && staged == null) return
+        if (trimmed.isEmpty() && nothingStaged() && staged == null) return
         // A room its relay no longer runs takes nothing: a post would sit in the outbox of a scope we stopped
         // subscribing. The screen draws no composer there; this covers a send already in flight past it.
         if (state.value.commonsStale) return
@@ -3390,7 +3417,7 @@ class ChatViewModel(
                 }
                 val declared = declaredFor(translatedInto, typedIn)
                 val draftFrom = draftFromFor(translatedInto, translatedFrom)
-                val sent = route(body, attachmentForSend(body), mentions, outgoingReply, spans, declared, draftFrom)
+                val sent = routeDraft(body, mentions, outgoingReply, spans, declared, draftFrom)
                 // MeshManager applies block-on-send. Clear the input/attachment only once a message is
                 // accepted; a blocked message keeps the draft and surfaces a toast so the user can edit.
                 if (sent) {
@@ -3401,6 +3428,7 @@ class ChatViewModel(
                     // hash, so writing it here against the plaintext hash staged above would silently
                     // update no rows at all.
                     _pendingAttachment.value = null
+                    _pendingAlbum.value = emptyList()
                     // The position went with the message; nothing is listening any more.
                     clearLocation()
                     // The next draft starts clean: no dismissed link, no failed ones, and a card fetch still in
@@ -3482,6 +3510,7 @@ class ChatViewModel(
         styles: List<StyleSpan>,
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
+        album: Album? = null,
     ): Boolean {
         if (isCommons) {
             return meshManager.sendCommons(
@@ -3493,6 +3522,7 @@ class ChatViewModel(
                 styles = styles,
                 declared = declared,
                 draftTranslatedFrom = draftTranslatedFrom,
+                album = album,
             )
         }
         val group = if (isRoom) null else groups.find(conversationId)
@@ -3507,6 +3537,7 @@ class ChatViewModel(
                 styles = styles,
                 declared = declared,
                 draftTranslatedFrom = draftTranslatedFrom,
+                album = album,
             )
         }
         // Broadcast room -> no recipient; a DM thread is keyed by the peer's node id.
@@ -3520,7 +3551,63 @@ class ChatViewModel(
             styles = styles,
             declared = declared,
             draftTranslatedFrom = draftTranslatedFrom,
+            album = album,
         )
+    }
+
+    /** Whether the composer holds no attachment: no single one staged and no album (ADR 2026-12.tpnz). */
+    private fun nothingStaged(): Boolean = _pendingAttachment.value == null && _pendingAlbum.value.isEmpty()
+
+    /** Sends the draft: a staged album as its pictures ([routeAlbum]), else the one message [route] sends. */
+    private suspend fun routeDraft(
+        body: String,
+        mentions: List<Mention>,
+        replyTo: ReplyRef?,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): Boolean {
+        val album = _pendingAlbum.value
+        if (album.isNotEmpty()) return routeAlbum(album, body, mentions, replyTo, styles, declared, draftTranslatedFrom)
+        return route(body, attachmentForSend(body), mentions, replyTo, styles, declared, draftTranslatedFrom)
+    }
+
+    /**
+     * Sends [pictures] as one album (ADR 2026-12.tpnz): each its own message, in order, under one fresh album id, so the
+     * mesh carries, screens, fetches and acknowledges each picture as it does one sent alone. The caption, its mentions,
+     * formatting and languages and the reply ride on the last picture, where every receiver's grid reads them. True once
+     * every picture is away. A refusal part way (the Nearby room's filter on the caption, a commons left) keeps the
+     * pictures not yet sent staged, as a refused send keeps its draft.
+     */
+    private suspend fun routeAlbum(
+        pictures: List<AttachmentStore.Ingested>,
+        body: String,
+        mentions: List<Mention>,
+        replyTo: ReplyRef?,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): Boolean {
+        val id = albumIds.nextInt()
+        for ((index, picture) in pictures.withIndex()) {
+            val last = index == pictures.lastIndex
+            val sent =
+                route(
+                    body = if (last) body else "",
+                    attachment = picture,
+                    mentions = if (last) mentions else emptyList(),
+                    replyTo = if (last) replyTo else null,
+                    styles = if (last) styles else emptyList(),
+                    declared = if (last) declared else DeclaredLangs.NONE,
+                    draftTranslatedFrom = if (last) draftTranslatedFrom else null,
+                    album = Album.of(id, index, pictures.size),
+                )
+            if (!sent) {
+                settleAlbum(pictures.drop(index))
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -3903,6 +3990,116 @@ class ChatViewModel(
     }
 
     /**
+     * Stages the pictures a multiple pick returned as one album (ADR 2026-12.tpnz), each through the still door a single
+     * pick takes ([attachPicture]'s ingest and refusals), in the order picked. One URI is a single pick ([attach]). A URI
+     * [outsideUris] refuses is dropped as quietly as [attach] drops it. A video in the pick goes nowhere, with a word: a
+     * video is sent on its own ([attach]), never as a tile. Past [Album.MAX_PICK] staged pictures the rest are left out, with
+     * a word. With Cover faces on, each still opens the review in turn, and joins the album once it is covered.
+     */
+    fun attachMany(uris: List<Uri>) {
+        val admitted = uris.filter(outsideUris::admits)
+        if (admitted.size <= 1) {
+            admitted.firstOrNull()?.let(::attach)
+            return
+        }
+        viewModelScope.launch {
+            photoRefusal()?.let {
+                _events.tryEmit(it)
+                return@launch
+            }
+            val videos = admitted.filter { attachments.isVideo(it) }
+            if (videos.isNotEmpty()) _events.tryEmit(R.string.chat_album_videos_left_out)
+            val stills = admitted - videos.toSet()
+            if (FACE_REDACTION_WIRED && settings.coverFacesEnabled.first()) {
+                albumReviews.addAll(stills)
+                if (pendingReview.value == null) reviewNextInAlbum()
+                return@launch
+            }
+            for (uri in stills) stageInAlbum(attachments.ingest(uri, screen = isRoom, fitBytes = photoFit()))
+        }
+    }
+
+    /**
+     * Opens the Cover faces review on the album pick's next photo (ADR 2026-12.tpnz), skipping one that will not decode,
+     * as a single pick drops it; nothing once the pick is through. A moving picture is covered by nothing, as at the
+     * single door, and goes straight in.
+     */
+    private suspend fun reviewNextInAlbum() {
+        while (true) {
+            val uri = albumReviews.removeFirstOrNull() ?: return
+            if (attachments.pictureOf(uri) == AttachmentStore.Picture.MOVING) {
+                _events.tryEmit(R.string.redact_motion_not_covered)
+                stageInAlbum(attachments.ingest(uri, screen = isRoom, fitBytes = photoFit()))
+                continue
+            }
+            review(PhotoReview.Purpose.AlbumAttach) { decodeWholeOriented(context, uri, PHOTO_MAX_DIMENSION) }
+            if (pendingReview.value != null) return
+        }
+    }
+
+    /**
+     * Adds one picture to the album being staged (ADR 2026-12.tpnz), through [stage]'s refusals. A picture already staged
+     * on its own joins first; a card, a voice note or a file staged on its own gives way, as one slot does to a new pick.
+     * Past [Album.MAX_PICK] the picture is let go, with a word. Anything but a still picture is staged as [stage] would.
+     */
+    private suspend fun stageInAlbum(result: AttachmentStore.IngestResult) {
+        if (result !is AttachmentStore.IngestResult.Success || !result.ingested.joinsAlbum()) {
+            stage(result, notifyFailure = true)
+            return
+        }
+        refusalOf(result)?.let { refusal ->
+            blobs.deleteIfUnreferenced(result.ingested.hash)
+            _events.tryEmit(refusal)
+            return
+        }
+        val single = _pendingAttachment.value
+        val album = _pendingAlbum.value.ifEmpty { listOfNotNull(single?.takeIf { it.joinsAlbum() }) }
+        if (single != null) {
+            _pendingAttachment.value = null
+            if (!single.joinsAlbum()) blobs.deleteIfUnreferenced(single.hash)
+        }
+        if (album.size >= Album.MAX_PICK || album.any { it.hash == result.ingested.hash }) {
+            if (album.none { it.hash == result.ingested.hash }) {
+                blobs.deleteIfUnreferenced(result.ingested.hash)
+                _events.tryEmit(R.string.chat_album_full)
+            }
+            settleAlbum(album)
+            return
+        }
+        settleAlbum(album + result.ingested)
+    }
+
+    /** Stages [album]: two or more pictures as the album, one as a single picture, none as nothing. */
+    private fun settleAlbum(album: List<AttachmentStore.Ingested>) {
+        if (album.size == 1) {
+            _pendingAlbum.value = emptyList()
+            _pendingAttachment.value = album.single()
+        } else {
+            _pendingAlbum.value = album
+        }
+    }
+
+    /** Takes the picture [hash] out of the album being staged (ADR 2026-12.tpnz); its blob goes unless a message holds it. */
+    fun removeFromAlbum(hash: String) {
+        val album = _pendingAlbum.value
+        val gone = album.firstOrNull { it.hash == hash } ?: return
+        settleAlbum(album - gone)
+        viewModelScope.launch { blobs.deleteIfUnreferenced(gone.hash) }
+    }
+
+    /** Drops the whole album being staged, and any photo still waiting on its review. */
+    fun clearAlbum() {
+        val album = _pendingAlbum.value
+        _pendingAlbum.value = emptyList()
+        albumReviews.clear()
+        viewModelScope.launch { album.forEach { blobs.deleteIfUnreferenced(it.hash) } }
+    }
+
+    /** Whether this staged attachment can be one of an album's pictures: a still or moving picture, never a card, a sticker or a video. */
+    private fun AttachmentStore.Ingested.joinsAlbum(): Boolean =
+        mime.startsWith("image/") && link == null && video == null && voice == null && name == null && !sticker
+
+    /**
      * [attach]'s and [attachShared]'s door: the video encode for a video, else the image ingest. With Cover faces on,
      * a still photo opens the review first (ADR 2026-10.whkk), except a sticker the keyboard inserted (ADR 2026-11.rk6d).
      */
@@ -4004,7 +4201,7 @@ class ChatViewModel(
     ) {
         // Every door asks FACE_REDACTION_WIRED first; asked here too, R8 can tell no review is ever opened without it.
         if (!FACE_REDACTION_WIRED) return
-        if (purpose == PhotoReview.Purpose.Attach) {
+        if (purpose == PhotoReview.Purpose.Attach || purpose == PhotoReview.Purpose.AlbumAttach) {
             photoRefusal()?.let {
                 _events.tryEmit(it)
                 return
@@ -4048,9 +4245,11 @@ class ChatViewModel(
         photoReview?.toggle(id)
     }
 
-    /** Closes the review; the photo is staged nowhere. */
+    /** Closes the review; the photo is staged nowhere. An album pick goes on to its next photo (ADR 2026-12.tpnz). */
     fun cancelReview() {
+        val album = pendingReview.value?.purpose == PhotoReview.Purpose.AlbumAttach
         photoReview?.cancel()
+        if (album) viewModelScope.launch { reviewNextInAlbum() }
     }
 
     /**
@@ -4065,6 +4264,11 @@ class ChatViewModel(
             when (val purpose = finished.purpose) {
                 PhotoReview.Purpose.Attach -> {
                     stage(attachments.ingest(finished.bytes, finished.mime, screen = isRoom, fitBytes = photoFit()), notifyFailure = true)
+                }
+
+                PhotoReview.Purpose.AlbumAttach -> {
+                    stageInAlbum(attachments.ingest(finished.bytes, finished.mime, screen = isRoom, fitBytes = photoFit()))
+                    reviewNextInAlbum()
                 }
 
                 is PhotoReview.Purpose.Transfer -> {
@@ -4634,11 +4838,15 @@ class ChatViewModel(
                     // Nothing unsent is kept: the staged blob goes with the refusal.
                     blobs.deleteIfUnreferenced(result.ingested.hash)
                     _events.tryEmit(refusal)
+                } else if (_pendingAlbum.value.isNotEmpty() && result.ingested.joinsAlbum()) {
+                    // A picture attached while an album is staged (a paste, the keyboard, a share) joins it (ADR 2026-12.tpnz).
+                    stageInAlbum(result)
                 } else {
-                    // A staged card gives way to whatever the user attached on purpose (one slot).
+                    // A staged card gives way to whatever the user attached on purpose (one slot), and so does an album.
                     _pendingAttachment.value?.takeIf { it.link != null && result.ingested.link == null }?.let { card ->
                         blobs.deleteIfUnreferenced(card.hash)
                     }
+                    if (_pendingAlbum.value.isNotEmpty()) clearAlbum()
                     _pendingAttachment.value = result.ingested
                 }
             }

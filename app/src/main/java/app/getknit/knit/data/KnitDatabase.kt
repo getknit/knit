@@ -93,7 +93,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 44
+internal const val KNIT_DB_SCHEMA_VERSION = 45
 
 @Database(
     entities = [
@@ -362,6 +362,9 @@ internal const val KNIT_DB_SCHEMA_VERSION = 44
     // v44: two tables, `sticker_packs` and `sticker_pack_items`, the sticker packs other apps handed Knit through the
     //     import (`docs/STICKER_PACKS.md`, ADR 2026-12.xhy9), each sticker's bytes in its row and never in `blobs`.
     //     Local only and carried in a backup; empty on arrival. Migrated by KnitMigrations.MIGRATION_43_44.
+    // v45: photo albums (ADR 2026-12.tpnz). `messages` gains `albumId`, `albumIndex` and `albumCount`, the album a picture
+    //     was sent in as its `al` tag named it. Carried in a backup; null on arrival. Migrated by
+    //     KnitMigrations.MIGRATION_44_45.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds

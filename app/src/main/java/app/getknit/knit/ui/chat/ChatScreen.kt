@@ -59,6 +59,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -79,6 +80,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BrokenImage
@@ -262,6 +264,7 @@ import app.getknit.knit.mesh.ArrivingFile
 import app.getknit.knit.mesh.MeshcoreQuotes
 import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.lora.LoraSizeHint
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
@@ -532,6 +535,12 @@ fun ChatScreen(
         rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             uri?.let(viewModel::attach)
         }
+    // The same picker taking several at once, sent as one album (ADR 2026-12.tpnz). One picked goes the single way.
+    val albumPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(Album.MAX_PICK)) { uris ->
+            if (uris.isNotEmpty()) viewModel.attachMany(uris)
+        }
+    val pendingAlbum by viewModel.pendingAlbum.collectAsStateWithLifecycle()
 
     // The storage picker, for everything that is not a photo. Also permission-free: the grant rides the
     // returned Uri, so Knit reads the bytes without ever holding storage access of its own.
@@ -816,11 +825,13 @@ fun ChatScreen(
         onRefreshLocation = viewModel::refreshLocation,
         onOpenLocationSettings = { openLocationSettings(context) },
         onAttachClick = {
-            picker.launchOrSay(
-                context,
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-            )
+            val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+            if (BuildConfig.PHOTO_ALBUMS) albumPicker.launchOrSay(context, request) else picker.launchOrSay(context, request)
         },
+        pendingAlbum = pendingAlbum,
+        onRemoveFromAlbum = viewModel::removeFromAlbum,
+        // More photos for the staged album: images only, since a video never joins one.
+        onAddToAlbum = { albumPicker.launchOrSay(context, PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
         onCameraClick = { capturing = true },
         onFileClick = { filePicker.launchOrSay(context, arrayOf(ANY_MIME)) },
         onSaveFile = { hash, key, name, mime -> fileOpener.open(PendingSave(hash, key, name, mime)) },
@@ -1162,6 +1173,10 @@ internal fun ChatScreenContent(
     pendingAttachment: AttachmentStore.Ingested?,
     // Reach of the staged photo, so the composer can caption it before the send rather than after.
     stagedAttachmentRelay: AttachmentRelay = AttachmentRelay.Silent,
+    // The pictures staged as one album (ADR 2026-12.tpnz); empty for none. Defaulted for previews and content tests.
+    pendingAlbum: List<AttachmentStore.Ingested> = emptyList(),
+    onRemoveFromAlbum: (hash: String) -> Unit = {},
+    onAddToAlbum: () -> Unit = {},
     replyingTo: ReplyRef?,
     now: Long,
     onBack: () -> Unit,
@@ -1388,7 +1403,8 @@ internal fun ChatScreenContent(
     // instead (#53); the date headers between days shift it further. Every item emitted before and among the rows is
     // counted here, the one place every jump and the follow-the-newest effect read.
     fun listIndexOf(messageId: String): Int? {
-        val item = thread.indexOfFirst { it.key == messageId }
+        // A picture inside an album is found in its grid (ADR 2026-12.tpnz): the grid's key is the album's, not the row's.
+        val item = thread.indexOfFirst { it.key == messageId || (it as? AlbumItem)?.holds(messageId) == true }
         if (item < 0) return null
         return item + if (state.typingPeers.isNotEmpty()) 1 else 0
     }
@@ -1437,7 +1453,10 @@ internal fun ChatScreenContent(
                 .filter { !it.mine && it.kind == MessageEntity.KIND_NORMAL }
                 .mapTo(HashSet()) { it.id }
         }
-    LaunchedEffect(listState, unreadEligible) {
+    // An album's grid stands for every picture in it (ADR 2026-12.tpnz): seen as one, each of its rows is read.
+    val albumRowIds =
+        remember(thread) { thread.filterIsInstance<AlbumItem>().associate { album -> album.key to album.rows.map { it.id } } }
+    LaunchedEffect(listState, unreadEligible, albumRowIds) {
         snapshotFlow {
             val info = listState.layoutInfo
             val start = info.viewportStartOffset
@@ -1445,8 +1464,9 @@ internal fun ChatScreenContent(
             info.visibleItemsInfo
                 .filter { item ->
                     val shown = minOf(item.offset + item.size, end) - maxOf(item.offset, start)
-                    item.key in unreadEligible && shown * 2 >= minOf(item.size, end - start)
-                }.mapTo(HashSet()) { it.key as String }
+                    shown * 2 >= minOf(item.size, end - start)
+                }.flatMap { item -> albumRowIds[item.key] ?: listOfNotNull(item.key as? String) }
+                .filterTo(HashSet()) { it in unreadEligible }
         }.distinctUntilChanged().collectLatest { seen ->
             if (seen.isEmpty()) return@collectLatest
             delay(READ_DWELL_MS)
@@ -1941,6 +1961,9 @@ internal fun ChatScreenContent(
                                 state = inputState,
                                 isSending = isSending,
                                 pendingAttachment = pendingAttachment.takeIf { editing == null },
+                                pendingAlbum = pendingAlbum.takeIf { editing == null }.orEmpty(),
+                                onRemoveFromAlbum = onRemoveFromAlbum,
+                                onAddToAlbum = onAddToAlbum,
                                 stagedAttachmentRelay = stagedAttachmentRelay,
                                 relayIsCommons = state.isCommons,
                                 candidates = state.mentionCandidates,
@@ -2009,7 +2032,7 @@ internal fun ChatScreenContent(
                                     loraBudgetFor(
                                         state.loraCarry,
                                         replying = replyingTo != null,
-                                        attached = pendingAttachment != null,
+                                        attached = pendingAttachment != null || pendingAlbum.isNotEmpty(),
                                         direct = state.loraDirectBudget,
                                         room = state.loraRoomBudget,
                                     )
@@ -2146,6 +2169,7 @@ internal fun ChatScreenContent(
                                     contentType = { item ->
                                         val row = (item as? MessageItem)?.row
                                         when {
+                                            item is AlbumItem -> "album"
                                             row == null -> "day_separator"
                                             row.transfer != null -> "transfer"
                                             row.call?.group == true -> "group_call"
@@ -2167,10 +2191,16 @@ internal fun ChatScreenContent(
                                             fadeInSpec = KnitMotion.fastEffects(),
                                             fadeOutSpec = KnitMotion.fastEffects(),
                                         )
+                                    val album = item as? AlbumItem
                                     val row =
                                         when (item) {
                                             is MessageItem -> {
                                                 item.row
+                                            }
+
+                                            // An album's grid stands on its caption row (ADR 2026-12.tpnz).
+                                            is AlbumItem -> {
+                                                item.anchor
                                             }
 
                                             is DaySeparator -> {
@@ -2179,6 +2209,16 @@ internal fun ChatScreenContent(
                                             }
                                         }
                                     val notice = statusNoticeText(row, state.memberTitle)
+                                    // Deleting an album deletes every picture in it, here as on the sender's side (ADR 2026-12.tpnz).
+                                    val deleteRow: (String) -> Unit =
+                                        album?.let { a -> { _: String -> a.rows.forEach { onDeleteMessage(it.id) } } } ?: onDeleteMessage
+                                    val albumArrivals =
+                                        album
+                                            ?.rows
+                                            .orEmpty()
+                                            .mapNotNull { r ->
+                                                r.attachmentHash?.let { h -> arrivals[h]?.let { h to it } }
+                                            }.toMap()
                                     val transfer = row.transfer
                                     val call = row.call
                                     val asked = row.updateRequest
@@ -2237,7 +2277,8 @@ internal fun ChatScreenContent(
                                             // strangers, and an unattributed one would read as if Knit knew who sent it.
                                             showSenderName = state.isRoom || state.isBridged || state.isCommons || state.isGroup,
                                             imageRatios = imageRatios,
-                                            highlighted = row.id == highlightedMessageId,
+                                            highlighted =
+                                                row.id == highlightedMessageId || album?.holds(highlightedMessageId.orEmpty()) == true,
                                             onImageClick = { fullscreenImage = it },
                                             onVideoClick = { fullscreenVideo = it },
                                             onSaveFile = onSaveFile,
@@ -2285,7 +2326,7 @@ internal fun ChatScreenContent(
                                             onQuoteClick = jumpTo,
                                             pinned = pinned.any { it.messageId == row.id },
                                             onSetPinned = onSetPinned,
-                                            onDelete = onDeleteMessage,
+                                            onDelete = deleteRow,
                                             onBlock = onBlock,
                                             onCopy = onCopy,
                                             onOpenMessageDetails = onOpenMessageDetails,
@@ -2320,6 +2361,8 @@ internal fun ChatScreenContent(
                                             offersTranslate = offersTranslate,
                                             arrival = row.attachmentHash?.let(arrivals::get),
                                             stickerActions = stickers?.actions,
+                                            album = album,
+                                            albumArrivals = albumArrivals,
                                         )
                                     }
                                 }
@@ -2363,7 +2406,7 @@ internal fun ChatScreenContent(
                 fullscreen = fs,
                 now = now,
                 onDismiss = { fullscreenImage = null },
-                onSave = { onSaveAttachment(fs.image.hash, fs.image.key, fs.image.mime) },
+                onSave = { shown -> onSaveAttachment(shown.hash, shown.key, shown.mime) },
             )
         }
 
@@ -3403,9 +3446,14 @@ internal fun MessageBubble(
     // The long-press Save sticker / Remove from stickers (ADR 2026-11.rk6d): null where the tray is not wired. Defaulted
     // for previews.
     stickerActions: StickerActions? = null,
+    // The album [row] anchors (ADR 2026-12.tpnz): its pictures drawn as one grid in place of [row]'s own; [row] is its
+    // caption, reply, reactions, menu and time. Null for every bubble but an album's.
+    album: AlbumItem? = null,
+    // How far each of the album's pictures has got while its bytes stream in, by hash (#115); empty elsewhere.
+    albumArrivals: Map<String, ArrivingFile> = emptyMap(),
 ) {
     // A sticker with nothing beside it is drawn without a bubble (ADR 2026-11.rk6d): the same layout, transparent.
-    val sticker = row.showsAsSticker
+    val sticker = row.showsAsSticker && album == null
     val maxBubbleWidth =
         with(LocalDensity.current) {
             LocalWindowInfo.current.containerSize.width
@@ -3439,7 +3487,7 @@ internal fun MessageBubble(
     val shownBody = remember(row.body, row.location) { if (row.location != null) GeoUri.strip(row.body) else row.body }
     // Which arm draws the attachment, and whether it runs edge to edge (ADR 2026-12.k5bq): flush at the top with nothing
     // above it, and at the bottom, carrying the time and ticks, with nothing below it.
-    val arm = bubbleArmOf(row, sticker, arriving = arrival != null)
+    val arm = bubbleArmOf(row, sticker, arriving = arrival != null, album = album != null)
     // A picture's shape: a tall one (a portrait screenshot) narrows its slot, and the bubble with it, so it is drawn whole
     // (ADR 2026-12.k5bq's 2026-12-11 amendment). Seeded from the list's cache or the ThumbHash, and set again when the
     // picture decodes, so a first view narrows too.
@@ -3824,6 +3872,33 @@ internal fun MessageBubble(
                                             onLongClick = { showPicker = true },
                                             thumb = row.thumb,
                                             rowId = row.id,
+                                        )
+                                    }
+
+                                    BubbleArm.Album -> {
+                                        AlbumGrid(
+                                            rows = checkNotNull(album).rows,
+                                            count = album.count,
+                                            arrivals = albumArrivals,
+                                            onOpen = { tapped, pages ->
+                                                val images =
+                                                    pages.map {
+                                                        BlobImage(
+                                                            checkNotNull(it.attachmentHash),
+                                                            it.attachmentMime,
+                                                            it.attachmentKey,
+                                                        )
+                                                    }
+                                                val start =
+                                                    BlobImage(
+                                                        checkNotNull(tapped.attachmentHash),
+                                                        tapped.attachmentMime,
+                                                        tapped.attachmentKey,
+                                                    )
+                                                onImageClick(FullscreenImage(start, row.mine, row.senderName, row.sentAt, pages = images))
+                                            },
+                                            onDownload = onDownloadAttachment,
+                                            onLongClick = { showPicker = true },
                                         )
                                     }
 
@@ -5324,6 +5399,10 @@ private fun MessageInput(
     onClearAttachment: () -> Unit,
     onReceiveImage: (ReceivedImage) -> Unit,
     onSend: () -> Unit,
+    // The pictures staged as one album (ADR 2026-12.tpnz), each removable, and "+" to pick more; empty for none.
+    pendingAlbum: List<AttachmentStore.Ingested> = emptyList(),
+    onRemoveFromAlbum: (hash: String) -> Unit = {},
+    onAddToAlbum: () -> Unit = {},
     onTyping: (String) -> Unit = {},
     onDraftChanged: (Draft) -> Unit = {},
     // Whether the text toolbar offers Bold, Italic, Strikethrough and Monospace (ADR 2026-10.p95v). Off in the
@@ -5411,7 +5490,7 @@ private fun MessageInput(
             }
         }
     // The trailing button doubles as Attach when there's nothing to send, and Send once there is.
-    val canSend = state.text.isNotBlank() || pendingAttachment != null || stagedLocation != null
+    val canSend = state.text.isNotBlank() || pendingAttachment != null || pendingAlbum.isNotEmpty() || stagedLocation != null
 
     // Show a spinner in the send button only once a send has been in flight past a short grace period.
     // Most sends complete in well under a frame, so gating on the delay keeps them from flashing a
@@ -5593,6 +5672,10 @@ private fun MessageInput(
                     VideoEncodingTile(progress = videoEncoding, onCancel = onCancelVideo)
                     Spacer(Modifier.height(8.dp))
                 }
+                if (pendingAlbum.isNotEmpty()) {
+                    StagedAlbumStrip(album = pendingAlbum, onRemove = onRemoveFromAlbum, onAdd = onAddToAlbum)
+                    Spacer(Modifier.height(8.dp))
+                }
                 if (pendingAttachment != null) {
                     if (VoiceAudio.isVoice(pendingAttachment.mime)) {
                         // Audition before sending: the same play/waveform/duration row the bubble will draw, so
@@ -5639,7 +5722,7 @@ private fun MessageInput(
                     )
                     Spacer(Modifier.height(8.dp))
                 }
-                if (linkPreviewLoading && pendingAttachment == null) {
+                if (linkPreviewLoading && pendingAttachment == null && pendingAlbum.isEmpty()) {
                     LinkPreviewLoadingRow()
                 }
                 if (editing != null) {
@@ -6609,6 +6692,72 @@ private fun AttachmentPreview(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("chat_relay_staged_caption"),
             )
+        }
+    }
+}
+
+/**
+ * The pictures staged as one album (ADR 2026-12.tpnz), in the order they will go: a row of thumbnails, each with its own
+ * ✕, and a "+" that picks more while the album holds fewer than [Album.MAX_PICK]. Scrolls sideways when they do not fit.
+ */
+@Composable
+private fun StagedAlbumStrip(
+    album: List<AttachmentStore.Ingested>,
+    onRemove: (hash: String) -> Unit,
+    onAdd: () -> Unit,
+) {
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.testTag("chat_staged_album"),
+    ) {
+        items(album, key = { it.hash }) { picture ->
+            Box {
+                AsyncImage(
+                    model = BlobImage(picture.hash, picture.mime),
+                    contentDescription = stringResource(R.string.chat_attachment_preview_desc),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)),
+                )
+                // 48dp touch target (a11y) with the small visible badge kept flush in the corner, as a single photo's.
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = { onRemove(picture.hash) }, role = Role.Button)
+                            .testTag("chat_staged_album_remove"),
+                    contentAlignment = Alignment.TopEnd,
+                ) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.padding(2.dp)) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.chat_album_remove_photo),
+                            modifier = Modifier.padding(4.dp).size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (album.size < Album.MAX_PICK) {
+            item(key = "add") {
+                Box(
+                    modifier =
+                        Modifier
+                            .size(72.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable(onClick = onAdd, role = Role.Button)
+                            .testTag("chat_staged_album_add"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.Add,
+                        contentDescription = stringResource(R.string.chat_album_add_photos),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
     }
 }

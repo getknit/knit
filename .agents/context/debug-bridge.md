@@ -62,6 +62,10 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   true` and nothing is sent. The image door never screens; only this one does. A sent video's reply adds
   `videoDurationMs` and `posterBytes`. The room-send half of a video screening trial; the receiver's half is
   `STATE`'s `attachmentFlagged` / `videoPosterFlagged`, and the classifier itself is `VideoScreeningInstrumentedTest`.
+  `--es album <id>,<index>,<count>` tags the picture with its place in an album (ADR 2026-12.tpnz), as the composer's
+  album send tags each picture: send each picture of one album with the same id, in order, the caption on the last; with
+  `forgeRaw` it also sends what a forked client could (a repeated place, one picture twice). `STATE`'s rows carry `album`
+  (`"<id>,<index>,<count>"`, null when sent alone).
   `--ez forgeRaw true` sends the picture's bytes as they are, as a modified client would: no decode or re-encode, the
   sniffed image type as the mime, unscreened. The sender's half of a receive-side decode trial (#399); the receiver's
   oracle is `STATE`'s `attachmentFlagged` / `attachmentScore` and its process staying up.

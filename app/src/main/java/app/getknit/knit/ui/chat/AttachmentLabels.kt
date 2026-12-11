@@ -6,6 +6,7 @@ import androidx.annotation.StringRes
 import app.getknit.knit.R
 import app.getknit.knit.data.AttachmentStore
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.hiddenByFilter
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.NotificationLabels
@@ -28,7 +29,10 @@ fun attachmentPreview(
     context: Context,
     message: MessageEntity,
 ): String =
-    attachmentLabel(
+    // A picture sent in an album (ADR 2026-12.tpnz) is named by its album: "📷 4 photos", as its notification says.
+    message.album()?.takeIf { !message.attachmentSticker }?.let { album ->
+        context.resources.getQuantityString(R.plurals.chat_list_preview_album, album.count, album.count)
+    } ?: attachmentLabel(
         context,
         message.attachmentMime,
         message.attachmentName,
@@ -126,6 +130,7 @@ fun notificationLabels(context: Context): NotificationLabels =
         reaction = context.getString(R.string.reaction_preview),
         unnamed = context.getString(R.string.chat_meshcore_unnamed),
         claimedName = context.getString(R.string.chat_meshcore_name_claimed),
+        album = { count -> context.resources.getQuantityString(R.plurals.chat_list_preview_album, count, count) },
     )
 
 /** What to say about an ingest that produced nothing. */

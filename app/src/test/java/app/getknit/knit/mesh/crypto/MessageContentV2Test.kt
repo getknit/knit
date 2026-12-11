@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.crypto
 
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.CallPayload
 import app.getknit.knit.mesh.protocol.EncEnvelope
@@ -492,6 +493,7 @@ class MessageContentV2Test {
                 pad = 3,
                 thumb = TestThumbs.LANDSCAPE,
                 ed = 3L,
+                al = checkNotNull(Album.of(id = 5, index = 0, count = 2)).toWire(),
             )
         val set = JSON.encodeToJsonElement(MessageContent.serializer(), full).jsonObject.keys
         val fields =

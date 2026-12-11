@@ -39,6 +39,7 @@ import app.getknit.knit.data.message.PeerRename
 import app.getknit.knit.data.message.QuoteSettlement
 import app.getknit.knit.data.message.REPLY_SNIPPET_MAX
 import app.getknit.knit.data.message.StatusNotices
+import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.isStatusNotice
 import app.getknit.knit.data.message.receivedPlane
 import app.getknit.knit.data.message.settledWith
@@ -89,6 +90,8 @@ import app.getknit.knit.mesh.crypto.sealBytes
 import app.getknit.knit.mesh.link.FileIntake
 import app.getknit.knit.mesh.link.LinkClaims
 import app.getknit.knit.mesh.lora.OpenedDirect
+import app.getknit.knit.mesh.protocol.Album
+import app.getknit.knit.mesh.protocol.AlbumTag
 import app.getknit.knit.mesh.protocol.BlobCancelContent
 import app.getknit.knit.mesh.protocol.BlobHasContent
 import app.getknit.knit.mesh.protocol.BlobHasItem
@@ -11462,6 +11465,10 @@ class InboundPipelineTest {
             thumb: Thumb? = null,
             /** A thumb put on the cleartext shell — what no honest sender does, and no receiver reads. */
             shellThumb: Thumb? = null,
+            /** A sealed picture's album tag (ADR 2026-12.tpnz), inside the plaintext. */
+            album: AlbumTag? = null,
+            /** An album tag put on the cleartext shell — what no honest sender does, and no receiver reads. */
+            shellAlbum: AlbumTag? = null,
             /** Seals these bytes, in the layout [v3] names, in place of the content's: a hostile sender's plaintext. */
             plaintextOverride: ByteArray? = null,
             /** Overrides the envelope's nonce field after sealing — the malformed-shape tests. */
@@ -11495,6 +11502,7 @@ class InboundPipelineTest {
                     attachmentMime = attachmentMime,
                     attachmentKey = attachmentKey,
                     thumb = thumb,
+                    al = album,
                 ).let { content ->
                     if (RatchetEngine.sealsV4(session)) SealBytes(content.encode(), EncEnvelope.VERSION_DM_PQ) else content.sealBytes(v3)
                 }
@@ -11541,6 +11549,7 @@ class InboundPipelineTest {
                             lang = shellLang,
                             reads = shellReads,
                             thumb = shellThumb,
+                            al = shellAlbum,
                         ),
                     ),
             )
@@ -12185,6 +12194,159 @@ class InboundPipelineTest {
                 assertNotNull("the post landed", rig.msgMap[id])
                 assertNull(rig.previewThumbs.get(alice.nodeId, id))
             }
+        }
+
+    // --- A picture's album (ADR 2026-12.tpnz): stored on the row from the plaintext or the post, only beside a picture ---
+
+    /** A sealed picture's album lands on its row in both layouts; a shell's tag and a malformed one never do. */
+    @Test
+    fun aSealedPicturesAlbumIsStoredFromItsPlaintextAlone() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            val place = checkNotNull(Album.of(id = 41, index = 1, count = 3))
+            for (v3 in listOf(false, true)) {
+                val id = FrameId.new()
+                rig.deliver(
+                    alice,
+                    author.dm(
+                        id,
+                        "",
+                        attachmentHash = pictureHash,
+                        attachmentMime = "image/jpeg",
+                        attachmentKey = pictureKey,
+                        album = place.toWire(),
+                        v3 = v3,
+                    ),
+                )
+                assertEquals("v3=$v3", place, rig.msgMap[id]?.album())
+            }
+        }
+
+    /** A shell's album tag, a malformed one and one beside a video never reach the row; the message around each lands. */
+    @Test
+    fun aShellsOrMalformedOrMisplacedAlbumIsNeverStored() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            val place = checkNotNull(Album.of(id = 41, index = 1, count = 3))
+            val (shell, malformed, video) = Triple(FrameId.new(), FrameId.new(), FrameId.new())
+            rig.deliver(
+                alice,
+                author.dm(
+                    shell,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    shellAlbum = place.toWire(),
+                ),
+            )
+            rig.deliver(
+                alice,
+                author.dm(
+                    malformed,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "image/jpeg",
+                    attachmentKey = pictureKey,
+                    album = AlbumTag(byteArrayOf(0, 0, 0, 41, 0x30)),
+                ),
+            )
+            rig.deliver(
+                alice,
+                author.dm(
+                    video,
+                    "",
+                    attachmentHash = pictureHash,
+                    attachmentMime = "video/mp4",
+                    attachmentKey = pictureKey,
+                    album = place.toWire(),
+                ),
+            )
+            for (id in listOf(shell, malformed, video)) {
+                val row = checkNotNull(rig.msgMap[id]) { "the message around the tag landed" }
+                assertNull(row.albumId)
+                assertNull(row.albumIndex)
+                assertNull(row.albumCount)
+            }
+        }
+
+    /** A room post keeps a picture's album; a post whose attachment the room refuses lands as its words alone, with no album. */
+    @Test
+    fun aRoomPostKeepsAPicturesAlbumAndDropsItWithARefusedAttachment() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val place = checkNotNull(Album.of(id = -3, index = 0, count = 2))
+
+            fun post(
+                id: String,
+                mime: String,
+                body: String = "",
+            ) = RelayEnvelope(
+                type = FrameType.CHAT,
+                id = id,
+                senderId = alice.nodeId,
+                sentAt = 5L,
+                payload =
+                    WireCodec.encodePayload(
+                        ChatContent(body = body, attachmentHash = pictureHash, attachmentMime = mime, al = place.toWire()),
+                    ),
+            )
+            val (picture, refused) = FrameId.new() to FrameId.new()
+            rig.deliver(alice, post(picture, "image/jpeg"))
+            rig.deliver(alice, post(refused, "audio/ogg", body = "listen"))
+            assertEquals(place, rig.msgMap[picture]?.album())
+            assertNull(rig.msgMap[refused]?.attachmentHash)
+            assertNull(rig.msgMap[refused]?.albumId)
+        }
+
+    /**
+     * An album notifies once (ADR 2026-12.tpnz): its first picture to land names how many it holds, a later one notifies
+     * only for its caption, and another sender's album under the same id is its own line.
+     */
+    @Test
+    fun anAlbumNotifiesOnceAndItsCaptionOnce() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val (alice, bob) = party() to party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val bodies = mutableListOf<String>()
+            coEvery { rig.notifier.notify(any(), any(), any(), any(), any()) } answers { bodies += firstArg<NotifMessage>().body }
+
+            fun post(
+                author: Party,
+                index: Int,
+                body: String = "",
+            ) = RelayEnvelope(
+                type = FrameType.CHAT,
+                id = FrameId.new(),
+                senderId = author.nodeId,
+                sentAt = 5L + index,
+                payload =
+                    WireCodec.encodePayload(
+                        ChatContent(
+                            body = body,
+                            attachmentHash = pictureHash,
+                            attachmentMime = "image/jpeg",
+                            al = checkNotNull(Album.of(id = 99, index = index, count = 3)).toWire(),
+                        ),
+                    ),
+            )
+            rig.deliver(alice, post(alice, 1))
+            rig.deliver(alice, post(alice, 0))
+            rig.deliver(alice, post(alice, 2, body = "the beach"))
+            rig.deliver(bob, post(bob, 0))
+            assertEquals(listOf("📷 3 photos", "the beach", "📷 3 photos"), bodies)
         }
 
     /** A compact copy that shed its thumb to fit one packet: the signed copy's ratchet-only open back-fills it. */

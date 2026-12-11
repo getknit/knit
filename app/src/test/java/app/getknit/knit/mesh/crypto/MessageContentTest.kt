@@ -3,8 +3,11 @@ package app.getknit.knit.mesh.crypto
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.StyleStore
+import app.getknit.knit.data.message.withAlbum
 import app.getknit.knit.data.message.withReply
 import app.getknit.knit.data.message.withVideo
+import app.getknit.knit.mesh.protocol.Album
+import app.getknit.knit.mesh.protocol.AlbumTag
 import app.getknit.knit.mesh.protocol.AppPin
 import app.getknit.knit.mesh.protocol.AppUpdatePayload
 import app.getknit.knit.mesh.protocol.BodyStyle
@@ -97,6 +100,7 @@ class MessageContentTest {
                 authorReads = "en",
             ).withReply(ReplyRef(messageId = "m0", authorId = "bob00000", author = "Bob", snippet = "send it?"))
                 .withVideo(VideoInfo(durationMs = 30_000L, width = 480, height = 854, poster = byteArrayOf(1, 2, 3)))
+                .withAlbum(Album.of(id = 7, index = 1, count = 3))
 
         val content = row.sealedContent(TestThumbs.LANDSCAPE)
         val emitted =
@@ -127,6 +131,11 @@ class MessageContentTest {
         assertNull(row.copy(attachmentMime = "video/mp4").sealedContent(TestThumbs.LANDSCAPE).thumb)
         assertNull(row.copy(attachmentMime = "application/pdf").sealedContent(TestThumbs.LANDSCAPE).thumb)
         assertNull(row.sealedContent(Thumb(ByteArray(3))).thumb)
+        // The album rides every re-seal off the row (ADR 2026-12.tpnz), and the seal's own bound drops it beside anything
+        // but a picture, as a receiver would.
+        assertEquals(Album.of(id = 7, index = 1, count = 3), Album.ofWire(content.al))
+        assertNull(row.copy(attachmentMime = "video/mp4").sealedContent(null).al)
+        assertNull(row.withAlbum(null).sealedContent(null).al)
         // An edited row re-sent under its own id is an ordinary message with its current words (ADR 2026-12.awwd): `ed`
         // is the edit frame's alone, never a re-seal's.
         assertNull(row.copy(editSeq = 3, editSentAt = 2_000L, editedAt = 2_000L, editId = "e1").sealedContent(null).ed)
@@ -355,6 +364,67 @@ class MessageContentTest {
                 MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(sent))),
             )
         }
+    }
+
+    // --- A picture's album (ADR 2026-12.tpnz): "al", label 23 ---
+
+    /**
+     * A picture sent alone is the bytes it was in both layouts, and one in an album adds one five-byte string: 9 B named
+     * (`"al"` and a one-byte header), 7 B compact (label 23 and the same header). Hand-written hex.
+     */
+    @Test
+    fun aPictureSentAloneIsItsOldBytesAndAnAlbumAddsSevenOrNine() {
+        val image = MessageContent(body = "", attachmentHash = HASH, attachmentMime = "image/jpeg", attachmentKey = KEY)
+        val named = hex(image.encode())
+        val compact = hex(checkNotNull(MessageContentV2.encodeOrNull(image)))
+        assertTrue(named.startsWith("a4") && compact.startsWith("a3"))
+        val place = checkNotNull(Album.of(id = 0x0a0b0c0d, index = 1, count = 4))
+        val tagged = image.copy(al = place.toWire())
+        assertEquals("a5" + named.drop(2) + "62616c" + "45" + "0a0b0c0d" + "13", hex(tagged.encode()))
+        assertEquals("a4" + compact.drop(2) + "17" + "45" + "0a0b0c0d" + "13", hex(checkNotNull(MessageContentV2.encodeOrNull(tagged))))
+        assertEquals(9, tagged.encode().size - image.encode().size)
+        assertEquals(7, checkNotNull(MessageContentV2.encodeOrNull(tagged)).size - checkNotNull(MessageContentV2.encodeOrNull(image)).size)
+        assertEquals(tagged, MessageContent.decode(tagged.encode()))
+        assertEquals(tagged, MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(tagged))))
+    }
+
+    /**
+     * The serializer wraps any byte string, so a tag no encoder writes costs only itself: a short, long or out-of-range
+     * one decodes, in both layouts, to the same content without it — never a failed decode (the picture around it lands,
+     * alone). So does a well-formed one beside a video, a file or no attachment at all.
+     */
+    @Test
+    fun aMalformedOrMisplacedAlbumIsDroppedAloneInBothLayouts() {
+        val image = MessageContent(body = "look", attachmentHash = HASH, attachmentMime = "image/jpeg", attachmentKey = KEY)
+        val good = checkNotNull(Album.of(id = 9, index = 0, count = 2)).toWire()
+        val cases =
+            listOf(
+                image to AlbumTag(ByteArray(0)),
+                image to AlbumTag(byteArrayOf(0, 0, 0, 9)),
+                image to AlbumTag(byteArrayOf(0, 0, 0, 9, 0x01, 0)),
+                image to AlbumTag(byteArrayOf(0, 0, 0, 9, 0x00)),
+                image to AlbumTag(byteArrayOf(0, 0, 0, 9, 0x21)),
+                image.copy(attachmentMime = "video/mp4") to good,
+                image.copy(attachmentMime = "application/pdf") to good,
+                MessageContent(body = "no attachment") to good,
+            )
+        for ((content, tag) in cases) {
+            val sent = content.copy(al = tag)
+            assertEquals("named $tag ${content.attachmentMime}", content, MessageContent.decode(sent.encode()))
+            assertEquals(
+                "compact $tag ${content.attachmentMime}",
+                content,
+                MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(sent))),
+            )
+        }
+    }
+
+    /** The value's type is frozen: `"al"` holding anything but a byte string fails the typed decode, as `"th"` does. */
+    @Test
+    fun aWrongTypedAlbumFailsTheDecode() {
+        // {"body": "hi", "al": "x"} and {1: "hi", 23: "x"}
+        assertNull(MessageContent.decode(unhex("a2" + "64626f6479" + "626869" + "62616c" + "6178")))
+        assertNull(MessageContentV2.decode(unhex("a2" + "01" + "626869" + "17" + "6178")))
     }
 
     /** The value's type is frozen: `"th"` holding anything but a byte string fails the typed decode, as `"s"` does. */

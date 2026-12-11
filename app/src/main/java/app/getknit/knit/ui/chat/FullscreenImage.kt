@@ -9,9 +9,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Chat
@@ -45,12 +49,17 @@ import app.getknit.knit.R
 import app.getknit.knit.ui.image.BlobImage
 import coil3.compose.AsyncImage
 
-/** A tapped attachment plus the bubble metadata the fullscreen viewer shows in its top bar. */
+/**
+ * A tapped attachment plus the bubble metadata the fullscreen viewer shows in its top bar. [pages] are the pictures a
+ * swipe moves between — an album's held pictures in order (ADR 2026-12.tpnz), or [image] alone — and the viewer opens on
+ * [image].
+ */
 internal data class FullscreenImage(
     val image: BlobImage,
     val mine: Boolean,
     val senderName: String,
     val sentAt: Long,
+    val pages: List<BlobImage> = listOf(image),
 )
 
 /**
@@ -64,38 +73,40 @@ internal fun FullscreenImageViewer(
     fullscreen: FullscreenImage,
     now: Long,
     onDismiss: () -> Unit,
-    onSave: () -> Unit,
+    // Saves the picture on screen: the one tapped, or the page an album's swipe reached.
+    onSave: (BlobImage) -> Unit,
     onShowInChat: (() -> Unit)? = null,
 ) {
-    val image = fullscreen.image
+    val pages = fullscreen.pages.ifEmpty { listOf(fullscreen.image) }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        var scale by remember { mutableFloatStateOf(1f) }
-        var offset by remember { mutableStateOf(Offset.Zero) }
         var menuOpen by remember { mutableStateOf(false) }
-        val transformState =
-            rememberTransformableState { _, zoomChange, panChange, _ ->
-                scale = (scale * zoomChange).coerceIn(1f, 5f)
-                offset += panChange
-            }
+        val pager = rememberPagerState(initialPage = pages.indexOf(fullscreen.image).coerceAtLeast(0)) { pages.size }
         Box(
             modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.96f)),
             contentAlignment = Alignment.Center,
         ) {
-            AsyncImage(
-                model = image,
-                contentDescription = stringResource(R.string.chat_image_viewer_desc),
-                contentScale = ContentScale.Fit,
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .transformable(transformState)
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y,
-                        ),
-            )
+            // One picture is one page with no swipe; an album's pictures swipe, each zooming on its own (ADR 2026-12.tpnz).
+            HorizontalPager(
+                state = pager,
+                userScrollEnabled = pages.size > 1,
+                // By place, never by hash: a forked sender can repeat one picture in an album, and a key used twice throws.
+                modifier = Modifier.fillMaxSize().testTag("viewer_pager"),
+            ) { page -> ZoomablePicture(pages[page]) }
+            if (pages.size > 1) {
+                Text(
+                    text = stringResource(R.string.chat_album_page, pager.currentPage + 1, pages.size),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier =
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 16.dp)
+                            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("viewer_page"),
+                )
+            }
             Row(
                 modifier =
                     Modifier
@@ -151,7 +162,7 @@ internal fun FullscreenImageViewer(
                             leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null) },
                             onClick = {
                                 menuOpen = false
-                                onSave()
+                                onSave(pages[pager.currentPage.coerceIn(pages.indices)])
                             },
                         )
                         onShowInChat?.let { show ->
@@ -170,6 +181,34 @@ internal fun FullscreenImageViewer(
             }
         }
     }
+}
+
+/** One picture of the viewer, pinch to zoom and pan; a swipe at its own size goes to the pager. */
+@Composable
+private fun ZoomablePicture(image: BlobImage) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    val transformState =
+        rememberTransformableState { _, zoomChange, panChange, _ ->
+            scale = (scale * zoomChange).coerceIn(1f, 5f)
+            offset = if (scale > 1f) offset + panChange else Offset.Zero
+        }
+    AsyncImage(
+        model = image,
+        contentDescription = stringResource(R.string.chat_image_viewer_desc),
+        contentScale = ContentScale.Fit,
+        modifier =
+            Modifier
+                .fillMaxSize()
+                // A pan at the picture's own size is the pager's swipe, never the picture's.
+                .transformable(transformState, canPan = { scale > 1f })
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y,
+                ),
+    )
 }
 
 internal fun relativeTime(

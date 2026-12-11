@@ -3,6 +3,7 @@ package app.getknit.knit.data.message
 import androidx.room3.Entity
 import androidx.room3.Index
 import androidx.room3.PrimaryKey
+import app.getknit.knit.mesh.protocol.Album
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.ReplyRef
@@ -370,6 +371,16 @@ data class MessageEntity(
     val editId: String? = null,
     val editAcked: Boolean = false,
     val editSent: Boolean = false,
+    /**
+     * The album this picture was sent in (ADR 2026-12.tpnz): the album's id, this picture's place from 0, and how many
+     * pictures the album holds, as the message's `al` tag named them once its door admitted it (`admittedAlbum`). All
+     * three null on anything sent alone. A drawing hint only: the thread folds a sender's rows that share an id into one
+     * grid (`threadItems`), and nothing else reads them. Written once with the row, never rewritten; carried in a backup
+     * and mapped back onto the wire by `sealedContent`, so a re-seal keeps its album.
+     */
+    val albumId: Int? = null,
+    val albumIndex: Int? = null,
+    val albumCount: Int? = null,
 ) {
     companion object {
         // [originSigned] values. Append-only like every other registry here: the value is stored on the row.
@@ -613,3 +624,12 @@ fun MessageEntity.withReply(replyTo: ReplyRef?): MessageEntity =
         replyToSnippet = replyTo?.snippet,
         replyToHasAttachment = replyTo?.hasAttachment ?: false,
     )
+
+/** The album place this row's three album columns hold (ADR 2026-12.tpnz), or null for a row sent alone or out of range. */
+fun MessageEntity.album(): Album? {
+    val id = albumId ?: return null
+    return Album.of(id, albumIndex ?: return null, albumCount ?: return null)
+}
+
+/** This row with [album]'s three columns written (ADR 2026-12.tpnz); a null [album] clears them. */
+fun MessageEntity.withAlbum(album: Album?): MessageEntity = copy(albumId = album?.id, albumIndex = album?.index, albumCount = album?.count)

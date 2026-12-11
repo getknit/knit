@@ -228,6 +228,19 @@
     <string name="chat_link_staged_desc">Попередній перегляд посилання: %1$s, %2$s. Натисніть хрестик, щоб надіслати без нього</string>
     <string name="chat_view_photo">Переглянути фото</string>
     <string name="chat_image_viewer_desc">Фото</string>
+    <string name="chat_album_page">%1$d з %2$d</string>
+    <string name="chat_album_more">+%1$d</string>
+    <plurals name="chat_album_desc">
+        <item quantity="one">Альбом із %d фото</item>
+        <item quantity="few">Альбом із %d фото</item>
+        <item quantity="many">Альбом із %d фото</item>
+        <item quantity="other">Альбом із %d фото</item>
+    </plurals>
+    <string name="chat_album_photo_waiting">Фото ще надходить</string>
+    <string name="chat_album_remove_photo">Вилучити фото</string>
+    <string name="chat_album_add_photos">Додати фото</string>
+    <string name="chat_album_videos_left_out">Відео надсилаються по одному, тож вибрані відео пропущено</string>
+    <string name="chat_album_full">За раз можна надіслати до 10 фото</string>
     <string name="chat_image_saved">Збережено в Pictures/Knit</string>
     <string name="chat_image_save_failed">Не вдалося зберегти зображення</string>
     <string name="chat_image_capture_failed">Не вдалося вкласти це фото</string>
@@ -968,6 +981,12 @@
     <string name="chat_list_preview_photo">📷 Фото</string>
     <string name="chat_list_preview_video">🎬 Відео</string>
     <string name="chat_list_preview_gif">🎞️ GIF</string>
+    <plurals name="chat_list_preview_album">
+        <item quantity="one">📷 %d фото</item>
+        <item quantity="few">📷 %d фото</item>
+        <item quantity="many">📷 %d фото</item>
+        <item quantity="other">📷 %d фото</item>
+    </plurals>
     <string name="chat_list_preview_sticker">🏷️ Стікер</string>
     <string name="chat_list_preview_voice">🎤 Голосове повідомлення</string>
     <string name="chat_list_preview_file">📎 %1$s</string>

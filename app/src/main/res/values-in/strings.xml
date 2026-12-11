@@ -207,6 +207,16 @@
     <string name="chat_link_staged_desc">Pratinjau tautan: %1$s, %2$s. Ketuk tanda silang untuk mengirim tanpa pratinjau</string>
     <string name="chat_view_photo">Lihat foto</string>
     <string name="chat_image_viewer_desc">Foto</string>
+    <string name="chat_album_page">%1$d dari %2$d</string>
+    <string name="chat_album_more">+%1$d</string>
+    <plurals name="chat_album_desc">
+        <item quantity="other">Album berisi %d foto</item>
+    </plurals>
+    <string name="chat_album_photo_waiting">Foto masih dalam perjalanan</string>
+    <string name="chat_album_remove_photo">Hapus foto</string>
+    <string name="chat_album_add_photos">Tambah foto</string>
+    <string name="chat_album_videos_left_out">Video dikirim satu per satu, jadi video yang Anda pilih tidak disertakan</string>
+    <string name="chat_album_full">Anda dapat mengirim hingga 10 foto sekaligus</string>
     <string name="chat_image_saved">Disimpan ke Pictures/Knit</string>
     <string name="chat_image_save_failed">Tidak dapat menyimpan gambar</string>
     <string name="chat_image_capture_failed">Tidak dapat melampirkan foto itu</string>
@@ -911,6 +921,9 @@
     <string name="chat_list_preview_photo">📷 Foto</string>
     <string name="chat_list_preview_video">🎬 Video</string>
     <string name="chat_list_preview_gif">🎞️ GIF</string>
+    <plurals name="chat_list_preview_album">
+        <item quantity="other">📷 %d foto</item>
+    </plurals>
     <string name="chat_list_preview_sticker">🏷️ Stiker</string>
     <string name="chat_list_preview_voice">🎤 Pesan suara</string>
     <string name="chat_list_preview_file">📎 %1$s</string>

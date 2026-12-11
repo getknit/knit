@@ -284,6 +284,24 @@
     <string name="chat_link_staged_desc">Link preview: %1$s, %2$s. Tap the cross to send without it</string>
     <string name="chat_view_photo">View photo</string>
     <string name="chat_image_viewer_desc">Photo</string>
+    <!-- The fullscreen viewer swiping through an album's photos (ADR 2026-12.tpnz): which photo is on screen, of how many. -->
+    <string name="chat_album_page">%1$d of %2$d</string>
+    <!-- On an album's last tile: how many more photos the album holds than the grid shows. -->
+    <string name="chat_album_more">+%1$d</string>
+    <!-- An album in a chat (several photos sent together), read aloud by a screen reader. -->
+    <plurals name="chat_album_desc">
+        <item quantity="one">Album of %d photo</item>
+        <item quantity="other">Album of %d photos</item>
+    </plurals>
+    <!-- An album's photo that has not arrived yet, read aloud by a screen reader. -->
+    <string name="chat_album_photo_waiting">Photo still arriving</string>
+    <!-- The composer's staged album: remove one photo from it, and add more photos to it. -->
+    <string name="chat_album_remove_photo">Remove photo</string>
+    <string name="chat_album_add_photos">Add photos</string>
+    <!-- Shown when several photos and videos were picked at once: the photos are staged together, the videos are not. -->
+    <string name="chat_album_videos_left_out">Videos are sent one at a time, so the ones you picked were left out</string>
+    <!-- Shown when a pick would put more than ten photos in one album. -->
+    <string name="chat_album_full">You can send up to 10 photos at once</string>
     <string name="chat_image_saved">Saved to Pictures/Knit</string>
     <string name="chat_image_save_failed">Couldn\'t save image</string>
     <string name="chat_image_capture_failed">Couldn\'t attach that photo</string>
@@ -1172,6 +1190,11 @@
     <string name="chat_list_preview_photo">📷 Photo</string>
     <string name="chat_list_preview_video">🎬 Video</string>
     <string name="chat_list_preview_gif">🎞️ GIF</string>
+    <!-- Several photos sent together as one album (ADR 2026-12.tpnz), in the chat list, a notification and a quote. -->
+    <plurals name="chat_list_preview_album">
+        <item quantity="one">📷 %d photo</item>
+        <item quantity="other">📷 %d photos</item>
+    </plurals>
     <string name="chat_list_preview_sticker">🏷️ Sticker</string>
     <string name="chat_list_preview_voice">🎤 Voice message</string>
     <string name="chat_list_preview_file">📎 %1$s</string>

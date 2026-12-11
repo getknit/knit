@@ -305,6 +305,12 @@ val groupLaneInRelease = (groupLane ?: true) && groupMeshCallsInRelease
 val messageEdits = (project.findProperty("messageEdits") as? String)?.toBoolean()
 val messageEditsInDebug = messageEdits ?: true
 val messageEditsInRelease = messageEdits ?: false
+// Sending several photos at once as one album (ADR 2026-12.tpnz): the picker's multiple selection and the staged album.
+// ON in debug, OFF in release until its device trial passes, overridable with `-PphotoAlbums=true|false`. Receiving an
+// album, and drawing it as a grid, is never gated. No library; the defaults live in source for F-Droid's -P-free rebuild.
+val photoAlbums = (project.findProperty("photoAlbums") as? String)?.toBoolean()
+val photoAlbumsInDebug = photoAlbums ?: true
+val photoAlbumsInRelease = photoAlbums ?: false
 // A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
 // 2026-12.f92p). ON in every build since 2.14.0-alpha.1 (the ADR's 2026-12-04 amendment; debug-only before),
 // overridable with `-PgroupCasts=true|false`, and never on without group mesh calls. No library of its own; the defaults
@@ -546,6 +552,7 @@ android {
         buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInDebug.toString())
         buildConfigField("boolean", "GROUP_LANE", groupLaneInDebug.toString())
         buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInDebug.toString())
+        buildConfigField("boolean", "PHOTO_ALBUMS", photoAlbumsInDebug.toString())
         buildConfigField("boolean", "GROUP_CASTS", groupCastsInDebug.toString())
         buildConfigField("boolean", "STT", sttInDebug.toString())
         // Translation is ON unless `-Ptranslate=false` or the slim preset; see `translate` above.
@@ -690,6 +697,7 @@ android {
             buildConfigField("boolean", "GROUP_MESH_CALLS", groupMeshCallsInRelease.toString())
             buildConfigField("boolean", "GROUP_LANE", groupLaneInRelease.toString())
             buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInRelease.toString())
+            buildConfigField("boolean", "PHOTO_ALBUMS", photoAlbumsInRelease.toString())
             // Group casts (ADR 2026-12.f92p) follow group mesh calls since 2.14.0-alpha.1; see `groupCasts`.
             buildConfigField("boolean", "GROUP_CASTS", groupCastsInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())

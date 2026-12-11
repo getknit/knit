@@ -34,6 +34,9 @@ class PhotoReview(
         /** Staged in the composer, as any photo attached in the chat. */
         data object Attach : Purpose
 
+        /** Staged into the album a multiple pick is building (ADR 2026-12.tpnz), then the pick's next photo is opened. */
+        data object AlbumAttach : Purpose
+
         /** Offered over a direct Wi-Fi transfer under [name], the name the peer is shown. */
         data class Transfer(
             val name: String,
