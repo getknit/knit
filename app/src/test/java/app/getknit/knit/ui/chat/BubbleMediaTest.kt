@@ -2,6 +2,7 @@ package app.getknit.knit.ui.chat
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.mesh.protocol.LinkCard
@@ -45,11 +46,10 @@ class BubbleMediaTest {
     private val card = LinkCard(url = "https://example.com", host = "example.com", title = "t", description = null, hasImage = true)
 
     @Test
-    fun aSlotIsTheFixedWidthAndAsTallAsTheRatioMakesItWithinTheClamp() {
+    fun aVideoPosterSlotIsTheFixedWidthAndAsTallAsTheRatioMakesItWithinTheClamp() {
         val landscape = mediaSlot(4f / 3f)!!
         assertEquals(MEDIA_WIDTH, landscape.width)
         assertEquals(165f, landscape.height.value, 0.01f)
-        // A portrait picture stops at the cap and is cropped; a panorama stops at the floor.
         assertEquals(MEDIA_MAX_HEIGHT, mediaSlot(3f / 4f)!!.height)
         assertEquals(MEDIA_MIN_HEIGHT, mediaSlot(3f)!!.height)
         // A video passes its own, taller cap.
@@ -58,28 +58,50 @@ class BubbleMediaTest {
     }
 
     @Test
-    fun anAnimatedPictureTakesItsWholeShapeWhereAPhotoWouldBeCropped() {
-        // A keyboard's 220 × 334 birthday GIF: a photo's slot stops at its cap and would cut the words at both edges.
-        val gif = 220f / 334f
-        assertEquals(MEDIA_MAX_HEIGHT, mediaSlot(gif)!!.height)
-        val whole = animatedSlot(gif)!!
-        assertEquals(MEDIA_WIDTH, whole.width)
-        assertEquals(334f, whole.height.value, 0.01f)
-        // A wide reaction GIF keeps its shape below a photo's floor; past the wider clamp it is letterboxed, not cut.
-        assertEquals(88f, animatedSlot(2.5f)!!.height.value, 0.01f)
-        assertEquals(ANIMATED_MAX_HEIGHT, animatedSlot(9f / 16f)!!.height)
-        assertEquals(ANIMATED_MIN_HEIGHT, animatedSlot(4f)!!.height)
-        assertNull(animatedSlot(null))
+    fun aPictureTakesItsWholeShapeAtTheFixedWidthWhileItFitsUnderTheCap() {
+        val landscape = pictureSlot(4f / 3f)!!
+        assertEquals(MEDIA_WIDTH, landscape.width)
+        assertEquals(165f, landscape.height.value, 0.01f)
+        // A 3:4 photo and a keyboard's 220 × 334 birthday GIF: whole, at the full width.
+        val portrait = pictureSlot(3f / 4f)!!
+        assertEquals(MEDIA_WIDTH, portrait.width)
+        assertEquals(220f * 4f / 3f, portrait.height.value, 0.01f)
+        val gif = pictureSlot(220f / 334f)!!
+        assertEquals(MEDIA_WIDTH, gif.width)
+        assertEquals(334f, gif.height.value, 0.01f)
+        // A wide reaction GIF keeps its shape below a video's floor.
+        assertEquals(88f, pictureSlot(2.5f)!!.height.value, 0.01f)
+    }
+
+    @Test
+    fun aPortraitScreenshotNarrowsTheSlotRatherThanLosingItsTopAndBottom() {
+        // A 1080 × 2424 phone screenshot: at the full width it would stand 494 dp tall.
+        val shot = pictureSlot(1080f / 2424f)!!
+        assertEquals(PICTURE_MAX_HEIGHT, shot.height)
+        assertEquals(360f * 1080f / 2424f, shot.width.value, 0.01f)
+        assertEquals(1080f / 2424f, shot.width.value / shot.height.value, 0.001f)
+    }
+
+    @Test
+    fun aShapePastEveryClampStopsAtTheFloorsAndIsLetterboxed() {
+        // Narrower than the width floor allows: the floor, at the height cap.
+        assertEquals(DpSize(PICTURE_MIN_WIDTH, PICTURE_MAX_HEIGHT), pictureSlot(1f / 5f))
+        // Wider than the height floor allows: the full width, at the floor.
+        assertEquals(DpSize(MEDIA_WIDTH, PICTURE_MIN_HEIGHT), pictureSlot(4f))
     }
 
     @Test
     fun aRatioThatSaysNothingLeavesTheSlotToTheFallback() {
-        assertNull(mediaSlot(null))
-        assertNull(mediaSlot(0f))
-        assertNull(mediaSlot(-1f))
-        assertNull(mediaSlot(Float.NaN))
-        assertNull(mediaSlot(Float.POSITIVE_INFINITY))
+        for (slot in listOf(::mediaSlotOf, ::pictureSlot)) {
+            assertNull(slot(null))
+            assertNull(slot(0f))
+            assertNull(slot(-1f))
+            assertNull(slot(Float.NaN))
+            assertNull(slot(Float.POSITIVE_INFINITY))
+        }
     }
+
+    private fun mediaSlotOf(ratio: Float?) = mediaSlot(ratio)
 
     @Test
     fun theArmFollowsTheBubblesOrder() {

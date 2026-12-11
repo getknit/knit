@@ -13,17 +13,19 @@ import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.ui.theme.readableOn
 
 // A picture, a video or a link card's picture fills its bubble edge to edge (ADR 2026-12.k5bq): one fixed width, so a
-// thread of them lines up and a caption wraps to the picture rather than leaving a gap beside it. A picture of another
-// shape is cropped into the slot; a tap opens the whole of it.
+// thread of them lines up and a caption wraps to the picture rather than leaving a gap beside it. A video's poster is
+// cropped into the slot; a tap opens the whole of it.
 internal val MEDIA_WIDTH = 220.dp
 internal val MEDIA_MIN_HEIGHT = 120.dp
 internal val MEDIA_MAX_HEIGHT = 260.dp
 
-// An animated picture (a GIF from a keyboard, a meme) is drawn whole, never cropped: its words are often at its top and
-// bottom edges. Its slot follows its ratio over a wider clamp, and a ratio past even that is letterboxed in the bubble's
-// fill rather than cut.
-internal val ANIMATED_MIN_HEIGHT = 80.dp
-internal val ANIMATED_MAX_HEIGHT = 360.dp
+// A picture (a photo, a screenshot, a keyboard's GIF) is drawn whole, never cropped: a screenshot's status bar and
+// buttons, and a GIF's words, sit at its top and bottom edges (the 2026-12-09 and 2026-12-11 amendments). Its slot is
+// [MEDIA_WIDTH] wide and follows its ratio up to [PICTURE_MAX_HEIGHT]; a taller one narrows the slot, and the bubble with
+// it, down to [PICTURE_MIN_WIDTH]. A shape past even that is letterboxed in the bubble's fill rather than cut.
+internal val PICTURE_MIN_HEIGHT = 80.dp
+internal val PICTURE_MAX_HEIGHT = 360.dp
+internal val PICTURE_MIN_WIDTH = 120.dp
 
 // The flagged, failed and still-arriving boxes, which have no picture to take a shape from.
 internal val MEDIA_PLACEHOLDER_HEIGHT = 160.dp
@@ -43,8 +45,8 @@ internal enum class BubbleMetaStyle {
 }
 
 /**
- * The slot a picture of [ratio] (width over height) takes: [MEDIA_WIDTH] wide and as tall as the ratio makes it,
- * between [MEDIA_MIN_HEIGHT] and [maxHeight]. Null while the ratio is not known, when the caller reserves the
+ * The slot a video's poster of [ratio] (width over height) is cropped into: [MEDIA_WIDTH] wide and as tall as the ratio
+ * makes it, between [MEDIA_MIN_HEIGHT] and [maxHeight]. Null while the ratio is not known, when the caller reserves the
  * width-anchored fallback instead.
  */
 internal fun mediaSlot(
@@ -56,8 +58,17 @@ internal fun mediaSlot(
     return DpSize(MEDIA_WIDTH, (MEDIA_WIDTH / ratio).coerceIn(minHeight, maxHeight))
 }
 
-/** The slot an animated picture of [ratio] takes: [mediaSlot] over the wider clamp it is drawn whole in. */
-internal fun animatedSlot(ratio: Float?): DpSize? = mediaSlot(ratio, ANIMATED_MAX_HEIGHT, ANIMATED_MIN_HEIGHT)
+/**
+ * The slot a picture of [ratio] (width over height) takes, drawn whole in it: [MEDIA_WIDTH] wide while that leaves it no
+ * taller than [PICTURE_MAX_HEIGHT], else narrowed to keep that height (a portrait screenshot), but never below
+ * [PICTURE_MIN_WIDTH]; its height follows, between [PICTURE_MIN_HEIGHT] and [PICTURE_MAX_HEIGHT]. Null while the ratio is
+ * not known.
+ */
+internal fun pictureSlot(ratio: Float?): DpSize? {
+    if (ratio == null || !(ratio > 0f) || ratio.isInfinite()) return null
+    val width = minOf(MEDIA_WIDTH, PICTURE_MAX_HEIGHT * ratio).coerceAtLeast(PICTURE_MIN_WIDTH)
+    return DpSize(width, (width / ratio).coerceIn(PICTURE_MIN_HEIGHT, PICTURE_MAX_HEIGHT))
+}
 
 /** Which arm of [MessageBubble] draws a row's attachment: the one dispatch the bubble's layout and its drawing share. */
 internal enum class BubbleArm {

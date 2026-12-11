@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.core.graphics.createBitmap
+import app.getknit.knit.ui.image.BlobImage
 import app.getknit.knit.ui.theme.KnitTheme
 import coil3.Image
 import coil3.annotation.ExperimentalCoilApi
@@ -45,13 +46,15 @@ fun KnitPreview(content: @Composable () -> Unit) {
 /**
  * [KnitPreview] with a picture behind every `AsyncImage`: a preview has no blob bytes for Coil to decode, so a photo,
  * a video's poster or a link card's picture would otherwise stay its loading placeholder. Every request draws the same
- * fixed gradient, light at one corner and dark at the other, so a pill drawn on it is seen over both. Kept to the
- * previews that draw media, so no other screenshot changes when it does.
+ * gradient, light at one corner and dark at the other, so a pill drawn on it is seen over both: 400 × 300, or the shape a
+ * picture's hash names after an `@` (`preview-shot@216x485`), so a preview's picture has the ratio its bubble was
+ * given. One over twice as tall as wide gets a screenshot's dark bars at its top and bottom, to show they are kept.
+ * Kept to the previews that draw media, so no other screenshot changes when it does.
  */
 @OptIn(ExperimentalCoilApi::class)
 @Composable
 fun PreviewMedia(content: @Composable () -> Unit) {
-    val handler = remember { AsyncImagePreviewHandler { previewPicture() } }
+    val handler = remember { AsyncImagePreviewHandler { request -> previewPicture((request.data as? BlobImage)?.hash) } }
     CompositionLocalProvider(LocalAsyncImagePreviewHandler provides handler) {
         KnitPreview(content)
     }
@@ -61,12 +64,27 @@ private const val PICTURE_WIDTH = 400
 private const val PICTURE_HEIGHT = 300
 private const val PICTURE_DARK = 0xFF1F4E6B.toInt()
 private const val PICTURE_LIGHT = 0xFFF6E7C8.toInt()
+private const val SCREENSHOT_BAR = 0xFF111111.toInt()
 
-private fun previewPicture(): Image {
-    val bitmap = createBitmap(PICTURE_WIDTH, PICTURE_HEIGHT)
-    val w = PICTURE_WIDTH.toFloat()
-    val h = PICTURE_HEIGHT.toFloat()
+// A screenshot's status bar and navigation bar, as fractions of its height.
+private const val STATUS_BAR = 0.04f
+private const val NAV_BAR = 0.05f
+private val PICTURE_SHAPE = Regex("@(\\d+)x(\\d+)$")
+
+private fun previewPicture(hash: String?): Image {
+    val shape = hash?.let { PICTURE_SHAPE.find(it) }?.destructured
+    val width = shape?.component1()?.toInt() ?: PICTURE_WIDTH
+    val height = shape?.component2()?.toInt() ?: PICTURE_HEIGHT
+    val bitmap = createBitmap(width, height)
+    val w = width.toFloat()
+    val h = height.toFloat()
+    val canvas = Canvas(bitmap)
     val paint = Paint().apply { shader = LinearGradient(0f, 0f, w, h, PICTURE_DARK, PICTURE_LIGHT, Shader.TileMode.CLAMP) }
-    Canvas(bitmap).drawRect(0f, 0f, w, h, paint)
+    canvas.drawRect(0f, 0f, w, h, paint)
+    if (height > 2 * width) {
+        val bar = Paint().apply { color = SCREENSHOT_BAR }
+        canvas.drawRect(0f, 0f, w, h * STATUS_BAR, bar)
+        canvas.drawRect(0f, h * (1f - NAV_BAR), w, h, bar)
+    }
     return bitmap.asImage()
 }

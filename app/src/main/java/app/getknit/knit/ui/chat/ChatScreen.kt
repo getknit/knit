@@ -3440,6 +3440,17 @@ internal fun MessageBubble(
     // Which arm draws the attachment, and whether it runs edge to edge (ADR 2026-12.k5bq): flush at the top with nothing
     // above it, and at the bottom, carrying the time and ticks, with nothing below it.
     val arm = bubbleArmOf(row, sticker, arriving = arrival != null)
+    // A picture's shape: a tall one (a portrait screenshot) narrows its slot, and the bubble with it, so it is drawn whole
+    // (ADR 2026-12.k5bq's 2026-12-11 amendment). Seeded from the list's cache or the ThumbHash, and set again when the
+    // picture decodes, so a first view narrows too.
+    var pictureRatio by remember(row.id, row.attachmentHash) {
+        mutableStateOf(
+            row.attachmentHash?.let { imageRatios[it] }
+                ?: imageRatios[thumbSeedKey(row.id)]
+                ?: row.thumb?.let(::thumbRatio),
+        )
+    }
+    val mediaWidth = if (arm == BubbleArm.Photo) pictureSlot(pictureRatio)?.width ?: MEDIA_WIDTH else MEDIA_WIDTH
     val media =
         bubbleMediaLayout(
             arm = arm,
@@ -3540,7 +3551,7 @@ internal fun MessageBubble(
                         Modifier
                             // A bubble with flush media is as wide as the picture, so a caption wraps to it rather than
                             // leaving a gap beside it.
-                            .widthIn(max = if (media.bleeds) minOf(MEDIA_WIDTH, maxBubbleWidth) else maxBubbleWidth)
+                            .widthIn(max = if (media.bleeds) minOf(mediaWidth, maxBubbleWidth) else maxBubbleWidth)
                             .testTag("chat_bubble")
                             .combinedClickable(
                                 // Tap only reveals a moderation-collapsed message; otherwise no tap action
@@ -3803,7 +3814,8 @@ internal fun MessageBubble(
                                             row.attachmentWait,
                                             arrival = arrival,
                                             imageRatios = imageRatios,
-                                            animated = row.attachmentAnimated,
+                                            ratio = pictureRatio,
+                                            onRatio = { pictureRatio = it },
                                             onImageClick = {
                                                 onImageClick(
                                                     FullscreenImage(it, row.mine, row.senderName, row.sentAt),
@@ -4599,10 +4611,10 @@ private fun ReactionChip(
 }
 
 /**
- * The image inside a bubble, edge to edge ([mediaSlot], ADR 2026-12.k5bq): the photo/GIF once fetched (tap to open
+ * The image inside a bubble, edge to edge ([pictureSlot], ADR 2026-12.k5bq): the photo/GIF once fetched (tap to open
  * fullscreen), or a loading placeholder. A picked GIF can be tiny in pixel terms, so the slot is a fixed width that
- * scales it up; the bubble's shape rounds it. A photo is cropped into its slot; an [animated] picture is drawn whole
- * ([animatedSlot]), since a GIF's words sit at its edges.
+ * scales it up; the bubble's shape rounds it. Every picture is drawn whole, never cropped: a screenshot's bars and a
+ * GIF's words sit at its edges. A tall one narrows the slot, and the bubble reads the same [ratio] to narrow with it.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -4617,8 +4629,10 @@ private fun AttachmentImage(
     imageRatios: MutableMap<String, Float>,
     onImageClick: (BlobImage) -> Unit,
     onLongClick: () -> Unit,
-    // More than one frame: drawn whole in a looser slot rather than cropped. A receiver learns it when the bytes land.
-    animated: Boolean = false,
+    // The picture's shape as the bubble knows it (decoded, cached or from the ThumbHash); null while nothing gives it.
+    ratio: Float? = null,
+    // The shape the decoded picture measures, so the bubble narrows to it on a first view.
+    onRatio: (Float) -> Unit = {},
     // The ThumbHash the message carried (ADR 2026-11.sv25), drawn while the bytes are on their way.
     thumb: Thumb? = null,
     // The row's id: the thumb's shape seeds the ready slot under it, never under the hash another row may also name.
@@ -4633,6 +4647,9 @@ private fun AttachmentImage(
     val image = if (ready && hash != null && !failed) BlobImage(hash, mime, key) else null
     // Decoded once per thumb, at most 32 px a side; null (and the arriving card) when it will not decode.
     val placeholder = remember(thumb) { thumb?.let(::thumbBitmap) }
+    val slot = pictureSlot(ratio)
+    // The flagged, failed and arriving boxes take the picture's width, so the bubble does not change width when it lands.
+    val boxWidth = slot?.width ?: MEDIA_WIDTH
     Box(
         modifier =
             Modifier
@@ -4667,7 +4684,7 @@ private fun AttachmentImage(
                 Column(
                     modifier =
                         Modifier
-                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
+                            .size(boxWidth, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -4695,15 +4712,11 @@ private fun AttachmentImage(
                 // and snaps back, making the list "skip" when flinging past several GIFs. First view (ratio
                 // unknown) falls back to the width-anchored slot — floored at MEDIA_MIN_HEIGHT so it can't
                 // collapse to a sliver during the decode window — and records the ratio on load for next time.
-                val ratio = hash?.let { imageRatios[it] } ?: rowId?.let { imageRatios[thumbSeedKey(it)] }
                 val sizeModifier =
-                    (if (animated) animatedSlot(ratio) else mediaSlot(ratio))?.let { Modifier.size(it) }
+                    slot?.let { Modifier.size(it) }
                         ?: Modifier
                             .width(MEDIA_WIDTH)
-                            .heightIn(
-                                min = if (animated) ANIMATED_MIN_HEIGHT else MEDIA_MIN_HEIGHT,
-                                max = if (animated) ANIMATED_MAX_HEIGHT else MEDIA_MAX_HEIGHT,
-                            )
+                            .heightIn(min = PICTURE_MIN_HEIGHT, max = PICTURE_MAX_HEIGHT)
                 // `ready` only means the blob bytes are in the DB; Coil still runs an off-thread read → decrypt →
                 // (animated) decode before the first frame paints, and repeats it on every scroll-in since
                 // animated WebP isn't memory-cached. Hold the spinner over the reserved slot until that decode
@@ -4715,14 +4728,14 @@ private fun AttachmentImage(
                     AsyncImage(
                         model = image,
                         contentDescription = stringResource(R.string.chat_attachment_image_desc),
-                        // A photo is cropped into the slot: one taller or wider than the slot's clamp loses its edges
-                        // here, never in the viewer a tap opens. An animated picture is drawn whole, letterboxed in the
-                        // bubble's fill past even its wider clamp.
-                        contentScale = if (animated) ContentScale.Fit else ContentScale.Crop,
+                        // Drawn whole: a shape past even the slot's clamp is letterboxed in the bubble's fill, never cut.
+                        contentScale = ContentScale.Fit,
                         onSuccess = { state ->
                             val measured = state.result.image
                             if (hash != null && measured.width > 0 && measured.height > 0) {
-                                imageRatios[hash] = measured.width.toFloat() / measured.height.toFloat()
+                                val measuredRatio = measured.width.toFloat() / measured.height.toFloat()
+                                imageRatios[hash] = measuredRatio
+                                onRatio(measuredRatio)
                             }
                             decoded = true
                         },
@@ -4739,7 +4752,7 @@ private fun AttachmentImage(
                 Column(
                     modifier =
                         Modifier
-                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
+                            .size(boxWidth, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .testTag("chat_attachment_unavailable"),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -4762,14 +4775,14 @@ private fun AttachmentImage(
             }
 
             placeholder != null -> {
-                ThumbPlaceholder(placeholder, ratio = thumb?.let(::thumbRatio), rowId, hash, arrival, wait, imageRatios, animated)
+                ThumbPlaceholder(placeholder, ratio = thumb?.let(::thumbRatio), rowId, hash, arrival, wait, imageRatios, slot)
             }
 
             else -> {
                 Column(
                     modifier =
                         Modifier
-                            .size(MEDIA_WIDTH, MEDIA_PLACEHOLDER_HEIGHT)
+                            .size(boxWidth, MEDIA_PLACEHOLDER_HEIGHT)
                             .background(MaterialTheme.colorScheme.surface),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -4818,15 +4831,13 @@ private fun ThumbPlaceholder(
     arrival: ArrivingFile?,
     wait: AttachmentWait,
     imageRatios: MutableMap<String, Float>,
-    animated: Boolean = false,
+    // The slot the picture will take, as the bubble sizes it.
+    slot: DpSize?,
 ) {
     if (rowId != null && ratio != null) SideEffect { imageRatios.putIfAbsent(thumbSeedKey(rowId), ratio) }
-    // The slot the picture will take (a square while the thumb gives no shape), so nothing jumps when it lands.
-    // A sender knows it is animated from the start; a receiver only once the bytes land, so its placeholder takes a
-    // photo's slot and a tall GIF grows once when it decodes.
-    val slot = (if (animated) animatedSlot(ratio) else mediaSlot(ratio)) ?: DpSize(MEDIA_WIDTH, MEDIA_WIDTH)
+    // The slot the picture will take (a square while nothing gives a shape), so nothing jumps when it lands.
     Box(
-        modifier = Modifier.size(slot).testTag("chat_attachment_thumb"),
+        modifier = Modifier.size(slot ?: DpSize(MEDIA_WIDTH, MEDIA_WIDTH)).testTag("chat_attachment_thumb"),
         contentAlignment = Alignment.Center,
     ) {
         Image(
@@ -7027,7 +7038,7 @@ fun MessageBubblePhotoPreview() =
         )
     }
 
-/** A tall photo with a caption: cropped into the slot, flush at the top, the caption wrapping to its width. */
+/** A tall photo with a caption: drawn whole, flush at the top, the caption wrapping to its width. */
 @Preview(showBackground = true)
 @Composable
 fun MessageBubblePhotoCaptionPreview() =
@@ -7043,13 +7054,45 @@ fun MessageBubblePhotoCaptionPreview() =
                     avatarHash = null,
                     sentAt = PREVIEW_NOW - 5 * 60_000L,
                     received = true,
-                    attachmentHash = "preview-photo",
+                    attachmentHash = "preview-photo@300x400",
                     attachmentMime = "image/jpeg",
                     attachmentReady = true,
                 ),
             now = PREVIEW_NOW,
             showSenderName = false,
-            imageRatios = hashMapOf("preview-photo" to 3f / 4f),
+            imageRatios = hashMapOf("preview-photo@300x400" to 3f / 4f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A portrait phone screenshot with nothing beside it: drawn whole in a narrower bubble, its top and bottom bars kept. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoScreenshotPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo-screenshot",
+                    body = "",
+                    mine = true,
+                    senderName = "Me",
+                    senderNodeId = "node-me",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 2 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-shot@216x485",
+                    attachmentMime = "image/png",
+                    attachmentReady = true,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            imageRatios = hashMapOf("preview-shot@216x485" to 216f / 485f),
             onImageClick = {},
             onOpenProfile = {},
             onReact = { _, _ -> },

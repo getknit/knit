@@ -311,18 +311,20 @@ lines.
   gets a light outline (`stickerOutline`, the ADR's 2026-11-23 amendment): two layers, never one tint toggled. Tests: `StickerShapeTest`,
   `StickerRepositoryTest`, `AttachmentStoreIngestTest`'s sticker cases, `InboundPipelineTest`'s, `ChatViewModelTest`'s
   tray cases, `ChatScreenContentTest`'s sticker cases.
-- **When touching how media sits in a bubble — `ui/chat/BubbleMedia.kt` (`MEDIA_WIDTH`, `mediaSlot`, `BubbleArm` /
+- **When touching how media sits in a bubble — `ui/chat/BubbleMedia.kt` (`MEDIA_WIDTH`, `mediaSlot`, `pictureSlot`, `BubbleArm` /
   `bubbleArmOf`, `bubbleMediaLayout`, `Modifier.bleedHorizontal`, `onMediaReadTint`, `BubbleMetaStyle`),
   `ui/chat/BubbleMeta.kt`, `MessageBubble`'s padding and attachment `when`, `AttachmentImage`'s slot, `VideoBubble`'s
   `videoSize`, or `LinkPreviewCard`'s band (`LINK_BAND_LIFT`):** READ ADR 2026-12.k5bq. A photo, a video and a link
-  card's picture run edge to edge in one fixed-width slot (a photo of another shape is cropped into it; an animated
-  picture takes `animatedSlot`'s wider clamp and is drawn whole, the 2026-12-09 amendment); they meet
-  the top only with nothing above them and the bottom only with nothing below, and then the time and ticks ride on
-  the picture in `MEDIA_PILL`. `bubbleArmOf` is the one dispatch: the layout and the drawing both read it, so a new
-  attachment arm is added there, never as a branch of its own. A bubble with flush media is capped at `MEDIA_WIDTH`,
+  card's picture run edge to edge in one fixed-width slot. A picture is drawn whole (`pictureSlot`, `ContentScale.Fit`;
+  the 2026-12-09 and 2026-12-11 amendments): a tall one (a portrait screenshot) narrows the slot to `PICTURE_MAX_HEIGHT`
+  and the bubble's width cap follows it (`MessageBubble`'s `pictureRatio`); a video's poster is cropped into
+  `mediaSlot`. They meet the top only with nothing above them and the bottom only with nothing below, and then the time
+  and ticks ride on the picture in `MEDIA_PILL`. `bubbleArmOf` is the one dispatch: the layout and the drawing both read it, so a new
+  attachment arm is added there, never as a branch of its own. A bubble with flush media is capped at its slot's width,
   so a caption wraps to the picture. Previews of loaded media wrap in `PreviewMedia` (a Coil preview handler), and the
   picture's spinner starts settled under `LocalInspectionMode`. Tests: `BubbleMediaTest`, `BorderlessMediaBubbleTest`,
-  the `MessageBubblePhoto*` / `MessageBubbleVideo` / `MessageBubbleLinkCard` screenshots.
+  the `MessageBubblePhoto*` (`MessageBubblePhotoScreenshot` among them) / `MessageBubbleVideo` / `MessageBubbleLinkCard`
+  screenshots; `PreviewMedia` draws a picture at the shape its hash names (`preview-shot@216x485`).
 - **When touching the sticker-pack import — `data/sticker/StickerPackContract`, `StickerPackImporter`
   (`StickerPackCaller.lineage`), `StickerPackRepository` (`StickerPackSource`, `StickerPackStore`, `Replaced`,
   `HeldStickerPack`, `PackStickerItem`), `StickerPackEntities.kt` (`sticker_packs`, `sticker_pack_items`),

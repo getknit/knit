@@ -44,6 +44,20 @@ is letterboxed in the bubble's fill, never cut. A photo keeps the crop. A receiv
 when its bytes land, so its ThumbHash placeholder takes a photo's slot and a tall GIF grows once as it decodes; a
 sender's placeholder takes the animated slot from the start.
 
+**Amendment (2026-12-11): every picture is drawn whole, and a tall one narrows its bubble.** A portrait phone
+screenshot (1080 × 2424) sent to a contact lost its status bar and its bottom to the crop: a screenshot's words, like a
+GIF's, run to its edges, and a cropped one can drop the very line it was sent to show. Every picture now takes
+`pictureSlot` and `ContentScale.Fit`, which replace `mediaSlot` and `animatedSlot` for pictures: `MEDIA_WIDTH` wide while
+that leaves it no taller than `PICTURE_MAX_HEIGHT` (360 dp), else narrowed to keep that height, never below
+`PICTURE_MIN_WIDTH` (120 dp), its height between `PICTURE_MIN_HEIGHT` (80 dp) and the cap. A shape past those floors is
+letterboxed in the bubble's fill. The bubble's width cap follows the slot (`MessageBubble`'s `pictureRatio`, seeded from
+the ratio cache or the ThumbHash and set again by the decode), so a caption wraps to a narrowed picture as it does to a
+full-width one, and the flagged, failed and arriving boxes take the same width. This brings back the narrow bubble the
+first decision turned down, but without its gap: that gap came from a bubble wider than its picture, and the cap now
+keeps them equal. Being animated no longer changes a picture's slot, so a receiver's tall GIF no longer grows when it
+decodes. A video's poster keeps the crop (`mediaSlot`, `VIDEO_MAX_HEIGHT`). Tests: `BubbleMediaTest`'s picture-slot
+cases, the `MessageBubblePhotoScreenshot` screenshots.
+
 Stickers (ADR 2026-11.rk6d), voice notes, files, the tap-to-download card and the location card keep the padding.
 
 **What it costs.** A tall or wide picture loses its edges in the thread. Previews had no picture to show: they now

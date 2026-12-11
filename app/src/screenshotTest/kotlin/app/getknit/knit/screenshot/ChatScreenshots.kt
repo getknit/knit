@@ -43,6 +43,7 @@ import app.getknit.knit.ui.chat.MessageBubblePhotoArrivingThumbPreview
 import app.getknit.knit.ui.chat.MessageBubblePhotoCaptionPreview
 import app.getknit.knit.ui.chat.MessageBubblePhotoGroupPreview
 import app.getknit.knit.ui.chat.MessageBubblePhotoPreview
+import app.getknit.knit.ui.chat.MessageBubblePhotoScreenshotPreview
 import app.getknit.knit.ui.chat.MessageBubbleStickerArrivingThumbPreview
 import app.getknit.knit.ui.chat.MessageBubbleStickerPreview
 import app.getknit.knit.ui.chat.MessageBubbleTheirsPreview
@@ -149,6 +150,11 @@ fun MessageBubblePhoto() = MessageBubblePhotoPreview()
 @ComponentShots
 @Composable
 fun MessageBubblePhotoCaption() = MessageBubblePhotoCaptionPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubblePhotoScreenshot() = MessageBubblePhotoScreenshotPreview()
 
 @PreviewTest
 @ComponentShots
