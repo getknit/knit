@@ -260,10 +260,18 @@ internal fun decodeBoundedFromBytes(
     }.getOrNull()
 
 /** [bytes]' width and height as their header declares them, or null when it will not read. Nothing is decoded. */
-internal fun declaredSize(bytes: ByteArray): Pair<Int, Int>? =
+internal fun declaredSize(bytes: ByteArray): Pair<Int, Int>? = boundsOf { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+
+/**
+ * [stream]'s width and height as its header declares them, or null when it will not read. Nothing is decoded, and only
+ * as much of [stream] is read as the header takes; the caller closes it.
+ */
+internal fun declaredSize(stream: InputStream): Pair<Int, Int>? = boundsOf { BitmapFactory.decodeStream(stream, null, it) }
+
+private inline fun boundsOf(read: (BitmapFactory.Options) -> Unit): Pair<Int, Int>? =
     runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        read(bounds)
         (bounds.outWidth to bounds.outHeight).takeIf { (w, h) -> w > 0 && h > 0 }
     }.getOrNull()
 

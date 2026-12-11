@@ -33,19 +33,13 @@ import app.getknit.knit.notifications.Notifier
 import app.getknit.knit.transfer.DirectHostGuard
 import app.getknit.knit.transfer.DirectWifi
 import app.getknit.knit.ui.backup.RestartActivity
-import app.getknit.knit.ui.image.BlobFetcher
-import app.getknit.knit.ui.image.BlobKeyer
-import app.getknit.knit.ui.image.LinkCardFetcher
-import app.getknit.knit.ui.image.LinkCardKeyer
-import app.getknit.knit.ui.image.PackStickerFetcher
-import app.getknit.knit.ui.image.PackStickerKeyer
+import app.getknit.knit.ui.image.knitImageComponents
 import app.getknit.knit.ui.theme.ThemePreferences
 import app.getknit.knit.update.PeerUpdates
 import app.getknit.knit.update.UpdateStaging
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
-import coil3.gif.AnimatedImageDecoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -200,26 +194,16 @@ class KnitApplication :
             )
 
     /**
-     * App-wide Coil loader. Images come exclusively from the encrypted `blobs` table via
-     * [BlobFetcher]/[BlobKeyer] — and, for the picture inside a link-preview card, through the card store via
-     * [LinkCardFetcher]/[LinkCardKeyer], and for a sticker of a pack another app handed Knit, from the pack's own rows
-     * via [PackStickerFetcher]/[PackStickerKeyer] (ADR 2026-12.xhy9); there is deliberately no network fetcher, so
-     * nothing in the app can load a URL. The disk cache is disabled so decrypted bytes are never persisted to disk (only the
-     * in-memory bitmap cache is used). The animated decoder keeps GIFs/WebP animating.
+     * App-wide Coil loader, with the components [knitImageComponents] names: images come only from the encrypted
+     * database, and every picture's header passes the peer cap before a decoder runs (#401). The disk cache is disabled
+     * so decrypted bytes are never persisted to disk (only the in-memory bitmap cache is used).
      */
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader
             .Builder(context)
             .diskCache(null)
-            .components {
-                add(BlobKeyer())
-                add(BlobFetcher.Factory(blobDao))
-                add(LinkCardKeyer())
-                add(LinkCardFetcher.Factory(linkCards))
-                add(PackStickerKeyer())
-                add(PackStickerFetcher.Factory(stickerPacks))
-                add(AnimatedImageDecoder.Factory())
-            }.build()
+            .components { knitImageComponents(blobDao, linkCards, stickerPacks) }
+            .build()
 
     private companion object {
         /** How long the leftover-group sweep waits out the cold-start window: a stale group has waited this long already. */

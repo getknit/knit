@@ -976,13 +976,6 @@ class DebugBridgeReceiver :
             )
     }
 
-    /**
-     * Sends a real image attachment with no UI: ingest the file at `--es path` through the production
-     * pipeline ([AttachmentStore.ingest] — downscale/re-encode/moderate) and hand the result to
-     * [MeshManager.sendChat] (seal for a DM/group, flood + custody), routed by the same `conv`/`to`
-     * extras as [handleSend]. The reply carries the attachment `hash`, so a script can poll the
-     * receivers' blob state / logcat for exactly this transfer.
-     */
     /** [file]'s bytes staged unchanged under their sniffed image type, as a modified client would send them; null for a non-picture. */
     private suspend fun forgeRawPicture(file: File): AttachmentStore.IngestResult? {
         val bytes = withContext(Dispatchers.IO) { file.readBytes() }
@@ -992,6 +985,13 @@ class DebugBridgeReceiver :
         return AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash, mime, sizeBytes = bytes.size), flagged = false)
     }
 
+    /**
+     * Sends a real image attachment with no UI: ingest the file at `--es path` through the production
+     * pipeline ([AttachmentStore.ingest] — downscale/re-encode/moderate) and hand the result to
+     * [MeshManager.sendChat] (seal for a DM/group, flood + custody), routed by the same `conv`/`to`
+     * extras as [handleSend]. The reply carries the attachment `hash`, so a script can poll the
+     * receivers' blob state / logcat for exactly this transfer.
+     */
     private suspend fun handleSendImg(intent: Intent): JSONObject {
         val path = intent.getStringExtra(EXTRA_PATH) ?: return reply("error", "missing 'path' extra")
         val file = File(path)

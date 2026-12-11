@@ -370,7 +370,9 @@ Both halves are text or image, so both classifiers apply, and they apply twice:
   verdict, like an image that does not decode; it renders nothing anyway. A picture whose header declares
   more than 2048² pixels (`PEER_MAX_DECLARED_PIXELS`), which no Knit sends, is not decoded and is flagged
   unread instead, photo, poster or card alike: it could still render, and its decode alone could cost the
-  receiver hundreds of megabytes (#399).
+  receiver hundreds of megabytes (#399). Tapping to view it, or turning content filtering off, still does not
+  decode it: the image loader refuses a past-bound header on every surface before any decoder runs, and the bubble
+  shows the picture as unavailable (`PeerBoundDecoder`, #401).
 
 Routing is by **our own row's MIME**, never the serving peer's header: a key-less blob whose row names the
 card MIME goes to the card screen in room scope (`MeshBlobStore.ingest`), a sealed one is opened after

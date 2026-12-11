@@ -285,6 +285,16 @@ lines.
   it and every APNG (Android cannot play one) is composited at the output size into an animated WebP, and
   `identityFor` prefers an animated row so a send flattened before #133 is not reused. Tests: `AnimatedFramesTest`; on
   an emulator `WebpTranscodeInstrumentedTest`.
+- **When touching the app's Coil loader — `ui/image/KnitImageComponents.kt` (`knitImageComponents`),
+  `PeerBoundDecoder` / `PastBoundPicture`, `KnitApplication.newImageLoader`, or adding a Coil `Fetcher`, `Keyer`,
+  `Decoder` or model type:** READ ADR 051 and the `BitmapFactory` rule in `.agents/rules/coding.md`. Every picture any
+  surface draws passes `PeerBoundDecoder` first, whatever its source (blob, card, pack sticker, inline poster bytes),
+  and a header past `PEER_MAX_DECLARED_PIXELS`, or one that will not read, fails the request before a decoder runs
+  (#401). The content-filter setting does not lift it: it is a memory bound, not a judgment of content. A new decoder
+  goes after it. A new source needs nothing of its own as long as its fetcher returns a `SourceFetchResult`: a
+  fetcher that decodes peer bytes itself and returns an `ImageFetchResult` skips every decoder, and a request that sets
+  `ImageRequest.decoderFactory` puts that factory ahead of this one. So no fetcher decodes, and no request sets a
+  decoder. Tests: `PeerBoundDecoderTest`.
 - **When touching stickers — `StickerShape`, `messages.attachmentSticker` / `MessageDao.markAttachmentSticker`,
   `Ingested.sticker`, `InboundPipeline.deriveImageShape`, `ChatRow.showsAsSticker` / `stickerPlainHash` / `asSticker`,
   `ui/chat/StickerMessage.kt` / `StickerTray.kt` (`StickerUi`, `StickerActions`, `StickerTraySheet`), the `stickers`
