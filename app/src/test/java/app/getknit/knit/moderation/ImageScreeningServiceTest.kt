@@ -2,6 +2,7 @@ package app.getknit.knit.moderation
 
 import android.graphics.Bitmap
 import app.getknit.knit.data.RoomDbTest
+import app.getknit.knit.data.blankPng
 import app.getknit.knit.data.blob.BlobVerdictEntity
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import kotlinx.coroutines.flow.first
@@ -78,6 +79,38 @@ class ImageScreeningServiceTest : RoomDbTest() {
 
             assertEquals("nothing decoded, nothing classified", 0, moderator.calls)
             assertEquals(null, db.blobVerdictDao().find("h"))
+        }
+
+    /**
+     * A picture whose header declares more than any Knit sends (#399) is never decoded, where its decoder could hold the
+     * whole picture whatever the sample, and is flagged unread: skipped, it would still render unscreened.
+     */
+    @Test
+    fun `a picture past the peer bound is flagged unread without a decode, as photo, poster or card`() =
+        runTest {
+            val past = blankPng(2049, 2048, interlaced = true)
+            val moderator = FakeImageModerator(ImageVerdict(allowed = true, score = 0.0f))
+            val svc = service(moderator)
+
+            svc.screenImage("photo", past)
+            assertTrue(svc.isPosterExplicit(past))
+            svc.screenAttachment("card", card(image = past), LinkPreviewBlob.MIME, isRoom = false)
+
+            assertEquals("nothing past the bound reaches the classifier", 0, moderator.calls)
+            assertEquals(BlobVerdictEntity("photo", flagged = true, score = 1f), db.blobVerdictDao().find("photo"))
+            assertEquals(BlobVerdictEntity("card", flagged = true, score = 1f), db.blobVerdictDao().find("card"))
+        }
+
+    @Test
+    fun `a picture at the peer bound is classified as any other`() =
+        runTest {
+            val moderator = FakeImageModerator(ImageVerdict(allowed = true, score = 0.1f))
+            val svc = service(moderator)
+
+            svc.screenImage("photo", blankPng(2048, 2048))
+
+            assertEquals(1, moderator.calls)
+            assertEquals(false, db.blobVerdictDao().find("photo")?.flagged)
         }
 
     @Test

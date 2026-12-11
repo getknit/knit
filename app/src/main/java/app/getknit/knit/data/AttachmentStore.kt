@@ -664,8 +664,7 @@ class AttachmentStore(
      * The bytes are another app's, so nothing but a sticker's source reaches a decoder: a WebP with alpha or a
      * transparent PNG, at most [StickerShape.STICKER_MAX_EDGE] on a side, read off the header alone
      * ([StickerShape.isStickerSource]), as `docs/STICKER_PACKS.md` promises. A JPEG, HEIF, BMP or GIF never meets its
-     * codec here, and a canvas past the edge never meets the photo bound, which subsamples only a picture large on both
-     * sides: a 1279 × 200 000 PNG would decode at full size, a gigabyte.
+     * codec here, and a canvas past the edge never meets a decoder at all.
      */
     fun stickerBytes(raw: ByteArray): StickerBytes? = stickerBytes(raw) { decodeOrientedBounded(it, MAX_DIMENSION) }
 

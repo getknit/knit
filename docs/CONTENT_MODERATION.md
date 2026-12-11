@@ -367,7 +367,10 @@ Both halves are text or image, so both classifiers apply, and they apply twice:
   **one** verdict under the blob's hash — flagged if either half is. The chat has one question of an
   attachment ("hide it?") and one place to ask it, so a flagged card hides whole behind the same tap-to-view
   a flagged photo gets, under the same content-filter toggle. A container that does not decode gets no
-  verdict, like an image that does not decode; it renders nothing anyway.
+  verdict, like an image that does not decode; it renders nothing anyway. A picture whose header declares
+  more than 2048² pixels (`PEER_MAX_DECLARED_PIXELS`), which no Knit sends, is not decoded and is flagged
+  unread instead, photo, poster or card alike: it could still render, and its decode alone could cost the
+  receiver hundreds of megabytes (#399).
 
 Routing is by **our own row's MIME**, never the serving peer's header: a key-less blob whose row names the
 card MIME goes to the card screen in room scope (`MeshBlobStore.ingest`), a sealed one is opened after

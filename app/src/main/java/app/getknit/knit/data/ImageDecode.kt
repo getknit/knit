@@ -18,13 +18,15 @@ import kotlin.math.min
 /*
  * Shared image-decoding helpers used by [AvatarStore] and [AttachmentStore]. Decodes are
  * EXIF-corrected (so portrait photos aren't stored sideways) and bounded by an `inSampleSize`
- * pre-pass (so a large source image can't OOM the full decode).
+ * pre-pass taken from the long side, after a cap on the pixels the header declares (so a large
+ * source image, or a small file that claims one, can't OOM the full decode; #399).
  */
 
 /**
- * Decodes [uri] applying its EXIF orientation, sub-sampling during decode so the result stays at or
- * just above [maxDim] on each pre-rotation edge. Pair with [downscale] for an exact bound. Returns
- * null if the stream can't be read, also when the resolver refuses it by throwing ([openOrNull]).
+ * Decodes [uri] applying its EXIF orientation, sub-sampling during decode so the long side lands between
+ * [maxDim] and twice it ([sampleSizeFor]). Pair with [downscale] for an exact bound. Returns null if the
+ * stream can't be read, also when the resolver refuses it by throwing ([openOrNull]), and when its header
+ * declares more than [MAX_DECLARED_PIXELS].
  */
 internal fun decodeOrientedBounded(
     context: Context,
@@ -58,6 +60,7 @@ private fun decodeOrientedBounded(
     (openOrNull(source) ?: return null).use {
         BitmapFactory.decodeStream(it, null, bounds)
     }
+    if (declaresTooMany(bounds.outWidth, bounds.outHeight)) return null
 
     val options =
         BitmapFactory.Options().apply {
@@ -106,7 +109,8 @@ internal fun decodeWholeOriented(
  * Whether [source] decodes to its last pixel. [ImageDecoder] throws where the stream runs out unless it is handed a
  * partial-image listener, and none is: so a truncated JPEG (or PNG, WebP, HEIF) is false, as is one that will not open.
  * The sample is taken from the header, at least an eighth and enough that neither side passes [maxDim], so a small file
- * declaring a huge picture costs no more memory here than in the decode after it; the decoder still reads every row.
+ * declaring a huge picture costs no more memory here than in the decode after it; the decoder still reads every row. A
+ * header past [MAX_DECLARED_PIXELS] is refused before any row is read, as the decode after it would refuse it.
  */
 private fun decodesWhole(
     maxDim: Int,
@@ -115,6 +119,7 @@ private fun decodesWhole(
     runCatching {
         ImageDecoder
             .decodeBitmap(source()) { decoder, info, _ ->
+                check(!declaresTooMany(info.size.width, info.size.height)) { "declares too many pixels" }
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetSampleSize(maxOf(WHOLE_CHECK_SAMPLE, wholeCheckSample(info.size.width, info.size.height, maxDim)))
             }.recycle()
@@ -177,25 +182,63 @@ private fun rotatedForExif(bitmap: Bitmap, orientation: Int): Bitmap {
 }
 
 /**
- * Largest power-of-two sample size that keeps both decoded dimensions at or above [maxDim], so the
- * coarse decode never drops below the target before [downscale] applies the exact bound.
+ * Largest power-of-two sample size that keeps the decoded **long** side at or above [maxDim], so the coarse
+ * decode never drops below the target before [downscale] applies the exact bound, and leaves it under twice
+ * [maxDim]: a decode returns at most (2 × [maxDim])² pixels whatever the picture's shape. Sampling only while
+ * both sides stayed above [maxDim] left a picture narrow on one side and long on the other at full size (#399).
+ * A photo samples as before: [downscale] bounds by the long side, so the short side below [maxDim] costs
+ * nothing. This bounds what the decode returns, not what the decoder holds on the way: an interlaced PNG or
+ * a progressive JPEG keeps rows or coefficients for the whole picture whatever the sample, which only the
+ * declared-pixel caps ([MAX_DECLARED_PIXELS], [PEER_MAX_DECLARED_PIXELS]) bound.
  */
-private fun sampleSizeFor(
+internal fun sampleSizeFor(
     width: Int,
     height: Int,
     maxDim: Int,
 ): Int {
-    if (width <= 0 || height <= 0) return 1
-    var sample = 1
-    while (width / (sample * 2) >= maxDim && height / (sample * 2) >= maxDim) {
-        sample *= 2
-    }
-    return sample
+    if (width <= 0 || height <= 0 || maxDim <= 0) return 1
+    val long = maxOf(width, height).toLong()
+    var sample = 1L
+    while (long / (sample * 2) >= maxDim) sample *= 2
+    return sample.toInt()
 }
 
 /**
- * Decodes a bitmap from in-memory [bytes], sub-sampled and downscaled so neither side exceeds [maxDim]
- * (so screening a peer-supplied image can't OOM). For an animated GIF this yields its first frame, which
+ * Whether a header's [width] × [height] passes [limit]. The bound beneath [sampleSizeFor]: whatever a decoder makes of
+ * the sample size, and whatever it holds for the whole picture while it decodes, no picture whose header claims more
+ * than [limit] is decoded.
+ */
+internal fun declaresTooMany(
+    width: Int,
+    height: Int,
+    limit: Long = MAX_DECLARED_PIXELS,
+): Boolean = width.toLong() * height.toLong() > limit
+
+/**
+ * Whether [bytes]' header declares more than [PEER_MAX_DECLARED_PIXELS]: a picture from someone else that no honest
+ * sender makes. False when the header will not read, which leaves that picture to its decode.
+ */
+internal fun declaresPastPeerBound(bytes: ByteArray): Boolean =
+    declaredSize(bytes)?.let { (width, height) -> declaresTooMany(width, height, PEER_MAX_DECLARED_PIXELS) } == true
+
+/**
+ * The most pixels a picture's header may declare and still be decoded: 2²⁸, about 268 megapixels, above a 200-megapixel
+ * camera's 16 320 × 12 240, so every photo a phone takes still opens. A picture past it is unreadable, not shrunk.
+ */
+internal const val MAX_DECLARED_PIXELS = 1L shl 28
+
+/**
+ * The most pixels a picture someone else chose may declare and still be decoded ([decodeBoundedFromBytes], a link
+ * preview's picture): 2048², 2²². Knit on Android and on iOS sends no photo past 1280 pixels on its long side and no
+ * animation past 512, and iOS plays no frame past 2048². Below it, an interlaced or progressive picture's whole-image
+ * buffer stays in the tens of megabytes; at [MAX_DECLARED_PIXELS] it would be a gigabyte, on a path with no tap.
+ */
+internal const val PEER_MAX_DECLARED_PIXELS = 1L shl 22
+
+/**
+ * Decodes a bitmap from in-memory [bytes], sub-sampled by the long side ([sampleSizeFor]) and downscaled so
+ * neither side exceeds [maxDim] (so screening a peer-supplied image can't OOM); null when the header declares
+ * more than [PEER_MAX_DECLARED_PIXELS], since these bytes are someone else's. For an animated GIF this yields its first frame, which
  * is enough for content classification. Returns null if the bytes can't be decoded — also when the decoder
  * throws on them instead of answering null, as Robolectric's ImageIO does on a sealed photo whose ciphertext
  * happens to start "BM" (#139): the receive-side screen stores a blob whatever it decides, and a throw from here
@@ -208,6 +251,7 @@ internal fun decodeBoundedFromBytes(
     runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (declaresTooMany(bounds.outWidth, bounds.outHeight, PEER_MAX_DECLARED_PIXELS)) return null
         val options =
             BitmapFactory.Options().apply {
                 inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight, maxDim)

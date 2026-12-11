@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.util.Log
 import app.getknit.knit.data.blob.BlobVerdictDao
 import app.getknit.knit.data.blob.BlobVerdictEntity
+import app.getknit.knit.data.declaresPastPeerBound
 import app.getknit.knit.data.decodeBoundedFromBytes
 import app.getknit.knit.data.video.VideoAttachment
 import app.getknit.knit.data.video.VideoFrames
@@ -138,6 +139,7 @@ class ImageScreeningService(
      * with the message, and the poster's verdict never stands in for the frames [screenVideo] judges later.
      */
     suspend fun isPosterExplicit(poster: ByteArray): Boolean {
+        if (declaresPastPeerBound(poster)) return true.also { Log.d(TAG, "incoming poster past the peer bound: flagged unread") }
         val bitmap = decodeBoundedFromBytes(poster, SCREEN_MAX_DIM) ?: return false
         val verdict = imageModerator.classify(bitmap)
         Log.d(TAG, "incoming poster score=${verdict.score} flagged=${verdict.flagged}")
@@ -157,12 +159,21 @@ class ImageScreeningService(
      * image (avatar / broadcast attachment) [bytes] are the stored blob's bytes; for an E2E attachment
      * the caller decrypts the ciphertext blob first and passes the plaintext while still keying by the
      * ciphertext [hash] (see `InboundPipeline.screenHeldAttachment`).
+     *
+     * A picture whose header declares more than any Knit sends ([declaresPastPeerBound]) is not decoded and is
+     * flagged unread (#399): the screen will not hold the memory its decode costs, and a picture it skipped would
+     * still render, unscreened, where one that does not decode renders nothing.
      */
     suspend fun screenImage(
         hash: String,
         bytes: ByteArray,
     ) {
         if (verdicts.find(hash) != null) return
+        if (declaresPastPeerBound(bytes)) {
+            Log.d(TAG, "incoming image hash=$hash past the peer bound: flagged unread")
+            verdicts.upsert(BlobVerdictEntity(hash, flagged = true, score = UNREAD_SCORE))
+            return
+        }
         val bitmap = decodeBoundedFromBytes(bytes, SCREEN_MAX_DIM) ?: return
         val verdict = imageModerator.classify(bitmap)
         Log.d(
@@ -186,11 +197,16 @@ class ImageScreeningService(
     ) {
         if (verdicts.find(hash) != null) return
         val card = LinkPreviewBlob.decodeOrNull(bytes) ?: return
-        val picture = card.image?.let { decodeBoundedFromBytes(it, SCREEN_MAX_DIM) }?.let { imageModerator.classify(it) }
+        val unread = card.image?.let(::declaresPastPeerBound) == true
+        val picture =
+            card.image
+                ?.takeUnless { unread }
+                ?.let { decodeBoundedFromBytes(it, SCREEN_MAX_DIM) }
+                ?.let { imageModerator.classify(it) }
         val text = textModeration.classify(card.moderationText(), isRoom)
-        val flagged = picture?.flagged == true || text.flagged
+        val flagged = unread || picture?.flagged == true || text.flagged
         Log.d(TAG, "incoming card hash=$hash picture=${picture?.flagged} text=${text.flagged} flagged=$flagged")
-        verdicts.upsert(BlobVerdictEntity(hash, flagged, maxOf(picture?.score ?: 0f, text.score)))
+        verdicts.upsert(BlobVerdictEntity(hash, flagged, if (unread) UNREAD_SCORE else maxOf(picture?.score ?: 0f, text.score)))
     }
 
     /** Whether [hash] has a cached verdict marking it explicit (used to refuse adopting a flagged avatar). */
@@ -207,5 +223,8 @@ class ImageScreeningService(
         // Screening downsamples to the model's input anyway; bound the decode so a peer-supplied image
         // can't OOM before classification.
         private const val SCREEN_MAX_DIM = 512
+
+        /** The score a picture flagged unread is cached with: no classifier ran, so it is the most a verdict says. */
+        private const val UNREAD_SCORE = 1f
     }
 }
