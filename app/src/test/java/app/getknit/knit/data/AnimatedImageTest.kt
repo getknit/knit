@@ -1,6 +1,8 @@
 package app.getknit.knit.data
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -85,5 +87,47 @@ class AnimatedImageTest {
         assertFalse(AnimatedImage.isAnimated(pngSignature + bytes(0xFF, 0xFF, 0xFF, 0xFF) + ascii("tEXt")))
         // A JPEG never animates.
         assertFalse(AnimatedImage.isAnimated(bytes(0xFF, 0xD8, 0xFF, 0xE0) + ByteArray(32)))
+    }
+
+    /** A GIF87a with a [width] × [height] screen and one image descriptor per entry of [frames] (its own width, height). */
+    private fun gifDeclaring(
+        width: Int,
+        height: Int,
+        frames: List<Pair<Int, Int>>,
+    ): ByteArray {
+        var out = ascii("GIF87a") + bytes(width and 0xFF, width shr 8, height and 0xFF, height shr 8, 0x00, 0, 0)
+        for ((w, h) in frames) out += bytes(0x2C, 0, 0, 0, 0, w and 0xFF, w shr 8, h and 0xFF, h shr 8, 0x00, 2, 2, 0x4C, 0x01, 0)
+        return out + bytes(0x3B)
+    }
+
+    @Test
+    fun aGifsShapeIsItsScreenItsFramesAndTheRasterTheyClaim() {
+        val shape = AnimatedImage.gifShape(gifDeclaring(65_535, 300, listOf(65_535 to 300, 10 to 20, 1 to 1)))
+
+        assertEquals(AnimatedImage.GifShape(65_535, 300, 3, 65_535L * 300 + 10 * 20 + 1), shape)
+    }
+
+    @Test
+    fun aGifsShapeCountsEveryFrameAndEveryExtensionSubBlock() {
+        // Every extension's data sub-blocks count too: the loop's two and each frame's control extension.
+        assertEquals(AnimatedImage.GifShape(1, 1, 10_000, 10_000, extensionBlocks = 10_002), AnimatedImage.gifShape(gif(10_000)))
+    }
+
+    @Test
+    fun aTruncatedGifsShapeIsWhatItsDescriptorsDeclaredBeforeTheEnd() {
+        val whole = gifDeclaring(100, 100, listOf(100 to 100, 100 to 100))
+        // Cut inside the second frame's data: its descriptor was read, so a decoder would have sized its raster.
+        val cut = whole.copyOf(whole.size - 3)
+
+        assertEquals(AnimatedImage.GifShape(100, 100, 2, 20_000), AnimatedImage.gifShape(cut))
+        // Cut inside the second descriptor: no rectangle to count, but the frame is there, as isAnimated has it.
+        assertEquals(2, AnimatedImage.gifShape(whole.copyOf(13 + 15 + 4))?.frames)
+    }
+
+    @Test
+    fun onlyAGifHasAGifsShape() {
+        assertNull(AnimatedImage.gifShape(webp(0x02)))
+        assertNull(AnimatedImage.gifShape(ascii("GIF89a")))
+        assertNull(AnimatedImage.gifShape(bytes(0xFF, 0xD8, 0xFF, 0xE0) + ByteArray(32)))
     }
 }

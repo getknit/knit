@@ -175,13 +175,17 @@ class AttachmentStore(
         withContext(Dispatchers.IO) {
             val sourceMime = context.contentResolver.getType(uri)
             readBounded(uri)?.let { raw -> return@withContext ingestPicked(raw, sourceMime, screen, fitBytes) }
+            // Past MAX_BYTES, or not opened at all. A GIF has no long way: it is transcoded from its whole bytes, never
+            // decoded from the Uri, so it is refused here rather than read past the cap (#404). One that opens is too
+            // large; one that will not is unreadable, as every refused stream is (#268).
+            if (sourceMime == GIF) {
+                val reason = if (readHead(uri) != null) IngestResult.Reason.TooLarge else IngestResult.Reason.Unreadable
+                return@withContext IngestResult.Failed(reason)
+            }
             ingest(
                 sourceMime = sourceMime,
                 screen = screen,
                 held = null,
-                // Guarded as readBounded is: a resolver refuses a stream by throwing, and a GIF typed as one
-                // reaches this read rather than the decode, which guards its own (#268).
-                readRaw = { runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() },
                 decodeOriented = { decodeOrientedBounded(context, uri, MAX_DIMENSION) },
                 fitBytes = fitBytes,
             )
@@ -205,7 +209,6 @@ class AttachmentStore(
                     sourceMime = sourceMime,
                     screen = screen,
                     held = raw,
-                    readRaw = { raw },
                     decodeOriented = { decodeOrientedBounded(raw, MAX_DIMENSION) },
                     fitBytes = fitBytes,
                 )
@@ -269,7 +272,6 @@ class AttachmentStore(
                 sourceMime = sourceMime,
                 screen = screen,
                 held = bytes,
-                readRaw = { bytes },
                 decodeOriented = { decodeOrientedBounded(bytes, MAX_DIMENSION) },
                 fitBytes = fitBytes,
             )
@@ -580,26 +582,24 @@ class AttachmentStore(
         }
 
     /**
-     * The one ingest pipeline, over whichever source the caller has: [readRaw] yields the untouched
-     * source bytes (the GIF path re-encodes those directly) and [decodeOriented] yields an
-     * EXIF-corrected, sub-sampled bitmap (every other format). Both are called at most once. [held] is
-     * the source when the caller already has it in memory, which is when its own signature picks the door
-     * (a GIF a provider typed as nothing, or as something else, is still a GIF) and when an animation ([animated])
-     * or a still ([passThrough]) can skip the decode; null for a source too large to read whole, which goes by
-     * [sourceMime] alone and which no pass-through would take.
+     * The one ingest pipeline, over whichever source the caller has: [held], the untouched source when the caller
+     * has it in memory (the GIF path re-encodes those bytes directly), and [decodeOriented], an EXIF-corrected,
+     * sub-sampled bitmap (every other format), called at most once. [held]'s own signature picks the door (a GIF a
+     * provider typed as nothing, or as something else, is still a GIF), and with it an animation ([animated]) or a
+     * still ([passThrough]) can skip the decode; it is null for a source too large to read whole, which goes by
+     * [sourceMime] alone, which no pass-through would take, and which is never a GIF ([ingest] refuses one first).
      */
     @Suppress("LongParameterList") // the two sources a picture can come from, and what it must fit
     private suspend fun ingest(
         sourceMime: String?,
         screen: Boolean,
         held: ByteArray?,
-        readRaw: () -> ByteArray?,
         decodeOriented: () -> Bitmap?,
         fitBytes: Int? = null,
     ): IngestResult {
         val kind = held?.let(FileTypes::imageMimeOf) ?: sourceMime
         val (mime, bytes) =
-            door(kind, held, readRaw, decodeOriented, fitBytes) ?: return IngestResult.Failed(IngestResult.Reason.Unreadable)
+            door(kind, held, decodeOriented, fitBytes) ?: return IngestResult.Failed(IngestResult.Reason.Unreadable)
         failureFor(bytes)?.let { return it }
         // Screen the exact bytes we store and transmit (decoded at the receiver's bound), so the
         // send-side verdict matches what the recipient computes rather than scoring the sharper,
@@ -624,22 +624,26 @@ class AttachmentStore(
     /**
      * The door a picture takes in, by its [kind]: a GIF re-encoded as an animated WebP, an animation kept ([animated]),
      * a clean still kept as its own pixels ([passThrough]), or anything else decoded and encoded afresh ([reencoded]),
-     * then [fitted] to [fitBytes]. Null when the source will not read or decode.
+     * then [fitted] to [fitBytes]. Null when the source will not read or decode, and for a GIF whose header declares
+     * more than a decode may hold ([WebpTranscode.gifPastBounds], #404), which is refused rather than sent as it is.
      */
     private fun door(
         kind: String?,
         held: ByteArray?,
-        readRaw: () -> ByteArray?,
         decodeOriented: () -> Bitmap?,
         fitBytes: Int?,
     ): Pair<String, ByteArray>? {
-        if (kind == "image/gif") {
+        if (kind == GIF) {
             // Re-encode the GIF as a smaller animated WebP (its per-frame VP8 compression beats GIF's
             // 256-colour LZW even at the same dimensions, and Coil's AnimatedImageDecoder plays it like
             // a GIF). Keep the raw GIF only if that somehow isn't smaller, so a GIF is never regressed.
-            val raw = readRaw() ?: return null
+            val raw = held ?: return null
+            WebpTranscode.gifPastBounds(raw)?.let { why ->
+                Log.i(TAG, "gif (${raw.size} B) refused before any decode: it declares $why")
+                return null
+            }
             val webp = WebpTranscode.shrink(raw, GIF_MAX_DIMENSION, GIF_MAX_FPS, GIF_WEBP_QUALITY)
-            return if (webp != null) "image/webp" to webp else "image/gif" to raw
+            return if (webp != null) WEBP to webp else GIF to raw
         }
         held?.let(::animated)?.let { return it }
         val still = held?.let(::passThrough) ?: reencoded(decodeOriented() ?: return null)
@@ -679,7 +683,6 @@ class AttachmentStore(
             door(
                 kind = FileTypes.imageMimeOf(raw),
                 held = raw,
-                readRaw = { raw },
                 decodeOriented = { decode(raw) },
                 fitBytes = null,
             ) ?: return null
@@ -794,6 +797,7 @@ class AttachmentStore(
     private companion object {
         const val TAG = "AttachmentStore"
         const val WEBP = "image/webp"
+        const val GIF = "image/gif"
         const val MAX_DIMENSION = PHOTO_MAX_DIMENSION
         const val JPEG_QUALITY = PHOTO_JPEG_QUALITY
 

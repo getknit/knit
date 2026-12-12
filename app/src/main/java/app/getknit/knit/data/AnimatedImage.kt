@@ -24,61 +24,102 @@ object AnimatedImage {
     @Suppress("MagicNumber") // the WebP brand sits at a fixed offset in its RIFF header
     fun isAnimated(bytes: ByteArray): Boolean =
         when {
-            bytes.startsWith(GIF87A) || bytes.startsWith(GIF89A) -> gifHasSecondFrame(bytes)
+            isGif(bytes) -> gifHasSecondFrame(bytes)
             bytes.startsWith(RIFF) && bytes.matchesAt(WEBP, 8) -> webpIsAnimated(bytes)
             bytes.startsWith(PNG) -> pngIsAnimated(bytes)
             else -> false
         }
 
     /**
-     * Walks the GIF block stream until a second image descriptor (animated) or the trailer / the end of the
-     * bytes (still). A single-frame GIF with a looping extension is still — the frames are what count.
+     * What a GIF's header and image descriptors declare ([GifShape]), or null when [bytes] are not a GIF. Read before
+     * anything decodes one: the platform's GIF decoder (`Movie`, through giflib's `DGifSlurp`) holds every frame's
+     * raster at once, one byte per pixel of the rectangle each descriptor claims, and LZW packs a flat frame about a
+     * thousand to one, so these numbers, not the file's length, are what a decode costs (#404).
+     *
+     * A frame counts from its descriptor, before its data is read, because the decoder allocates its raster there. So
+     * does every data sub-block of an extension, which giflib keeps too, one allocation and one entry in an array grown
+     * one at a time for each: two bytes of file apiece. A walk that runs off the end, or meets a block that is not one,
+     * stops with what it has counted: the decoder stops there too.
      */
-    @Suppress("MagicNumber", "ReturnCount", "LoopWithTooManyJumpStatements") // GIF89a block layout
-    private fun gifHasSecondFrame(bytes: ByteArray): Boolean {
-        if (bytes.size < GIF_HEADER) return false
+    fun gifShape(bytes: ByteArray): GifShape? = if (isGif(bytes)) walkGif(bytes, stopAfterFrames = Int.MAX_VALUE) else null
+
+    /**
+     * A GIF's logical screen ([width] × [height]), how many image descriptors it holds ([frames]), the pixels those
+     * descriptors' rectangles add up to ([rasterPixels]), and how many data sub-blocks its extensions carry
+     * ([extensionBlocks]).
+     */
+    data class GifShape(
+        val width: Int,
+        val height: Int,
+        val frames: Int,
+        val rasterPixels: Long,
+        val extensionBlocks: Int = 0,
+    )
+
+    private fun isGif(bytes: ByteArray): Boolean = bytes.size >= GIF_HEADER && (bytes.startsWith(GIF87A) || bytes.startsWith(GIF89A))
+
+    /** A single-frame GIF with a looping extension is still — the frames are what count. */
+    private fun gifHasSecondFrame(bytes: ByteArray): Boolean = isGif(bytes) && walkGif(bytes, stopAfterFrames = 2).frames > 1
+
+    /**
+     * Walks the GIF block stream to the trailer, the end of the bytes or a block that is not one, counting image
+     * descriptors and their rectangles; stops early once [stopAfterFrames] are counted.
+     */
+    @Suppress("MagicNumber", "LoopWithTooManyJumpStatements", "CyclomaticComplexMethod") // GIF89a block layout
+    private fun walkGif(
+        bytes: ByteArray,
+        stopAfterFrames: Int,
+    ): GifShape {
         var at = GIF_HEADER
         val screenFlags = bytes.u8(10)
         if (screenFlags and 0x80 != 0) at += colorTableSize(screenFlags)
         var frames = 0
-        while (at < bytes.size) {
+        var raster = 0L
+        var extensionBlocks = 0
+        walk@ while (at < bytes.size && frames < stopAfterFrames) {
             when (bytes.u8(at)) {
                 0x2C -> {
-                    if (++frames > 1) return true
-                    if (at + 10 > bytes.size) return false
+                    frames++
+                    if (at + 10 > bytes.size) break@walk
+                    raster += bytes.u16le(at + 5).toLong() * bytes.u16le(at + 7)
                     val flags = bytes.u8(at + 9)
                     at += 10
                     if (flags and 0x80 != 0) at += colorTableSize(flags)
                     at += 1 // LZW minimum code size
-                    at = skipSubBlocks(bytes, at) ?: return false
+                    at = skipSubBlocks(bytes, at) ?: break@walk
                 }
 
                 0x21 -> {
-                    at = skipSubBlocks(bytes, at + 2) ?: return false // introducer + label
+                    at = skipSubBlocks(bytes, at + 2) { extensionBlocks++ } ?: break@walk // introducer + label
                 }
 
                 else -> {
-                    return false // the trailer (0x3B), or bytes that are not a block
+                    break@walk // the trailer (0x3B), or bytes that are not a block
                 }
             }
         }
-        return false
+        return GifShape(bytes.u16le(6), bytes.u16le(8), frames, raster, extensionBlocks)
     }
 
     /** A packed field's colour table: 3 bytes per entry, 2^(n+1) entries. */
     @Suppress("MagicNumber") // GIF packed-field layout
     private fun colorTableSize(flags: Int): Int = 3 * (1 shl ((flags and 0x07) + 1))
 
-    /** The offset past a run of GIF data sub-blocks (size byte, data), ending at its zero terminator. */
-    private fun skipSubBlocks(
+    /**
+     * The offset past a run of GIF data sub-blocks (size byte, data), ending at its zero terminator, calling [onBlock]
+     * for each sub-block that holds data; null when the run is cut off.
+     */
+    private inline fun skipSubBlocks(
         bytes: ByteArray,
         start: Int,
+        onBlock: () -> Unit = {},
     ): Int? {
         var at = start
         while (at < bytes.size) {
             val size = bytes.u8(at)
             at += 1 + size
             if (size == 0) return at
+            onBlock()
         }
         return null
     }
@@ -108,6 +149,10 @@ object AnimatedImage {
 
     @Suppress("MagicNumber")
     private fun ByteArray.u8(at: Int): Int = this[at].toInt() and 0xFF
+
+    /** A little-endian unsigned 16-bit field, as every GIF dimension is. */
+    @Suppress("MagicNumber")
+    private fun ByteArray.u16le(at: Int): Int = u8(at) or (u8(at + 1) shl 8)
 
     /** A big-endian unsigned 32-bit field, or -1 when it overflows an Int (no real chunk is that long). */
     @Suppress("MagicNumber")

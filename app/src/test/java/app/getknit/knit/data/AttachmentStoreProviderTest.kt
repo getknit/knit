@@ -27,10 +27,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.InputStream
 
 /**
  * What only a content provider tells [AttachmentStore] about a pick — its display name, its advertised size and its
@@ -297,9 +299,58 @@ class AttachmentStoreProviderTest {
             assertEquals("the bounds pass and the pixels opened it before the refusal", opened + 2, provider.opened)
         }
 
+    @Test
+    fun aGifPastTheCapIsTooLargeAfterReadingNoMoreThanTheCapAndAChunk() =
+        runTest {
+            // A provider that types a GIF and streams far past the cap. Each open is a fresh stream over the same
+            // bytes, counted: the bounded read stops a chunk past the cap, and the GIF is not read again whole.
+            val head = "GIF89a".toByteArray(Charsets.US_ASCII) + byteArrayOf(1, 0, 1, 0, 0, 0, 0)
+            val length = 4L * MAX_BYTES
+            var read = 0L
+            val uri = picked("huge.gif", head, type = "image/gif")
+            shadowOf(context.contentResolver).registerInputStreamSupplier(uri) {
+                object : InputStream() {
+                    private var at = 0L
+
+                    override fun read(): Int {
+                        if (at >= length) return -1
+                        read++
+                        return (if (at < head.size) head[at.toInt()].toInt() and 0xFF else 0).also { at++ }
+                    }
+
+                    override fun read(
+                        buffer: ByteArray,
+                        offset: Int,
+                        count: Int,
+                    ): Int {
+                        if (at >= length) return -1
+                        val n = minOf(count.toLong(), length - at).toInt()
+                        for (i in 0 until n) buffer[offset + i] = (if (at + i < head.size) head[(at + i).toInt()] else 0)
+                        at += n
+                        read += n
+                        return n
+                    }
+                }
+            }
+
+            assertEquals(IngestResult.Failed(IngestResult.Reason.TooLarge), store.ingest(uri))
+            assertTrue("read $read bytes of a GIF past the cap", read <= MAX_BYTES + READ_CHUNK + HEAD_BYTES)
+            assertTrue(stored.isEmpty())
+        }
+
+    @Test
+    fun aGifTypedPickThatWillNotOpenIsUnreadable() =
+        runTest {
+            val uri = picked("gone.gif", ByteArray(0), type = "image/gif", refusal = { FileNotFoundException("gone") })
+
+            assertEquals(IngestResult.Failed(IngestResult.Reason.Unreadable), store.ingest(uri))
+        }
+
     /** [AttachmentStore]'s private bounds, restated: a change there should be a deliberate change here. */
     private companion object {
         const val MAX_BYTES = 8 * 1024 * 1024
+        const val READ_CHUNK = 64 * 1024
+        const val HEAD_BYTES = 4 * 1024
         const val DECODE_BOUND = 256
         const val DEFAULT_MIME = "application/octet-stream"
         const val PICKS = "app.getknit.knit.test.picks"

@@ -976,6 +976,77 @@ class AttachmentStoreIngestTest {
             assertTrue(result.ingested.mime in setOf("image/gif", "image/webp"))
         }
 
+    /**
+     * A GIF87a with a [width] × [height] screen, one comment extension of [extensionBlocks] one-byte sub-blocks, and
+     * [frames] image descriptors each declaring [frameWidth] × [frameHeight], every one with the same two-byte LZW
+     * stream: a file of a few bytes a frame, whatever it declares.
+     */
+    @Suppress("LongParameterList") // what a GIF can declare, each a bound of its own
+    private fun gifDeclaring(
+        width: Int,
+        height: Int,
+        frames: Int,
+        frameWidth: Int = width,
+        frameHeight: Int = height,
+        extensionBlocks: Int = 0,
+    ): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write("GIF87a".toByteArray(Charsets.US_ASCII))
+        out.write(byteArrayOf(width.toByte(), (width shr 8).toByte(), height.toByte(), (height shr 8).toByte(), 0, 0, 0))
+        if (extensionBlocks > 0) {
+            out.write(byteArrayOf(0x21, 0xFE.toByte()))
+            repeat(extensionBlocks) { out.write(byteArrayOf(1, 0x20)) }
+            out.write(0)
+        }
+        val size = byteArrayOf(frameWidth.toByte(), (frameWidth shr 8).toByte(), frameHeight.toByte(), (frameHeight shr 8).toByte())
+        val frame = byteArrayOf(0x2C, 0, 0, 0, 0) + size + byteArrayOf(0, 2, 2, 0x4C, 0x01, 0)
+        repeat(frames) { out.write(frame) }
+        out.write(0x3B)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun aGifOnePastAnyBoundADecodeHoldsIsRefusedNotSentAsItIs() =
+        runTest {
+            val past =
+                mapOf(
+                    "a 65 535 × 65 535 screen" to gifDeclaring(65_535, 65_535, frames = 2, frameWidth = 1, frameHeight = 1),
+                    "a 4097 px side" to gifDeclaring(4097, 1, frames = 2, frameWidth = 1, frameHeight = 1),
+                    "a 2049 × 2048 screen" to gifDeclaring(2049, 2048, frames = 2, frameWidth = 1, frameHeight = 1),
+                    "10 000 frames" to gifDeclaring(1, 1, frames = 10_000),
+                    "1001 frames" to gifDeclaring(1, 1, frames = 1001),
+                    // Within the screen and the frame count, but 17 × 2048² px of raster held at once.
+                    "17 whole 2048 px frames" to gifDeclaring(2048, 2048, frames = 17),
+                    "8193 extension sub-blocks" to gifDeclaring(1, 1, frames = 2, extensionBlocks = 8193),
+                    "a million extension sub-blocks" to gifDeclaring(1, 1, frames = 2, extensionBlocks = 1_000_000),
+                )
+            for ((case, gif) in past) {
+                assertTrue(case, gif.size < MAX_BYTES)
+                // Typed a GIF by its provider and by its bytes, and by its bytes alone: neither reaches Movie.
+                assertEquals(case, IngestResult.Failed(IngestResult.Reason.Unreadable), store.ingest(gif, "image/gif"))
+                assertEquals(case, IngestResult.Failed(IngestResult.Reason.Unreadable), store.ingest(fileUri("past.gif", gif)))
+            }
+            assertTrue("a refused GIF was stored", stored.isEmpty())
+        }
+
+    @Test
+    fun aGifOnEveryBoundADecodeHoldsStillReachesTheTranscode() =
+        runTest {
+            val on =
+                mapOf(
+                    "a 4096 px side" to gifDeclaring(4096, 1, frames = 2, frameWidth = 1, frameHeight = 1),
+                    "a 2048 × 2048 screen" to gifDeclaring(2048, 2048, frames = 2, frameWidth = 4, frameHeight = 4),
+                    "1000 frames" to gifDeclaring(1, 1, frames = 1000),
+                    "16 whole 2048 px frames, 2²⁶ px" to gifDeclaring(2048, 2048, frames = 16),
+                    "8192 extension sub-blocks" to gifDeclaring(1, 1, frames = 2, extensionBlocks = 8192),
+                )
+            for ((case, gif) in on) {
+                // Transcoded or kept as it was, as before #404: whichever, it is not refused.
+                val result = store.ingest(gif, "image/gif")
+                assertTrue("$case: $result", result is IngestResult.Success)
+            }
+        }
+
     @Test
     fun anAnimationSentFlattenedBeforeTheFixIsNotReusedAsTheStill() =
         runTest {

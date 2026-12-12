@@ -285,6 +285,14 @@ lines.
   it and every APNG (Android cannot play one) is composited at the output size into an animated WebP, and
   `identityFor` prefers an animated row so a send flattened before #133 is not reused. Tests: `AnimatedFramesTest`; on
   an emulator `WebpTranscodeInstrumentedTest`.
+  **Before touching `WebpTranscode.shrink` / `gifPastBounds`, `AnimatedImage.gifShape` or the GIF branch of
+  `AttachmentStore.door`:** READ GitLab #404. `Movie` (giflib's `DGifSlurp`) holds every frame's raster at once, a
+  byte a pixel of each descriptor's rectangle, and every extension sub-block, and draws through screen-sized bitmaps, so
+  a GIF reaches it only within `MAX_CANVAS` a side, `MAX_GIF_SCREEN_PIXELS`, `MAX_SOURCE_FRAMES` frames,
+  `MAX_GIF_RASTER_PIXELS` of summed rectangles and `MAX_GIF_EXTENSION_BLOCKS`, read off the block stream. One past them
+  fails the attach as unreadable, never goes out verbatim, and a GIF-typed source past `MAX_BYTES` fails as too large
+  after one bounded read: the GIF door transcodes held bytes only. Tests: `AnimatedImageTest`,
+  `AttachmentStoreIngestTest`, `AttachmentStoreProviderTest`.
 - **When touching the app's Coil loader — `ui/image/KnitImageComponents.kt` (`knitImageComponents`),
   `PeerBoundDecoder` / `PastBoundPicture`, `KnitApplication.newImageLoader`, or adding a Coil `Fetcher`, `Keyer`,
   `Decoder` or model type:** READ ADR 051 and the `BitmapFactory` rule in `.agents/rules/coding.md`. Every picture any

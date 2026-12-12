@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.util.Log
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withClip
+import app.getknit.knit.data.AnimatedImage
 import app.getknit.knit.data.decodeBoundedFromBytes
 import app.getknit.knit.data.downscale
 import app.getknit.knit.data.lossyWebpFormat
@@ -48,6 +49,52 @@ object WebpTranscode {
     /** The largest `loopCount` an `ANIM` chunk can say; an APNG's play count is clamped to it. */
     private const val MAX_LOOPS = 0xFFFF
 
+    /**
+     * The most pixels a GIF's image descriptors may claim between them before `Movie` sees it: giflib holds every
+     * frame's raster at once, a byte a pixel, so this is about 64 MB of native memory at worst. A GIF within
+     * [AttachmentStore][app.getknit.knit.data.AttachmentStore]'s 8 MiB from a real encoder comes well under it: its
+     * frames are photographic or optimised to the rectangle that changed, and LZW packs neither past about 8 to 1.
+     */
+    const val MAX_GIF_RASTER_PIXELS = 1L shl 26
+
+    /**
+     * The largest logical screen a GIF may declare: `Movie` draws through two bitmaps of that size, four bytes a pixel,
+     * and [MovieSource] a third, so 2048² costs 48 MiB however small its frames. It is the bound receivers decode a
+     * picture within ([app.getknit.knit.data.PEER_MAX_DECLARED_PIXELS]), so a GIF kept as it was still opens on theirs,
+     * and the WebP made of it is a quarter as wide at most.
+     */
+    const val MAX_GIF_SCREEN_PIXELS = 1L shl 22
+
+    /**
+     * The most data sub-blocks a GIF's extensions may carry. giflib keeps each one, a heap allocation and an entry in
+     * an array it grows one at a time, so a file of one-byte sub-blocks costs many times its size and a copy for each.
+     * An honest GIF has a control extension a frame (one sub-block, [AnimatedFrames.MAX_SOURCE_FRAMES] at most), two
+     * for its loop and a few hundred for an XMP packet.
+     */
+    const val MAX_GIF_EXTENSION_BLOCKS = 8192
+
+    /**
+     * Why `Movie` may not have [bytes], or null when it may (#404): they are not a GIF, or the GIF declares a logical
+     * screen past [AnimatedFrames.MAX_CANVAS] a side or [MAX_GIF_SCREEN_PIXELS] in all, more than
+     * [AnimatedFrames.MAX_SOURCE_FRAMES] frames, frames whose rectangles add up past [MAX_GIF_RASTER_PIXELS], or more
+     * than [MAX_GIF_EXTENSION_BLOCKS] extension sub-blocks: what a whole-file decode holds, which the APNG and animated
+     * WebP door ([AnimatedFrames]) never does. Read off the header and the block stream alone
+     * ([AnimatedImage.gifShape]); nothing is decoded.
+     */
+    fun gifPastBounds(bytes: ByteArray): String? {
+        val shape = AnimatedImage.gifShape(bytes) ?: return "not a GIF"
+        val screen = shape.width.toLong() * shape.height
+        val side = max(shape.width, shape.height)
+        return when {
+            shape.width <= 0 || shape.height <= 0 -> "an empty screen (${shape.width}x${shape.height})"
+            side > AnimatedFrames.MAX_CANVAS || screen > MAX_GIF_SCREEN_PIXELS -> "a ${shape.width}x${shape.height} screen"
+            shape.frames > AnimatedFrames.MAX_SOURCE_FRAMES -> "${shape.frames} frames"
+            shape.rasterPixels > MAX_GIF_RASTER_PIXELS -> "${shape.rasterPixels} px of frames"
+            shape.extensionBlocks > MAX_GIF_EXTENSION_BLOCKS -> "${shape.extensionBlocks} extension sub-blocks"
+            else -> null
+        }
+    }
+
     /** A successful re-encode plus the before/after stats logged for it. */
     private class Encoded(
         val bytes: ByteArray,
@@ -63,13 +110,20 @@ object WebpTranscode {
      * Re-encodes [bytes] (an animated GIF) into a smaller animated WebP bounded by [maxDim] (longest
      * edge) and [maxFps], at WebP [quality] (0–100). Returns the smaller WebP, or null if decode/encode
      * fails, the timing is unknown, or the result isn't smaller than the input — the caller keeps the GIF.
+     * Null without a decode, too, for a GIF [gifPastBounds] refuses, which the caller must not keep: ask that first.
      */
     fun shrink(
         bytes: ByteArray,
         maxDim: Int,
         maxFps: Int,
         quality: Int,
-    ): ByteArray? = logged("gif", bytes.size, quality) { shrinkGif(bytes, maxDim, maxFps, quality) }
+    ): ByteArray? {
+        gifPastBounds(bytes)?.let { why ->
+            Log.i(TAG, "gif not decoded (${bytes.size} B) — it declares $why")
+            return null
+        }
+        return logged("gif", bytes.size, quality) { shrinkGif(bytes, maxDim, maxFps, quality) }
+    }
 
     /**
      * Re-encodes [frames] (an APNG's or an animated WebP's, from [AnimatedFrames.of]) into an animated WebP bounded
