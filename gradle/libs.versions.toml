@@ -12,6 +12,12 @@ espressoCore = "3.7.0"
 # fits; 2.12.0 is alpha.
 lifecycle = "2.11.1"
 activityCompose = "1.13.0"
+# Pinned above what activity 1.13 / Compose pull in (1.1.2): 1.1.x throws "This input is not added to any
+# dispatcher" when the API 34 platform keeps delivering predictive-back progress to an input already removed
+# (a dialog or window torn down mid-gesture). 1.2.0 ignores events to a disconnected input (b/515890298).
+# AAR minCompileSdk=36; its own floors (lifecycle-runtime 2.10.0, Compose 1.11.2) sit under ours.
+# Drop this pin once activity or Compose resolve 1.2.0+ on their own.
+navigationEvent = "1.2.0"
 # The 2.10.x line is stable (2.9.8 was the hold-point before it). Its Android artifact is the KMP
 # `navigation-compose-android` AAR, minCompileSdk=37 / minAGP 9.1.0 — cleared by compileSdk 37.1 and
 # AGP 9.4.0. It declares androidx.compose.* 1.10.5 floors, well under the Compose BOM's 1.12.1.
@@ -276,6 +282,7 @@ androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lif
 androidx-lifecycle-service = { group = "androidx.lifecycle", name = "lifecycle-service", version.ref = "lifecycle" }
 androidx-lifecycle-process = { group = "androidx.lifecycle", name = "lifecycle-process", version.ref = "lifecycle" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-navigationevent = { group = "androidx.navigationevent", name = "navigationevent", version.ref = "navigationEvent" }
 androidx-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigationCompose" }
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
 androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }

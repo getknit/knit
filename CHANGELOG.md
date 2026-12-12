@@ -32,6 +32,10 @@ document:
 - Replies from MeshCore One and mc-webui that quote another post now show the quote in a card in the MeshCore
   room, the way Knit replies do. Tap the card to jump to that post when Knit can tell which one it was.
 
+### Fixed
+
+- Knit no longer crashes on some Android 14 phones when you swipe back.
+
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 
 > Mesh calls for a whole group, updates from a nearby contact, and photos over your Wi-Fi

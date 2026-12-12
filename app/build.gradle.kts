@@ -1752,6 +1752,8 @@ if (!liveCallsInRelease || !meshCallsInRelease || !sttInRelease || !translate) {
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    // Lifts the transitive navigationevent to 1.2.0 (catalog comment: Play crash on API 34 back gestures).
+    implementation(libs.androidx.navigationevent)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
