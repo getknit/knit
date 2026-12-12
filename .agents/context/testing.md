@@ -199,6 +199,11 @@ device from a known signal and checks what comes out against it:
   animated WebP that `ImageDecoder` plays at its size and play count and whose first frame it draws, and every later
   frame, decoded out of the app's own demux, shows the source frame's colour (`AnimationFixtures`, which writes the GIF
   and assembles the APNG itself).
+- `data.webp.GifBoundsInstrumentedTest`: the GIF door's bounds (#404) on the platform's `Movie`, with GIFs whose frames
+  are real LZW covering every pixel (`GifWriter`): a GIF on each bound decodes whole within a native-heap budget, one
+  past each is refused at `AttachmentStore`'s door in milliseconds for nothing, and GIFs shaped like a reaction, a
+  screen recording and a flat cartoon pass and become WebP. The peak is `Debug.getNativeHeapAllocatedSize()` sampled
+  while the work runs; on 2026-12-12 (API 33) the screen-and-raster bound cost 114–115 MiB and a refusal 0.
 - `ui.voice.VoiceRecorderInstrumentedTest`: `MediaRecorder` from the microphone into the pipe, and the microphone freed
   on every exit, by the audio service's count of active recordings (since Android 10 a second capture starts beside a
   leaked one, so opening it again proves nothing).

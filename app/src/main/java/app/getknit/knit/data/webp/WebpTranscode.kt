@@ -51,9 +51,11 @@ object WebpTranscode {
 
     /**
      * The most pixels a GIF's image descriptors may claim between them before `Movie` sees it: giflib holds every
-     * frame's raster at once, a byte a pixel, so this is about 64 MB of native memory at worst. A GIF within
-     * [AttachmentStore][app.getknit.knit.data.AttachmentStore]'s 8 MiB from a real encoder comes well under it: its
-     * frames are photographic or optimised to the rectangle that changed, and LZW packs neither past about 8 to 1.
+     * frame's raster at once, a byte a pixel: a GIF on this and [MAX_GIF_SCREEN_PIXELS] measured 115 MiB of native heap
+     * through the whole transcode (`GifBoundsInstrumentedTest`, 2026-12-12, API 33). LZW packs a photographic or
+     * gradient frame 3 or 4 to 1, so such a GIF within [AttachmentStore][app.getknit.knit.data.AttachmentStore]'s 8 MiB
+     * stays under it; a flat cartoon packs past 150 to 1, so a long one at a large size can pass it (800 × 600 past
+     * 140 frames) and is refused.
      */
     const val MAX_GIF_RASTER_PIXELS = 1L shl 26
 
