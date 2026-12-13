@@ -718,7 +718,12 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   switch** (ADR 2026-11.d97g; persisted as `SettingsStore.debugPostQuantum`, live at once; `default` reads
   `BuildConfig.POST_QUANTUM`, on in debug builds since the flip), and every reply carries `pq: {on, wanted, override,
   buildDefault}`: `wanted:false` with `on:true` is the switch's "can't turn off" rule (this identity published its
-  `pqkeys` or pinned a peer's). The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
+  `pqkeys` or pinned a peer's). `--es pqforget <peerNodeId>` deletes that peer's `peer_pq_pins` and `peer_pq_keys` rows
+  in one transaction and answers `pqForgot: {peer, pin, keys}` with what they held (`null` for none). It is the lab
+  unwedge for #409, a downgrade lock toward a peer that can't open our post-quantum init. It moves no session,
+  message, contact or custody row; it runs before `reset` in the same call. The peer's next `pqkeys` frame pins again, but a re-served copy
+  whose id the router saw in the last 10 minutes is dropped as seen, so the re-pin can wait that long (2 minutes on the
+  lab, 2026-12-12). A forget also reopens the first pin to any authentic frame still in custody, an older one included. The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
   `pqPinRefused` / `pqDowngradeRefused` / `pqDowngradeResetDeclined` / `pqGroupOnlyResetRefunded` (a group-only reset's
   budget slot handed back because it sealed nothing, counted once per refused frame like `pqDowngradeResetDeclined`:
   an owed reset's later retries refund uncounted); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and

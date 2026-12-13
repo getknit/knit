@@ -17,6 +17,7 @@ import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.graphics.createBitmap
+import androidx.room3.withWriteTransaction
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.badge.BadgeKeys
 import app.getknit.knit.badge.Badges
@@ -338,7 +339,8 @@ import java.util.Locale
  *   amendment): inside it, after our own reset or an answer the peer took as a replacement, it is declined
  *   and `declined` says why; force again after the minute. `--es pq on|off|default` sets this debug build's
  *   post-quantum switch (ADR 2026-11.d97g, persisted; `default` reads `BuildConfig.POST_QUANTUM`), and every reply
- *   carries `pq` — whether it is on, and what the switch alone asks for.
+ *   carries `pq` — whether it is on, and what the switch alone asks for. `--es pqforget <peerNodeId>` deletes that
+ *   peer's post-quantum pin and frame (`pqForgot` says what they held), the lab unwedge for #409's downgrade lock.
  * - [ACTION_NANFAIL] — arms `--ei count N` Wi-Fi Aware attaches to take their failure path without ever
  *   reaching `mgr.attach` (0 disarms). The lab stand-in for a chipset that cannot produce a NAN interface;
  *   see `NanFaultInjector` for what it does and does not reproduce.
@@ -2634,6 +2636,14 @@ class DebugBridgeReceiver :
                 .put("override", postQuantum.override ?: JSONObject.NULL)
                 .put("buildDefault", BuildConfig.POST_QUANTUM),
         )
+        // A lab unwedge for #409: forget a peer's post-quantum pin and the frame it came from, so a downgrade lock toward a
+        // peer that can no longer open our post-quantum init stops refusing its classical recovery. Runs before a forced
+        // reset in the same call, so `--es pqforget P --es reset P` re-roots unlocked. Nothing else moves: no session,
+        // message, contact or custody row. The peer's next `pqkeys` frame pins it again as a first pin, though a re-served
+        // copy whose id the router saw in the last 10 minutes (the SeenSet window) is dropped until then.
+        intent.getStringExtra(EXTRA_PQ_FORGET)?.takeIf { it.isNotBlank() }?.trim()?.let { peer ->
+            reply.put("pqForgot", forgetPqPin(peer))
+        }
         if (forced != null) {
             val declined = mesh.forceRatchetReset(forced)
             reply.put("forcedReset", forced).put("declined", declined ?: JSONObject.NULL)
@@ -2674,6 +2684,38 @@ class DebugBridgeReceiver :
             )
         }
         return reply.put("peers", peers)
+    }
+
+    /**
+     * Deletes [peer]'s `peer_pq_pins` and `peer_pq_keys` rows in one write transaction, and answers with what they held
+     * (the pin's hash prefix, `pinnedAt`, `versionFloor`; the frame's `version`, `kemId`, `storedAt`), or `null` for a
+     * table that held nothing. The lock and readiness are read from these tables on every seal and open, so the change is
+     * live at once.
+     */
+    private suspend fun forgetPqPin(peer: String): JSONObject {
+        val dao = database.peerPqDao()
+        return database.withWriteTransaction {
+            val pin = dao.pin(peer)
+            val keys = dao.keys(peer)
+            dao.deletePins(listOf(peer))
+            dao.deleteKeys(listOf(peer))
+            JSONObject()
+                .put("peer", peer)
+                .put(
+                    "pin",
+                    pin?.let {
+                        JSONObject()
+                            .put("idkHash", it.idkHash.take(PQ_HASH_SHOWN).joinToString("") { b -> "%02x".format(Locale.ROOT, b) })
+                            .put("pinnedAt", it.pinnedAt)
+                            .put("versionFloor", it.versionFloor)
+                    } ?: JSONObject.NULL,
+                ).put(
+                    "keys",
+                    keys?.let {
+                        JSONObject().put("version", it.version).put("kemId", it.kemId).put("storedAt", it.storedAt)
+                    } ?: JSONObject.NULL,
+                )
+        }
     }
 
     /**
@@ -6032,6 +6074,8 @@ class DebugBridgeReceiver :
         const val EXTRA_FIT = "fit"
         const val EXTRA_RESET_PEER = "reset"
         const val EXTRA_PQ = "pq"
+        const val EXTRA_PQ_FORGET = "pqforget"
+        private const val PQ_HASH_SHOWN = 4
         const val EXTRA_OP = "op"
         const val EXTRA_PLAIN = "plain"
         const val EXTRA_PEER = "peer"
