@@ -10,6 +10,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.core.graphics.createBitmap
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.KnitTheme
 import coil3.Image
 import coil3.annotation.ExperimentalCoilApi
@@ -28,15 +29,19 @@ const val PREVIEW_NOW: Long = 1_700_000_000_000L
  * coral brand palette and typography instead of bare Material defaults) and a [Surface] (so the
  * preview gets a themed background rather than a transparent one).
  *
- * `KnitTheme` uses `dynamicColor = false`, so the static light/dark color schemes apply without a real
+ * `KnitTheme` uses `Appearance.Default` (Coral), so the static light/dark color schemes apply without a real
  * `Context`; its one other `Context` read — the reduce-motion setting — short-circuits on
  * `LocalInspectionMode`, so previews render with motion as it ships. Preview functions across the UI package are declared
  * top-level and non-private (never `private`) so detekt's default `UnusedPrivateMember` rule doesn't
  * flag them as unused — the preview renderer invokes them reflectively, never from code.
  */
 @Composable
-fun KnitPreview(content: @Composable () -> Unit) {
-    KnitTheme {
+fun KnitPreview(
+    // The Appearance screen's choices to draw in; Coral and the defaults unless a preview is about them.
+    appearance: Appearance = Appearance.Default,
+    content: @Composable () -> Unit,
+) {
+    KnitTheme(appearance = appearance) {
         Surface {
             content()
         }
@@ -56,7 +61,7 @@ fun KnitPreview(content: @Composable () -> Unit) {
 fun PreviewMedia(content: @Composable () -> Unit) {
     val handler = remember { AsyncImagePreviewHandler { request -> previewPicture((request.data as? BlobImage)?.hash) } }
     CompositionLocalProvider(LocalAsyncImagePreviewHandler provides handler) {
-        KnitPreview(content)
+        KnitPreview(content = content)
     }
 }
 

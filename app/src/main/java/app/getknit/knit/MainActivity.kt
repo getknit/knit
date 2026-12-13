@@ -93,10 +93,10 @@ class MainActivity : ComponentActivity() {
         retryStorageOnResume()
         setContent {
             // collectAsStateWithLifecycle seeds the first composition from the StateFlow's current value,
-            // and keeps the theme live when the switch is toggled in Settings without leaving the app.
-            val dynamicColor by themePrefs.dynamicColor.collectAsStateWithLifecycle()
+            // and keeps the theme live when an Appearance choice changes without leaving the app.
+            val appearance by themePrefs.appearance.collectAsStateWithLifecycle()
             val storage by storageGate.state.collectAsStateWithLifecycle()
-            KnitTheme(dynamicColor = dynamicColor) {
+            KnitTheme(appearance = appearance) {
                 when (val state = storage) {
                     StorageGate.State.Ready -> {
                         // A build with calls puts a way back to a live call above every screen (experimental voice calls).

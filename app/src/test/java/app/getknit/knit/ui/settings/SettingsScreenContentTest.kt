@@ -5,7 +5,6 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -21,7 +20,6 @@ import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.lora.LoraPlane
 import app.getknit.knit.ui.BackgroundBattery
 import app.getknit.knit.ui.theme.KnitTheme
-import app.getknit.knit.ui.theme.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -52,16 +50,11 @@ class SettingsScreenContentTest {
         showInternetRelays: Boolean = true,
         lora: LoraSummary = LoraSummary(),
         onOpenLora: () -> Unit = {},
-        themeMode: ThemeMode = ThemeMode.System,
-        onSelectThemeMode: (ThemeMode) -> Unit = {},
-        showThemeMode: Boolean = true,
+        onOpenAppearance: () -> Unit = {},
         wifiAware: Boolean = true,
         calls: CallsSummary = CallsSummary(),
         onOpenCalls: () -> Unit = {},
         showCalls: Boolean = true,
-        dynamicColor: Boolean = false,
-        onToggleDynamicColor: (Boolean) -> Unit = {},
-        showDynamicColor: Boolean = true,
         battery: BackgroundBattery = BackgroundBattery.Unrestricted,
         onOpenBackgroundRunning: () -> Unit = {},
         onOpenAbout: () -> Unit = {},
@@ -86,9 +79,7 @@ class SettingsScreenContentTest {
                     form =
                         SettingsFormState(
                             header = header,
-                            themeMode = themeMode,
                             calls = calls,
-                            dynamicColor = dynamicColor,
                             relay = relay,
                             lora = lora,
                             cloneVisible = cloneVisible,
@@ -100,8 +91,7 @@ class SettingsScreenContentTest {
                     onBack = {},
                     onOpenProfile = onOpenProfile,
                     onOpenChats = onOpenChats,
-                    onSelectThemeMode = onSelectThemeMode,
-                    showThemeMode = showThemeMode,
+                    onOpenAppearance = onOpenAppearance,
                     wifiAware = wifiAware,
                     onToggleWifiAware = onToggleWifiAware,
                     onToggleDirectLinks = onToggleDirectLinks,
@@ -109,8 +99,6 @@ class SettingsScreenContentTest {
                     showWatch = showWatch,
                     onOpenCalls = onOpenCalls,
                     showCalls = showCalls,
-                    onToggleDynamicColor = onToggleDynamicColor,
-                    showDynamicColor = showDynamicColor,
                     onOpenRelays = onOpenRelays,
                     onOpenLora = onOpenLora,
                     showInternetRelays = showInternetRelays,
@@ -317,53 +305,13 @@ class SettingsScreenContentTest {
         compose.onNodeWithText("On · MeshCore · connected").performScrollTo().assertIsDisplayed()
     }
 
+    /** Appearance is one row on every release (GitHub #17): only the light/dark choice inside it is API-gated. */
     @Test
-    fun theThemeRowStartsOnSystemAndReportsAPin() {
-        var picked: ThemeMode? = null
-        render(onSelectThemeMode = { picked = it })
-        compose.onNodeWithTag("settings_theme_mode").performScrollTo()
-        compose.onNodeWithText("System").assertIsSelected()
-        compose.onNodeWithText("Dark").performClick()
-        assertEquals(ThemeMode.Dark, picked)
-    }
-
-    @Test
-    fun theThemeRowShowsThePinnedMode() {
-        render(themeMode = ThemeMode.Light)
-        compose.onNodeWithTag("settings_theme_mode").performScrollTo()
-        compose.onNodeWithText("Light").assertIsSelected()
-    }
-
-    /** Below API 31 there is no per-app night mode, so the control is absent rather than dead. */
-    @Test
-    fun theThemeRowIsAbsentWhereThePlatformCannotDoIt() {
-        render(showThemeMode = false)
-        compose.onNodeWithTag("settings_theme_mode").assertDoesNotExist()
-    }
-
-    @Test
-    fun theWallpaperColoursRowIsOffByDefaultAndTogglesOn() {
-        var toggled: Boolean? = null
-        render(onToggleDynamicColor = { toggled = it })
-        compose.onNodeWithTag("settings_dynamic_color").performScrollTo().assertIsOff()
-        compose.onNodeWithTag("settings_dynamic_color").performClick()
-        assertEquals(true, toggled)
-    }
-
-    @Test
-    fun theWallpaperColoursRowTogglesOff() {
-        var toggled: Boolean? = null
-        render(dynamicColor = true, onToggleDynamicColor = { toggled = it })
-        compose.onNodeWithTag("settings_dynamic_color").performScrollTo().assertIsOn()
-        compose.onNodeWithTag("settings_dynamic_color").performClick()
-        assertEquals(false, toggled)
-    }
-
-    /** Below API 31 the platform has no wallpaper palette, so the row is absent rather than dead. */
-    @Test
-    fun theWallpaperColoursRowIsAbsentWhereThePlatformCannotDoIt() {
-        render(showDynamicColor = false)
-        compose.onNodeWithTag("settings_dynamic_color").assertDoesNotExist()
+    fun theAppearanceRowOpensTheAppearanceScreen() {
+        var opened = 0
+        render(onOpenAppearance = { opened++ })
+        compose.onNodeWithTag("settings_appearance").performScrollTo().performClick()
+        assertEquals(1, opened)
     }
 
     /** The Calls row (§3.14) opens the Calls screen, and says whose servers a call uses. */
@@ -457,9 +405,8 @@ class SettingsScreenContentTest {
     /** A group with none of its rows in this build or on this phone leaves no heading standing over nothing. */
     @Test
     fun aGroupWithNoRowsHasNoHeading() {
-        render(wifiAware = false, showInternetRelays = false, showLoraRadio = false, showThemeMode = false, showDynamicColor = false)
+        render(wifiAware = false, showInternetRelays = false, showLoraRadio = false)
         compose.onNodeWithText(context.getString(R.string.settings_section_connections)).assertDoesNotExist()
-        compose.onNodeWithText(context.getString(R.string.settings_section_appearance)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.settings_section_privacy)).performScrollTo().assertIsDisplayed()
     }
 

@@ -133,6 +133,7 @@ SAFE = {
     "BackgroundRunningScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "CallSettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ChatMediaScreenContent": "the tab row, then the grid or list last",
+    "AppearanceScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ChatSettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "CommonsDetailsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ContactsScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar; the empty state is short",

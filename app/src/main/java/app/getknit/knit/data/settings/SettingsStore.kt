@@ -17,6 +17,10 @@ import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.spool.SpoolTicketJournal
 import app.getknit.knit.mesh.spool.StoredSpoolTicket
+import app.getknit.knit.ui.theme.Appearance
+import app.getknit.knit.ui.theme.ChatPattern
+import app.getknit.knit.ui.theme.ChatTextSize
+import app.getknit.knit.ui.theme.ColorPalette
 import app.getknit.knit.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -257,17 +261,25 @@ class SettingsStore(
     val openToChat: Flow<Boolean> = dataStore.data.map { it[KEY_OPEN_TO_CHAT] ?: false }
 
     /**
-     * Whether to colour the app from the system wallpaper (Material You) instead of the Knit coral.
-     * Defaults to off: the brand is what a first run should show, and a user who wants their system's
-     * palette asks for it.
+     * The Appearance screen's choices as one value (GitHub #17): accent palette, pure black, chat text size and
+     * chat pattern. The palette falls back to the old Material You switch above while none is stored, so an
+     * install or a restored backup from before the palette existed keeps its colours ([ColorPalette.of]).
      *
-     * Deliberately **not** folded with an API-31 check here, the way [linkPreviewsEnabled] folds
-     * `BuildConfig.INTERNET_PLANE`. This module sets `unitTests.isReturnDefaultValues = true`, so
-     * `Build.VERSION.SDK_INT` reads 0 in a plain-JVM test and the flow would be permanently false --
-     * `SettingsStoreTest` would fail for a reason nobody would find. A `BuildConfig` constant is safe
-     * there; `Build.VERSION` is not. The availability gate lives in `ui/theme/DynamicColor.kt` instead.
+     * Deliberately **not** folded with an API-31 check: this module sets `unitTests.isReturnDefaultValues = true`, so
+     * `Build.VERSION.SDK_INT` reads 0 in a plain-JVM test and a folded gate would pin the palette to Coral there.
+     * [ColorPalette.Wallpaper] is resolved at draw time instead (`ui/theme/Appearance.kt`), where a release without
+     * Material You draws Coral.
      */
-    val dynamicColor: Flow<Boolean> = dataStore.data.map { it[KEY_DYNAMIC_COLOR] ?: false }
+    val appearance: Flow<Appearance> =
+        dataStore.data
+            .map {
+                Appearance(
+                    palette = ColorPalette.of(it[KEY_COLOR_PALETTE], legacyDynamic = it[KEY_DYNAMIC_COLOR] ?: false),
+                    pureBlack = it[KEY_PURE_BLACK] ?: false,
+                    textSize = ChatTextSize.of(it[KEY_CHAT_TEXT_SIZE]),
+                    pattern = ChatPattern.of(it[KEY_CHAT_PATTERN]),
+                )
+            }.distinctUntilChanged()
 
     /**
      * Whether this device draws light, dark, or whatever the system says — [ThemeMode.System] by default,
@@ -278,7 +290,7 @@ class SettingsStore(
      * because the platform has no getter, and because a mode this store still remembers can be re-applied
      * after a restore that carried the preferences but not the system-side override (ADR 2026-09.v5ck).
      *
-     * Deliberately **not** folded with an API-31 check here, for the reason [dynamicColor] spells out: this
+     * Deliberately **not** folded with an API-31 check here, for the reason [appearance] spells out: this
      * module sets `unitTests.isReturnDefaultValues = true`, so `Build.VERSION.SDK_INT` reads 0 on the JVM and
      * a folded gate would pin the flow to [ThemeMode.System] and fail `SettingsStoreTest` for a reason nobody
      * would find. The availability gate lives in `ui/theme/ThemeMode.kt` instead.
@@ -953,9 +965,20 @@ class SettingsStore(
 
     suspend fun setOpenToChat(value: Boolean) = dataStore.edit { it[KEY_OPEN_TO_CHAT] = value }
 
-    suspend fun setDynamicColor(value: Boolean) = dataStore.edit { it[KEY_DYNAMIC_COLOR] = value }
-
     suspend fun setThemeMode(value: ThemeMode) = dataStore.edit { it[KEY_THEME_MODE] = value.name }
+
+    /** Stores the palette and drops the old Material You switch, which only counted while no palette was stored. */
+    suspend fun setColorPalette(value: ColorPalette) =
+        dataStore.edit {
+            it[KEY_COLOR_PALETTE] = value.name
+            it.remove(KEY_DYNAMIC_COLOR)
+        }
+
+    suspend fun setPureBlack(value: Boolean) = dataStore.edit { it[KEY_PURE_BLACK] = value }
+
+    suspend fun setChatTextSize(value: ChatTextSize) = dataStore.edit { it[KEY_CHAT_TEXT_SIZE] = value.name }
+
+    suspend fun setChatPattern(value: ChatPattern) = dataStore.edit { it[KEY_CHAT_PATTERN] = value.name }
 
     suspend fun setBluetoothDownloadLimit(value: BluetoothDownloadLimit) = dataStore.edit { it[KEY_BT_DOWNLOAD_LIMIT] = value.name }
 
@@ -1428,6 +1451,10 @@ class SettingsStore(
         val KEY_OPEN_TO_CHAT = booleanPreferencesKey("open_to_chat")
         val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
+        val KEY_COLOR_PALETTE = stringPreferencesKey("color_palette")
+        val KEY_PURE_BLACK = booleanPreferencesKey("pure_black")
+        val KEY_CHAT_TEXT_SIZE = stringPreferencesKey("chat_text_size")
+        val KEY_CHAT_PATTERN = stringPreferencesKey("chat_pattern")
         val KEY_BT_DOWNLOAD_LIMIT = PresetSetting.BLUETOOTH_DOWNLOAD_LIMIT.key
         val KEY_OPEN_TO_CHAT_NAMED = stringSetPreferencesKey("open_to_chat_named")
         val KEY_OPEN_TO_CHAT_LAST_POST_AT = longPreferencesKey("open_to_chat_last_post_at")

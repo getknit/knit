@@ -41,6 +41,7 @@ import app.getknit.knit.ui.settings.ChatSettingsForm
 import app.getknit.knit.ui.settings.ChatSettingsScreenContent
 import app.getknit.knit.ui.share.OutsideUris
 import app.getknit.knit.ui.stickers.StickerPackImportViewModel.State
+import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.KnitTheme
 import app.getknit.knit.ui.theme.ThemePreferences
 import io.mockk.every
@@ -230,7 +231,7 @@ class StickerPackImportTest {
         startKoin {
             modules(
                 module {
-                    single { mockk<ThemePreferences> { every { dynamicColor } returns MutableStateFlow(false) } }
+                    single { mockk<ThemePreferences> { every { appearance } returns MutableStateFlow(Appearance.Default) } }
                     viewModel { params ->
                         StickerPackImportViewModel(params.get(), params.get(), storage = gate, importer = { importer })
                     }

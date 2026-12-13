@@ -39,7 +39,7 @@ class AwareSwitchTest {
             val data = store(backgroundScope)
             val settings = SettingsStore(data)
             val switch = AwareSwitch(data)
-            settings.setDynamicColor(true)
+            settings.setPureBlack(true)
             val before = data.data.first().asMap()
             assertTrue(switch.on.first())
 

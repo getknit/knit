@@ -7,6 +7,7 @@ import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.identity.PeerLabelIndex
 import app.getknit.knit.ui.OfferedConversations
 import app.getknit.knit.ui.ShortcutWatch
+import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.ThemePreferences
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -33,7 +34,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ConversationShortcutSyncTest {
     private val app: Application = ApplicationProvider.getApplicationContext()
-    private val themePrefs = mockk<ThemePreferences> { every { dynamicColor } returns MutableStateFlow(false) }
+    private val themePrefs = mockk<ThemePreferences> { every { appearance } returns MutableStateFlow(Appearance.Default) }
     private val store = FakeShortcutStore()
     private val shortcuts = ConversationShortcuts(app, themePrefs, store)
     private val notifier = mockk<Notifier>(relaxed = true)

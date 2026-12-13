@@ -88,6 +88,7 @@ import app.getknit.knit.ui.requests.MessageRequestsScreen
 import app.getknit.knit.ui.review.RateReviewDialog
 import app.getknit.knit.ui.review.ReviewPromptInbox
 import app.getknit.knit.ui.search.SearchScreen
+import app.getknit.knit.ui.settings.AppearanceScreen
 import app.getknit.knit.ui.settings.BackgroundRunningScreen
 import app.getknit.knit.ui.settings.ChatSettingsScreen
 import app.getknit.knit.ui.settings.SettingsScreen
@@ -115,6 +116,7 @@ private object Routes {
     const val CONTACTS = "contacts"
     const val SETTINGS = "settings"
     const val CHAT_SETTINGS = "chatSettings"
+    const val APPEARANCE = "appearance"
     const val STICKER_PACKS = "stickerPacks"
     const val STARTING_POINT = "startingPoint"
     const val BACKGROUND_RUNNING = "backgroundRunning"
@@ -668,6 +670,7 @@ fun KnitApp(startRoute: String? = null) {
                     onBack = { navController.popFrom(entry) },
                     onOpenProfile = { navController.navigate(Routes.PROFILE) },
                     onOpenChats = { navController.navigate(Routes.CHAT_SETTINGS) },
+                    onOpenAppearance = { navController.navigate(Routes.APPEARANCE) },
                     onOpenStartingPoint = { navController.navigate(Routes.STARTING_POINT) },
                     onOpenBackgroundRunning = { navController.navigate(Routes.BACKGROUND_RUNNING) },
                     onOpenRelays = { navController.navigate(Routes.INTERNET_RELAYS) },
@@ -679,6 +682,9 @@ fun KnitApp(startRoute: String? = null) {
                     onOpenBlockedUsers = { navController.navigate(Routes.BLOCKED_USERS) },
                     onOpenWhatsNew = { navController.navigate(Routes.WHATS_NEW) },
                 )
+            }
+            composable(Routes.APPEARANCE) { entry ->
+                AppearanceScreen(onBack = { navController.popFrom(entry) })
             }
             composable(Routes.CHAT_SETTINGS) { entry ->
                 ChatSettingsScreen(

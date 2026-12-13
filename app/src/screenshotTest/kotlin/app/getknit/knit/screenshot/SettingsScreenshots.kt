@@ -1,6 +1,8 @@
 package app.getknit.knit.screenshot
 
 import androidx.compose.runtime.Composable
+import app.getknit.knit.ui.settings.AppearanceScreenChosenPreview
+import app.getknit.knit.ui.settings.AppearanceScreenPreview
 import app.getknit.knit.ui.settings.BackgroundRunningScreenPreview
 import app.getknit.knit.ui.settings.BatteryOptimizationRowPreview
 import app.getknit.knit.ui.settings.ChatSettingsScreenPreview
@@ -15,6 +17,21 @@ import app.getknit.knit.ui.settings.ToggleRowPreview
 import com.android.tools.screenshot.PreviewTest
 
 // Screenshot tests over the previews in `ui.settings`.
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ThemeModeRow() = ThemeModeRowPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun AppearanceScreen() = AppearanceScreenPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun AppearanceScreenChosen() = AppearanceScreenChosenPreview()
 
 @PreviewTest
 @ComponentShots
@@ -45,11 +62,6 @@ fun ChatSettingsTranslation() = ChatSettingsTranslationPreview()
 @ComponentShots
 @Composable
 fun ToggleRow() = ToggleRowPreview()
-
-@PreviewTest
-@ComponentShots
-@Composable
-fun ThemeModeRow() = ThemeModeRowPreview()
 
 @PreviewTest
 @ScreenShots

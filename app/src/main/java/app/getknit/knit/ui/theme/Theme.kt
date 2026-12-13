@@ -127,48 +127,43 @@ internal val DarkColorScheme =
 @Composable
 fun KnitTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    // Off by default so the Knit coral brand identity shows instead of the wallpaper palette.
-    // Callers can opt into Material You on Android 12+.
-    dynamicColor: Boolean = false,
+    // Coral by default so the brand shows; the Appearance screen's choices arrive warmed from ThemePreferences.
+    appearance: Appearance = Appearance.Default,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme =
-        when {
-            dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                val context = LocalContext.current
-                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            }
-
-            darkTheme -> {
-                DarkColorScheme
-            }
-
-            else -> {
-                LightColorScheme
-            }
+    val palette = appearance.palette.drawn()
+    val baseScheme =
+        // drawn() already answers Coral below API 31; the check is repeated where lint can see it.
+        if (palette == ColorPalette.Wallpaper && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        } else {
+            staticSchemeFor(palette, darkTheme)
         }
+    val colorScheme = if (darkTheme && appearance.pureBlack) baseScheme.pureBlack() else baseScheme
 
     // LocalReduceMotion is provided here rather than at each animation: KnitMotion reads it, so honoring the
     // platform's "Remove animations" setting is a property of being inside the theme, not something a call
     // site can forget. MaterialTheme's motionScheme is left at its default (standard, not expressive) — see
     // KnitMotion for why.
-    // LocalKnitColors is keyed on darkTheme, and on dynamicColor only for the avatar palette: the semantic
+    // LocalKnitColors is keyed on darkTheme, and on the palette only for the avatar palette: the semantic
     // green is fixed in every scheme (see KnitSemanticColors), and pairing it with onPositive by mode keeps
     // the two legible together in all four combinations. The avatar tints are static under the coral scheme
-    // they were drawn against, and under Material You are harmonized toward the wallpaper's primary — a
-    // bounded hue nudge (AvatarTint.harmonizedToward), so an identity keeps its colour family while the
-    // palette stops fighting the wallpaper. Remembered on the primary rather than recomputed per read: it
-    // is twelve pairs of colour-space round trips, and it changes only when the theme does.
-    val dynamic = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    // they were drawn against, and under any other palette (a preset or Material You) are harmonized toward
+    // its primary — a bounded hue nudge (AvatarTint.harmonizedToward), so an identity keeps its colour family
+    // while the palette stops fighting the accent. Remembered on the primary rather than recomputed per read:
+    // it is twelve pairs of colour-space round trips, and it changes only when the theme does.
+    val harmonize = palette != ColorPalette.Coral
     val knitColors =
-        remember(darkTheme, dynamic, colorScheme.primary) {
+        remember(darkTheme, harmonize, colorScheme.primary) {
             val base = if (darkTheme) DarkSemanticColors else LightSemanticColors
-            if (dynamic) {
+            if (harmonize) {
                 base.copy(avatarTints = base.avatarTints.map { it.harmonizedToward(colorScheme.primary) })
             } else {
                 base
             }
         }
+    val chatAppearance = remember(appearance.textSize, appearance.pattern) { ChatAppearance(appearance.textSize, appearance.pattern) }
     // LocalOverscrollFactory is provided for the same reason: the stretch/glow that every list draws when
     // it runs out of content is the last colour in the app that came from neither KnitTheme nor the XML
     // theme. Compose Foundation hardcodes it — AndroidOverscroll.android.kt's DefaultGlowColor is
@@ -183,6 +178,7 @@ fun KnitTheme(
     CompositionLocalProvider(
         LocalReduceMotion provides rememberReduceMotion(),
         LocalKnitColors provides knitColors,
+        LocalChatAppearance provides chatAppearance,
         LocalOverscrollFactory provides rememberPlatformOverscrollFactory(glowColor = colorScheme.primary),
     ) {
         MaterialTheme(

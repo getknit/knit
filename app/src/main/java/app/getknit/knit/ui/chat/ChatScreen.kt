@@ -308,9 +308,11 @@ import app.getknit.knit.ui.preview.PreviewMedia
 import app.getknit.knit.ui.redact.RedactReviewScreenContent
 import app.getknit.knit.ui.share.ShareInbox
 import app.getknit.knit.ui.theme.KnitMotion
+import app.getknit.knit.ui.theme.LocalChatAppearance
 import app.getknit.knit.ui.theme.knitColors
 import app.getknit.knit.ui.theme.readableOn
 import app.getknit.knit.ui.theme.rememberPressScale
+import app.getknit.knit.ui.theme.scaledBy
 import app.getknit.knit.ui.translate.DraftTranslateLine
 import app.getknit.knit.ui.translate.DraftTranslateUi
 import app.getknit.knit.ui.translate.TranslateDraftButton
@@ -2136,11 +2138,12 @@ internal fun ChatScreenContent(
                 val threadExit = KnitMotion.exitFade()
                 // weight(1f), not fillMaxSize(): the notice above is an unweighted sibling, so the thread must
                 // take the space that is left rather than ask for the whole column.
+                // The chat pattern (GitHub #17) sits under all three states, so it does not pop in when the thread loads.
                 AnimatedContent(
                     targetState = state.isLoading,
                     transitionSpec = { threadEnter togetherWith threadExit },
                     label = "chatLoading",
-                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    modifier = Modifier.fillMaxWidth().weight(1f).chatPattern(LocalChatAppearance.current.pattern),
                 ) { loading ->
                     if (loading) {
                         ChatSkeleton(
@@ -3987,13 +3990,17 @@ internal fun MessageBubble(
                                 // down as the count grows. annotateMessageBody is a no-op on it (an
                                 // all-emoji body has no mentions/URLs), so the call stays shared.
                                 val emojiCount = emojiOnlyCount(shownBody)
+                                // The Appearance screen's text size scales the body only (GitHub #17), enlarged emoji
+                                // with it; names, times and the composer keep theirs.
+                                val textScale = LocalChatAppearance.current.textSize.scale
+                                val plainBody = MaterialTheme.typography.bodyLarge.scaledBy(textScale)
                                 val bodyStyle =
                                     when (emojiCount) {
                                         0 -> MaterialTheme.typography.bodyLarge
                                         1 -> MaterialTheme.typography.bodyLarge.copy(fontSize = 44.sp, lineHeight = 52.sp)
                                         in 2..3 -> MaterialTheme.typography.bodyLarge.copy(fontSize = 34.sp, lineHeight = 42.sp)
                                         else -> MaterialTheme.typography.bodyLarge.copy(fontSize = 26.sp, lineHeight = 34.sp)
-                                    }
+                                    }.scaledBy(textScale)
                                 // A translation in hand takes the original's place (ADR 2026-10.t2h6); the toggle under it
                                 // brings the original back.
                                 val translated = translation?.takeIf { BUBBLE_TRANSLATES } as? TranslationShown.Text
@@ -4017,7 +4024,7 @@ internal fun MessageBubble(
                                                     linkStyle,
                                                     onLinkClick = { url -> openUrl(context, url) },
                                                 ),
-                                            style = MaterialTheme.typography.bodyLarge,
+                                            style = plainBody,
                                         )
                                     }
                                 } else {

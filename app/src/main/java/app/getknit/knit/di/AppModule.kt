@@ -143,12 +143,12 @@ val appModule =
         single { CallPreferenceStore(get()) }
         // The platform's per-app night mode (API 31+), the one UiModeManager user in the app.
         single<NightMode> { AndroidNightMode(androidContext()) }
-        // Warmed at process start by KnitApplication so the first composition can read the Material You flag
+        // Warmed at process start by KnitApplication so the first composition can read the Appearance choices
         // synchronously, and the one place the stored light/dark choice reaches the platform; see
         // ThemePreferences for why only one of the two needs warming.
         single {
             ThemePreferences(
-                get<SettingsStore>().dynamicColor,
+                get<SettingsStore>().appearance,
                 get<SettingsStore>().themeMode,
                 get(),
                 get<CoroutineScope>(),

@@ -319,7 +319,133 @@ def self_test():
     assert drift <= 2, f"HCT port drifts {drift} from Material's NeutralVariant80 (got #{nv80})"
 
 
+# --- Accent presets ------------------------------------------------------------
+#
+# `--presets` prints `ui/theme/PresetSchemes.kt` whole: one light and one dark scheme per accent preset
+# (the Appearance screen's Colour choice). Unlike Coral, a preset is generated end to end from one seed,
+# Material's "tonal spot" recipe with a livelier primary: the seed's hue at chroma 48 (tonal spot has 36,
+# and Coral itself sits near 66); secondary at the same hue, chroma 16; neutrals at the same hue, chroma 6
+# (surfaces) and 8 (variants, outlines). So the incoming bubble
+# (`surfaceVariant`) and every container lean the same way as the accent.
+#
+# Three families are never generated, for ADR 2026-09.m9h8's reasons: `tertiary` is the pinned positive
+# green (and its containers), `error` is Material's fixed red, and both are referenced by name from
+# Color.kt so a preset can never re-colour "healthy" or "failed".
+
+PRESET_PRIMARY_CHROMA = 48.0
+PRESET_SECONDARY_CHROMA = 16.0
+PRESET_NEUTRAL_CHROMA = 6.0
+PRESET_NEUTRAL_VARIANT_CHROMA = 8.0
+
+# (name, seed). Hues are kept at least 30 degrees from the positive green (CAM16 hue ~160), which
+# ColorSchemeTest enforces; a green accent would compete with the online dot.
+PRESETS = [
+    ("Ocean", "2F6FDB"),
+    ("Teal", "007A99"),
+    ("Violet", "7B57C9"),
+    ("Amber", "B07800"),
+]
+
+# role -> (palette, tone) per mode. Tones are Material's own assignment (dynamicLight/DarkColorScheme31,
+# material3 1.4.0), with onPrimaryContainer / onSecondaryContainer at tone 10 / 90 as Coral has them.
+LIGHT_ROLES = [
+    ("primary", "p", 40), ("onPrimary", "p", 100), ("primaryContainer", "p", 90), ("onPrimaryContainer", "p", 10),
+    ("secondary", "s", 40), ("onSecondary", "s", 100), ("secondaryContainer", "s", 90),
+    ("onSecondaryContainer", "s", 10),
+    ("background", "n", 98), ("onBackground", "n", 10), ("surface", "n", 98), ("onSurface", "n", 10),
+    ("surfaceVariant", "nv", 90), ("onSurfaceVariant", "nv", 30), ("outline", "nv", 50), ("outlineVariant", "nv", 80),
+    ("inversePrimary", "p", 80), ("surfaceTint", "p", 40), ("inverseSurface", "n", 20), ("inverseOnSurface", "n", 95),
+    ("surfaceBright", "n", 98), ("surfaceDim", "n", 87), ("surfaceContainerLowest", "n", 100),
+    ("surfaceContainerLow", "n", 96), ("surfaceContainer", "n", 94), ("surfaceContainerHigh", "n", 92),
+    ("surfaceContainerHighest", "n", 90),
+]
+DARK_ROLES = [
+    ("primary", "p", 80), ("onPrimary", "p", 20), ("primaryContainer", "p", 30), ("onPrimaryContainer", "p", 90),
+    ("secondary", "s", 80), ("onSecondary", "s", 20), ("secondaryContainer", "s", 30),
+    ("onSecondaryContainer", "s", 90),
+    ("background", "n", 6), ("onBackground", "n", 90), ("surface", "n", 6), ("onSurface", "n", 90),
+    ("surfaceVariant", "nv", 30), ("onSurfaceVariant", "nv", 80), ("outline", "nv", 60), ("outlineVariant", "nv", 30),
+    ("inversePrimary", "p", 40), ("surfaceTint", "p", 80), ("inverseSurface", "n", 90), ("inverseOnSurface", "n", 20),
+    ("surfaceBright", "n", 24), ("surfaceDim", "n", 6), ("surfaceContainerLowest", "n", 4),
+    ("surfaceContainerLow", "n", 10), ("surfaceContainer", "n", 12), ("surfaceContainerHigh", "n", 17),
+    ("surfaceContainerHighest", "n", 22),
+]
+# The fixed roles are the same in both modes by definition.
+FIXED_ROLES = [
+    ("primaryFixed", "p", 90), ("primaryFixedDim", "p", 80), ("onPrimaryFixed", "p", 10),
+    ("onPrimaryFixedVariant", "p", 30),
+    ("secondaryFixed", "s", 90), ("secondaryFixedDim", "s", 80), ("onSecondaryFixed", "s", 10),
+    ("onSecondaryFixedVariant", "s", 30),
+]
+# Referenced by name, never generated (see above).
+PINNED_LIGHT = [
+    ("tertiary", "PositiveLight"), ("onTertiary", "OnPositiveLight"),
+    ("tertiaryContainer", "CoralTertiaryContainerLight"), ("onTertiaryContainer", "CoralOnTertiaryContainerLight"),
+    ("error", "ErrorLight"), ("onError", "OnErrorLight"),
+]
+PINNED_DARK = [
+    ("tertiary", "PositiveDark"), ("onTertiary", "OnPositiveDark"),
+    ("tertiaryContainer", "CoralTertiaryContainerDark"), ("onTertiaryContainer", "CoralOnTertiaryContainerDark"),
+    ("error", "ErrorDark"), ("onError", "OnErrorDark"),
+]
+PINNED_BOTH = [
+    ("tertiaryFixed", "CoralTertiaryContainerLight"), ("tertiaryFixedDim", "PositiveDark"),
+    ("onTertiaryFixed", "CoralOnTertiaryContainerLight"), ("onTertiaryFixedVariant", "CoralTertiaryContainerDark"),
+    ("scrim", "Color.Black"),
+]
+
+
+def preset_tone(seed_hex, palette, tone):
+    hue, _ = cam16_from_argb(argb_from_hex(seed_hex))
+    chroma = {
+        "p": PRESET_PRIMARY_CHROMA,
+        "s": PRESET_SECONDARY_CHROMA,
+        "n": PRESET_NEUTRAL_CHROMA,
+        "nv": PRESET_NEUTRAL_VARIANT_CHROMA,
+    }[palette]
+    return f"Color(0xFF{hex_of(hct_to_argb(hue, chroma, float(tone)))})"
+
+
+def emit_presets():
+    out = [
+        "package app.getknit.knit.ui.theme",
+        "",
+        "import androidx.compose.material3.ColorScheme",
+        "import androidx.compose.material3.darkColorScheme",
+        "import androidx.compose.material3.lightColorScheme",
+        "import androidx.compose.ui.graphics.Color",
+        "",
+        (
+            "// GENERATED by `python3 scripts/gen-color-scheme.py --presets > "
+            "app/src/main/java/app/getknit/knit/ui/theme/PresetSchemes.kt`."
+        ),
+        "// Do not edit by hand: change PRESETS or the role tables in the script and re-run it.",
+        "// Tonal spot from one seed per preset; tertiary (the positive green) and error are pinned by name.",
+        "",
+    ]
+    for name, seed in PRESETS:
+        for mode, fn, roles, pinned in (
+            ("Light", "lightColorScheme", LIGHT_ROLES, PINNED_LIGHT),
+            ("Dark", "darkColorScheme", DARK_ROLES, PINNED_DARK),
+        ):
+            hue, _ = cam16_from_argb(argb_from_hex(seed))
+            out.append(f"/** {name}, {mode.lower()}: seed #{seed}, hue {hue:.0f}. */")
+            out.append(f"internal val {name}{mode}ColorScheme: ColorScheme =")
+            out.append(f"    {fn}(")
+            for role, palette, tone in roles + FIXED_ROLES:
+                out.append(f"        {role} = {preset_tone(seed, palette, tone)}, // {palette} {tone}")
+            for role, ref in pinned + PINNED_BOTH:
+                out.append(f"        {role} = {ref},")
+            out.append("    )")
+            out.append("")
+    print("\n".join(out).rstrip("\n"))
+    return 0
+
+
 def main():
+    if "--presets" in sys.argv[1:]:
+        self_test()
+        return emit_presets()
     self_test()
     worst = verify()
     if worst > MAX_DRIFT:

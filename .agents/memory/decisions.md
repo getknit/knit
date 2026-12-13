@@ -356,6 +356,7 @@ carries; never renumber an old one.
 | [2026-11.z6jw](decisions/2026-11-z6jw-read-receipts-ride-the-delivery-receipt-as-a-read-mask.md) | Read receipts ride the delivery receipt as a read mask | receipts, wire, lora, custody, ui |
 | [2026-11.zmc6](decisions/2026-11-zmc6-a-release-build-fails-on-an-r8-cast-to-a-class-newer-than-minsdk.md) | a release build fails on an R8 cast to a class newer than minSdk | build, release, r8 |
 | [2026-11.zpdc](decisions/2026-11-zpdc-a-member-who-left-changes-neither-the-group-s-photo-nor-its-name-until-they-rejo.md) | A member who left changes neither the group's photo nor its name until they rejoin | groups |
+| [2026-12.8rpk](decisions/2026-12-8rpk-appearance-presets.md) | Appearance presets: accent palettes, pure black, chat text size and patterns | ui, theme, settings |
 | [2026-12.ajfq](decisions/2026-12-ajfq-a-tick-to-someone-who-added-us-does-not-answer-their-add.md) | A tick to someone who added us does not answer their add | crypto, receipts, contacts, privacy, groups |
 | [2026-12.aubq](decisions/2026-12-aubq-a-staged-photo-is-edited-in-place.md) | A staged photo is edited in place, from its staged bytes | attachments, ui, privacy |
 | [2026-12.awwd](decisions/2026-12-awwd-an-edit-is-a-numbered-reply-that-replaces-the-message-it-quotes.md) | an edit is a numbered reply that replaces the message it quotes | messages, wire, crypto, convergence |

@@ -10,7 +10,6 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -34,7 +33,7 @@ class ThemePreferencesTest {
     fun `the stored mode reaches the platform, once per change`() =
         runTest {
             val modes = MutableStateFlow(ThemeMode.System)
-            ThemePreferences(MutableStateFlow(false), modes, nightMode, appScope())
+            ThemePreferences(MutableStateFlow(Appearance.Default), modes, nightMode, appScope())
             advanceUntilIdle()
             // Applied at process start even when it matches: the system-side override can be missing after a
             // restore that carried the preferences but not the override, and this is what heals that.
@@ -56,15 +55,16 @@ class ThemePreferencesTest {
         }
 
     @Test
-    fun `the Material You flag is warmed and stays live`() =
+    fun `the appearance is warmed and stays live`() =
         runTest {
-            val dynamic = MutableStateFlow(false)
-            val prefs = ThemePreferences(dynamic, MutableStateFlow(ThemeMode.System), nightMode, appScope())
+            val stored = MutableStateFlow(Appearance.Default)
+            val prefs = ThemePreferences(stored, MutableStateFlow(ThemeMode.System), nightMode, appScope())
             advanceUntilIdle()
-            assertEquals(false, prefs.dynamicColor.value)
+            assertEquals(Appearance.Default, prefs.appearance.value)
 
-            dynamic.value = true
+            val chosen = Appearance(ColorPalette.Violet, pureBlack = true, textSize = ChatTextSize.Large, pattern = ChatPattern.Dots)
+            stored.value = chosen
             advanceUntilIdle()
-            assertTrue(prefs.dynamicColor.value)
+            assertEquals(chosen, prefs.appearance.value)
         }
 }

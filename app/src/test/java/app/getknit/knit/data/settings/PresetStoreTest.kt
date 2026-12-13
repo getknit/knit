@@ -123,7 +123,7 @@ class PresetStoreTest {
             val data = store(backgroundScope)
             val settings = SettingsStore(data)
             val presets = PresetStore(data)
-            settings.setDynamicColor(true)
+            settings.setPureBlack(true)
             settings.setTypingIndicatorsEnabled(false)
             settings.setBluetoothDownloadLimit(BluetoothDownloadLimit.NEVER)
             AwareSwitch(data).set(false)
@@ -131,7 +131,7 @@ class PresetStoreTest {
             presets.apply(Preset.STANDARD, resetOverrides = true)
             val after = data.data.first()
             PresetSetting.all.forEach { assertNull(it.key.name, after[it.key]) }
-            assertTrue("a switch no preset supplies is kept", settings.dynamicColor.first())
+            assertTrue("a switch no preset supplies is kept", settings.appearance.first().pureBlack)
             assertTrue(settings.typingIndicatorsEnabled.first())
             assertEquals(BluetoothDownloadLimit.MB_1, settings.bluetoothDownloadLimit.first())
         }

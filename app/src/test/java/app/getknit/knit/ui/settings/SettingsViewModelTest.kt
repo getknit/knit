@@ -11,7 +11,6 @@ import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.lora.LoraFacts
 import app.getknit.knit.mesh.lora.LoraPlane
 import app.getknit.knit.mesh.power.LowPowerPosture
-import app.getknit.knit.ui.theme.ThemeMode
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -30,9 +29,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -48,8 +45,6 @@ class SettingsViewModelTest {
     private val avatarHashFlow = MutableStateFlow<String?>(null)
     private val relayAllCallsFlow = MutableStateFlow(false)
     private val ownIceFlow = MutableStateFlow(OwnIceServers())
-    private val dynamicColorFlow = MutableStateFlow(false)
-    private val themeModeFlow = MutableStateFlow(ThemeMode.System)
     private val loraEnabledFlow = MutableStateFlow(false)
     private val loraDeviceNameFlow = MutableStateFlow<String?>(null)
     private val boundBoardKindFlow = MutableStateFlow<BoardKind?>(null)
@@ -65,8 +60,6 @@ class SettingsViewModelTest {
         every { settings.displayName } returns nameFlow
         every { settings.ownAvatarHash } returns avatarHashFlow
         every { settings.callsRelayAll } returns relayAllCallsFlow
-        every { settings.dynamicColor } returns dynamicColorFlow
-        every { settings.themeMode } returns themeModeFlow
         every { settings.loraEnabled } returns loraEnabledFlow
         every { settings.loraDeviceName } returns loraDeviceNameFlow
         every { settings.boundBoardKind } returns boundBoardKindFlow
@@ -145,38 +138,6 @@ class SettingsViewModelTest {
             ownIceFlow.value = OwnIceServers(stunOn = true, stunUrls = listOf("stun:stun.example.org"), turnOn = true)
             advanceUntilIdle()
             assertEquals(CallsSummary(relayAll = true, ownStun = true, ownTurn = false), vm.callsSummary.value)
-        }
-
-    @Test
-    fun dynamicColorMirrorsTheStoreAndPersistsOnToggle() =
-        runTest {
-            val vm = vm()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.dynamicColor.collect {} }
-            advanceUntilIdle()
-            assertFalse(vm.dynamicColor.value)
-            dynamicColorFlow.value = true
-            advanceUntilIdle()
-            assertTrue(vm.dynamicColor.value)
-
-            vm.setDynamicColor(false)
-            advanceUntilIdle()
-            coVerify { settings.setDynamicColor(false) }
-        }
-
-    @Test
-    fun themeModeMirrorsTheStoreAndPersistsOnSelect() =
-        runTest {
-            val vm = vm()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.themeMode.collect {} }
-            advanceUntilIdle()
-            assertEquals(ThemeMode.System, vm.themeMode.value)
-            themeModeFlow.value = ThemeMode.Dark
-            advanceUntilIdle()
-            assertEquals(ThemeMode.Dark, vm.themeMode.value)
-
-            vm.setThemeMode(ThemeMode.Light)
-            advanceUntilIdle()
-            coVerify { settings.setThemeMode(ThemeMode.Light) }
         }
 
     /**

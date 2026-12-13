@@ -1,11 +1,16 @@
 package app.getknit.knit.data.settings
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.getknit.knit.data.emoji.RecentReactions
 import app.getknit.knit.mesh.bluetooth.PromotionConfig
 import app.getknit.knit.mesh.spool.StoredSpoolTicket
+import app.getknit.knit.ui.theme.Appearance
+import app.getknit.knit.ui.theme.ChatPattern
+import app.getknit.knit.ui.theme.ChatTextSize
+import app.getknit.knit.ui.theme.ColorPalette
 import app.getknit.knit.ui.theme.ThemeMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -268,20 +273,44 @@ class SettingsStoreTest {
         }
 
     @Test
-    fun `dynamic color defaults off and round-trips on`() =
+    fun `the appearance defaults to coral and round-trips every choice`() =
         runTest {
             // Note the flow is NOT gated on Build.VERSION here: isReturnDefaultValues makes SDK_INT 0 on the
-            // JVM, so a folded-in API check would pin this false and this test would fail inexplicably.
+            // JVM, so a folded-in API check would pin the wallpaper palette to Coral and this test would fail.
             val store = newStore()
-            assertFalse(store.dynamicColor.first())
-            store.setDynamicColor(true)
-            assertTrue(store.dynamicColor.first())
+            assertEquals(Appearance.Default, store.appearance.first())
+            store.setColorPalette(ColorPalette.Wallpaper)
+            store.setPureBlack(true)
+            store.setChatTextSize(ChatTextSize.Larger)
+            store.setChatPattern(ChatPattern.Waves)
+            assertEquals(Appearance(ColorPalette.Wallpaper, true, ChatTextSize.Larger, ChatPattern.Waves), store.appearance.first())
+        }
+
+    /**
+     * The old Material You switch (`dynamic_color`) reads as the wallpaper palette until a palette is stored, so an
+     * install or a restored backup from before GitHub #17 keeps its colours; picking a palette drops the old key.
+     * Written through the raw keys so this also pins their names, which a backup carries.
+     */
+    @Test
+    fun `the old material you switch reads as the wallpaper palette until a palette is picked`() =
+        runTest {
+            val file = File(tmp.root, "settings-legacy-dynamic.preferences_pb")
+            val dataStore = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+            val store = SettingsStore(dataStore)
+            dataStore.edit { it[booleanPreferencesKey("dynamic_color")] = true }
+            assertEquals(ColorPalette.Wallpaper, store.appearance.first().palette)
+
+            store.setColorPalette(ColorPalette.Amber)
+            val raw = dataStore.data.first()
+            assertEquals("Amber", raw[stringPreferencesKey("color_palette")])
+            assertNull("the old switch is dropped once a palette is stored", raw[booleanPreferencesKey("dynamic_color")])
+            assertEquals(ColorPalette.Amber, store.appearance.first().palette)
         }
 
     @Test
     fun `theme mode defaults to the system and round-trips a pinned one`() =
         runTest {
-            // Not gated on Build.VERSION here either, for the reason the dynamic-color test spells out.
+            // Not gated on Build.VERSION here either, for the reason the appearance test spells out.
             val store = newStore()
             assertEquals(ThemeMode.System, store.themeMode.first())
             store.setThemeMode(ThemeMode.Dark)

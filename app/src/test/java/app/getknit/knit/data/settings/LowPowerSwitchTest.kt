@@ -28,7 +28,7 @@ class LowPowerSwitchTest {
             val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
             val store = SettingsStore(data)
             val switch = LowPowerSwitch(data)
-            store.setDynamicColor(true)
+            store.setPureBlack(true)
             store.setLinkPreviewsEnabled(true)
             val before = data.data.first().asMap()
 

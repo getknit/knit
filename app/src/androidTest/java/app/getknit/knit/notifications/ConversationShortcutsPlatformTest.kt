@@ -4,6 +4,7 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.getknit.knit.data.message.ConversationKind
+import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.NightMode
 import app.getknit.knit.ui.theme.ThemeMode
 import app.getknit.knit.ui.theme.ThemePreferences
@@ -30,7 +31,7 @@ class ConversationShortcutsPlatformTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val themePrefs =
         ThemePreferences(
-            flowOf(false),
+            flowOf(Appearance.Default),
             flowOf(ThemeMode.System),
             NightMode { },
             CoroutineScope(SupervisorJob() + Dispatchers.Default),

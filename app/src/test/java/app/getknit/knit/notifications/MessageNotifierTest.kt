@@ -12,6 +12,7 @@ import app.getknit.knit.MainActivity
 import app.getknit.knit.R
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
+import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.ThemePreferences
 import io.mockk.every
 import io.mockk.mockk
@@ -37,7 +38,7 @@ import org.robolectric.Shadows.shadowOf
 class MessageNotifierTest {
     private val app: Application = ApplicationProvider.getApplicationContext()
     private val manager = app.getSystemService(NotificationManager::class.java)
-    private val themePrefs = mockk<ThemePreferences> { every { dynamicColor } returns MutableStateFlow(false) }
+    private val themePrefs = mockk<ThemePreferences> { every { appearance } returns MutableStateFlow(Appearance.Default) }
     private val shortcuts = ConversationShortcuts(app, themePrefs, FakeShortcutStore())
     private val notifier = MessageNotifier(app, shortcuts)
 

@@ -70,18 +70,13 @@ import app.getknit.knit.ui.rememberOnResume
 import app.getknit.knit.ui.rememberWifiAwareSupported
 import app.getknit.knit.ui.signout.SignOut
 import app.getknit.knit.ui.signout.SignOutDialog
-import app.getknit.knit.ui.theme.DYNAMIC_COLOR_SUPPORTED
-import app.getknit.knit.ui.theme.THEME_MODE_SUPPORTED
-import app.getknit.knit.ui.theme.ThemeMode
 import org.koin.androidx.compose.koinViewModel
 
 /** UI-local projection of [SettingsViewModel]'s per-setting flows for the stateless content. */
 internal data class SettingsFormState(
     val header: ProfileHeader = ProfileHeader(),
-    val themeMode: ThemeMode = ThemeMode.System,
     /** The Calls row's subtitle (docs/VOICE_CALLS.md §3.14), shown only where calls are wired. */
     val calls: CallsSummary = CallsSummary(),
-    val dynamicColor: Boolean = false,
     val relay: RelaySummary = RelaySummary(),
     val lora: LoraSummary = LoraSummary(),
     /** The "also active on another phone" row (ADR 2026-09.ypcc), shown while the chat list's banner is. */
@@ -119,12 +114,11 @@ fun SettingsScreen(
     onOpenWhatsNew: () -> Unit = {},
     onOpenStartingPoint: () -> Unit = {},
     onOpenBackgroundRunning: () -> Unit = {},
+    onOpenAppearance: () -> Unit = {},
     viewModel: SettingsViewModel = koinViewModel(),
 ) {
     val header by viewModel.header.collectAsStateWithLifecycle()
-    val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val calls by viewModel.callsSummary.collectAsStateWithLifecycle()
-    val dynamicColor by viewModel.dynamicColor.collectAsStateWithLifecycle()
     val relay by viewModel.relaySummary.collectAsStateWithLifecycle()
     val lora by viewModel.loraSummary.collectAsStateWithLifecycle()
     val cloneVisible by viewModel.cloneVisible.collectAsStateWithLifecycle()
@@ -151,9 +145,7 @@ fun SettingsScreen(
         form =
             SettingsFormState(
                 header = header,
-                themeMode = themeMode,
                 calls = calls,
-                dynamicColor = dynamicColor,
                 relay = relay,
                 lora = lora,
                 cloneVisible = cloneVisible,
@@ -170,8 +162,7 @@ fun SettingsScreen(
         onOpenProfile = onOpenProfile,
         onOpenChats = onOpenChats,
         onOpenStartingPoint = onOpenStartingPoint,
-        onSelectThemeMode = viewModel::setThemeMode,
-        onToggleDynamicColor = viewModel::setDynamicColor,
+        onOpenAppearance = onOpenAppearance,
         onToggleLowPower = viewModel::setLowPowerMode,
         onToggleWifiAware = viewModel::setWifiAwareOn,
         onToggleDirectLinks = viewModel::setDirectLinks,
@@ -198,8 +189,7 @@ internal fun SettingsScreenContent(
     onOpenProfile: () -> Unit = {},
     onOpenChats: () -> Unit = {},
     onOpenStartingPoint: () -> Unit = {},
-    onSelectThemeMode: (ThemeMode) -> Unit = {},
-    onToggleDynamicColor: (Boolean) -> Unit = {},
+    onOpenAppearance: () -> Unit = {},
     onToggleLowPower: (Boolean) -> Unit = {},
     onToggleWifiAware: (Boolean) -> Unit = {},
     onToggleDirectLinks: (Boolean) -> Unit = {},
@@ -226,12 +216,6 @@ internal fun SettingsScreenContent(
     // Same, for calls (experimental): only a build that wires live calls or speech (`CALL_SETTINGS_WIRED`) has a Calls
     // screen.
     showCalls: Boolean = CALL_SETTINGS_WIRED,
-    // Whether the platform can do wallpaper colours at all (API 31+). A parameter for the same reason as
-    // the two above: the hidden case stays previewable and testable rather than depending on the device.
-    showDynamicColor: Boolean = DYNAMIC_COLOR_SUPPORTED,
-    // Same, for the platform's per-app night mode — a different fact that happens to carry the same
-    // API level; see ui/theme/ThemeMode.kt.
-    showThemeMode: Boolean = THEME_MODE_SUPPORTED,
     // Whether this phone has Wi-Fi Aware at all, so the Wi-Fi Aware switch shows only where there is a plane to switch.
     wifiAware: Boolean = rememberWifiAwareSupported(),
     // Whether low-power mode is offered (`LOW_POWER_OFFERED`, false since GitHub #44): its row stays in the code.
@@ -391,27 +375,15 @@ internal fun SettingsScreenContent(
                 modifier = Modifier.testTag("settings_backup"),
             )
 
-            // Both appearance controls are hidden rather than disabled below API 31: a control that can never move needs
-            // a reason next to it, and there is nowhere here to put one.
-            if (showThemeMode || showDynamicColor) {
-                SettingsSection(stringResource(R.string.settings_section_appearance))
-            }
-            if (showThemeMode) {
-                ThemeModeRow(
-                    selected = form.themeMode,
-                    onSelect = onSelectThemeMode,
-                    modifier = Modifier.testTag("settings_theme_mode"),
-                )
-            }
-            if (showDynamicColor) {
-                ToggleRow(
-                    title = stringResource(R.string.settings_dynamic_color_title),
-                    subtitle = stringResource(R.string.settings_dynamic_color_subtitle),
-                    enabled = form.dynamicColor,
-                    onToggle = onToggleDynamicColor,
-                    modifier = Modifier.testTag("settings_dynamic_color"),
-                )
-            }
+            // One row on every release: the palettes, pure black, text size and patterns work on API 29–30 too; only
+            // the light/dark choice inside is gated (GitHub #17).
+            SettingsSection(stringResource(R.string.settings_section_appearance))
+            NavigatingRow(
+                title = stringResource(R.string.settings_appearance_title),
+                subtitle = stringResource(R.string.settings_appearance_subtitle),
+                onClick = onOpenAppearance,
+                modifier = Modifier.testTag("settings_appearance"),
+            )
 
             // The phone itself: what Android lets Knit do in the background, a paired watch, and the preset the defaults
             // above come from — touched at onboarding and rarely after, so last.
@@ -499,29 +471,6 @@ private fun ProfileHeaderRow(
         )
     }
 }
-
-/** The light/dark choice: the theme's [ChoiceRow]. */
-@Composable
-private fun ThemeModeRow(
-    selected: ThemeMode,
-    onSelect: (ThemeMode) -> Unit,
-    modifier: Modifier = Modifier,
-) = ChoiceRow(
-    title = stringResource(R.string.settings_theme_title),
-    subtitle = stringResource(R.string.settings_theme_subtitle),
-    choices = THEME_MODES,
-    selected = selected,
-    onSelect = onSelect,
-    modifier = modifier,
-)
-
-/** The three choices in the order they read, each with the string that names it. */
-private val THEME_MODES =
-    listOf(
-        ThemeMode.System to R.string.settings_theme_system,
-        ThemeMode.Light to R.string.settings_theme_light,
-        ThemeMode.Dark to R.string.settings_theme_dark,
-    )
 
 /**
  * Entry point to the Internet (spool) plane's own screen, with its current state as the subtitle.
@@ -714,21 +663,11 @@ fun ToggleRowPreview() =
                 onToggle = {},
             )
             ToggleRow(
-                title = stringResource(R.string.settings_dynamic_color_title),
-                subtitle = stringResource(R.string.settings_dynamic_color_subtitle),
+                title = stringResource(R.string.appearance_pure_black_title),
+                subtitle = stringResource(R.string.appearance_pure_black_subtitle),
                 enabled = false,
                 onToggle = {},
             )
-        }
-    }
-
-@Preview(showBackground = true)
-@Composable
-fun ThemeModeRowPreview() =
-    KnitPreview {
-        Column {
-            ThemeModeRow(selected = ThemeMode.System, onSelect = {})
-            ThemeModeRow(selected = ThemeMode.Dark, onSelect = {})
         }
     }
 

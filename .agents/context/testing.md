@@ -1586,7 +1586,7 @@ and compares it, pixel for pixel, with a PNG committed under `app/src/screenshot
   it); `AvatarCropDialog`'s photo still waits on its measured viewport, so its image checks the dialog chrome
   only. A `Popup` is a separate window the capture leaves out, so `ReactionPicker` is excluded.
 - **Determinism is the preview's job, plus one pin.** Previews read `PREVIEW_NOW`, never the wall clock, and
-  render through `KnitPreview` (static colour scheme — `dynamicColor = false`). Some format an absolute time
+  render through `KnitPreview` (static Coral scheme — `Appearance.Default`, unless a preview passes another). Some format an absolute time
   with the JVM's zone and locale (the pause deadline, the message-details stamps, the profile and Your mesh
   dates — rendered under another `TZ`, twelve images moved), so `app/build.gradle.kts` pins `UTC` / `en-US` on
   both screenshot tasks. Layoutlib bundles its own fonts and Noto Color Emoji, so the images are

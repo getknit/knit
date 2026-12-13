@@ -22,6 +22,9 @@ document:
 
 ### Added
 
+- Settings has a new Theme and colors screen: four accent colors besides Coral, pure black backgrounds in
+  dark mode, a message text size and a faint pattern behind your chats. Your own bubbles take the accent
+  color, and the Material You switch moved there as the Wallpaper color.
 - When someone edits a message they sent you, the new words now replace the old ones, marked Edited, and
   Message info shows when it was last edited. Editing your own messages comes in a later release.
 - Post-quantum encryption for private messages is built in, and a future release turns it on. Messages

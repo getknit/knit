@@ -73,6 +73,7 @@ import app.getknit.knit.ui.profile.ProfileViewModel
 import app.getknit.knit.ui.relay.InternetRelayViewModel
 import app.getknit.knit.ui.requests.MessageRequestsViewModel
 import app.getknit.knit.ui.search.SearchViewModel
+import app.getknit.knit.ui.settings.AppearanceViewModel
 import app.getknit.knit.ui.settings.ChatSettingsViewModel
 import app.getknit.knit.ui.settings.SettingsViewModel
 import app.getknit.knit.ui.share.OutsideUris
@@ -256,6 +257,7 @@ val uiModule =
             )
         }
         viewModel { OnboardingViewModel(get(), get(), names = get(), presets = get()) }
+        viewModel { AppearanceViewModel(get()) }
         viewModel { ChatSettingsViewModel(get(), reader = if (TRANSLATE_WIRED) get<ReaderLanguage>() else null) }
         viewModel {
             SettingsViewModel(

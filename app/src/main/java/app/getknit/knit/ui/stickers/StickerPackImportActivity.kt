@@ -104,9 +104,9 @@ class StickerPackImportActivity : ComponentActivity() {
             finishWith(done.outcome, request.title)
         }
         setContent {
-            val dynamicColor by themePrefs.dynamicColor.collectAsStateWithLifecycle()
+            val appearance by themePrefs.appearance.collectAsStateWithLifecycle()
             val state by viewModel.state.collectAsStateWithLifecycle()
-            KnitTheme(dynamicColor = dynamicColor) {
+            KnitTheme(appearance = appearance) {
                 StickerPackImportScreen(ask = ask, state = state, onAdd = viewModel::add, onDecline = viewModel::decline)
             }
         }

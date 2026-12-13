@@ -22,9 +22,12 @@ import app.getknit.knit.data.message.GROUP_FACES_MIN
 import app.getknit.knit.ui.components.avatarInitial
 import app.getknit.knit.ui.theme.AvatarTint
 import app.getknit.knit.ui.theme.AvatarTintsLight
+import app.getknit.knit.ui.theme.ColorPalette
 import app.getknit.knit.ui.theme.SurfaceLight
 import app.getknit.knit.ui.theme.ThemePreferences
 import app.getknit.knit.ui.theme.avatarTintIndex
+import app.getknit.knit.ui.theme.drawn
+import app.getknit.knit.ui.theme.staticSchemeFor
 import app.getknit.knit.ui.util.clusterCells
 import kotlin.math.min
 
@@ -264,17 +267,33 @@ internal class NotificationAvatars(
         accent: Color?,
     ): AvatarTint = AvatarTintsLight[avatarTintIndex(key)].let { if (accent != null) it.harmonizedToward(accent) else it }
 
-    /** The wallpaper primary the in-app palette is harmonized toward, or null when the coral scheme is in force. */
-    private fun wallpaperAccent(): Color? = if (onWallpaperPalette()) dynamicLightColorScheme(context).primary else null
+    /**
+     * The primary the in-app palette is harmonized toward — the wallpaper's, or a preset's light primary (the
+     * shade is drawn in the light pair) — or null when the coral scheme is in force.
+     */
+    private fun wallpaperAccent(): Color? =
+        when (val palette = drawnPalette()) {
+            ColorPalette.Coral -> null
+            ColorPalette.Wallpaper -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) dynamicLightColorScheme(context).primary else null
+            else -> staticSchemeFor(palette, dark = false).primary
+        }
 
-    /** Whether `KnitTheme` is drawing the wallpaper palette: the Material You switch, on a release that has one. */
-    private fun onWallpaperPalette(): Boolean = themePrefs.dynamicColor.value && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    /** The palette `KnitTheme` is drawing: the Appearance choice, with the wallpaper only on a release that has one. */
+    private fun drawnPalette(): ColorPalette =
+        themePrefs.appearance.value.palette
+            .drawn()
 
     /**
      * Which palette the generated avatars are painted from now, as a word: part of a shortcut's fingerprint, so a
-     * Material You switch repaints the photo-less shortcuts too (ConversationShortcuts).
+     * palette change repaints the photo-less shortcuts too (ConversationShortcuts). Coral keeps the word it had
+     * before presets existed, so no shortcut repaints on the update.
      */
-    fun paletteKey(): String = if (onWallpaperPalette()) "wallpaper" else "static"
+    fun paletteKey(): String =
+        when (val palette = drawnPalette()) {
+            ColorPalette.Coral -> "static"
+            ColorPalette.Wallpaper -> "wallpaper"
+            else -> palette.name.lowercase()
+        }
 
     private companion object {
         // Generated letter-avatar geometry/palette (source avatars are 256²; this matches closely enough).
