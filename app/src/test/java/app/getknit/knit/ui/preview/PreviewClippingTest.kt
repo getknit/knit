@@ -368,11 +368,20 @@ class PreviewClippingTest(
         /**
          * What a text's own layout cuts off, or null. Read from its lines, not `hasVisualOverflow`: the layout the
          * semantics action hands back keeps the paragraph at the constraint's width, so a wrap-content text reads as
-         * overflowing its own size. An ellipsized line is the layout saying it shortened the text on purpose.
+         * overflowing its own size. An ellipsized line is the layout saying it shortened the text on purpose. A text
+         * measured at an unbounded width (a scrollable tab row's label) is a paragraph 2^31 px wide whose centred line
+         * ends near 2^30 px, where floats are 64 to 128 px apart, so its right less its left is noise; nothing in it
+         * wraps, its widest line is its max intrinsic width, and its box is measured at least that wide, so only its
+         * height and lost lines can cut it.
          */
         private fun overflow(layout: TextLayoutResult): String? {
             if ((0 until layout.lineCount).any(layout::isLineEllipsized)) return null
-            val wide = (0 until layout.lineCount).maxOfOrNull { layout.getLineRight(it) - layout.getLineLeft(it) } ?: 0f
+            val wide =
+                if (layout.layoutInput.constraints.hasBoundedWidth) {
+                    (0 until layout.lineCount).maxOfOrNull { layout.getLineRight(it) - layout.getLineLeft(it) } ?: 0f
+                } else {
+                    layout.multiParagraph.intrinsics.maxIntrinsicWidth
+                }
             val tall = layout.multiParagraph.height
             val cut = wide > layout.size.width + TOLERANCE_PX || tall > layout.size.height + TOLERANCE_PX
             return when {

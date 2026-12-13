@@ -1614,7 +1614,7 @@ and compares it, pixel for pixel, with a PNG committed under `app/src/screenshot
   component only its width (its screenshot is content-sized too); a dialog is its own window and goes unaudited. It
   was built for GitHub #62 (the caller card's last line squeezed to 18 of 60 px), which it flags on the pre-fix code.
   A text is judged by its lines where its box is wider than they are (a wrapped label fills its width, and a segmented
-  button shifts that box 1 dp past its edge for the check). **It is a gate:** GitHub CI's `preview-layout` job fails
+  button shifts that box 1 dp past its edge for the check). A text laid out at an unbounded width (a scrollable tab row's label) is judged by its max intrinsic width: its paragraph is 2^31 px wide, and a centred line's ends near 2^30 px are floats 64 to 128 px apart, which flagged sticker-pack tabs that fit. **It is a gate:** GitHub CI's `preview-layout` job fails
   on any finding, and on a preview left without a result (a test JVM that died). A preview it cannot judge goes in the
   script's `SKIP` with its reason; a skipped name that no longer exists fails the run. It only sees each preview's
   sample data, so a screen whose previews use short names needs a worst-case preview to be checked at all: every
