@@ -67,7 +67,9 @@ threads it through.
   mismatch Material You always had. `SplashThemeTest` keeps pinning the Coral default.
 - **The pattern is a legibility bound.** Text drawn straight on the chat background must clear 4.5:1 over the
   pattern's darkest pixel. `ChatPatternTest` checks that for every static palette in light, dark and pure
-  black, so raise an alpha only with it.
+  black, so raise an alpha only with it. The bound is the chat's (`PatternStrength.Chat`). The picker's tiles
+  draw each pattern much stronger, at a smaller repeat (`PatternStrength.Picker`), because nothing is read over
+  them and at the chat's strength they looked blank.
 - **A new preset** is a row in the script's `PRESETS`, then a re-run. `AppearanceTest` fails one whose primary
   sits within 30° of the positive green, or whose text roles drop under 4.5:1 on their containers.
 - Lint cannot see that `drawn()` already rules out Wallpaper below API 31, so each `dynamic*ColorScheme` call

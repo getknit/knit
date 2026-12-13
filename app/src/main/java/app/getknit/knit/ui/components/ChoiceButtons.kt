@@ -48,8 +48,9 @@ import app.getknit.knit.ui.preview.KnitPreview
  * large font scale. A segment that wraps grows, and the row keeps its segments one height.
  *
  * [check] draws Material's check on the selected segment. The label is then centred with an equal slot on its far
- * side, so it holds still as the check crossfades in; when the labels fit only without that slot, they keep the row
- * and give up the centring. [tagOf] names each choice's node, segment or row.
+ * side, so it holds still as the check crossfades in. When the labels fit only without those two slots, the row drops
+ * the check rather than set every word off centre: the selected segment still shows by its fill. [tagOf] names each
+ * choice's node, segment or row.
  */
 @Composable
 fun <T> ChoiceButtons(
@@ -64,17 +65,17 @@ fun <T> ChoiceButtons(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        fun allFit(centred: Boolean): Boolean {
-            val px = with(density) { segmentLabelWidth(maxWidth, choices.size, check, centred).roundToPx() }
+        fun allFit(withCheck: Boolean): Boolean {
+            val px = with(density) { segmentLabelWidth(maxWidth, choices.size, withCheck).roundToPx() }
             return choices.all { (_, label) -> fitsSegment(measurer, label, style, px) }
         }
-        // Centred if the labels fit beside the balancing slot; else segmented without it, a little off centre, while
-        // they fit there. Unbounded (a horizontally scrolling parent) leaves no slice to measure; the row sizes to its
-        // labels.
-        val centred = check && allFit(centred = true)
-        val segmented = !constraints.hasBoundedWidth || centred || allFit(centred = false)
+        // The check if the labels fit beside it and its balancing slot; else no check, while they fit the segment
+        // alone. Either way every word sits at its segment's middle. Unbounded (a horizontally scrolling parent)
+        // leaves no slice to measure; the row sizes to its labels.
+        val withCheck = check && allFit(withCheck = true)
+        val segmented = !constraints.hasBoundedWidth || withCheck || allFit(withCheck = false)
         if (segmented) {
-            SegmentedChoices(choices, selected, onSelect, check, centred, tagOf)
+            SegmentedChoices(choices, selected, onSelect, withCheck, tagOf)
         } else {
             RadioChoices(choices, selected, onSelect, tagOf)
         }
@@ -87,7 +88,6 @@ private fun <T> SegmentedChoices(
     selected: T,
     onSelect: (T) -> Unit,
     check: Boolean,
-    centred: Boolean,
     tagOf: (T) -> String?,
 ) {
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
@@ -124,7 +124,7 @@ private fun <T> SegmentedChoices(
                     Text(
                         text = label,
                         textAlign = TextAlign.Center,
-                        modifier = if (centred) Modifier.absolutePadding(right = CHECK_SLOT) else Modifier,
+                        modifier = if (check) Modifier.absolutePadding(right = CHECK_SLOT) else Modifier,
                     )
                 },
             )
@@ -162,15 +162,14 @@ private fun <T> RadioChoices(
 private fun Modifier.tagged(tag: String?): Modifier = if (tag == null) this else testTag(tag)
 
 /**
- * The width a label has in one of [count] equal segments of [rowWidth]: less Material's padding, the check's slot, and,
- * when [centred], the matching slot on the label's far side.
+ * The width a label has in one of [count] equal segments of [rowWidth]: less Material's padding and, with a [check],
+ * the check's slot and the matching slot on the label's far side that centres it.
  */
 internal fun segmentLabelWidth(
     rowWidth: Dp,
     count: Int,
     check: Boolean,
-    centred: Boolean,
-): Dp = rowWidth / count - SEGMENT_PADDING * 2 - (if (check) CHECK_SLOT else 0.dp) - (if (centred) CHECK_SLOT else 0.dp)
+): Dp = rowWidth / count - SEGMENT_PADDING * 2 - (if (check) CHECK_SLOT * 2 else 0.dp)
 
 /**
  * Whether [label] reads whole in a segment [widthPx] wide: in at most [MAX_SEGMENT_LINES] lines, with no word broken

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -28,14 +29,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlin.math.abs
 
 /**
  * The choice control keeps a segmented row while every label fits its slice of the width, and becomes a list of radio
  * buttons once one does not — the layout a longer translation needs, rather than a label cut at the segment's edge.
  *
  * The window is 400 dp at density 1 (Robolectric's default is 320 dp), so the 360 dp row is what it says. Its slice
- * for a label is 44 dp beside the centring slot and 70 dp without it ([segmentLabelWidth]); at labelLarge, "On",
- * "Off" and "Auto" fit the first, and "System" (about 49 dp) only the second.
+ * for a label is 44 dp beside the check and its centring slot and 96 dp without the check ([segmentLabelWidth]); at
+ * labelLarge, "On", "Off" and "Auto" fit the first, and "System" (about 49 dp) only the second.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -69,15 +71,41 @@ class ChoiceButtonsTest {
     }
 
     @Test
-    fun labelsThatFitBesideTheCentringSlotShareOneRow() {
+    fun labelsThatFitBesideTheCheckShareOneRow() {
         render(listOf("On", "Off", "Auto"), selected = 0)
         assertSideBySide()
     }
 
+    /** Each label's middle is its segment's, to the dp: the check's slot never pushes a word aside. */
+    private fun assertEveryLabelCentred(labels: List<String>) {
+        labels.forEachIndexed { i, label ->
+            val segment = compose.onNodeWithTag("choice_$i").getUnclippedBoundsInRoot()
+            val text = compose.onNodeWithText(label, useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val offCentre = (text.left + text.right) / 2 - (segment.left + segment.right) / 2
+            assertTrue("\"$label\" sits $offCentre off its segment's middle", abs(offCentre.value) <= 1f)
+        }
+    }
+
     @Test
-    fun labelsThatFitOnlyWithoutTheCentringSlotKeepTheRow() {
+    fun labelsThatFitBesideTheCheckAreCentred() {
+        val labels = listOf("On", "Off", "Auto")
+        render(labels, selected = 0)
+        assertEveryLabelCentred(labels)
+    }
+
+    @Test
+    fun labelsThatFitOnlyWithoutTheCheckKeepTheRow() {
         render(listOf("System", "Light", "Dark"), selected = 0)
         assertSideBySide()
+    }
+
+    // The row too narrow for the check and its balancing slot drops the check, rather than keep it and set every word
+    // off to one side (Settings › Theme and colors' four text sizes on a 412 dp phone, its three themes on a 360 dp one).
+    @Test
+    fun labelsThatFitOnlyWithoutTheCheckAreStillCentred() {
+        val labels = listOf("System", "Light", "Dark")
+        render(labels, selected = 0)
+        assertEveryLabelCentred(labels)
     }
 
     @Test
@@ -147,9 +175,8 @@ class ChoiceButtonsTest {
     @Test
     fun aSegmentLosesItsPaddingTheCheckAndTheCentringSlot() {
         // A third of 360 dp, less 12 dp of padding a side, the check's 26 dp slot, and the 26 dp that centres the label.
-        assertEquals(44.dp, segmentLabelWidth(ROW, count = 3, check = true, centred = true))
-        assertEquals(70.dp, segmentLabelWidth(ROW, count = 3, check = true, centred = false))
-        assertEquals(96.dp, segmentLabelWidth(ROW, count = 3, check = false, centred = false))
+        assertEquals(44.dp, segmentLabelWidth(ROW, count = 3, check = true))
+        assertEquals(96.dp, segmentLabelWidth(ROW, count = 3, check = false))
     }
 
     private val style = TextStyle(fontSize = 14.sp)
