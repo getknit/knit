@@ -66,6 +66,8 @@ import app.getknit.knit.data.sticker.HeldStickerPack
 import app.getknit.knit.data.sticker.PackStickerItem
 import app.getknit.knit.data.sticker.Sticker
 import app.getknit.knit.data.sticker.StickerPackSource
+import app.getknit.knit.edit.EditRect
+import app.getknit.knit.edit.Mark
 import app.getknit.knit.identity.Alias
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.legal.repoFile
@@ -142,6 +144,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -4329,6 +4332,255 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             assertEquals(ingested, vm.pendingAttachment.value)
+        }
+
+    // --- Photo editor (GitHub #25) ---
+
+    /** Stages [hash] as the single photo picked, its blob holding [bytes]. */
+    private suspend fun TestScope.stagePhoto(
+        vm: ChatViewModel,
+        hash: String,
+        bytes: ByteArray = crewJpeg,
+    ) {
+        val uri = Uri.parse("content://images/$hash")
+        coEvery { attachments.ingest(uri, any()) } returns
+            AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash = hash, mime = "image/jpeg"), flagged = false)
+        coEvery { blobs.bytes(hash) } returns bytes
+        vm.attach(uri)
+        advanceUntilIdle()
+        assertEquals(hash, vm.pendingAttachment.value?.hash)
+    }
+
+    /** The edit's bytes, once [ChatViewModel.finishEdit] hands them to the ingest, come back as [hash]. */
+    private fun editIngestsAs(hash: String) {
+        coEvery { attachments.ingest(any<ByteArray>(), any(), any(), any()) } returns
+            AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash = hash, mime = "image/jpeg"), flagged = false)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditedPhotoIsMadeFromTheStagedBytesAndTakesTheStagedPhotosPlace() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            editIngestsAs("e1")
+
+            vm.editStaged("h1")
+            val open = vm.pendingEdit.first { it != null }!!
+            assertEquals("h1", open.hash)
+            coVerify { blobs.bytes("h1") }
+            vm.changeEdit { it.rotated() }
+            vm.finishEdit()
+
+            // The encode runs off the main thread, so the staging is awaited, not stepped to.
+            vm.pendingAttachment.first { it?.hash == "e1" }
+            vm.pendingEdit.first { it == null }
+            // A DM screens nothing on the way out, the edit included, and the photo it replaced goes.
+            coVerify { attachments.ingest(any<ByteArray>(), "image/jpeg", false, any()) }
+            coVerify { blobs.deleteIfUnreferenced("h1") }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditedAlbumPictureKeepsItsPlaceInTheAlbum() =
+        runTest {
+            val vm = vm("bob")
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+            coEvery { blobs.bytes("a1") } returns crewJpeg
+            editIngestsAs("e1")
+
+            vm.editStaged("a1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.finishEdit()
+
+            vm.pendingAlbum.first { album -> album.any { it.hash == "e1" } }
+            assertEquals(listOf("a0", "e1", "a2"), vm.pendingAlbum.value.map { it.hash })
+            // The delete follows the album's write on the encode's thread: waited for, not read after the write.
+            coVerify(timeout = AWAIT_MS) { blobs.deleteIfUnreferenced("a1") }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditThatChangesNothingLeavesTheStagedPhotoAsItIs() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.undoEdit()
+            vm.finishEdit()
+            vm.pendingEdit.first { it == null }
+            advanceUntilIdle()
+
+            assertEquals("h1", vm.pendingAttachment.value?.hash)
+            coVerify(exactly = 0) { attachments.ingest(any<ByteArray>(), any(), any(), any()) }
+            coVerify(exactly = 0) { blobs.deleteIfUnreferenced("h1") }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aCancelledEditStagesNothing() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            editIngestsAs("e1")
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.cancelEdit()
+            vm.finishEdit()
+            advanceUntilIdle()
+
+            assertNull(vm.pendingEdit.value)
+            assertEquals("h1", vm.pendingAttachment.value?.hash)
+            coVerify(exactly = 0) { attachments.ingest(any<ByteArray>(), any(), any(), any()) }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditWhosePhotoWasRemovedMeanwhileIsLetGo() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            editIngestsAs("e1")
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.clearAttachment()
+            vm.finishEdit()
+
+            coVerify(timeout = AWAIT_MS) { blobs.deleteIfUnreferenced("e1") }
+            assertNull(vm.pendingAttachment.value)
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditTheIngestRefusesLeavesTheStagedPhotoWithAWord() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            coEvery { attachments.ingest(any<ByteArray>(), any(), any(), any()) } returns
+                AttachmentStore.IngestResult.Failed(AttachmentStore.IngestResult.Reason.TooLarge)
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.finishEdit()
+
+            assertEquals(R.string.edit_not_applied, said.await())
+            vm.pendingEdit.first { it == null }
+            assertEquals("h1", vm.pendingAttachment.value?.hash)
+            coVerify(exactly = 0) { blobs.deleteIfUnreferenced("h1") }
+        }
+
+    /**
+     * Done keeps the editor up, busy, until the edit has taken the staged photo's place: the unedited photo is never on
+     * screen to send meanwhile, and a send that comes anyway takes nothing. The ingest is held open by the test.
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun theUneditedPhotoCannotBeSentWhileItsEditIsPutInPlace() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            val ingesting = CompletableDeferred<AttachmentStore.IngestResult>()
+            coEvery { attachments.ingest(any<ByteArray>(), any(), any(), any()) } coAnswers { ingesting.await() }
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.withMark(Mark.Box(EditRect(0f, 0f, 50f, 50f), 0xFF000000.toInt())) }
+            vm.finishEdit()
+            coVerify(timeout = AWAIT_MS) { attachments.ingest(any<ByteArray>(), any(), any(), any()) }
+
+            assertTrue("the editor still covers the composer", vm.pendingEdit.value?.busy == true)
+            vm.send("look")
+            advanceUntilIdle()
+            assertEquals("the unedited photo went", "h1", vm.pendingAttachment.value?.hash)
+
+            ingesting.complete(
+                AttachmentStore.IngestResult.Success(AttachmentStore.Ingested(hash = "e1", mime = "image/jpeg"), flagged = false),
+            )
+            vm.pendingEdit.first { it == null }
+            assertEquals("e1", vm.pendingAttachment.value?.hash)
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun anEditTheIngestCallsAStickerIsNotStaged() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            coEvery { attachments.ingest(any<ByteArray>(), any(), any(), any()) } returns
+                AttachmentStore.IngestResult.Success(
+                    AttachmentStore.Ingested(hash = "s1", mime = "image/webp", sticker = true),
+                    flagged = false,
+                )
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+            vm.finishEdit()
+
+            assertEquals(R.string.edit_not_applied, said.await())
+            vm.pendingEdit.first { it == null }
+            assertEquals("h1", vm.pendingAttachment.value?.hash)
+            coVerify { blobs.deleteIfUnreferenced("s1") }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aStagedPhotoThatWillNotDecodeIsNotOpenedForEditing() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1", bytes = crewJpeg.copyOf(crewJpeg.size * 3 / 10))
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.editStaged("h1")
+
+            assertEquals(R.string.edit_unreadable, said.await())
+            assertNull(vm.pendingEdit.value)
+        }
+
+    @Test
+    fun onlyAStillPictureIsEditable() {
+        val vm = vm("bob")
+        val still = AttachmentStore.Ingested(hash = "h", mime = "image/jpeg")
+
+        assertTrue(vm.canEdit(still))
+        assertFalse("animated", vm.canEdit(still.copy(animated = true)))
+        assertFalse("sticker", vm.canEdit(still.copy(sticker = true)))
+        assertFalse("file", vm.canEdit(still.copy(name = "x.jpg")))
+        assertFalse("not a picture", vm.canEdit(still.copy(mime = "audio/ogg")))
+    }
+
+    @Test
+    fun aStagedPictureTheEditorDoesNotTakeIsNeverOpened() =
+        runTest {
+            val vm = vm("bob")
+            val uri = Uri.parse("content://images/gif")
+            coEvery { attachments.ingest(uri, any()) } returns
+                AttachmentStore.IngestResult.Success(
+                    AttachmentStore.Ingested(hash = "g1", mime = "image/gif", animated = true),
+                    flagged = false,
+                )
+            vm.attach(uri)
+            advanceUntilIdle()
+
+            vm.editStaged("g1")
+            vm.editStaged("not-staged")
+            advanceUntilIdle()
+
+            assertNull(vm.pendingEdit.value)
+            coVerify(exactly = 0) { blobs.bytes("g1") }
+            coVerify(exactly = 0) { blobs.bytes("not-staged") }
         }
 
     // --- Photo albums (ADR 2026-12.tpnz) ---

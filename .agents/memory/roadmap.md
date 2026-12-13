@@ -6,6 +6,13 @@ doc). **Don't start a deferred item without explicit direction.**
 
 ## Already shipped (was deferred)
 
+- **Photo editor BUILT** (2026-12-12, ADR 2026-12.aubq, GitHub #25; behind `BuildConfig.IMAGE_EDITOR`, on in debug and
+  off in release until its device trial). A staged photo, single or album tile, opens in an editor from its staged
+  bytes: marker, emoji, text, opaque box, crop, quarter turn, undo and redo, Done to replace it and "Save a copy" to the
+  gallery. **Still owed:** the device trial, then the release flip and its changelog line. **Deferred from it:**
+  editing GIFs, animated WebP, stickers and videos; editing a photo offered over Wi-Fi Direct; multi-line text; the
+  knit-ios parity (no wire change, so not a paired change).
+
 - **Post-quantum key agreement, Phase 1a and 1e BUILT** (2026-12-04, ADR 2026-11.d97g's amendment of that day,
   getknit/knit #68; on `feat/pqxdh` behind `BuildConfig.POST_QUANTUM`, on by default in debug builds since the
   interop run with knit-ios passed, 2026-12-05, and off in release builds until a later order turns it on there, the

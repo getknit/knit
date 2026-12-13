@@ -3,10 +3,7 @@ package app.getknit.knit.redact
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import app.getknit.knit.data.PHOTO_JPEG_QUALITY
-import app.getknit.knit.data.PHOTO_WEBP_QUALITY
-import app.getknit.knit.data.lossyWebpFormat
-import java.io.ByteArrayOutputStream
+import app.getknit.knit.data.encodeSentPhoto
 
 /**
  * Covers a photo and encodes it to send (ADR 2026-10.whkk). A cover is an opaque fill of one colour, never a blur:
@@ -43,17 +40,5 @@ object FaceRedaction {
      * [bitmap] as the bytes and MIME type to send: JPEG at the quality the attachment pipeline sends a photo at, or
      * lossy WebP when it has transparency, which JPEG would turn black. Encoded from pixels, so it carries no metadata.
      */
-    fun encode(bitmap: Bitmap): Pair<String, ByteArray> {
-        val alpha = bitmap.hasAlpha()
-        val bytes =
-            ByteArrayOutputStream().use { out ->
-                if (alpha) {
-                    bitmap.compress(lossyWebpFormat(), PHOTO_WEBP_QUALITY, out)
-                } else {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, PHOTO_JPEG_QUALITY, out)
-                }
-                out.toByteArray()
-            }
-        return (if (alpha) "image/webp" else "image/jpeg") to bytes
-    }
+    fun encode(bitmap: Bitmap): Pair<String, ByteArray> = encodeSentPhoto(bitmap)
 }

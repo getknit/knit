@@ -103,17 +103,19 @@ import org.koin.compose.koinInject
  * picking an emoji reacts and dismisses. Hosted at `ChatScreenContent` level rather than inside the
  * message row, because a sheet composed in a lazy item dies the moment its row scrolls off. The catalog is
  * parsed on first open (a skeleton meanwhile) and cached by the injected [loader] for the process.
+ * [paneTitle] is what TalkBack announces as it opens; the photo editor, which places an emoji, names its own.
  */
 @Composable
 internal fun EmojiPickerSheet(
     onPick: (String) -> Unit,
     onDismiss: () -> Unit,
     loader: EmojiCatalogLoader = koinInject(),
+    paneTitle: String = stringResource(R.string.chat_react_more),
 ) {
     val catalog by produceState<EmojiCatalog?>(initialValue = null, loader) { value = loader.load() }
     // In the chat's window (InWindowSheet): a ModalBottomSheet is a window of its own, which closed the keyboard.
     InWindowSheet(
-        paneTitle = stringResource(R.string.chat_react_more),
+        paneTitle = paneTitle,
         onDismiss = onDismiss,
         modifier = Modifier.testTag("emoji_sheet"),
     ) {

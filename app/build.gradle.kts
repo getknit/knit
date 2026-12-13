@@ -311,6 +311,13 @@ val messageEditsInRelease = messageEdits ?: false
 val photoAlbums = (project.findProperty("photoAlbums") as? String)?.toBoolean()
 val photoAlbumsInDebug = photoAlbums ?: true
 val photoAlbumsInRelease = photoAlbums ?: false
+// Editing a staged photo before it is sent (GitHub #25): marker, emoji, text, opaque boxes, crop and turn, with undo,
+// over the staged photo's own bytes. ON in debug, OFF in release until its device trial passes, overridable with
+// `-PimageEditor=true|false`. Nothing is received differently: an edit is sent as any photo is. No library; the defaults
+// live in source for F-Droid's -P-free rebuild.
+val imageEditor = (project.findProperty("imageEditor") as? String)?.toBoolean()
+val imageEditorInDebug = imageEditor ?: true
+val imageEditorInRelease = imageEditor ?: false
 // A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
 // 2026-12.f92p). ON in every build since 2.14.0-alpha.1 (the ADR's 2026-12-04 amendment; debug-only before),
 // overridable with `-PgroupCasts=true|false`, and never on without group mesh calls. No library of its own; the defaults
@@ -553,6 +560,7 @@ android {
         buildConfigField("boolean", "GROUP_LANE", groupLaneInDebug.toString())
         buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInDebug.toString())
         buildConfigField("boolean", "PHOTO_ALBUMS", photoAlbumsInDebug.toString())
+        buildConfigField("boolean", "IMAGE_EDITOR", imageEditorInDebug.toString())
         buildConfigField("boolean", "GROUP_CASTS", groupCastsInDebug.toString())
         buildConfigField("boolean", "STT", sttInDebug.toString())
         // Translation is ON unless `-Ptranslate=false` or the slim preset; see `translate` above.
@@ -698,6 +706,7 @@ android {
             buildConfigField("boolean", "GROUP_LANE", groupLaneInRelease.toString())
             buildConfigField("boolean", "MESSAGE_EDITS", messageEditsInRelease.toString())
             buildConfigField("boolean", "PHOTO_ALBUMS", photoAlbumsInRelease.toString())
+            buildConfigField("boolean", "IMAGE_EDITOR", imageEditorInRelease.toString())
             // Group casts (ADR 2026-12.f92p) follow group mesh calls since 2.14.0-alpha.1; see `groupCasts`.
             buildConfigField("boolean", "GROUP_CASTS", groupCastsInRelease.toString())
             buildConfigField("boolean", "STT", sttInRelease.toString())

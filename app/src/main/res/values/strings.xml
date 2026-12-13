@@ -1544,6 +1544,52 @@
     <string name="redact_motion_not_covered">Faces aren\'t covered in videos or animations.</string>
     <string name="redact_unreadable">This photo couldn\'t be opened to cover its faces, so it wasn\'t attached.</string>
 
+    <!-- Photo editor (GitHub #25): edits a photo staged in the composer before it is sent. -->
+    <!-- The pencil badge on a staged photo's thumbnail. -->
+    <string name="edit_action">Edit photo</string>
+    <!-- Spoken for the photo being edited. -->
+    <string name="edit_photo">Photo being edited</string>
+    <string name="edit_unreadable">This photo couldn\'t be opened for editing.</string>
+    <string name="edit_not_applied">Your edit couldn\'t be applied, so the photo is attached as it was.</string>
+    <string name="edit_redo">Redo</string>
+    <!-- Saves the edited photo to the phone's gallery, staying in the editor. -->
+    <string name="edit_save_copy">Save a copy</string>
+    <string name="edit_discard_title">Discard your edits?</string>
+    <string name="edit_discard">Discard</string>
+    <string name="edit_keep_editing">Keep editing</string>
+    <!-- Tool: draw with a marker. -->
+    <string name="edit_tool_draw">Draw</string>
+    <!-- Tool: place an emoji on the photo. -->
+    <string name="edit_tool_emoji">Add emoji</string>
+    <!-- Tool: place a line of text on the photo. -->
+    <string name="edit_tool_text">Add text</string>
+    <!-- Tool: draw an opaque box that hides part of the photo. -->
+    <string name="edit_tool_box">Hide with a box</string>
+    <string name="edit_tool_crop">Crop</string>
+    <!-- Turns the photo a quarter turn clockwise. -->
+    <string name="edit_rotate">Rotate</string>
+    <string name="edit_crop_reset">Reset</string>
+    <string name="edit_crop_apply">Apply crop</string>
+    <string name="edit_width_thin">Thin line</string>
+    <string name="edit_width_medium">Medium line</string>
+    <string name="edit_width_thick">Thick line</string>
+    <string name="edit_color_white">White</string>
+    <string name="edit_color_black">Black</string>
+    <string name="edit_color_red">Red</string>
+    <string name="edit_color_yellow">Yellow</string>
+    <string name="edit_color_green">Green</string>
+    <string name="edit_color_blue">Blue</string>
+    <!-- Spoken for an emoji placed on the photo; %1$s is the emoji. -->
+    <string name="edit_label_emoji">Emoji %1$s</string>
+    <!-- Spoken for text placed on the photo; %1$s is the text. -->
+    <string name="edit_label_text">Text: %1$s</string>
+    <!-- Removes the emoji or text chosen on the photo. -->
+    <string name="edit_delete_label">Remove</string>
+    <string name="edit_text_title">Add text</string>
+    <string name="edit_text_field">Text</string>
+    <!-- Places the typed text on the photo. -->
+    <string name="edit_text_add">Add</string>
+
     <!-- Diagnostics -->
     <string name="diagnostics_title">Diagnostics</string>
     <!-- Section header: the last crash, a switched-off model and the field log, the things a user is asked to send. -->

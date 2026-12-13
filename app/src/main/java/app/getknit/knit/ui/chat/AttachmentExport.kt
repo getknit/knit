@@ -122,6 +122,18 @@ class AttachmentExport(
     }
 
     /**
+     * Writes an edited photo the editor holds (GitHub #25) into `Pictures/Knit`, named for its bytes' SHA-256: the copy
+     * kept outside the chat, made from the same bytes the chat would send. Answers what to tell the person.
+     */
+    suspend fun saveEditedPicture(
+        bytes: ByteArray,
+        mime: String,
+    ): Int {
+        val ok = gallerySaver.saveToPictures(bytes, sha256Hex(bytes), mime)
+        return if (ok) R.string.chat_image_saved else R.string.chat_image_save_failed
+    }
+
+    /**
      * The copy a received file was saved to before, when it is still there to open (ADR 2026-09.7ad3). A copy that
      * has been moved or deleted, or whose grant is gone, is forgotten, and the answer is null: the caller sends the
      * file through the storage picker. A risky file ([FileTypes.isRisky]) never comes here — the screen asks first

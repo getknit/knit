@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.TextLimits
 import app.getknit.knit.call.CallKind
@@ -93,6 +94,7 @@ import app.getknit.knit.data.sticker.StickerPackSource
 import app.getknit.knit.data.video.VideoEncodePolicy
 import app.getknit.knit.di.FACE_REDACTION_WIRED
 import app.getknit.knit.di.TRANSLATE_WIRED
+import app.getknit.knit.edit.ImageEdit
 import app.getknit.knit.identity.Alias
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.PeerLabel
@@ -158,6 +160,7 @@ import app.getknit.knit.translate.TranslateLang
 import app.getknit.knit.translate.TranslateOutcome
 import app.getknit.knit.translate.TranslateTarget
 import app.getknit.knit.ui.call.GroupWalkieEntry
+import app.getknit.knit.ui.edit.PhotoEditor
 import app.getknit.knit.ui.meshcoreAuthorLine
 import app.getknit.knit.ui.meshcoreNameClashes
 import app.getknit.knit.ui.meshcoreRoomClashKeys
@@ -3363,6 +3366,14 @@ class ChatViewModel(
     ): String = text.clampToUtf16(TextLimits.MESSAGE - token.length - 1)
 
     /**
+     * Whether a send takes nothing now. A room its relay no longer runs: a post would sit in the outbox of a scope we
+     * stopped subscribing; the screen draws no composer there, and this covers a send already in flight past it. An
+     * open photo editor: it covers the composer, and the photo staged may be the one an edit is about to replace, so
+     * nothing goes until the edit is in place (ADR 2026-12.aubq).
+     */
+    private fun takesNothing(): Boolean = state.value.commonsStale || pendingEdit.value != null
+
+    /**
      * Sends the draft. [translatedInto] is the language the composer translated it into, while the field holds that
      * translation, and [typedIn] the keyboard language it was typed in ([InputLanguageTally]): the first, else the
      * second, is the language the message declares (ADR 2026-10.t2h6's 2026-10-29 amendment). [translatedFrom] is the
@@ -3382,9 +3393,7 @@ class ChatViewModel(
         val trimmed = whole.clampToUtf16(TextLimits.MESSAGE)
         val staged = _stagedLocation.value
         if (trimmed.isEmpty() && nothingStaged() && staged == null) return
-        // A room its relay no longer runs takes nothing: a post would sit in the outbox of a scope we stopped
-        // subscribing. The screen draws no composer there; this covers a send already in flight past it.
-        if (state.value.commonsStale) return
+        if (takesNothing()) return
         // The Meshtastic room is not addressed to anybody: no recipient, no group, no attachment, no reply.
         // `sendChat` would read that shape as the Nearby room and put the post there, so it has its own path
         // to the board, with its own gate, disclosure and refusals. The MeshCore room's reply goes in its own text form.
@@ -4276,6 +4285,137 @@ class ChatViewModel(
                 }
             }
         }
+    }
+
+    // Null by a constant in a build without the photo editor (BuildConfig.IMAGE_EDITOR), so R8 drops the editor and its
+    // renderer.
+    private val photoEditor: PhotoEditor? = if (BuildConfig.IMAGE_EDITOR) PhotoEditor() else null
+
+    /** The staged photo in the editor (GitHub #25), or null. Nothing staged changes until [finishEdit]. */
+    val pendingEdit: StateFlow<PhotoEditor.Pending?> = photoEditor?.pending ?: MutableStateFlow(null)
+
+    /**
+     * Opens the staged photo [hash], on its own or one of the album's, in the editor. It is the staged bytes that are
+     * edited, never the picked source: with Cover faces on they are already covered, so nothing an edit does can show a
+     * face the review hid. Only a still picture is edited ([editable]); one that will not decode is left staged as it
+     * is, with a word.
+     */
+    fun editStaged(hash: String) {
+        // Asked here too, so R8 can tell no edit is ever opened without the editor.
+        if (!BuildConfig.IMAGE_EDITOR) return
+        val staged = stagedPicture(hash)?.takeIf { it.editable() } ?: return
+        viewModelScope.launch {
+            val photo =
+                withContext(Dispatchers.IO) {
+                    blobs.bytes(staged.hash)?.let { bytes ->
+                        runCatching {
+                            decodeWholeOriented(
+                                bytes,
+                                PHOTO_MAX_DIMENSION,
+                            )
+                        }.getOrNull()?.let { downscale(it, PHOTO_MAX_DIMENSION) }
+                    }
+                }
+            if (photo == null) {
+                _events.tryEmit(R.string.edit_unreadable)
+                return@launch
+            }
+            // Only over the photo still staged: one removed while it decoded is not opened.
+            if (stagedPicture(staged.hash) != null) photoEditor?.open(photo, staged.hash)
+        }
+    }
+
+    /** The staged attachment [hash], on its own or in the album, or null when nothing staged is. */
+    private fun stagedPicture(hash: String): AttachmentStore.Ingested? =
+        _pendingAttachment.value?.takeIf { it.hash == hash } ?: _pendingAlbum.value.firstOrNull { it.hash == hash }
+
+    /**
+     * Whether the editor takes this staged attachment: a still picture, never a moving one, a sticker, a card, a voice
+     * note, a video or a file.
+     */
+    private fun AttachmentStore.Ingested.editable(): Boolean = joinsAlbum() && !animated
+
+    /** Whether the staged attachment [hash] is one the editor takes, for the composer's edit badge. */
+    fun canEdit(attachment: AttachmentStore.Ingested): Boolean = BuildConfig.IMAGE_EDITOR && attachment.editable()
+
+    /** Applies one change to the edit on screen, a step undo takes back. */
+    fun changeEdit(change: (ImageEdit) -> ImageEdit) {
+        photoEditor?.change(change)
+    }
+
+    fun undoEdit() {
+        photoEditor?.undo()
+    }
+
+    fun redoEdit() {
+        photoEditor?.redo()
+    }
+
+    /** Closes the editor; the staged photo stays as it was. */
+    fun cancelEdit() {
+        photoEditor?.cancel()
+    }
+
+    /**
+     * Stages the edited photo in the place of the one it was made from, in the album at the same place, through the
+     * same ingest and refusals as any photo; the one it replaces goes unless a message holds it. The editor stays open
+     * and busy until then, so the unedited photo is never on screen to send while the edit is ingested. An edit that
+     * changed nothing, or whose photo was taken out of the composer meanwhile, stages nothing.
+     */
+    fun finishEdit() {
+        if (!BuildConfig.IMAGE_EDITOR) return
+        viewModelScope.launch {
+            val edited = photoEditor?.finish() as? PhotoEditor.Finished.Edited ?: return@launch
+            try {
+                replaceStaged(edited.hash, attachments.ingest(edited.bytes, edited.mime, screen = isRoom, fitBytes = photoFit()))
+            } finally {
+                photoEditor.close()
+            }
+        }
+    }
+
+    /** Writes the edit on screen to the gallery, leaving the editor open. */
+    fun saveEditCopy() {
+        if (!BuildConfig.IMAGE_EDITOR) return
+        viewModelScope.launch {
+            val (mime, bytes) = photoEditor?.copy() ?: return@launch
+            _events.tryEmit(export.saveEditedPicture(bytes, mime))
+        }
+    }
+
+    /**
+     * Puts [result] where the staged picture [old] is: the single slot, or the same place in the album. A failed ingest,
+     * a refusal, or an edit the ingest no longer calls an editable picture (a sticker, by its shape) leaves [old] staged,
+     * with a word that the edit was not applied. A picture the album already holds takes no second place: [old] just
+     * leaves. When [old] is no longer staged, [result] is let go.
+     */
+    private suspend fun replaceStaged(
+        old: String,
+        result: AttachmentStore.IngestResult,
+    ) {
+        if (result !is AttachmentStore.IngestResult.Success) {
+            _events.tryEmit(R.string.edit_not_applied)
+            return
+        }
+        val edited = result.ingested
+        val refusal = refusalOf(result) ?: R.string.edit_not_applied.takeUnless { edited.editable() }
+        val album = _pendingAlbum.value
+        val index = album.indexOfFirst { it.hash == old }
+        val single = _pendingAttachment.value?.hash == old
+        if (refusal != null || (!single && index < 0)) {
+            if (edited.hash != old && album.none { it.hash == edited.hash }) blobs.deleteIfUnreferenced(edited.hash)
+            refusal?.let { _events.tryEmit(it) }
+            return
+        }
+        if (edited.hash == old) return
+        if (single) {
+            _pendingAttachment.value = edited
+        } else if (album.any { it.hash == edited.hash }) {
+            settleAlbum(album.filterIndexed { i, _ -> i != index })
+        } else {
+            settleAlbum(album.toMutableList().also { it[index] = edited })
+        }
+        blobs.deleteIfUnreferenced(old)
     }
 
     private val _videoEncoding = MutableStateFlow<Float?>(null)

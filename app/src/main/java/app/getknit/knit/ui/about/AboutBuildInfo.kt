@@ -105,6 +105,7 @@ internal val BUILD_FLAGS: List<Pair<String, Boolean>> =
         "GROUP_LANE" to BuildConfig.GROUP_LANE,
         "MESSAGE_EDITS" to BuildConfig.MESSAGE_EDITS,
         "PHOTO_ALBUMS" to BuildConfig.PHOTO_ALBUMS,
+        "IMAGE_EDITOR" to BuildConfig.IMAGE_EDITOR,
         "GROUP_CASTS" to BuildConfig.GROUP_CASTS,
         "STT" to BuildConfig.STT,
         "TRANSLATE" to BuildConfig.TRANSLATE,

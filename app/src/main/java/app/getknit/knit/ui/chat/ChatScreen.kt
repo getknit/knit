@@ -293,6 +293,7 @@ import app.getknit.knit.ui.components.peerBadge
 import app.getknit.knit.ui.components.skeletonBlockColor
 import app.getknit.knit.ui.components.skeletonPulseAlpha
 import app.getknit.knit.ui.components.verticalScrollIndicator
+import app.getknit.knit.ui.edit.PhotoEditorScreenContent
 import app.getknit.knit.ui.icons.KnitIcons
 import app.getknit.knit.ui.image.BlobImage
 import app.getknit.knit.ui.image.thumbBitmap
@@ -756,6 +757,26 @@ fun ChatScreen(
         return
     }
 
+    // A staged photo in the editor takes over the screen the same way (GitHub #25); nothing staged changes until Done.
+    // Never in a build without the editor.
+    val pendingEdit = if (BuildConfig.IMAGE_EDITOR) viewModel.pendingEdit.collectAsStateWithLifecycle().value else null
+    pendingEdit?.let { edit ->
+        PhotoEditorScreenContent(
+            photo = edit.photo,
+            edit = edit.edit,
+            canUndo = edit.history.canUndo,
+            canRedo = edit.history.canRedo,
+            onChange = viewModel::changeEdit,
+            onUndo = viewModel::undoEdit,
+            onRedo = viewModel::redoEdit,
+            onSaveCopy = viewModel::saveEditCopy,
+            onDone = viewModel::finishEdit,
+            onCancel = viewModel::cancelEdit,
+            busy = edit.busy,
+        )
+        return
+    }
+
     // The camera takes over the whole screen rather than launching an Activity — same in-place shape
     // as the QR scanner, see [app.getknit.knit.ui.camera.PhotoCapture] and ADR 015.
     var capturing by remember { mutableStateOf(false) }
@@ -830,6 +851,8 @@ fun ChatScreen(
         },
         pendingAlbum = pendingAlbum,
         onRemoveFromAlbum = viewModel::removeFromAlbum,
+        canEditStaged = viewModel::canEdit,
+        onEditStaged = viewModel::editStaged,
         // More photos for the staged album: images only, since a video never joins one.
         onAddToAlbum = { albumPicker.launchOrSay(context, PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
         onCameraClick = { capturing = true },
@@ -1177,6 +1200,9 @@ internal fun ChatScreenContent(
     pendingAlbum: List<AttachmentStore.Ingested> = emptyList(),
     onRemoveFromAlbum: (hash: String) -> Unit = {},
     onAddToAlbum: () -> Unit = {},
+    // Whether a staged picture opens in the photo editor (GitHub #25), and opening it; none does in previews.
+    canEditStaged: (AttachmentStore.Ingested) -> Boolean = { false },
+    onEditStaged: (hash: String) -> Unit = {},
     replyingTo: ReplyRef?,
     now: Long,
     onBack: () -> Unit,
@@ -1964,6 +1990,8 @@ internal fun ChatScreenContent(
                                 pendingAlbum = pendingAlbum.takeIf { editing == null }.orEmpty(),
                                 onRemoveFromAlbum = onRemoveFromAlbum,
                                 onAddToAlbum = onAddToAlbum,
+                                canEditStaged = canEditStaged,
+                                onEditStaged = onEditStaged,
                                 stagedAttachmentRelay = stagedAttachmentRelay,
                                 relayIsCommons = state.isCommons,
                                 candidates = state.mentionCandidates,
@@ -5403,6 +5431,9 @@ private fun MessageInput(
     pendingAlbum: List<AttachmentStore.Ingested> = emptyList(),
     onRemoveFromAlbum: (hash: String) -> Unit = {},
     onAddToAlbum: () -> Unit = {},
+    // A staged picture the photo editor takes (GitHub #25) opens in it when its thumbnail is tapped.
+    canEditStaged: (AttachmentStore.Ingested) -> Boolean = { false },
+    onEditStaged: (hash: String) -> Unit = {},
     onTyping: (String) -> Unit = {},
     onDraftChanged: (Draft) -> Unit = {},
     // Whether the text toolbar offers Bold, Italic, Strikethrough and Monospace (ADR 2026-10.p95v). Off in the
@@ -5673,7 +5704,13 @@ private fun MessageInput(
                     Spacer(Modifier.height(8.dp))
                 }
                 if (pendingAlbum.isNotEmpty()) {
-                    StagedAlbumStrip(album = pendingAlbum, onRemove = onRemoveFromAlbum, onAdd = onAddToAlbum)
+                    StagedAlbumStrip(
+                        album = pendingAlbum,
+                        onRemove = onRemoveFromAlbum,
+                        onAdd = onAddToAlbum,
+                        canEdit = canEditStaged,
+                        onEdit = onEditStaged,
+                    )
                     Spacer(Modifier.height(8.dp))
                 }
                 if (pendingAttachment != null) {
@@ -5705,6 +5742,7 @@ private fun MessageInput(
                             relay = stagedAttachmentRelay,
                             commons = relayIsCommons,
                             onClear = onClearAttachment,
+                            onEdit = pendingAttachment.takeIf(canEditStaged)?.let { staged -> { onEditStaged(staged.hash) } },
                         )
                     }
                     Spacer(Modifier.height(8.dp))
@@ -6611,6 +6649,44 @@ private fun ReplyPreview(
 }
 
 /**
+ * A staged picture's thumbnail, opening the photo editor when tapped (GitHub #25), its action spoken as [label]; as it was
+ * when [onEdit] is null.
+ */
+private fun Modifier.editable(
+    onEdit: (() -> Unit)?,
+    label: String,
+): Modifier = onEdit?.let { clickable(onClickLabel = label, role = Role.Button, onClick = it).testTag("chat_staged_edit") } ?: this
+
+/**
+ * The pencil on a staged picture the editor takes, in the corner across from the ✕: a 48 dp touch target of its own,
+ * composed after the ✕'s so it takes the middle where the two overlap on a 72 dp thumbnail. The ✕'s target alone
+ * covered most of the thumbnail, so a tap meant for the picture removed it (found on the Pixel 9, 2026-12-12).
+ */
+@Composable
+private fun EditBadge(
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier =
+            modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onEdit, role = Role.Button)
+                .testTag("chat_staged_edit_badge"),
+        contentAlignment = Alignment.BottomStart,
+    ) {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.padding(4.dp)) {
+            Icon(
+                Icons.Filled.Edit,
+                contentDescription = stringResource(R.string.edit_action),
+                modifier = Modifier.padding(4.dp).size(14.dp),
+            )
+        }
+    }
+}
+
+/**
  * Thumbnail of the staged attachment with a button to remove it before sending, plus — when the photo
  * cannot cross the Internet plane — a caption saying so.
  *
@@ -6624,6 +6700,7 @@ private fun AttachmentPreview(
     relay: AttachmentRelay,
     commons: Boolean = false,
     onClear: () -> Unit,
+    onEdit: (() -> Unit)? = null,
 ) {
     val caption =
         when (relay) {
@@ -6659,7 +6736,7 @@ private fun AttachmentPreview(
                     model = BlobImage(attachment.hash, attachment.mime),
                     contentDescription = stringResource(R.string.chat_attachment_preview_desc),
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)),
+                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)).editable(onEdit, stringResource(R.string.edit_action)),
                 )
             }
             // 48dp touch target (a11y) with the small visible badge kept flush in the corner.
@@ -6684,6 +6761,7 @@ private fun AttachmentPreview(
                     )
                 }
             }
+            if (onEdit != null) EditBadge(onEdit, Modifier.align(Alignment.BottomStart))
         }
         if (caption != null) {
             Text(
@@ -6705,6 +6783,8 @@ private fun StagedAlbumStrip(
     album: List<AttachmentStore.Ingested>,
     onRemove: (hash: String) -> Unit,
     onAdd: () -> Unit,
+    canEdit: (AttachmentStore.Ingested) -> Boolean = { false },
+    onEdit: (hash: String) -> Unit = {},
 ) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -6712,11 +6792,12 @@ private fun StagedAlbumStrip(
     ) {
         items(album, key = { it.hash }) { picture ->
             Box {
+                val edit = picture.takeIf(canEdit)?.let { { onEdit(it.hash) } }
                 AsyncImage(
                     model = BlobImage(picture.hash, picture.mime),
                     contentDescription = stringResource(R.string.chat_attachment_preview_desc),
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)),
+                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)).editable(edit, stringResource(R.string.edit_action)),
                 )
                 // 48dp touch target (a11y) with the small visible badge kept flush in the corner, as a single photo's.
                 Box(
@@ -6737,6 +6818,7 @@ private fun StagedAlbumStrip(
                         )
                     }
                 }
+                if (edit != null) EditBadge(edit, Modifier.align(Alignment.BottomStart))
             }
         }
         if (album.size < Album.MAX_PICK) {

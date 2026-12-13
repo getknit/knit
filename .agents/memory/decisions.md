@@ -357,6 +357,7 @@ carries; never renumber an old one.
 | [2026-11.zmc6](decisions/2026-11-zmc6-a-release-build-fails-on-an-r8-cast-to-a-class-newer-than-minsdk.md) | a release build fails on an R8 cast to a class newer than minSdk | build, release, r8 |
 | [2026-11.zpdc](decisions/2026-11-zpdc-a-member-who-left-changes-neither-the-group-s-photo-nor-its-name-until-they-rejo.md) | A member who left changes neither the group's photo nor its name until they rejoin | groups |
 | [2026-12.ajfq](decisions/2026-12-ajfq-a-tick-to-someone-who-added-us-does-not-answer-their-add.md) | A tick to someone who added us does not answer their add | crypto, receipts, contacts, privacy, groups |
+| [2026-12.aubq](decisions/2026-12-aubq-a-staged-photo-is-edited-in-place.md) | A staged photo is edited in place, from its staged bytes | attachments, ui, privacy |
 | [2026-12.awwd](decisions/2026-12-awwd-an-edit-is-a-numbered-reply-that-replaces-the-message-it-quotes.md) | an edit is a numbered reply that replaces the message it quotes | messages, wire, crypto, convergence |
 | [2026-12.cpjy](decisions/2026-12-cpjy-a-receiver-resolves-a-pack-sticker-from-its-own-pack.md) | A receiver resolves a pack sticker from its own pack | attachments, wire, crypto, lora, privacy |
 | [2026-12.f92p](decisions/2026-12-f92p-a-group-mesh-call-crosses-a-spool-as-casts-where-a-member-has-no-radio-path.md) | a group mesh call crosses a spool as casts where a member has no radio path | calls, spool, wire, groups |

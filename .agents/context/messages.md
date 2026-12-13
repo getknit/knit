@@ -407,6 +407,17 @@ lines.
   `ViewTransformTest`, `FaceRedactionTest`, `RedactReviewScreenContentTest`, `PhotoReviewTest`, `ChatViewModelTest`'s
   cover-faces cases; on an emulator
   `YuNetFaceDetectorInstrumentedTest` (not in CI's instrumented packages yet).
+- **When touching `edit/` (`ImageEdit`, `EditHistory`, `Mark`, `EditGeometry`, `EditRender`), `ui/edit/` (`PhotoEditor`,
+  `PhotoEditorScreenContent`), `encodeSentPhoto`, `ChatViewModel.editStaged` / `pendingEdit` / `finishEdit` /
+  `replaceStaged` / `saveEditCopy`, `AttachmentExport.saveEditedPicture` or `BuildConfig.IMAGE_EDITOR` / `-PimageEditor`:**
+  READ ADR 2026-12.aubq. The editor opens a staged still picture from its staged blob's bytes, never the picked source,
+  so with Cover faces on it only ever draws over, crops or turns what the review covered. The screen and the export both
+  draw through `EditRender.draw`: never preview an edit any other way. Done ingests the edit like any photo (screening
+  and the relay fit included) into the old photo's slot or album index, the editor held open and busy until the swap so the
+  unedited photo is never sendable meanwhile (`send` refuses while an edit is open); an unchanged edit stages nothing. Sending is
+  behind `-PimageEditor` (on in debug, off in release); each entry point asks the flag so R8 drops `edit/` and
+  `ui/edit/`. Tests: `ImageEditTest`, `EditGeometryTest`, `EditRenderTest`, `PhotoEditorTest`,
+  `PhotoEditorScreenContentTest`, `ChatViewModelTest`'s photo editor block.
 - **When touching `data/video/` (`VideoEncodePolicy`, `VideoEncoderChoice`, `VideoTranscoder`, `MemoryMp4Muxer`,
   `MemoryMuxerOutput`, `VideoFrames`), `AttachmentStore.ingestVideo`, `VideoInfo` / `ChatContent.attachmentSize`, the
   `messages.video*` columns, `ImageScreeningService.isVideoExplicit` / `screenVideo` / `isPosterExplicit`, or
