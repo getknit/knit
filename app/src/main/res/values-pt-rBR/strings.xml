@@ -454,6 +454,11 @@
     <string name="call_notif_missed">Chamada perdida</string>
     <string name="call_notif_missed_no_relay">%1$s · não tocou: \"Retransmitir todas as chamadas\" não tem servidor TURN</string>
     <string name="call_notif_unnamed">Chamada do Knit</string>
+    <string name="ptt_notif_channel">Botão de apertar para falar</string>
+    <string name="ptt_notif_armed">Botão de apertar para falar ativado</string>
+    <string name="ptt_notif_connected">Botão conectado. Segure para falar.</string>
+    <string name="ptt_notif_waiting">Aguardando o botão. Aperte-o para despertá-lo.</string>
+    <string name="ptt_notif_disarm">Desativar</string>
     <string name="call_notif_unreachable">Não dá para alcançar a pessoa agora</string>
     <string name="call_notif_unproven">Aguardando o celular da pessoa responder</string>
     <string name="call_notif_walkie">Walkie-talkie</string>

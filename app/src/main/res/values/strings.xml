@@ -573,6 +573,14 @@
     <!-- %1$s is the caller's name. -->
     <string name="call_notif_missed_no_relay">%1$s · couldn\'t ring: Relay all calls has no TURN server</string>
     <string name="call_notif_unnamed">Knit call</string>
+    <!-- The hardware push-to-talk button's armed notification (GitHub #71). The channel's name in system settings. -->
+    <string name="ptt_notif_channel">Push-to-talk button</string>
+    <!-- Title while the button is armed; also all the lock screen shows. -->
+    <string name="ptt_notif_armed">Push-to-talk button armed</string>
+    <string name="ptt_notif_connected">Button connected. Hold it to talk.</string>
+    <!-- The button sleeps between presses; a press wakes it and it reconnects. -->
+    <string name="ptt_notif_waiting">Waiting for the button. Press it to wake it.</string>
+    <string name="ptt_notif_disarm">Disarm</string>
     <string name="call_notif_unreachable">Can\'t reach them right now</string>
     <string name="call_notif_unproven">Waiting for their phone to respond</string>
     <string name="call_notif_walkie">Walkie-talkie</string>

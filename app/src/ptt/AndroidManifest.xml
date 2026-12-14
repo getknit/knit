@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a build with the hardware PTT button adds to the manifest (GitHub #71). Not a source set: the build adds this
+     file to a variant only where `BuildConfig.PTT_BUTTON` is on (`-PpttButton=`; on in debug, off in release until its
+     device trial), so a build without it declares neither the service nor the permissions below. RECORD_AUDIO and
+     BLUETOOTH_CONNECT are already main's. The armed service holds the microphone's foreground state, so a press with
+     the screen off records, and the connected-device type for the button's link; it is started only from Knit's own UI.
+     The vibration is half of every cue: the phone is in a pocket. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application>
+        <service
+            android:name="app.getknit.knit.ptt.PttService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|connectedDevice" />
+    </application>
+</manifest>

@@ -1,0 +1,246 @@
+package app.getknit.knit.mesh.bluetooth.ptt
+
+import app.getknit.knit.mesh.bluetooth.ptt.PttLinkPolicy.Step
+import app.getknit.knit.ptt.PttButtonEvent
+import app.getknit.knit.ptt.PttLinkState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The PTT button link's dial rules (GitHub #71, after ADR 2026-09.hp88) and the order its events leave in. A refusal at
+ * once backs off and never loops; only a window that ran out goes straight to a background registration; pairing and
+ * an unknown puck are terminal.
+ */
+class PttLinkPolicyTest {
+    private fun after(
+        end: PttDialEnd,
+        mode: PttDialMode = PttDialMode.BACKGROUND,
+        elapsedMs: Long = 0L,
+        failures: Int = 0,
+        absent: Int = 0,
+        fast: Int = 0,
+    ) = PttLinkPolicy.after(end, mode, elapsedMs, failures, absent, fast)
+
+    @Test
+    fun aWindowThatRanOutRegistersInTheBackgroundAtOnce() {
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 0L, 2, 0), after(PttDialEnd.TimedOut, PttDialMode.DIRECT, 10_000L, failures = 2))
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 0L, 0, 0), after(PttDialEnd.TimedOut, PttDialMode.BACKGROUND, 1_800_000L))
+    }
+
+    @Test
+    fun aRefusalAtOnceIsAFailureAndBacksOff() {
+        // The P9's 147, or a 133 for an address the stack can't place, arriving inside the instant window.
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 5_000L, 1, 0), after(PttDialEnd.Refused(133), PttDialMode.DIRECT, 40L))
+        assertEquals(
+            "a background refusal at once starts a run",
+            Step.Retry(PttDialMode.BACKGROUND, 10_000L, 2, 0, fastRefusals = 1),
+            after(PttDialEnd.Refused(147), PttDialMode.BACKGROUND, 40L, failures = 1),
+        )
+    }
+
+    @Test
+    fun aRunOfBackgroundRefusalsAtOnceWaitsForASighting() {
+        // An uncached address (hp88's 133): the second in a row stops registering and asks for a sighting.
+        assertEquals(
+            Step.AwaitSighting(failures = 2, serviceAbsent = 0),
+            after(PttDialEnd.Refused(133), PttDialMode.BACKGROUND, 40L, failures = 1, fast = 1),
+        )
+        // Its neighbours: a late refusal, or anything else in between, breaks the run.
+        assertEquals(
+            Step.Retry(PttDialMode.BACKGROUND, 10_000L, 2, 0),
+            after(PttDialEnd.Refused(133), PttDialMode.BACKGROUND, 5_000L, failures = 1, fast = 1),
+        )
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 0L, 1, 0), after(PttDialEnd.TimedOut, failures = 1, fast = 1))
+        assertEquals(
+            "a direct dial refused at once is a plain failure",
+            Step.Retry(PttDialMode.BACKGROUND, 10_000L, 2, 0),
+            after(PttDialEnd.Refused(133), PttDialMode.DIRECT, 40L, failures = 1, fast = 1),
+        )
+    }
+
+    @Test
+    fun aSightingDialThatRanOutIsAFailureForTheBackoff() {
+        assertTrue(PttLinkPolicy.sightingDialFailed(PttDialEnd.TimedOut, 10_000L))
+        assertTrue("the stack's own window", PttLinkPolicy.sightingDialFailed(PttDialEnd.Refused(147), 30_000L))
+        assertFalse("an instant refusal is counted by after() already", PttLinkPolicy.sightingDialFailed(PttDialEnd.Refused(133), 40L))
+        assertFalse(PttLinkPolicy.sightingDialFailed(PttDialEnd.SetupFailed("subscribe", 133), 4_000L))
+        // And the backoff gates both the dial and the scan that would earn it.
+        assertFalse(PttLinkPolicy.sightingDial(now = 50_000L, lastDirectAt = 0L, notBefore = 50_001L))
+        assertTrue(PttLinkPolicy.sightingDial(now = 50_001L, lastDirectAt = 0L, notBefore = 50_001L))
+        assertEquals(80_000L, PttLinkPolicy.scanWaitMs(now = 0L, lastStartAt = 0L, notBefore = 80_000L))
+        assertEquals(PttLinkPolicy.SCAN_START_GAP_MS, PttLinkPolicy.scanWaitMs(now = 0L, lastStartAt = 0L, notBefore = 5_000L))
+    }
+
+    @Test
+    fun sightingScansStartAtMostOncePerGap() {
+        assertEquals(0L, PttLinkPolicy.scanWaitMs(now = 5L, lastStartAt = null))
+        assertEquals(PttLinkPolicy.SCAN_START_GAP_MS - 1_000L, PttLinkPolicy.scanWaitMs(now = 1_000L, lastStartAt = 0L))
+        assertEquals(0L, PttLinkPolicy.scanWaitMs(now = PttLinkPolicy.SCAN_START_GAP_MS, lastStartAt = 0L))
+        assertTrue("one start a minute leaves the mesh its budget", PttLinkPolicy.SCAN_START_GAP_MS >= 30_000L)
+        assertTrue("short of the 30-minute opportunistic demotion", PttLinkPolicy.SCAN_WINDOW_MS < 30 * 60_000L)
+    }
+
+    @Test
+    fun aDirectDialTheStackEndedAfterItsOwnWindowRanOutLikeATimeout() {
+        // The neighbour of the instant refusal: same status, but at the stack's 30 s.
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 0L, 0, 0), after(PttDialEnd.Refused(147), PttDialMode.DIRECT, 30_000L))
+        assertEquals(
+            "a background refusal is the stack saying no however late",
+            Step.Retry(PttDialMode.BACKGROUND, 5_000L, 1, 0),
+            after(PttDialEnd.Refused(133), PttDialMode.BACKGROUND, 600_000L),
+        )
+    }
+
+    @Test
+    fun setupFailuresAndAnAdapterOffDialBackOff() {
+        listOf(PttDialEnd.NotStarted, PttDialEnd.AdapterOff, PttDialEnd.SetupFailed("subscribe", 133)).forEach {
+            assertEquals("$it", Step.Retry(PttDialMode.BACKGROUND, 5_000L, 1, 0), after(it))
+        }
+    }
+
+    @Test
+    fun pairingIsTerminal() {
+        PttLinkPolicy.AUTH_STATUSES.forEach {
+            assertEquals(Step.Terminal(PttLinkState.NEEDS_PAIRING), after(PttDialEnd.NeedsPairing(it)))
+            assertTrue(PttLinkPolicy.needsPairing(it))
+        }
+        assertFalse(PttLinkPolicy.needsPairing(133))
+        assertEquals(setOf(5, 15, 137), PttLinkPolicy.AUTH_STATUSES)
+    }
+
+    @Test
+    fun aPuckWithNoButtonServiceTwiceInARowIsNotFollowed() {
+        assertEquals(Step.Retry(PttDialMode.BACKGROUND, 5_000L, 1, 1), after(PttDialEnd.ServiceAbsent))
+        assertEquals(Step.Terminal(PttLinkState.FAILED), after(PttDialEnd.ServiceAbsent, failures = 1, absent = 1))
+        assertEquals(Step.Terminal(PttLinkState.FAILED), after(PttDialEnd.NoHardware))
+        assertEquals(Step.Terminal(PttLinkState.FAILED), after(PttDialEnd.Unsupported))
+    }
+
+    @Test
+    fun theBackoffDoublesToItsCap() {
+        assertEquals(0L, PttLinkPolicy.backoffMs(0))
+        assertEquals(
+            listOf(5_000L, 10_000L, 20_000L, 40_000L, 80_000L, 160_000L, 300_000L, 300_000L),
+            (1..8).map { PttLinkPolicy.backoffMs(it) },
+        )
+        assertEquals(300_000L, PttLinkPolicy.backoffMs(1_000))
+    }
+
+    @Test
+    fun aSightingEarnsADirectDialAtMostOncePerGap() {
+        assertTrue(PttLinkPolicy.sightingDial(now = 1_000L, lastDirectAt = null))
+        assertFalse(PttLinkPolicy.sightingDial(now = 29_999L, lastDirectAt = 0L))
+        assertTrue(PttLinkPolicy.sightingDial(now = 30_000L, lastDirectAt = 0L))
+    }
+
+    @Test
+    fun theAddressTypeIsNamedOnApi33AndUp() {
+        assertEquals(PttLinkPolicy.ADDRESS_TYPE_PUBLIC, PttLinkPolicy.leAddressType(33, PttLinkPolicy.ADDRESS_TYPE_PUBLIC))
+        assertEquals(PttLinkPolicy.ADDRESS_TYPE_RANDOM, PttLinkPolicy.leAddressType(37, PttLinkPolicy.ADDRESS_TYPE_RANDOM))
+        assertNull(PttLinkPolicy.leAddressType(32, PttLinkPolicy.ADDRESS_TYPE_PUBLIC))
+        assertNull(PttLinkPolicy.leAddressType(37, null))
+        assertNull("anonymous / unknown types are the stack's to look up", PttLinkPolicy.leAddressType(37, 0xFFFF))
+    }
+
+    @Test
+    fun aRandomAddressBefore33WaitsForASighting() {
+        val random = PttLinkPolicy.ADDRESS_TYPE_RANDOM
+        assertTrue(PttLinkPolicy.needsSighting(32, random, bonded = false))
+        assertFalse(PttLinkPolicy.needsSighting(33, random, bonded = false))
+        assertFalse(PttLinkPolicy.needsSighting(29, PttLinkPolicy.ADDRESS_TYPE_PUBLIC, bonded = false))
+        assertFalse("a bond record carries the type", PttLinkPolicy.needsSighting(32, random, bonded = true))
+    }
+
+    @Test
+    fun anUnknownAddressTypeWaitsForASightingOnEveryApi() {
+        listOf(29, 32, 33, 37).forEach { sdk ->
+            assertTrue("$sdk", PttLinkPolicy.needsSighting(sdk, null, bonded = false))
+            assertFalse("$sdk bonded", PttLinkPolicy.needsSighting(sdk, null, bonded = true))
+        }
+    }
+
+    @Test
+    fun onlyAStaticOrBondedAddressIsFollowed() {
+        val random = PttLinkPolicy.ADDRESS_TYPE_RANDOM
+        assertTrue("the BS-PTT's public address", PttLinkPolicy.addressUsable("F4:84:4C:41:19:D9", 0, bonded = false))
+        assertTrue("static random: top bits 11", PttLinkPolicy.addressUsable("C4:00:00:00:00:01", random, bonded = false))
+        assertFalse("resolvable private: top bits 01", PttLinkPolicy.addressUsable("44:00:00:00:00:01", random, bonded = false))
+        assertTrue("a bonded RPA is the stack's to resolve", PttLinkPolicy.addressUsable("44:00:00:00:00:01", random, bonded = true))
+        assertFalse("non-resolvable: top bits 00", PttLinkPolicy.addressUsable("04:00:00:00:00:01", random, bonded = false))
+        assertTrue("type unknown: the stack's call", PttLinkPolicy.addressUsable("44:00:00:00:00:01", null, bonded = false))
+        assertFalse(PttLinkPolicy.addressUsable("F4:84:4C:41:19", 0, bonded = false))
+        assertFalse(PttLinkPolicy.addressUsable("F4:84:4C:41:19:ZZ", 0, bonded = false))
+        assertFalse(PttLinkPolicy.addressUsable("", null, bonded = false))
+    }
+
+    @Test
+    fun aLogLineCarriesTheLastTwoOctetsAtMost() {
+        assertEquals("…19:D9", PttLinkPolicy.tail("F4:84:4C:41:19:D9"))
+    }
+
+    // PttEventOrder
+
+    @Test
+    fun thePressThatWokeThePuckLeavesAfterLinkUp() {
+        val order = PttEventOrder()
+        // The state notify beat the CCCD write's own callback onto the binder thread.
+        assertEquals(emptyList<PttButtonEvent>(), order.take(PttLinkItem.Notified(PttPress.Down, 10L)))
+        assertEquals(listOf(PttButtonEvent.LinkUp(11L), PttButtonEvent.Down(10L)), order.take(PttLinkItem.Subscribed(11L)))
+        assertEquals(
+            "the read says what the notify said",
+            emptyList<PttButtonEvent>(),
+            order.take(PttLinkItem.StateRead(PttPress.Down, 12L)),
+        )
+        assertEquals(listOf(PttButtonEvent.Up(13L)), order.take(PttLinkItem.Notified(PttPress.Up, 13L)))
+        assertEquals(listOf(PttButtonEvent.LinkLost(14L)), order.take(PttLinkItem.Disconnected(8, 14L)))
+        assertTrue(order.ended)
+        assertEquals(emptyList<PttButtonEvent>(), order.take(PttLinkItem.Notified(PttPress.Down, 15L)))
+    }
+
+    @Test
+    fun aStateReadSaysDownOnlyWhenNothingElseHas() {
+        val order = PttEventOrder()
+        order.take(PttLinkItem.Subscribed(1L))
+        assertEquals(listOf(PttButtonEvent.Down(2L)), order.take(PttLinkItem.StateRead(PttPress.Down, 2L)))
+        // An up the read saw is notified; the read never sends one, nor anything it can't decode.
+        val idle = PttEventOrder().also { it.take(PttLinkItem.Subscribed(1L)) }
+        assertEquals(emptyList<PttButtonEvent>(), idle.take(PttLinkItem.StateRead(PttPress.Up, 2L)))
+        assertEquals(emptyList<PttButtonEvent>(), idle.take(PttLinkItem.StateRead(PttPress.Other("02"), 2L)))
+    }
+
+    @Test
+    fun batchedTapsKeepTheirOrderAndAnUnlistedValueIsOther() {
+        val order = PttEventOrder()
+        order.take(PttLinkItem.Subscribed(0L))
+        // Two quick taps in one connection event on the BS-PTT: down/up/down at once, then up.
+        val got =
+            listOf(
+                PttLinkItem.Notified(PttPress.Down, 1L),
+                PttLinkItem.Notified(PttPress.Up, 1L),
+                PttLinkItem.Notified(PttPress.Other("02"), 1L),
+                PttLinkItem.Notified(PttPress.Down, 1L),
+                PttLinkItem.Notified(PttPress.Up, 195L),
+            ).flatMap { order.take(it) }
+        assertEquals(
+            listOf(
+                PttButtonEvent.Down(1L),
+                PttButtonEvent.Up(1L),
+                PttButtonEvent.Other(1L, "02"),
+                PttButtonEvent.Down(1L),
+                PttButtonEvent.Up(195L),
+            ),
+            got,
+        )
+    }
+
+    @Test
+    fun aDialThatNeverSubscribedEndsWithoutLinkLost() {
+        val order = PttEventOrder()
+        order.take(PttLinkItem.Notified(PttPress.Down, 1L))
+        assertEquals(emptyList<PttButtonEvent>(), order.take(PttLinkItem.Disconnected(133, 2L)))
+        assertEquals("nothing held survives the end", emptyList<PttButtonEvent>(), order.take(PttLinkItem.Subscribed(3L)))
+    }
+}

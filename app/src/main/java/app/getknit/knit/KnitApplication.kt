@@ -22,6 +22,7 @@ import app.getknit.knit.di.directLinkModule
 import app.getknit.knit.di.faceRedactionModule
 import app.getknit.knit.di.meshModule
 import app.getknit.knit.di.moderationModule
+import app.getknit.knit.di.pttModule
 import app.getknit.knit.di.seedDemoIfEnabled
 import app.getknit.knit.di.startCallsIfWired
 import app.getknit.knit.di.startDemoDirectorIfEnabled
@@ -193,6 +194,7 @@ class KnitApplication :
                 directLinkModule(),
                 faceRedactionModule(),
                 stickerPackModule(),
+                pttModule(),
             )
 
     /**

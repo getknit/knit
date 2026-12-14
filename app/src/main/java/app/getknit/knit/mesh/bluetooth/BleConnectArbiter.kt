@@ -12,8 +12,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * without this the scan would black out the board's short connect→discover→MTU→subscribe window. Android-free
  * and thread-safe (begin/end are called from the GATT callback thread; [busy] is read from the scan loop).
  *
- * Holds are **counted per tag** (ADR 2026-11.gsqu, Stage 3c). Each holder (`lora-dial`, `meshcore-dial`, `gatt-read`)
- * pairs one [begin] with one [end] in a `finally`, but two holds under one tag can overlap: a dial cancelled by a
+ * Holds are **counted per tag** (ADR 2026-11.gsqu, Stage 3c). Each holder (`lora-dial`, `meshcore-dial`, `gatt-read`,
+ * `ptt-dial`: the push-to-talk button's connect and setup, never its wait for the puck to wake, GitHub #71) pairs one
+ * [begin] with one [end] in a `finally`, but two holds under one tag can overlap: a dial cancelled by a
  * `stop()` runs its `end` while the next dial under the same tag may already hold, and a set of tags let that `end`
  * clear the newer dial's hold, so the mesh scan resumed inside a live connect window. An [end] with no hold left is
  * ignored.

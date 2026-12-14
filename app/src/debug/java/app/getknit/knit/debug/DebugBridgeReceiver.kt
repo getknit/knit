@@ -400,6 +400,9 @@ import java.util.Locale
  *   `nextProbeAllowedInMs` (the on-screen probe's 5-min floor; null while awake), `idleForMs`, `stayReason`,
  *   `candidatesNear`, `candidatesHeard`, `seesNewcomers`, `held`, `dutyIntervalMs` and the radio evidence (`available`,
  *   `wifiEnabled`, `deviceIdle`, `radioOff`, `wontRun`). Hold, interval and dormancy all go with the transport's stop.
+ * - [ACTION_PTT] — the hardware PTT button (GitHub #71, [app.getknit.knit.debug.ptt.PttBridge]): its state, presses
+ *   made without a button (`--es op down|up|lost|linkup`), and storing a button or a target before the picker exists.
+ *   Never arms: `am start -n app.getknit.knit/.debug.ptt.PttArmActivity` does, as a foreground start.
  * - [ACTION_LOWPOWER] — **low-power mode** (ADR 2026-10.d44b), the user's switch (`LowPowerSwitch`). `--ez
  *   on true|false` sets it, no extras reads. The reply is `offered` (`LOW_POWER_OFFERED`: false since GitHub #44, so the
  *   posture stays off whatever the switch says), `lowPower` (the stored `switch`, `batterySaver`, `charging`,
@@ -821,6 +824,11 @@ class DebugBridgeReceiver :
 
                         ACTION_LOWPOWER -> {
                             handleLowPower(intent)
+                        }
+
+                        ACTION_PTT -> {
+                            app.getknit.knit.debug.ptt.PttBridge
+                                .handle(intent)
                         }
 
                         ACTION_PHY -> {
@@ -6004,6 +6012,7 @@ class DebugBridgeReceiver :
         const val ACTION_BLECAP = "app.getknit.knit.debug.BLECAP"
         const val ACTION_NANOFF = "app.getknit.knit.debug.NANOFF"
         const val ACTION_LOWPOWER = "app.getknit.knit.debug.LOWPOWER"
+        const val ACTION_PTT = "app.getknit.knit.debug.PTT"
         const val ACTION_PHY = "app.getknit.knit.debug.PHY"
         const val ACTION_LINKTUNE = "app.getknit.knit.debug.LINKTUNE"
         const val ACTION_ADVERT = "app.getknit.knit.debug.ADVERT"

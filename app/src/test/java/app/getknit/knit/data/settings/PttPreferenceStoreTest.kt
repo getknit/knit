@@ -1,0 +1,90 @@
+package app.getknit.knit.data.settings
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import app.getknit.knit.ptt.PttDeviceRef
+import app.getknit.knit.ptt.PttMode
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+/** GitHub #71: the PTT button's record round-trips, reads unknown values as absent, and never rides a backup. */
+class PttPreferenceStoreTest {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private val counter = AtomicInteger()
+
+    private fun TestScope.newDataStore() =
+        File(tmp.root, "settings-${counter.incrementAndGet()}.preferences_pb").let { file ->
+            PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+        }
+
+    @Test
+    fun nothingIsPairedOrPinnedByDefaultAndTheModeIsHold() =
+        runTest {
+            val store = PttPreferenceStore(newDataStore())
+            assertNull(store.device.first())
+            assertNull(store.target.first())
+            assertEquals(PttMode.HOLD, store.mode.first())
+            assertFalse(store.undoWindow.first())
+        }
+
+    @Test
+    fun theDeviceAndTargetRoundTripAndClear() =
+        runTest {
+            val store = PttPreferenceStore(newDataStore())
+            val device = PttDeviceRef("F4:84:4C:41:19:D9", addressType = 0, profile = "hm10")
+            store.setDevice(device)
+            store.setTarget(PttTarget("group-abc", PttTargetKind.GROUP))
+            store.setMode(PttMode.TOGGLE)
+            store.setUndoWindow(true)
+            assertEquals(device, store.device.first())
+            assertEquals(PttTarget("group-abc", PttTargetKind.GROUP), store.target.first())
+            assertEquals(PttMode.TOGGLE, store.mode.first())
+            assertTrue(store.undoWindow.first())
+            store.setDevice(device.copy(addressType = null))
+            assertNull(store.device.first()?.addressType)
+            store.clear()
+            assertNull(store.device.first())
+            assertNull(store.target.first())
+            assertEquals(PttMode.HOLD, store.mode.first())
+        }
+
+    @Test
+    fun aTargetKindThisBuildDoesNotKnowReadsAsNoTarget() =
+        runTest {
+            val data = newDataStore()
+            val store = PttPreferenceStore(data)
+            store.setTarget(PttTarget("room", PttTargetKind.DM))
+            data.edit { it[stringPreferencesKey("ptt_target_kind")] = "ROOM" }
+            assertNull(store.target.first())
+        }
+
+    @Test
+    fun everyKeyIsTransientSoNoBackupCarriesIt() {
+        val keys =
+            listOf(
+                PttPreferenceStore.KEY_ADDRESS,
+                PttPreferenceStore.KEY_ADDRESS_TYPE,
+                PttPreferenceStore.KEY_PROFILE,
+                PttPreferenceStore.KEY_TARGET_ID,
+                PttPreferenceStore.KEY_TARGET_KIND,
+                PttPreferenceStore.KEY_MODE,
+                PttPreferenceStore.KEY_UNDO,
+            )
+        for (key in keys) {
+            assertTrue(key.name, SettingsKeys.TRANSIENT_PREFIXES.any { key.name.startsWith(it) })
+        }
+    }
+}

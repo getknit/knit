@@ -430,6 +430,11 @@
     <string name="call_notif_missed">未接来电</string>
     <string name="call_notif_missed_no_relay">%1$s · 无法响铃：「中继所有通话」未配置 TURN 服务器</string>
     <string name="call_notif_unnamed">Knit 通话</string>
+    <string name="ptt_notif_channel">对讲按键</string>
+    <string name="ptt_notif_armed">对讲按键已启用</string>
+    <string name="ptt_notif_connected">按键已连接。按住即可说话。</string>
+    <string name="ptt_notif_waiting">正在等待按键。按一下将其唤醒。</string>
+    <string name="ptt_notif_disarm">停用</string>
     <string name="call_notif_unreachable">暂时联系不上对方</string>
     <string name="call_notif_unproven">正在等待对方手机响应</string>
     <string name="call_notif_walkie">对讲</string>

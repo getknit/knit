@@ -17,24 +17,16 @@
         android:name="android.hardware.usb.accessory"
         android:required="false" />
 
-    <!-- GitHub #71 spike: the PTT probe holds the microphone from a foreground service. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.VIBRATE" />
-
     <application android:usesCleartextTraffic="true">
-        <!-- GitHub #71 spike (debug only): starts or stops the PTT probe service. Guarded by DUMP, so only adb's shell
-             uid can launch it; launching it is a foreground start, which is what the probe tests. -->
+        <!-- GitHub #71 (debug only): arms or disarms the real PTT button service, a foreground start as the settings
+             screen will make. Guarded by DUMP, like the probe. -->
         <activity
-            android:name="app.getknit.knit.debug.ptt.PttProbeActivity"
+            android:name="app.getknit.knit.debug.ptt.PttArmActivity"
             android:excludeFromRecents="true"
             android:exported="true"
             android:noHistory="true"
             android:permission="android.permission.DUMP"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-        <service
-            android:name="app.getknit.knit.debug.ptt.PttProbeService"
-            android:exported="false"
-            android:foregroundServiceType="microphone|connectedDevice" />
         <!-- Android launches this when knit-cli switches the phone into accessory mode and the user accepts the
              prompt; the launch is the accessory grant. Exported because the system starts it from the intent
              filter, so any app can launch it: UsbControlServer reads the extra only as a name and opens the
@@ -95,6 +87,7 @@
                 <action android:name="app.getknit.knit.debug.BLECAP" />
                 <action android:name="app.getknit.knit.debug.NANOFF" />
                 <action android:name="app.getknit.knit.debug.LOWPOWER" />
+                <action android:name="app.getknit.knit.debug.PTT" />
                 <action android:name="app.getknit.knit.debug.PHY" />
                 <action android:name="app.getknit.knit.debug.LINKTUNE" />
                 <action android:name="app.getknit.knit.debug.ADVERT" />

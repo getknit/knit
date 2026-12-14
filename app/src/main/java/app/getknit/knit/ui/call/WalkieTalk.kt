@@ -418,6 +418,9 @@ internal class WalkieTalk(
 
     private fun current(): TalkSession? = TalkSession.serving(calls.state.value, groups?.state?.value)
 
+    /** Whether a walkie session, 1:1 or group, is connected now: where a hardware PTT press talks (GitHub #71). */
+    fun serving(): Boolean = current() != null
+
     /**
      * From the ring to the hang-up of a walkie call: track the link to its peer, and keep holding a Wi-Fi Aware one
      * ([WalkiePolicy.LINK_ASK_MS]), which the radio would otherwise close between bursts. Bluetooth can take minutes to

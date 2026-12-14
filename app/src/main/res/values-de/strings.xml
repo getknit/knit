@@ -442,6 +442,11 @@
     <string name="call_notif_missed">Verpasster Anruf</string>
     <string name="call_notif_missed_no_relay">%1$s · konnte nicht klingeln: Für „Alle Anrufe über Server“ fehlt ein TURN-Server</string>
     <string name="call_notif_unnamed">Knit-Anruf</string>
+    <string name="ptt_notif_channel">Push-to-Talk-Taste</string>
+    <string name="ptt_notif_armed">Push-to-Talk-Taste bereit</string>
+    <string name="ptt_notif_connected">Taste verbunden. Zum Sprechen gedrückt halten.</string>
+    <string name="ptt_notif_waiting">Warte auf die Taste. Drück sie, um sie aufzuwecken.</string>
+    <string name="ptt_notif_disarm">Deaktivieren</string>
     <string name="call_notif_unreachable">Gerade nicht erreichbar</string>
     <string name="call_notif_unproven">Warten auf Antwort vom anderen Smartphone</string>
     <string name="call_notif_walkie">Walkie-Talkie</string>

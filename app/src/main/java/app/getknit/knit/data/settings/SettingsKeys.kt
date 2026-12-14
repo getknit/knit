@@ -246,5 +246,11 @@ object SettingsKeys {
             "own_profile_frame",
             // `SettingsStore.blockedSince` (revision 180). Never shortened to `"blocked"`: `blocked_node_ids` rides.
             "blocked_since",
+            // The hardware PTT button (GitHub #71): its address and the conversation it talks to are this phone's, and a
+            // restore must never bring back a pin to someone since blocked or a group since left. Re-paired by hand.
+            PTT_PREFIX,
         )
+
+    /** Every key of the hardware PTT button's record (`PttPreferenceStore`); none rides a backup. */
+    const val PTT_PREFIX = "ptt_"
 }

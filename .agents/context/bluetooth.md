@@ -495,6 +495,46 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   frame. Tests: `BleConnectArbiterTest`, `NusInboxTest`, `NusLinkPolicyTest`, `BondSettleTest`, and `BoardGattConnectTest` for
   `BoardGatt.connect`'s close discipline (closed on every exit but the one a kind keeps, `Link.close` unregistering
   when the disconnect throws, `Hold.release` once); the GATT behaviour itself is device-verified.
+  The core also carries, for every kind: `Route.onRead` (a successful read's value on the binder thread, in order with
+  the notifies, before the op completes), `adapterOnEdges` (a count of `STATE_ON` broadcasts, so a fast bounce that
+  leaves `adapterOn` true still moves it; shape 3), `remoteLeDevice` (API 33+, the address type named),
+  `Link.requestConnectionPriority`, `Link.serviceUuids`, `leScanner` (fetched afresh per call), `Route.onLinkParams` (the
+  hidden `onConnectionUpdated` through `LinkParamsCallback`), and a connect reported on a link already closed is let go
+  from the callback's own client and logged `<what> late connect on a closed link: let go` (Android 12's late
+  registration, b8yf). Arbiter tags: `lora-dial`, `meshcore-dial`,
+  `gatt-read`, `ptt-dial`.
+
+- **When touching `mesh/bluetooth/ptt/` (`PttProfiles`, `PttProfile`, `PttPress`, `PttLinkPolicy`, `PttEventOrder`,
+  `PttLinkSession`, `PttDialer`, `PttButtonGatt`, `pttButtonLink`) or the `ptt/PttButton.kt` seam it implements:** READ
+  GitHub #71's plan (the bluetooth and security design passes of 2026-12-13), ADR 2026-09.hp88 (the two dial modes) and
+  the `BoardGatt` entry above. A puck sleeps and advertises only after a press: one direct dial of at most 10 s on arm
+  and on a sighting (`PttLinkSession.advertising`, or a hit of its own sighting scan, at most one per 30 s), else
+  `autoConnect` alone, re-registered every 30 min on the elapsed clock and on every `STATE_ON` edge; no per-drop dial and
+  no hourly direct net. A refusal inside 3 s, a connect that never started and a failed setup back off (5 s doubling to
+  5 min); only a window that ran out goes straight to a background registration. When the stack can't place the puck (type
+  unknown on any API or random before 33 and not bonded, two background refusals at once in a row, an unbonded puck after
+  a `STATE_ON`) no client is held: WAITING, and a low-power sighting scan (`PttButtonGatt.sight`: address filter for a
+  public address, the profile's service UUID plus an address check in the callback otherwise, since the typed
+  `setDeviceAddress` is not public) in 10-min windows, starts at least 60 s apart against the app's 5-per-30-s budget, as
+  the mesh's own scanners pace theirs, held off and stopped while `BleConnectArbiter.busy`, and logging
+  `ptt sighting scan start filter=address|service`; its hit takes `advertising`'s path and the dial is direct. A direct dial a
+  sighting earned that runs its window out (or is refused late) counts as a failure: the next sighting dial, and the next
+  sighting scan, wait `backoffMs` (5 s doubling to 5 min), reset by a link, so a puck that is seen and never takes a
+  connection is not dialled every scan gap for ever (cbbb1e0c's shape). A subscribe that times
+  out while the bond reads BONDING lets `ptt-dial` go and waits up to 30 s for the bond with the link kept (closing would
+  abort the system's SMP); bonded, it subscribes again. An auth status at the subscribe (5, 15, 137), a bond that did not
+  complete there, or a puck armed bonded (read once the adapter is on) that lost its bond is `NEEDS_PAIRING`, terminal, never retried in the background; no known service twice in a row
+  is `FAILED`. Before API 33 a random-address puck is dialled only straight after a sighting, never left on the accept
+  list; on 33+ it is dialled with its type; a non-static random address is followed only bonded. Decoding is exact-byte per
+  family (`PttProfilesTest` pins the BS-PTT's `01 00` / `00 00`): anything unlisted is `Other`, never a press; a family is
+  added only from a hardware capture; AINA's config bits are not written. The binder thread only decodes and `trySend`s
+  into one unlimited channel per dial (the state read through `Route.onRead`, the disconnect too); `PttEventOrder` holds
+  what came before the subscribe until `LinkUp`, and adds a read's `Down` only when nothing said down. No MTU exchange;
+  every setup op bounded; `ptt-dial` held for connect and setup only; LOW_POWER asked after setup and again 4 s later.
+  `disarm` closes every client synchronously and drops what an earlier arm queued (generations). An armed puck holds one
+  of the host's 8 LE connections while it is linked, beside the mesh's links; nothing reserves it. Logcat tag `PttButton`,
+  lines start `ptt `, the address cut to its last two octets. Tests: `PttProfilesTest`, `PttLinkPolicyTest`,
+  `PttLinkSessionTest`, `BoardGattConnectTest`; the GATT half is device-verified only (P9 + BS-PTT).
 
 - **When touching `ScanAccess`, `ScanAccessPolicy`, `ScanBlock`, `ListenerHealth.scanBlock`, `ScanPlan.BlockedGap` /
   `Posture.BLOCKED`, `BleSideChannel.setScanBlocked` / `SideScanPolicy.restartsDeaf`, `NewcomerWatch.end`'s `why`,

@@ -466,6 +466,11 @@
     <string name="call_notif_missed">Пропущений дзвінок</string>
     <string name="call_notif_missed_no_relay">%1$s · дзвінок не пройшов: для «Усі дзвінки через сервер» немає сервера TURN</string>
     <string name="call_notif_unnamed">Дзвінок Knit</string>
+    <string name="ptt_notif_channel">Кнопка push-to-talk</string>
+    <string name="ptt_notif_armed">Кнопку push-to-talk увімкнено</string>
+    <string name="ptt_notif_connected">Кнопку підключено. Утримуйте її, щоб говорити.</string>
+    <string name="ptt_notif_waiting">Очікування кнопки. Натисніть її, щоб розбудити.</string>
+    <string name="ptt_notif_disarm">Вимкнути</string>
     <string name="call_notif_unreachable">Зараз немає зв’язку</string>
     <string name="call_notif_unproven">Чекаємо відповіді від телефона співрозмовника</string>
     <string name="call_notif_walkie">Рація</string>

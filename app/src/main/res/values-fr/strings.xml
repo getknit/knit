@@ -454,6 +454,11 @@
     <string name="call_notif_missed">Appel manqué</string>
     <string name="call_notif_missed_no_relay">%1$s · sonnerie impossible : « Relayer tous les appels » n’a pas de serveur TURN</string>
     <string name="call_notif_unnamed">Appel Knit</string>
+    <string name="ptt_notif_channel">Bouton push-to-talk</string>
+    <string name="ptt_notif_armed">Bouton push-to-talk activé</string>
+    <string name="ptt_notif_connected">Bouton connecté. Maintenez-le pour parler.</string>
+    <string name="ptt_notif_waiting">En attente du bouton. Appuyez dessus pour le réveiller.</string>
+    <string name="ptt_notif_disarm">Désactiver</string>
     <string name="call_notif_unreachable">Impossible de joindre cette personne pour le moment</string>
     <string name="call_notif_unproven">En attente de la réponse de son téléphone</string>
     <string name="call_notif_walkie">Walkie-talkie</string>

@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
@@ -65,6 +66,14 @@ class BoardGattConnectTest {
         val link: BoardGatt.Link,
     ) : BoardGatt.Route {
         var closes = 0
+        val reads = mutableListOf<Pair<UUID, List<Byte>>>()
+
+        override fun onRead(
+            characteristic: UUID,
+            value: ByteArray,
+        ) {
+            reads += characteristic to value.toList()
+        }
 
         override fun completesWrite(characteristic: UUID) = false
 
@@ -185,6 +194,37 @@ class BoardGattConnectTest {
             // The neighbour of the open exit: connected, but setup answered something the kind closes on.
             assertEquals("mtu too small", connect(device(BluetoothProfile.STATE_CONNECTED)) { "mtu too small" })
             verify(exactly = 1) { gatt.close() }
+        }
+
+    @Test
+    fun aConnectReportedAfterTheLinkClosedIsLetGo() =
+        runTest {
+            val dial = launch { connect(device()) }
+            runCurrent()
+            val link = checkNotNull(channel).link
+            dial.cancel() // a disarm or a stop inside the wait: the client is closed once
+            dial.join()
+            verify(exactly = 1) { gatt.close() }
+            // Android 12: the close came before onClientRegistered and did nothing; the late registration connects.
+            link.callback.onConnectionStateChange(gatt, BluetoothGatt.GATT_SUCCESS, BluetoothProfile.STATE_CONNECTED)
+            verify(exactly = 2) { gatt.disconnect() }
+            verify(exactly = 2) { gatt.close() }
+        }
+
+    @Test
+    fun aSuccessfulReadReachesTheRouteAndAFailedOneDoesNot() =
+        runTest {
+            val dial = launch { connect(device()) }
+            runCurrent()
+            val ch = checkNotNull(channel)
+            val uuid = UUID.randomUUID()
+            val characteristic = mockk<BluetoothGattCharacteristic>().also { every { it.uuid } returns uuid }
+            val value = byteArrayOf(1, 0)
+            ch.link.callback.onCharacteristicRead(gatt, characteristic, value, BluetoothGatt.GATT_SUCCESS)
+            value[0] = 9 // the stack reusing its array must not reach what the route kept
+            ch.link.callback.onCharacteristicRead(gatt, characteristic, byteArrayOf(7), 5)
+            assertEquals(listOf(uuid to listOf<Byte>(1, 0)), ch.reads)
+            dial.cancel()
         }
 
     @Test

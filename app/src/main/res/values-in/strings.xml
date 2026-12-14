@@ -430,6 +430,11 @@
     <string name="call_notif_missed">Panggilan tak terjawab</string>
     <string name="call_notif_missed_no_relay">%1$s · tidak dapat berdering: “Semua panggilan lewat server” tidak punya server TURN</string>
     <string name="call_notif_unnamed">Panggilan Knit</string>
+    <string name="ptt_notif_channel">Tombol push-to-talk</string>
+    <string name="ptt_notif_armed">Tombol push-to-talk aktif</string>
+    <string name="ptt_notif_connected">Tombol terhubung. Tahan untuk bicara.</string>
+    <string name="ptt_notif_waiting">Menunggu tombol. Tekan untuk membangunkannya.</string>
+    <string name="ptt_notif_disarm">Nonaktifkan</string>
     <string name="call_notif_unreachable">Tidak dapat dijangkau saat ini</string>
     <string name="call_notif_unproven">Menunggu respons dari ponselnya</string>
     <string name="call_notif_walkie">Walkie-talkie</string>

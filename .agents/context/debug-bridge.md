@@ -1061,6 +1061,17 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   already near when `--ez now true` forces dormancy does not wake it (only a new one does, or the other triggers);
   after any other close a near candidate wakes it on the next dormant tick. The negative
   control is `--ez hold true`, which keeps `stayReason: "held"` for as long as it is set.
+- `…debug.PTT` — **the hardware PTT button** (GitHub #71, `debug/ptt/PttBridge`), debug builds with `-PpttButton` on.
+  `--es op state` (default) reads `armed`, `link` (`PttLinkState`), `battery`, `capturing`, `lastDisarm`, and the stored
+  `paired` (profile and the address's last five characters only), `target` (kind and the id's first 8) and `mode`.
+  `down`, `up`, `lost` and `linkup` press a button nobody holds (`BridgedPttButtonLink` merges them into the link's
+  events; `injected` says it was queued); the session acts on them only while armed. `pair --es address <mac>
+  [--es profile hm10] [--ei addressType <n>]` and `target --es id <conv> --es kind DM|GROUP` (`--es id ""` clears) store
+  what the picker and the chat's item will; `forget` clears the record. It never arms: arming is a foreground start, so
+  a trial runs `adb shell am start -n app.getknit.knit/.debug.ptt.PttArmActivity` (`--ez disarm true` to disarm), which
+  is DUMP-guarded. Oracle for a capture's end: after the press's exit, `dumpsys audio` shows Knit's `rec stop` and
+  `dumpsys appops --package app.getknit.knit` no `Running` RECORD_AUDIO; with no walkie session and no note path wired
+  yet, `down` while armed must give `capturing: false` (cue NOTHING), the negative control.
 - `…debug.LOWPOWER` — **low-power mode** (ADR 2026-10.d44b): the user's switch (`LowPowerSwitch`, the Settings row).
   **Not offered since GitHub #44** (`LOW_POWER_OFFERED = false`): the row is hidden, the posture stays off whatever
   the key, Battery Saver or the charger say, and the reply's `offered` is false; the rest below is what the mode does

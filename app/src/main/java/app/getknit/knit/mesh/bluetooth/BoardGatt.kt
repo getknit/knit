@@ -4,19 +4,20 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.BluetoothLeScanner
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import app.getknit.knit.mesh.lora.BondState
 import app.getknit.knit.mesh.lora.GattResult
@@ -108,6 +109,26 @@ internal class BoardGatt(
             value: ByteArray,
         )
 
+        /**
+         * A read of [characteristic] succeeded; [value] is already a copy. On the binder thread, in order with the
+         * notifies, and before the op in flight completes, so a kind that must order a read's value against its notifies
+         * (the PTT button's state read, GitHub #71) hands it on from here. Most kinds take the value from the op.
+         */
+        fun onRead(
+            characteristic: UUID,
+            value: ByteArray,
+        ) = Unit
+
+        /**
+         * The link's connection parameters changed, or an update failed ([ok] false), from the hidden
+         * `onConnectionUpdated` ([LinkParamsCallback]); on the binder thread. Default: nothing.
+         */
+        fun onLinkParams(
+            params: LinkParams,
+            ok: Boolean,
+            status: Int,
+        ) = Unit
+
         /** The link went down, with the stack's status; called before the op in flight completes `Closed`. */
         fun onDisconnected(status: Int)
 
@@ -138,6 +159,16 @@ internal class BoardGatt(
     private val _adapterOn = MutableStateFlow(adapter?.isEnabled == true)
     val adapterOn: StateFlow<Boolean> = _adapterOn.asStateFlow()
 
+    private val _adapterOnEdges = MutableStateFlow(0L)
+
+    /**
+     * How many `STATE_ON` broadcasts this core has heard: an edge counter, not a level. A fast off→on bounce can leave
+     * [adapterOn] reading true throughout (the `STATE_OFF` broadcast skipped or read after the stack was back), and
+     * every client registered before it is stale (shape 3); a kind that must re-register on each bounce compares this
+     * count, which moves on every one.
+     */
+    val adapterOnEdges: StateFlow<Long> = _adapterOnEdges.asStateFlow()
+
     // ACTION_STATE_CHANGED comes from system_server, which a not-exported receiver hears (9utz).
     private val stateReceiver =
         object : BroadcastReceiver() {
@@ -147,6 +178,9 @@ internal class BoardGatt(
             ) {
                 if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                     _adapterOn.value = adapter?.isEnabled == true
+                    if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON) {
+                        _adapterOnEdges.value += 1
+                    }
                 }
             }
         }
@@ -175,6 +209,20 @@ internal class BoardGatt(
      * dial throws, the session's loop catches.
      */
     fun remoteDevice(address: String): BluetoothDevice? = adapter?.getRemoteDevice(address)
+
+    /** The LE scanner, fetched afresh from the adapter on every call (null while it is off): never cached (shape 3). */
+    fun leScanner(): BluetoothLeScanner? = adapter?.bluetoothLeScanner
+
+    /**
+     * The LE device at [address] with its [addressType] (`BluetoothDevice.ADDRESS_TYPE_PUBLIC` / `_RANDOM`), or null with
+     * no adapter. Tells the stack the type a dial would otherwise guess as public for a device it never scanned. Throws
+     * like [remoteDevice] on a malformed address or a type it does not take.
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    fun remoteLeDevice(
+        address: String,
+        addressType: Int,
+    ): BluetoothDevice? = adapter?.getRemoteLeDevice(address, addressType)
 
     fun adapterEnabled(): Boolean = adapter?.isEnabled == true
 
@@ -286,6 +334,10 @@ internal class BoardGatt(
 
         @Volatile
         private var gatt: BluetoothGatt? = null
+
+        // Set by close(): a connect that reports after it is a late registration nobody owns (below).
+        @Volatile
+        private var closed = false
         private val opLock = Mutex()
 
         @Volatile
@@ -303,10 +355,19 @@ internal class BoardGatt(
 
         internal fun attach(g: BluetoothGatt) {
             gatt = g
+            if (closed) close() // closed between the channel's making and connectGatt's answer
         }
 
         internal val callback =
-            object : BluetoothGattCallback() {
+            object : LinkParamsCallback() {
+                override fun onLinkParams(
+                    params: LinkParams,
+                    ok: Boolean,
+                    status: Int,
+                ) {
+                    route?.onLinkParams(params, ok, status)
+                }
+
                 override fun onConnectionStateChange(
                     g: BluetoothGatt,
                     status: Int,
@@ -314,6 +375,15 @@ internal class BoardGatt(
                 ) {
                     when (newState) {
                         BluetoothProfile.STATE_CONNECTED -> {
+                            // On Android 12 close() before onClientRegistered does nothing, and the late registration
+                            // connects and holds the link (b8yf): a connect on a closed link is let go here, from the
+                            // client the callback names.
+                            if (closed) {
+                                Log.i(spec.tag, "${spec.what} late connect on a closed link: let go")
+                                val _ = runCatching { g.disconnect() }
+                                val _ = runCatching { g.close() }
+                                return
+                            }
                             connectResult.complete(ConnectWait.Connected)
                         }
 
@@ -407,6 +477,7 @@ internal class BoardGatt(
             value: ByteArray,
             status: Int,
         ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) route?.onRead(ch.uuid, value.copyOf())
             if (route?.completesRead(ch.uuid) == true) {
                 pending?.complete(if (status == BluetoothGatt.GATT_SUCCESS) GattResult.Ok(value.copyOf()) else GattResult.Failed(status))
             }
@@ -488,6 +559,16 @@ internal class BoardGatt(
 
         /** The discovered service [uuid], or null when the board has none. */
         fun service(uuid: UUID): BluetoothGattService? = gatt?.getService(uuid)
+
+        /** Every discovered service's UUID, empty before discovery or on a closed link. */
+        fun serviceUuids(): Set<UUID> = stackCall("services", emptySet()) { gatt?.services.orEmpty().mapTo(HashSet()) { it.uuid } }
+
+        /**
+         * Asks for connection [priority] (`BluetoothGatt.CONNECTION_PRIORITY_*`). A one-shot ask the stack may refuse or
+         * later undo with no callback the app can see (shape 5): a kind that relies on it asks again.
+         */
+        fun requestConnectionPriority(priority: Int): Boolean =
+            stackCall("requestConnectionPriority", false) { gatt?.requestConnectionPriority(priority) == true }
 
         /** Turns notifications on for [ch]: the local registration, then its [cccd] written. Issue inside an [op]. */
         fun enableNotifications(
@@ -573,6 +654,7 @@ internal class BoardGatt(
 
         /** Disconnects and unregisters the client. Apart: a dead stack refusing the disconnect must not cost the close. */
         fun close() {
+            closed = true
             val _ = runCatching { gatt?.disconnect() }
             val _ = runCatching { gatt?.close() }
             gatt = null

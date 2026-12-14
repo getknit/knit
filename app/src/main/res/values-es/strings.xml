@@ -454,6 +454,11 @@
     <string name="call_notif_missed">Llamada perdida</string>
     <string name="call_notif_missed_no_relay">%1$s · no pudo sonar: “Retransmitir todas las llamadas” no tiene servidor TURN</string>
     <string name="call_notif_unnamed">Llamada de Knit</string>
+    <string name="ptt_notif_channel">Botón de pulsar para hablar</string>
+    <string name="ptt_notif_armed">Botón de pulsar para hablar activado</string>
+    <string name="ptt_notif_connected">Botón conectado. Mantenlo presionado para hablar.</string>
+    <string name="ptt_notif_waiting">Esperando el botón. Presiónalo para activarlo.</string>
+    <string name="ptt_notif_disarm">Desactivar</string>
     <string name="call_notif_unreachable">No se puede contactar a esa persona en este momento</string>
     <string name="call_notif_unproven">Esperando que su teléfono responda</string>
     <string name="call_notif_walkie">Walkie-talkie</string>
