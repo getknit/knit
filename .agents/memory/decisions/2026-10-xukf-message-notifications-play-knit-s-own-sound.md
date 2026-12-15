@@ -102,3 +102,9 @@ Priority can't carry: the platform clears it on any channel an app creates, as i
 Priority conversation goes back to an ordinary one. A conversation whose new parent the build doesn't register
 (the commons, when hidden) is deleted with its parent. `NotificationChannelsTest` pins every replaced id, a moved
 conversation's importance and sound, and the hidden-parent case.
+
+## Amendment (2026-12-15): the talk button's cues
+
+`scripts/gen-notification-sound.py` also renders the hardware push-to-talk button's ten cues, `res/raw/knit_ptt_*.wav`,
+on the same felt (ADR 2026-12.9f2t, its amendment of the same day). No notification channel names them, so the
+never-rename rule does not hold for these. The four sounds above come out byte-identical.

@@ -1067,7 +1067,8 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   `down`, `up`, `lost` and `linkup` press a button nobody holds (`BridgedPttButtonLink` merges them into the link's
   events; `injected` says it was queued); the session acts on them only while armed. `pair --es address <mac>
   [--es profile hm10] [--ei addressType <n>]` and `target --es id <conv> --es kind DM|GROUP` (`--es id ""` clears) store
-  what the picker and the chat's item will; `forget` clears the record. It never arms: arming is a foreground start, so
+  what the picker and the chat's item will; `forget` clears the record. `cue --es cue START` (any `PttCue`) plays one cue
+  and opens no microphone: `ran` false on START is what keeps the button from recording. It never arms: arming is a foreground start, so
   a trial runs `adb shell am start -n app.getknit.knit/.debug.ptt.PttArmActivity` (`--ez disarm true` to disarm), which
   is DUMP-guarded. Oracle for a capture's end: after the press's exit, `dumpsys audio` shows Knit's `rec stop` and
   `dumpsys appops --package app.getknit.knit` no `Running` RECORD_AUDIO; with no walkie session and no note path wired

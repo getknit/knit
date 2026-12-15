@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate Knit's notification sounds: messages, mentions, the open-to-chat cue and the call ring.
+"""Generate Knit's own sounds: messages, mentions, the open-to-chat cue, the call ring and the talk button's cues.
 
     python3 scripts/gen-notification-sound.py
 
-All four land in `app/src/main/res/raw/`. Needs numpy, scipy and an ffmpeg built with libvorbis. The committed `.ogg`
+All of them land in `app/src/main/res/raw/`. Needs numpy, scipy and an ffmpeg built with libvorbis. The committed
 files are what ships; this script is their source, so change a sound here and regenerate, never edit a file by
 hand (ADR 2026-10.xukf).
 
@@ -25,10 +25,17 @@ turn around it, then the same shape a step up resolving home on A5, 4.6 s. The f
 inside, because an insistent call notification plays it over and over; whatever rings past the loop point is
 folded back onto its start, so the seam is silent.
 
+**The talk button's cues** (GitHub #71, ADR 2026-12.9f2t). Ten short ones, `knit_ptt_*`, heard from a pocket: the
+microphone opening is "Go", a short-long step up to A5 that is over within 0.2 s because the microphone waits for
+it; nothing to talk to is "Not now", two low muted taps; a note sent is the message's K at about twice the speed; and
+a disarm is the open-to-chat chord backwards. Up means open, down means closed. They are WAVs, 24 kHz mono 16-bit,
+so `PttCuePlayer` hands the samples to the speaker with no decoder between a press and its tone.
+
 **Loudness.** Integrated loudness (ITU-R BS.1770, measured here): -16 LUFS for the message and the mention, the
 message's peak near -5 dBFS, on purpose quieter than most notification sounds; -19 LUFS for the open-to-chat
 cue, a nudge rather than a message; -13 LUFS for the ring over three loops, since a call has
-to reach the next room. Raise a target a few dB if it gets missed.
+to reach the next room. A button cue is shorter than one gated block, so its loudest 400 ms is what is measured: -14
+LUFS for the microphone opening down to -19 for the button connecting. Raise a target a few dB if it gets missed.
 
 **Reproducible.** The noise in the mallet's contact and the room is drawn from a fixed seed per sound (the one
 its auditioned take was rendered with), and ffmpeg runs bit-exact, so the same numpy, scipy and ffmpeg give the
@@ -43,7 +50,7 @@ import tempfile
 
 import numpy as np
 from scipy.io import wavfile
-from scipy.signal import butter, fftconvolve, lfilter, sosfilt
+from scipy.signal import butter, fftconvolve, lfilter, resample_poly, sosfilt
 
 SR = 48_000
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "res", "raw")
@@ -52,7 +59,10 @@ OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "r
 FELT = [(1.0, 1.0, 1.0), (2.0, 0.07, 0.5), (3.93, 0.16, 0.22), (9.6, 0.025, 0.08)]
 # The same felt with more octave and a third partial: the ring's, for presence in a pocket.
 BRIGHT_FELT = [(1.0, 1.0, 1.0), (2.0, 0.16, 0.55), (3.0, 0.05, 0.35), (3.93, 0.18, 0.25), (9.6, 0.03, 0.08)]
+# The felt with its overtones all but gone: a hand resting on the bar, the button cues' "no".
+MUTED_FELT = [(1.0, 1.0, 1.0), (2.0, 0.10, 0.4), (3.93, 0.06, 0.12)]
 
+A4, CS5 = 440.0, 554.37
 E5, FS5, A5, B5, CS6, D6, E6, FS6, A6 = 659.26, 739.99, 880.0, 987.77, 1108.73, 1174.66, 1318.51, 1479.98, 1760.0
 
 
@@ -163,11 +173,16 @@ SOUNDS = [
 ]
 
 
-def loudness(x):
-    """Integrated loudness of a mono 48 kHz signal, ITU-R BS.1770-4 (K-weighting, 400 ms blocks, both gates)."""
+def k_weighted(x):
+    """A mono 48 kHz signal through ITU-R BS.1770-4's K-weighting."""
     shelf = ([1.53512485958697, -2.69169618940638, 1.19839281085285], [1.0, -1.69065929318241, 0.73248077421585])
     high_pass = ([1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621])
-    y = lfilter(*high_pass, lfilter(*shelf, x))
+    return lfilter(*high_pass, lfilter(*shelf, x))
+
+
+def loudness(x):
+    """Integrated loudness of a mono 48 kHz signal, ITU-R BS.1770-4 (K-weighting, 400 ms blocks, both gates)."""
+    y = k_weighted(x)
     size, step = int(0.4 * SR), int(0.1 * SR)
     power = np.array([np.mean(y[i : i + size] ** 2) for i in range(0, len(y) - size + 1, step)])
     block = -0.691 + 10 * np.log10(power + 1e-20)
@@ -177,9 +192,68 @@ def loudness(x):
     return -0.691 + 10 * np.log10(np.mean(power))
 
 
+def momentary(x):
+    """The loudest 400 ms of a sound that may be shorter than that, BS.1770 K-weighted and ungated."""
+    size = int(0.4 * SR)
+    power = np.cumsum(np.concatenate([[0], k_weighted(np.concatenate([np.zeros(size), x, np.zeros(size)])) ** 2]))
+    return -0.691 + 10 * np.log10(np.max(power[size:] - power[:-size]) / size + 1e-20)
+
+
+PTT_RATE = 24_000
+
+# The talk button's cues, one per `PttCue`: seed, seconds, target loudness (the loudest 400 ms), and the notes as
+# (onset, pitch, tau, gain, gate or None to ring, timbre). The seeds are the ones the auditioned takes were made with.
+PTT_CUES = {
+    "start": (7100, 0.20, -14.0, [(0, E5, 0.25, 0.75, 0.050, BRIGHT_FELT), (0.065, A5, 0.30, 1, 0.105, BRIGHT_FELT)]),
+    "nothing": (7104, 0.38, -18.0, [(0, CS5, 0.10, 1, 0.070, MUTED_FELT), (0.140, CS5, 0.11, 0.85, 0.090, MUTED_FELT)]),
+    "connected": (7108, 0.55, -19.0, [(0, A5, 0.18, 0.7, 0.080, FELT), (0.110, E6, 0.22, 1, None, FELT)]),
+    "sent": (7109, 0.50, -16.0, [
+        (0, A5, 0.22, 0.85, 0.085, FELT), (0.112, E5, 0.20, 0.6, 0.030, FELT), (0.168, CS6, 0.18, 1, None, FELT),
+    ]),
+    "capped": (7110, 0.55, -15.0, [
+        (0, A6, 0.12, 0.8, 0.050, BRIGHT_FELT), (0.100, A6, 0.12, 0.8, 0.050, BRIGHT_FELT),
+        (0.200, CS6, 0.18, 1, None, BRIGHT_FELT),
+    ]),
+    "too_short": (7111, 0.18, -18.0, [(0, E5, 0.10, 1, 0.060, MUTED_FELT)]),
+    "cancelled": (7112, 0.38, -18.0, [(0, A5, 0.15, 0.9, 0.070, FELT), (0.100, E5, 0.12, 1, 0.120, MUTED_FELT)]),
+    "link_lost": (7113, 0.75, -15.0, [
+        (0, E6, 0.18, 0.9, 0.070, BRIGHT_FELT), (0.095, A5, 0.18, 1, 0.090, BRIGHT_FELT),
+        (0.300, E6, 0.18, 0.7, 0.070, BRIGHT_FELT), (0.395, A5, 0.18, 0.9, None, BRIGHT_FELT),
+    ]),
+    "failed": (7114, 0.75, -17.0, [
+        (0, E5, 0.18, 0.9, 0.100, FELT), (0.140, CS5, 0.18, 0.95, 0.100, FELT), (0.280, A4, 0.20, 1, None, FELT),
+    ]),
+    "disarmed": (7115, 1.10, -16.0, [
+        (0, E6, 0.26, 0.8, None, FELT), (0.150, CS6, 0.26, 0.85, None, FELT), (0.300, A5, 0.30, 1, None, FELT),
+    ]),
+}
+
+
+def ptt_cue(seed, secs, target, notes):
+    rng = np.random.default_rng(seed)
+    events = [(at, note(rng, f, tau, gain, gate=gate, timbre=timbre)) for at, f, tau, gain, gate, timbre in notes]
+    buf = room(rng, place(events, int(secs * SR)))
+    fade = int(min(0.08, secs * 0.25) * SR)
+    buf[-fade:] *= np.linspace(1, 0, fade) ** 2
+    buf *= 10 ** ((target - momentary(buf)) / 20)
+    # The shortest cue reaches full scale at its target: a hair quieter beats clipped.
+    return buf * min(1.0, 10 ** (-1.0 / 20) / np.max(np.abs(buf)))
+
+
+def write_ptt_cues(out_dir):
+    for cue, (seed, secs, target, notes) in PTT_CUES.items():
+        sig = ptt_cue(seed, secs, target, notes)
+        out = os.path.abspath(os.path.join(out_dir, f"knit_ptt_{cue}.wav"))
+        # The sounds are band-limited to 7 kHz, so half the rate loses nothing.
+        pcm = np.clip(np.round(resample_poly(sig, 1, SR // PTT_RATE) * 32767), -32767, 32767).astype("<i2")
+        wavfile.write(out, PTT_RATE, pcm)
+        print(f"{os.path.relpath(out)}: {secs:.2f} s, {momentary(sig):.1f} LUFS at its loudest, "
+              f"peak {20 * np.log10(np.max(np.abs(pcm)) / 32768):.1f} dBFS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out-dir", default=OUT_DIR, help="where to write the .ogg files (default: the app's res/raw)")
+    parser.add_argument("--out-dir", default=OUT_DIR, help="where to write the sounds (default: the app's res/raw)")
     args = parser.parse_args()
 
     for name, title, render, target, copies in SOUNDS:
@@ -200,6 +274,7 @@ def main():
             )
         print(f"{os.path.relpath(out)}: {len(sig) / SR:.2f} s, {loudness(np.tile(sig, copies)):.1f} LUFS, "
               f"peak {peak:.1f} dBFS")
+    write_ptt_cues(args.out_dir)
 
 
 if __name__ == "__main__":

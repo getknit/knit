@@ -207,17 +207,19 @@ lines.
   layer's `GroupCallManager.FRESH_MS` (60 s either way of this phone's clock, the maintainer's call of 2026-11-25), and
   `KEEP_AFTER_LEAVE_MS` / `TOMB_MS` (twice it) keep a left session's floors and retired kids, and each member's newest
   beacon, for as long as a recording could still pass it.
-- **When touching `ptt/` (`PttController`, `PttLimits`, `PttSession`, `PttService`, `PttCuePlayer`, the `PttButtonLink`
-  seam in `ptt/PttButton.kt`), `data/settings/PttPreferenceStore`, `SettingsKeys.PTT_PREFIX`, `di/PttWiring`
-  (`PTT_WIRED`, `BuildConfig.PTT_BUTTON`, `-PpttButton`), `app/src/ptt/`, `WalkieTalk.serving` or the debug
-  `PttBridge` / `BridgedPttButtonLink`:** READ ADR 2026-12.9f2t (GitHub #71), then ADR 2026-11.ry36 and 2026-10.79yb. A
-  hardware button's down talks in a connected walkie session, else records a voice note to one pinned DM or group,
-  else cues "nothing"; it never starts or joins a call, and a call holding the microphone takes nothing. The
-  microphone in the background needs `PttService` started from Knit's own UI and nothing else (no receiver, deep link,
-  extra or notification action arms it; never sticky). **No tone, no recording**: the alarm-stream start tone must play
-  (a vibration is no proof it was felt). An open-microphone budget (5 min per 10 min, walkie and notes together) refuses;
-  three captures in a row run to their cap disarm. Every exit is a `PttControllerTest` case: up, a lost link and the caps send; disarm, the service
-  stopping, the target going invalid, the chat's recorder and a revoked RECORD_AUDIO cancel; a call starting or a
-  walkie connecting sends the note. The note budget refuses (it never disarms, the user's call of 2026-12-13); only a
-  press storm or the 12 h expiry disarm. Every `ptt_` key is transient (no backup carries a pin). The notification is
-  `VISIBILITY_PRIVATE`. The button's link (`mesh/bluetooth/ptt/`) is the Bluetooth plane's: READ `bluetooth.md`.
+- **When touching `ptt/` (`PttController`, `PttLimits`, `PttSession`, `PttService`, `PttCuePlayer`, `AlarmCueSpeaker`,
+  `res/raw/knit_ptt_*.wav`, the `PttButtonLink` seam in `ptt/PttButton.kt`), `data/settings/PttPreferenceStore`,
+  `SettingsKeys.PTT_PREFIX`, `di/PttWiring` (`PTT_WIRED`, `BuildConfig.PTT_BUTTON`, `-PpttButton`), `app/src/ptt/`,
+  `WalkieTalk.serving` or the debug `PttBridge` / `BridgedPttButtonLink`:** READ ADR 2026-12.9f2t (GitHub #71), then ADR
+  2026-11.ry36 and 2026-10.79yb. A hardware button's down talks in a connected walkie session, else records a voice note
+  to one pinned DM or group, else cues "nothing"; it never starts or joins a call, and a call holding the microphone
+  takes nothing. The microphone in the background needs `PttService` started from Knit's own UI and nothing else (no
+  receiver, deep link, extra or notification action arms it; never sticky). **No tone, no recording**: the alarm-stream
+  start cue must play to its end (the track's playback position; a vibration is no proof it was felt). The cues are
+  Knit's own sounds from `scripts/gen-notification-sound.py`: change one there, never by hand. An open-microphone budget
+  (5 min per 10 min, walkie and notes together) refuses; three captures in a row run to their cap disarm. Every exit is
+  a `PttControllerTest` case: up, a lost link and the caps send; disarm, the service stopping, the target going invalid,
+  the chat's recorder and a revoked RECORD_AUDIO cancel; a call starting or a walkie connecting sends the note. The note
+  budget refuses (it never disarms, the user's call of 2026-12-13); only a press storm or the 12 h expiry disarm. Every
+  `ptt_` key is transient (no backup carries a pin). The notification is `VISIBILITY_PRIVATE`. The button's link
+  (`mesh/bluetooth/ptt/`) is the Bluetooth plane's: READ `bluetooth.md`.

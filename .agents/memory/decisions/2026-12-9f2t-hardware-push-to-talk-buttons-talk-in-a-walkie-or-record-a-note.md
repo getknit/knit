@@ -108,3 +108,20 @@ the user talks. So:
 - **No tone means no button.** DND's total silence, or alarm volume at zero, mutes the start tone, so the button
   records nothing.
 - **iOS.** iOS is not covered here; it has its own background-audio rules.
+
+## Amendment (2026-12-15): the cues are Knit's own sounds
+
+The first device trial (P9 with the BS-PTT, to the P8) passed for walkie bursts, but the maintainer heard the platform's
+tones as another app's: the start cue sounded like Android's call-end tone, and the error cue was harsh. The cues now
+play ten sounds of their own, `res/raw/knit_ptt_*.wav`, in the felt of Knit's message sound (ADR 2026-10.xukf). The
+maintainer picked the start ("Go", a short-long step up to A5) and the error ("Not now", two low muted taps) from four
+takes of each, and accepted one proposal for each of the other eight.
+
+- **The proof is stronger.** `ToneGenerator.startTone` said only that a tone was asked for. `AlarmCueSpeaker` holds the
+  whole sound in a static `AudioTrack` on the alarm usage, and the start cue is true only when the track's playback
+  position reached the sound's end. A track that was made and never ran opens no microphone.
+- **A new cue cuts off the last.** The press that wakes a sleeping button lands about 100 ms into the "connected" cue,
+  which now rings for 0.55 s and would otherwise be recorded at the start of the burst.
+- **WAV, not Ogg.** 24 kHz mono, 16-bit, 250 KB in all. No decoder sits between a press and its tone, and none can fail
+  there. A build without the button drops the files with the code that names them.
+- **The start cue stays within 0.2 s**, because the microphone waits for it (`PttCuePlayerTest`).
