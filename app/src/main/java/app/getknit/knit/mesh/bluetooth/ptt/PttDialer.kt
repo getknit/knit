@@ -86,6 +86,12 @@ internal sealed interface PttDialEnd {
 
     data object AdapterOff : PttDialEnd
 
+    /**
+     * The stack took the puck's connection and dropped it with its 8-entry GATT table full (`AclDropWatch`): a background
+     * registration it dropped is dead, and no callback says so. The address is fine, and so is the puck.
+     */
+    data object DroppedByStack : PttDialEnd
+
     /** `connectGatt` handed back no client. */
     data object NotStarted : PttDialEnd
 
@@ -155,6 +161,12 @@ internal interface PttDialer {
         device: PttDeviceRef,
         windowMs: Long,
     ): PttSight
+
+    /** Follows the ACL edges of [address], the armed puck's, until told another or null. */
+    fun watch(address: String?)
+
+    /** A run of drops is over: lets the wake lock its first edge took go, and lets the next run take one. */
+    fun dropRunOver()
 
     /** Closes every client this dialer has open or in flight, synchronously: the disarm and `onDestroy` path. */
     fun closeAll()

@@ -22,7 +22,37 @@ class PttLinkPolicyTest {
         failures: Int = 0,
         absent: Int = 0,
         fast: Int = 0,
-    ) = PttLinkPolicy.after(end, mode, elapsedMs, failures, absent, fast)
+        drops: Int = 0,
+    ) = PttLinkPolicy.after(end, mode, elapsedMs, failures, absent, fast, drops)
+
+    @Test
+    fun aDropMovesNoOtherStreakAndWaitsLongerPerDropInItsRun() {
+        assertEquals(
+            Step.Retry(PttDialMode.BACKGROUND, 1_000L, failures = 3, serviceAbsent = 1, fastRefusals = 1),
+            after(PttDialEnd.DroppedByStack, PttDialMode.DIRECT, failures = 3, absent = 1, fast = 1, drops = 1),
+        )
+        val waits = (1..7).map { PttLinkPolicy.dropWaitMs(it) }
+        assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L), waits)
+    }
+
+    @Test
+    fun aRunOfDropsEndsAfterAMinuteWithoutOne() {
+        val run = PttDropRun()
+        assertEquals(1, run.onDrop(5_000))
+        assertEquals(2, run.onDrop(64_999))
+        assertEquals("a minute since the last one", 1, run.onDrop(124_999))
+        run.reset()
+        assertEquals(1, run.onDrop(125_000))
+    }
+
+    @Test
+    fun theWakeLockIsTakenOncePerRun() {
+        val wake = PttWakeOnce()
+        assertEquals(listOf(true, false, false), listOf(100_000L, 103_000L, 150_000L).map(wake::take))
+        wake.over()
+        assertEquals("the run ended in a link or a freed slot", listOf(true, false), listOf(151_000L, 152_000L).map(wake::take))
+        assertEquals("or with a minute of quiet", true, wake.take(212_000L))
+    }
 
     @Test
     fun aWindowThatRanOutRegistersInTheBackgroundAtOnce() {

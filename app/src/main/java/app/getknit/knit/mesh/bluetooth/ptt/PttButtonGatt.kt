@@ -11,9 +11,12 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import app.getknit.knit.mesh.bluetooth.AclDropWatch
 import app.getknit.knit.mesh.bluetooth.BleConnectArbiter
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.BoardGatt
 import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.lora.BondState
@@ -36,6 +39,7 @@ internal fun pttButtonLink(
     context: Context,
     arbiter: BleConnectArbiter,
     scope: CoroutineScope,
+    slots: BleSlotReserve,
     clock: () -> Long = SystemClock::elapsedRealtime,
 ): PttLinkSession =
     PttLinkSession(
@@ -43,6 +47,7 @@ internal fun pttButtonLink(
         scope = scope,
         clock = clock,
         sdkInt = Build.VERSION.SDK_INT,
+        slots = slots,
         log = { Log.i(TAG, it) },
     )
 
@@ -69,6 +74,8 @@ private const val TAG = "PttButton"
  * - **Bonds.** Nothing here bonds. A puck armed bonded must still be bonded at every connect, else it is
  *   [PttDialEnd.NeedsPairing] before any op (the security design pass: an unbonded link to an address that was bonded is
  *   a clone or a puck that lost its keys).
+ * - **Drops.** The armed puck's ACL edges feed an [AclDropWatch] ([watch]), so a connection the stack drops with its GATT
+ *   table full ends the dial; the first edge of a run also takes a [WAKE_MS] wake lock ([PttWakeOnce]).
  */
 @SuppressLint("MissingPermission")
 internal class PttButtonGatt(
@@ -79,6 +86,16 @@ internal class PttButtonGatt(
     private val core = BoardGatt(context, arbiter, SPEC)
     private val elapsedWait = ElapsedWait(clock)
     private val live: MutableSet<ButtonChannel> = ConcurrentHashMap.newKeySet()
+    private val drops = AclDropWatch(clock, awake = SystemClock::uptimeMillis)
+    private val wakeOnce = PttWakeOnce()
+    private val wakeLock =
+        context
+            .getSystemService(PowerManager::class.java)
+            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_TAG)
+            ?.apply { setReferenceCounted(false) }
+
+    // Written under the session's lock (arm and disarm).
+    private var edges: AutoCloseable? = null
 
     override val adapterOn: StateFlow<Boolean> = core.adapterOn
     override val adapterOnEdges: StateFlow<Long> = core.adapterOnEdges
@@ -92,6 +109,26 @@ internal class PttButtonGatt(
         ) {
             false
         }
+
+    override fun watch(address: String?) {
+        edges?.close()
+        edges =
+            address?.let {
+                core.watchAcl(it) { up ->
+                    val taken = drops.edge(up)
+                    if (taken == AclDropWatch.Edge.EVIDENCE && wakeOnce.take(clock())) {
+                        val _ = runCatching { wakeLock?.acquire(WAKE_MS) }
+                    }
+                    Log.i(TAG, "ptt ${PttLinkPolicy.tail(it)} acl ${if (up) "up" else "down"} (${taken.name.lowercase()})")
+                }
+            }
+        if (address == null) dropRunOver()
+    }
+
+    override fun dropRunOver() {
+        wakeOnce.over()
+        val _ = runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+    }
 
     override fun closeAll() {
         live.toList().forEach { it.close() }
@@ -123,6 +160,7 @@ internal class PttButtonGatt(
                 timeoutMs = request.windowMs,
                 channel = { link -> ButtonChannel(link, inbox).also { live += it } },
                 outcomes = OUTCOMES,
+                drops = drops,
             ) { channel ->
                 onConnected()
                 val hold = held ?: core.hold(ARBITER_TAG)
@@ -385,6 +423,10 @@ internal class PttButtonGatt(
     private companion object {
         const val ARBITER_TAG = "ptt-dial"
 
+        // The most a drop, the mesh's answer and the next registration take; the lock is let go sooner when they are done.
+        const val WAKE_MS = 30_000L
+        const val WAKE_TAG = "knit:ptt-drop"
+
         const val DISCOVER_TIMEOUT_MS = 10_000L
         const val SUBSCRIBE_TIMEOUT_MS = 5_000L
         const val READ_TIMEOUT_MS = 3_000L
@@ -422,6 +464,8 @@ internal class PttButtonGatt(
                 override val timedOut: PttDialEnd = PttDialEnd.TimedOut
 
                 override val adapterOff: PttDialEnd = PttDialEnd.AdapterOff
+
+                override val droppedByStack: PttDialEnd = PttDialEnd.DroppedByStack
 
                 override fun keepsOpen(result: PttDialEnd): Boolean = result is PttDialEnd.Opened
             }

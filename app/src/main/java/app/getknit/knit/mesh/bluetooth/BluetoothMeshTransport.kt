@@ -199,6 +199,10 @@ class BluetoothMeshTransport internal constructor(
     // What Android 10/11 checks before a scan may hear anything (GitHub #72): the Location switch and the fine-location
     // app-op, read through [scanAccess] on API 29-30 only. Never blocked by default (a test, a build that wires none).
     scanLocation: ScanLocationGate = ScanLocationGate.NEVER_BLOCKED,
+    // Where the push-to-talk button asks for one of our connections (ADR 2026-12.9f2t), and the peers whose link never
+    // goes for it: those in a call or a walkie session, and the button's own conversation. Shared Koin singleton.
+    private val slots: BleSlotReserve = BleSlotReserve(SystemClock::elapsedRealtime),
+    private val slotSpares: suspend () -> Set<String> = { emptySet() },
 ) : MeshTransport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
@@ -719,6 +723,12 @@ class BluetoothMeshTransport internal constructor(
     // peer can't pin Boost. [scanFloored] tracks the last-logged tier so a change logs exactly once.
     @Volatile private var foreignReachable: Set<String> = emptySet()
 
+    // Every peer another short-range plane of this phone sees, ours to dial or not: what [answerSlotAsk] chooses on.
+    @Volatile private var seenElsewhere: Set<String> = emptySet()
+
+    // When a link young now may go for the push-to-talk button, on the elapsed clock: the connect loop's wake for it.
+    @Volatile private var slotRipeAt: Long? = null
+
     @Volatile private var chase = ScanDemandPolicy.ChaseState()
 
     @Volatile private var scanFloored: Boolean? = null
@@ -757,6 +767,7 @@ class BluetoothMeshTransport internal constructor(
     private var visibleJob: Job? = null
     private var sideJob: Job? = null
     private var capJob: Job? = null
+    private var slotJob: Job? = null
     private var phyJob: Job? = null
     private var advertJob: Job? = null
     private var silenceJob: Job? = null
@@ -991,6 +1002,8 @@ class BluetoothMeshTransport internal constructor(
                     wake()
                 }
             }
+        // A drop of the button's, or its disarm: both move what the loops may dial and scan for.
+        slotJob = scope.launch { slots.hold.drop(1).collect { wake() } }
         phyJob = scope.launch { phyMode.distinctUntilChanged().collect { applyPhyMode(it) } }
         CodedPhyDiag.status = ::codedPhyStatus
         CodedPhyDiag.setTxPower = ::setCodedTxPower
@@ -1119,7 +1132,7 @@ class BluetoothMeshTransport internal constructor(
 
     /** Every loop and collector [raise] launched, cancelled at [stop] (the side scan's with the side channel, after). */
     private fun cancelSessionJobs() {
-        listOf(scanJob, connectJob, cueJob, awareJob, powerJob, diagJob, audioJob, arbiterJob, visibleJob, capJob, phyJob)
+        listOf(scanJob, connectJob, cueJob, awareJob, powerJob, diagJob, audioJob, arbiterJob, visibleJob, capJob, slotJob, phyJob)
             .forEach { it?.cancel() }
         listOf(advertJob, silenceJob, rotationJob, blindJob, paceJob).forEach { it?.cancel() }
     }
@@ -1159,6 +1172,7 @@ class BluetoothMeshTransport internal constructor(
     }
 
     override fun onForeignReachable(peers: Set<String>) {
+        seenElsewhere = peers
         // Only chase peers we'd initiate to (larger id initiates); a larger-id foreign peer connects to us via
         // our always-on advert, so scanning harder for it wouldn't help. Guard localNodeId until start() sets it.
         val initiable = if (::localNodeId.isInitialized) DialPlan.initiable(localNodeId, mine(), peers) else emptySet()
@@ -2722,13 +2736,15 @@ class BluetoothMeshTransport internal constructor(
 
     /**
      * One round of [orphans] (#142): an ACL a closed channel left up past the grace is released by a fresh [armAcl], and
-     * each orphan is logged and recorded in the field log once. Runs on [diagLoop]'s minute, whose wait stretches while
+     * each orphan is logged and recorded in the field log once. Runs on [diagLoop]'s minute, and once for each ask of the
+     * push-to-talk button's ([answerSlotAsk]); the minute's wait stretches while
      * the CPU sleeps: a release is the net under the arms, and no relink waits on it. An address a live link or a dial in
      * flight uses is left alone, at the tick and again at the attach ([releasable]), so a release never lands on an ACL
-     * our own L2CAP connect is opening.
+     * our own L2CAP connect is opening. Returns the addresses released.
      */
-    private fun checkOrphans() {
+    private fun checkOrphans(): Set<String> {
         val busy = linkAddresses.values.toSet() + dialingAddresses()
+        val released = HashSet<String>()
         orphans.check(elapsed(), busy, LinkTuneDiag.aclArm).forEach { action ->
             when (action) {
                 is OrphanAclPolicy.Release -> {
@@ -2738,6 +2754,7 @@ class BluetoothMeshTransport internal constructor(
                             "(link ended ${action.endedAgoMs}ms ago)",
                     )
                     val address = action.address
+                    released += address
                     // Read again at the attach, not only at the tick: a dial of ours may have started on it since.
                     armAcl(action.device, action.nodeId, isLive = { releasable(address) }, AclArm.RELEASE, action.token)
                 }
@@ -2755,6 +2772,7 @@ class BluetoothMeshTransport internal constructor(
                 }
             }
         }
+        return released
     }
 
     /**
@@ -3206,6 +3224,7 @@ class BluetoothMeshTransport internal constructor(
         val held = rangeHunt.wanted(now, inUse(power), tuning.fastHoldMs, tuning.huntInUseHoldMs) + codedPace.wanted(now)
         val linkSnaps = linkSnapshots(links.values, snaps, now)
         val config = promotionConfig()
+        val full = slotsFull()
         var started = false
         snaps.filter { it.nodeId in far }.forEach { snap ->
             val id = snap.nodeId
@@ -3217,7 +3236,7 @@ class BluetoothMeshTransport internal constructor(
                     linked = id in links.keys || id in inflight,
                     held = id in held,
                     backingOff = id in backoff,
-                    promotes = dialsBack && DialPlan.promotes(snap, linkSnaps, backoff, config),
+                    promotes = dialsBack && !full && DialPlan.promotes(snap, linkSnaps, backoff, config),
                 )
             val action =
                 CodedPhyPolicy.coldHunt(localNodeId, sighting, codedOn = true, lowPower = lowPower, tuning = tuning, dialsBack = dialsBack)
@@ -3516,7 +3535,9 @@ class BluetoothMeshTransport internal constructor(
             )
         val audio = audioMonitor.state.value
         val audioFloors = audio.contends && BtAudioPolicy.floors(audio, links.size, lostUnderCall(huntedNow(now), now))
-        val floor = audioFloors || demand == ScanDemandPolicy.Demand.Floor
+        // At the budget reserved for the push-to-talk button no sighting is dialed, so none is worth a boost.
+        val reserved = links.isNotEmpty() && slotsFull()
+        val floor = audioFloors || reserved || demand == ScanDemandPolicy.Demand.Floor
         if (scanFloored != floor) {
             scanFloored = floor
             val reason = if (audioFloors) BtAudioPolicy.label(audio) else "settled"
@@ -3891,6 +3912,7 @@ class BluetoothMeshTransport internal constructor(
     ) {
         val address = device.address
         if (!::localNodeId.isInitialized) return
+        if (slots.hushed() || slotsFull()) return // a read is a connection too, and the button waits for one
         if (!DialPlan.mayReadGatt(address, linkAddresses.values, arbiter.busy.value) { inFlightSnapshot().isNotEmpty() }) return
         val now = elapsed()
         logGattBudget(gattPayloads.budgetSpent(now))
@@ -3906,6 +3928,7 @@ class BluetoothMeshTransport internal constructor(
                         if (it is CancellationException) throw it
                         BleGattPayloadReader.Result(GattPayloads.Outcome.Failed, "error: ${it.message}")
                     }
+                noteOwnEnd(address, result.connected)
                 gattPayloads.finish(address, result.outcome, elapsed())
                 // A read that ended after stop() began sights nothing: presence was cleared, and the next session starts empty.
                 if (!fence.admits) return@launch
@@ -3993,7 +4016,7 @@ class BluetoothMeshTransport internal constructor(
                 links::get,
             ) {
                 backingOff(it, form.blinded)
-            }
+            } && !slotsFull()
     }
 
     /** Whether [form], heard at [address], is a tag and address a held dial of ours reached: [DialKeys.dialHeld] with no snapshot. */
@@ -4024,7 +4047,10 @@ class BluetoothMeshTransport internal constructor(
 
     private suspend fun connectLoop() {
         while (scope.isActive) {
-            if (adapter?.isEnabled == true) driveConnections()
+            if (adapter?.isEnabled == true) {
+                answerSlotAsk()
+                driveConnections()
+            }
             // Every event that can change a promotion decision pokes healSignal (a sighting, a link up or down,
             // a failed connect, power, the adapter, heal()). The one thing nothing signals is a backed-off peer
             // becoming eligible again, so the wait runs to the earliest backoff deadline — never a flat 5 s
@@ -4043,7 +4069,9 @@ class BluetoothMeshTransport internal constructor(
         val lonelyDue = lonelyDialDueMs(snaps)?.let { now + it }
         // So does the ordinary dial, for the same reason: a candidate's dwell ripens between scan windows (ADR 2026-10.pj9w).
         val ripeDue = ordinaryDialDueMs(snaps, now)?.let { now + it }
-        val nextDue = listOfNotNull(backoffDue, lonelyDue, ripeDue).minOrNull()
+        // And what the push-to-talk button holds back: the hush and the ask run out, and a link grows old enough to go.
+        val slotDue = slots.msUntilDue()?.let { now + it }
+        val nextDue = listOfNotNull(backoffDue, lonelyDue, ripeDue, slotDue, slotRipeAt?.takeIf { it > now }).minOrNull()
         return ConnectBackoffPolicy.nextDueWaitMs(now, nextDue, CONNECT_WAIT_MIN_MS, CONNECT_WAIT_MAX_MS)
     }
 
@@ -4052,11 +4080,17 @@ class BluetoothMeshTransport internal constructor(
      * dial ([dialTarget], as [lonelyCandidates] reads it). One with none would win a promotion `initiateTo` then drops, and
      * at the budget that promotion evicts a held link for nothing: a tag whose address a timed-out dial forgot (#309), or
      * a peer heard on Coded alone once the Coded mode goes off, stays in presence's linger with none.
+     *
+     * None while the push-to-talk button hushes new dials, nor while the mesh is at the budget reserved for it: a swap
+     * would dial into the button's entry before the link it evicts has left its own, and could evict a peer the button
+     * spares. A link that ends reopens its place, to the peer given up too.
      */
-    private fun ordinaryCandidates(snaps: List<BlePresenceTracker.Snapshot>): List<BlePresenceTracker.Snapshot> =
-        DialPlan
+    private fun ordinaryCandidates(snaps: List<BlePresenceTracker.Snapshot>): List<BlePresenceTracker.Snapshot> {
+        if (slots.hushed() || slotsFull()) return emptyList()
+        return DialPlan
             .ordinaryCandidates(mine(), snaps, links.keys, inFlightPeers(), dialHeld(), provenLinks(), links::get)
             .filter { dialTarget(it) != null }
+    }
 
     private fun ordinaryDialDueMs(
         snaps: List<BlePresenceTracker.Snapshot>,
@@ -4068,17 +4102,30 @@ class BluetoothMeshTransport internal constructor(
             PromotionPolicy.msUntilDue(ordinaryCandidates(snaps), activeBackoff(now, snaps), promotionConfig())
         }
 
-    /** The promotion tunables, with the debug link cap (if any) as the budget. */
-    private fun promotionConfig() = PromotionConfig(maxLinks = debugCap ?: PromotionConfig.DEFAULT_MAX_LINKS)
+    /** The promotion tunables, with the cap in force (if any) as the budget. */
+    private fun promotionConfig() = PromotionConfig(maxLinks = effectiveCap() ?: PromotionConfig.DEFAULT_MAX_LINKS)
+
+    /**
+     * The link cap in force: the debug one or the one reserved for the push-to-talk button, the lower of the two; null,
+     * always, with neither. Read by the promotion, by its bound on dials in flight and by the admission.
+     */
+    private fun effectiveCap(): Int? = slots.cap(debugCap)
+
+    private fun slotsUsed(): Int = links.size + inFlightSnapshot().size
+
+    /** Whether the mesh is at the budget reserved for the push-to-talk button. */
+    private fun slotsFull(): Boolean = slots.full(debugCap, ::slotsUsed)
 
     /**
      * The sighted peers [LonelyDialPolicy] may pick from: dialable at all (device and PSM known), not linked, with the
      * ordinary backoff read without [driveConnections]' prune. The policy applies the id order and the other gates.
      */
-    private fun lonelyCandidates(snaps: List<BlePresenceTracker.Snapshot>): List<LonelyDialPolicy.Candidate> =
-        DialPlan.lonelyCandidates(snaps, links.keys, activeBackoff(elapsed(), snaps), provenLinks(), links::get) {
+    private fun lonelyCandidates(snaps: List<BlePresenceTracker.Snapshot>): List<LonelyDialPolicy.Candidate> {
+        if (slots.hushed()) return emptyList()
+        return DialPlan.lonelyCandidates(snaps, links.keys, activeBackoff(elapsed(), snaps), provenLinks(), links::get) {
             dialTarget(it) != null
         }
+    }
 
     /**
      * The address a dial to [snap]'s peer goes to, and whether it is the Coded one: a peer heard on Coded alone is
@@ -4180,6 +4227,122 @@ class BluetoothMeshTransport internal constructor(
         }
     }
 
+    /**
+     * Answers the push-to-talk button's ask for a connection (ADR 2026-12.9f2t): an entry our own dial or read gives back
+     * ([noteOwnEnd]), else an orphan ACL released, else one link closed ([SlotShedPolicy]) and the budget kept a link
+     * smaller until the disarm. Decided only with no dial and no GATT read running, which the hush brings about, and none
+     * of their ACLs awaited; their ends wake this loop.
+     */
+    private suspend fun answerSlotAsk() {
+        slotRipeAt = null
+        if (slots.lapsed()) Log.i(TAG, "bt slot ask lapsed links=${links.size}")
+        val ask = slots.pendingAsk() ?: return
+        var held = emptyMap<String, FramedLink>()
+        val choice =
+            SlotShedPolicy.answer(
+                connecting = inFlightSnapshot().isNotEmpty() || gattPayloads.current != null || slots.awaiting(),
+                orphansTried = ask.orphansTried,
+                fromOrphans = ::slotFromOrphans,
+                spares = ::sparedForSlot,
+                links = {
+                    held = links.values.associateBy { it.nodeId }
+                    heldForSlot(held)
+                },
+            )
+        when (choice) {
+            SlotShedPolicy.Choice.None -> {}
+
+            is SlotShedPolicy.Choice.Wait -> {
+                slotRipeAt = elapsed() + choice.ms // from here: reading the spared peers suspends
+            }
+
+            is SlotShedPolicy.Choice.Shed -> {
+                held[choice.link.nodeId]?.let { shedForSlot(it, choice.link, held.size) }
+            }
+        }
+    }
+
+    /** Whether an orphan ACL was there to release: an entry that costs the mesh no link. */
+    private fun slotFromOrphans(): Boolean {
+        slots.onOrphansTried()
+        val released = checkOrphans()
+        if (released.isEmpty()) return false
+        Log.i(TAG, "bt slot from orphans $released")
+        slots.awaitDown(released)?.let(::awaitSlotFreed)
+        return true
+    }
+
+    /**
+     * A connection of our own to [address] ended short of a link. If it was [connected] it held one of the table's entries,
+     * and if the push-to-talk button is asking, that may be the one it lacked: the answer waits for its ACL. Called before
+     * the dial or the read is let go, so the loop never sees neither.
+     */
+    private fun noteOwnEnd(
+        address: String,
+        connected: Boolean,
+    ) {
+        if (!connected) return
+        slots.awaitDown(setOf(address))?.let {
+            Log.i(TAG, "bt slot waits for our own $address")
+            awaitSlotFreed(it)
+        }
+    }
+
+    /** What [SlotShedPolicy] chooses on, for each of [held]. */
+    private fun heldForSlot(held: Map<String, FramedLink>): List<SlotShedPolicy.Held> {
+        val now = elapsed()
+        return linkSnapshots(held.values, presence.snapshots(now), now).mapNotNull { snap ->
+            val fl = held[snap.nodeId] ?: return@mapNotNull null
+            SlotShedPolicy.Held(
+                nodeId = snap.nodeId,
+                score = snap.smoothedRssi,
+                ageMs = snap.ageMs,
+                busy = fl.busy,
+                doorbell = DoorbellPolicy.serves(fl.peer.capabilities),
+                elsewhere = snap.nodeId in seenElsewhere,
+            )
+        }
+    }
+
+    /** Closes [fl], one of [count] links, for the button, unless a disarm came first. */
+    private fun shedForSlot(
+        fl: FramedLink,
+        link: SlotShedPolicy.Held,
+        count: Int,
+    ) {
+        val overdue = slots.onShed(linkAddresses[fl], links = count) ?: return
+        Log.i(TAG, "bt slot shed ${fl.nodeId} elsewhere=${link.elsewhere} cap=${effectiveCap()}")
+        evict(fl, link.score)
+        awaitSlotFreed(overdue)
+    }
+
+    /** The peers whose link never goes for the button, or null when they could not be read: then none goes. */
+    private suspend fun sparedForSlot(): Set<String>? =
+        runCatching { elapsedWait.runWithin(SLOT_SPARES_MS) { slotSpares() } }
+            .getOrElse {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "bt slot spares unread: ${it.message}")
+                null
+            }
+
+    /** The edge [aclEdgeReceiver] waits for may be lost, or the transport stopped: on the app's scope, which outlives it. */
+    private fun awaitSlotFreed(overdue: Long) {
+        scope.launch {
+            elapsedWait.sleep(BleSlotReserve.FREED_OVERDUE_MS)
+            if (slots.onOverdue(overdue)) Log.i(TAG, "bt slot freed (overdue)")
+            wake() // or not freed: the ask goes on to a link
+        }
+    }
+
+    /** Closes [fl] to make room, [score] being what it was chosen on. */
+    private fun evict(
+        fl: FramedLink,
+        score: Double?,
+    ) {
+        Log.i(TAG, "bt evicting ${fl.nodeId} (score=${score?.toInt()} doorbell=${DoorbellPolicy.serves(fl.peer.capabilities)})")
+        val _ = teardownLink(fl.nodeId, "evicted", only = fl)
+    }
+
     private fun driveConnections() {
         val now = elapsed()
         val snaps = presence.snapshots(now)
@@ -4205,21 +4368,19 @@ class BluetoothMeshTransport internal constructor(
                 ConnectBackoffs.active(backoffs, now)
             }
         val backoff = DialKeys.backedOff(snaps, active, ::dialKeyOf)
-        val cap = debugCap
+        val cap = effectiveCap()
         val config = promotionConfig()
         val ordinary = PromotionPolicy.decide(candidates, linkSnaps, backoff, config)
         // Alone past the window: one larger-id peer too, which the responder admits unless it has sighted us (hj4a).
         val lonely = LonelyDialPolicy.pick(mine(), links.size, aloneForMs(), lonelyCandidates(snaps), lonelyDialInFlight(), config)
-        // Under a debug cap, a dial still in flight holds a slot too, so back-to-back ticks can't overshoot it.
+        // Under a cap, a dial still in flight holds a slot too, so back-to-back ticks can't overshoot it.
         val decision = DialPlan.decision(ordinary, lonely, cap, linkSnaps.size) { inFlightSnapshot().size }
         if (decision.promote.isNotEmpty() || decision.evict.isNotEmpty()) {
             Log.i(TAG, BtLines.promote(decision.promote, decision.evict, backoff, audioMonitor.state.value))
         }
         decision.evict.forEach { id ->
             val fl = scored[id] ?: return@forEach
-            val score = linkSnaps.firstOrNull { it.nodeId == id }?.smoothedRssi?.toInt()
-            Log.i(TAG, "bt evicting $id (score=$score doorbell=${DoorbellPolicy.serves(fl.peer.capabilities)})")
-            teardownLink(id, "evicted", only = fl)
+            evict(fl, linkSnaps.firstOrNull { it.nodeId == id }?.smoothedRssi)
         }
         // A GATT read is a connection too; a dial waits for it (the read's end wakes this loop), as a read waits for a dial.
         // Said before the gate, so no read starts between the end of the one in flight and the next pass (#154).
@@ -4317,6 +4478,8 @@ class BluetoothMeshTransport internal constructor(
             watchdog.cancel()
             if (connectErr != null) {
                 val _ = runCatching { socket.close() }
+                // Refused its channel, a dial still had its ACL, and with it an entry.
+                noteOwnEnd(device.address, connected = orphans.aclUp(device.address))
                 failConnect(dialKey, ConnectFailClassifier.classify(connectErr), startedAt, connectErr, device, dial = dial)
                 return@launch armUnlinked(device, named) // only if its ACL came up: a refused channel
             }
@@ -4334,6 +4497,7 @@ class BluetoothMeshTransport internal constructor(
                 link.close()
                 noteRefusedDial(session, dialed, device.address, key, sealed)
                 val cause = refusal ?: IllegalStateException("handshake")
+                noteOwnEnd(device.address, connected = true)
                 failConnect(dialKey, ConnectFailReason.HANDSHAKE, startedAt, cause, dial = dial)
                 return@launch armUnlinked(device, named) // a channel that never became a link: a refusal, a failed proof (#142)
             }
@@ -4979,7 +5143,7 @@ class BluetoothMeshTransport internal constructor(
         val admitSighted = CodedPhyPolicy.sightedForAdmission(snap, codedOn())
         val held = links[clientNodeId]
         val heldAgeMs = held?.let { elapsed() - it.linkStartedAt }
-        val atCap = debugCap?.let { links.size + inFlightSnapshot().size >= it } ?: false
+        val atCap = effectiveCap()?.let { slotsUsed() >= it } ?: false
         // A doorbell dialer (an iPhone) counts as sighted only if heard within 12 s: backgrounded, it is unheard while
         // the linger still holds it (interop audit AND-3). The HELLO's bit is taken only with our own evidence behind it,
         // so a claimed id can't pull a sighted Android peer into the unsighted rows. Logged for a claim alone.
@@ -5970,6 +6134,8 @@ class BluetoothMeshTransport internal constructor(
                     orphans.onAcl(device.address, up, elapsed())
                     // A live link's own address went down: probe it (#203), never close on this alone.
                     if (!up) linkAddresses.filterValues { it == device.address }.keys.forEach { onLinkEdge(it, "acl down") }
+                    if (!up && slots.onAclDown(device.address)) Log.i(TAG, "bt slot freed ${device.address}")
+                    if (up && slots.onAclUp(device.address)) Log.i(TAG, "bt slot shed peer's acl is back ${device.address}")
                 }
                 Log.d(
                     TAG,
@@ -6193,7 +6359,7 @@ class BluetoothMeshTransport internal constructor(
             audioMonitor.refresh() // re-evaluate audio vs live AudioManager state (the playing edge can be missed)
             // R8 strips the Log.d in release, not the string this builds under the lock: debug only.
             if (BuildConfig.DEBUG) logState()
-            checkOrphans() // every build: the net under the ACL arm (#142)
+            val _ = checkOrphans() // every build: the net under the ACL arm (#142)
             // Not debug-gated: a release-shaped `-PbleCodedPhy=true` build is walked too.
             if (codedOn()) logCodedHeard() else codedTallies.clear()
         }
@@ -6325,6 +6491,9 @@ class BluetoothMeshTransport internal constructor(
         // cadence.
         private const val CONNECT_PAUSE_WAIT_MS = CodedPhyPolicy.CODED_CONNECT_TIMEOUT_MS + 3_000L
         private const val ADAPTER_OFF_WAIT_MS = 60_000L
+
+        // How long the connect loop waits for the peers the button spares (a settings and a group read).
+        private const val SLOT_SPARES_MS = 2_000L
 
         // [codedKeeper] has no net of its own: the presence turns are it, so its period never comes due.
         private const val NO_NET_MS = Long.MAX_VALUE / 2

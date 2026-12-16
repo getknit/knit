@@ -12,7 +12,10 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -103,13 +106,18 @@ class BoardGattConnectTest {
 
         override val adapterOff = "adapter-off"
 
+        override val droppedByStack = "dropped"
+
         override fun keepsOpen(result: String) = result == OPEN
     }
 
     private var channel: Channel? = null
 
+    private fun TestScope.watch() = AclDropWatch({ testScheduler.currentTime }, awake = { testScheduler.currentTime })
+
     private suspend fun connect(
         device: BluetoothDevice,
+        drops: AclDropWatch? = null,
         setup: suspend (Channel) -> String = { OPEN },
     ): String =
         core.connect(
@@ -118,6 +126,7 @@ class BoardGattConnectTest {
             timeoutMs = TIMEOUT_MS,
             channel = { link -> Channel(link).also { channel = it } },
             outcomes = Words,
+            drops = drops,
             setup = setup,
         )
 
@@ -225,6 +234,88 @@ class BoardGattConnectTest {
             ch.link.callback.onCharacteristicRead(gatt, characteristic, byteArrayOf(7), 5)
             assertEquals(listOf(uuid to listOf<Byte>(1, 0)), ch.reads)
             dial.cancel()
+        }
+
+    @Test
+    fun aRefusalWhoseEdgeTrailsItIsADrop() =
+        runTest {
+            val drops = watch()
+            val dial = async { connect(device(BluetoothProfile.STATE_DISCONNECTED, status = 133), drops) }
+            runCurrent()
+            assertTrue("the verdict is held for the edge", dial.isActive)
+            advanceTimeBy(27)
+            drops.edge(up = false)
+            assertEquals("dropped", dial.await())
+            verify(exactly = 1) { gatt.close() }
+        }
+
+    @Test
+    fun aRefusalWithNoEdgeStaysARefusal() =
+        runTest {
+            val drops = watch()
+            assertEquals("refused 133", connect(device(BluetoothProfile.STATE_DISCONNECTED, status = 133), drops))
+        }
+
+    @Test
+    fun aDropTheStackNeverReportedEndsTheWait() =
+        runTest {
+            val drops = watch()
+            val dial = async { connect(device(), drops) }
+            runCurrent()
+            drops.edge(up = false)
+            assertEquals("dropped", dial.await())
+            assertEquals(AclDropWatch.GRACE_MS, testScheduler.currentTime)
+            verify(exactly = 1) { gatt.close() }
+        }
+
+    @Test
+    fun anEdgeFromAStackGoingDownIsTheAdapters() =
+        runTest {
+            val drops = watch()
+            val dial = async { connect(device(), drops) }
+            runCurrent()
+            drops.edge(up = false)
+            every { adapter.isEnabled } returns false // its broadcast has not come yet
+            assertEquals("adapter-off", dial.await())
+        }
+
+    @Test
+    fun aConnectInsideTheGraceIsALink() =
+        runTest {
+            val drops = watch()
+            val dial = async { connect(device(), drops) }
+            runCurrent()
+            drops.edge(up = true)
+            advanceTimeBy(AclDropWatch.GRACE_MS - 1)
+            checkNotNull(channel).link.callback.onConnectionStateChange(gatt, BluetoothGatt.GATT_SUCCESS, BluetoothProfile.STATE_CONNECTED)
+            assertEquals(OPEN, dial.await())
+        }
+
+    @Test
+    fun aClosedLinksTrailingDisconnectIsNotTheNextDialsDrop() =
+        runTest {
+            // The button's ordinary sleep: no edge up was heard, so only the connect says there was an ACL to come down.
+            val drops = watch()
+            assertEquals(OPEN, connect(device(BluetoothProfile.STATE_CONNECTED), drops))
+            checkNotNull(channel).close()
+            val next = launch { connect(device(), drops) }
+            runCurrent()
+            advanceTimeBy(535)
+            assertEquals(AclDropWatch.Edge.SWALLOWED, drops.edge(up = false))
+            advanceTimeBy(AclDropWatch.GRACE_MS + 1)
+            assertTrue("the registration stands", next.isActive)
+            next.cancel()
+        }
+
+    @Test
+    fun aDisconnectHeardWhileTheLinkClosesIsItsOwn() =
+        runTest {
+            val drops = watch()
+            assertEquals(OPEN, connect(device(BluetoothProfile.STATE_CONNECTED), drops))
+            var heard: AclDropWatch.Edge? = null
+            every { gatt.disconnect() } answers { heard = drops.edge(up = false) }
+            checkNotNull(channel).close()
+            assertEquals(AclDropWatch.Edge.SWALLOWED, heard)
         }
 
     @Test

@@ -70,6 +70,7 @@ import app.getknit.knit.mesh.StoreDigest
 import app.getknit.knit.mesh.SwitchableTransport
 import app.getknit.knit.mesh.bluetooth.BleConnectArbiter
 import app.getknit.knit.mesh.bluetooth.BleSideChannel
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.BluetoothMeshTransport
 import app.getknit.knit.mesh.bluetooth.CodedPhyMode
 import app.getknit.knit.mesh.bluetooth.meshcore.MeshcoreGatt
@@ -199,6 +200,8 @@ val meshModule =
         single { AppVisibility() }
         // Lets the Meshtastic board GATT dial pause the mesh BLE scan for its connect window (shared singleton).
         single { BleConnectArbiter() }
+        // Where an armed push-to-talk button asks the mesh for one of its Bluetooth connections (ADR 2026-12.9f2t).
+        single { BleSlotReserve(SystemClock::elapsedRealtime) }
         // Low-power mode's switch, and Battery Saver, which PowerMonitor writes and only low-power mode reads (ADR
         // 2026-10.d44b).
         single { LowPowerSwitch(get()) }
@@ -341,6 +344,8 @@ val meshModule =
                                     // Android 10/11's location gate on scans (GitHub #72): read on API 29-30 only, by the
                                     // transport; the switch and the app-op, never a position.
                                     scanLocation = AndroidScanLocationGate(ctx),
+                                    slots = get(),
+                                    slotSpares = pttSlotSpares(),
                                 )
                             bluetooth = bt
                             add(bt)

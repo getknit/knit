@@ -4,10 +4,16 @@ import android.media.AudioManager
 import android.os.Build
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.call.CallControl
+import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
+import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.WalkiePolicy
+import app.getknit.knit.data.GroupRepository
+import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.settings.PttPreferenceStore
+import app.getknit.knit.data.settings.PttTargetKind
 import app.getknit.knit.mesh.bluetooth.BleConnectArbiter
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.ptt.pttButtonLink
 import app.getknit.knit.ptt.PttButtonLink
 import app.getknit.knit.ptt.PttCuePlayer
@@ -17,6 +23,7 @@ import app.getknit.knit.ptt.PttWalkie
 import app.getknit.knit.ui.call.WalkieTalk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.Module
 import org.koin.core.scope.Scope
@@ -34,7 +41,7 @@ private fun pttGraph(): Module =
         // The button's link (the Bluetooth plane's, one per process: its BoardGatt holds an adapter receiver for life),
         // which a debug build wraps so the bridge can press a button nobody holds (src/debug only).
         single<PttButtonLink> {
-            pttLinkForBuild(pttButtonLink(androidContext(), get<BleConnectArbiter>(), get<CoroutineScope>()))
+            pttLinkForBuild(pttButtonLink(androidContext(), get<BleConnectArbiter>(), get<CoroutineScope>(), get<BleSlotReserve>()))
         }
         single {
             val cues = PttCuePlayer(androidContext())
@@ -54,6 +61,46 @@ private fun pttGraph(): Module =
             )
         }
     }
+
+/**
+ * The peers whose Bluetooth link is never given up for the button ([BleSlotReserve]): whoever is in a call or a walkie
+ * session with this phone, and the conversation its notes go to. Late-bound, as the calls hold the mesh transport.
+ */
+fun Scope.pttSlotSpares(): suspend () -> Set<String> {
+    if (!PTT_WIRED) return { emptySet() }
+    val koin = getKoin()
+    return {
+        val call =
+            if (CALLS_WIRED) {
+                koin
+                    .getOrNull<CallManager>()
+                    ?.state
+                    ?.value
+                    ?.takeIf { it.phase != CallPhase.Ended }
+                    ?.peerId
+            } else {
+                null
+            }
+        val session =
+            if (GROUP_WALKIE_WIRED) {
+                koin
+                    .getOrNull<GroupCallManager>()
+                    ?.state
+                    ?.value
+                    ?.connected
+            } else {
+                null
+            }
+        val target = koin.get<PttPreferenceStore>().target.first()
+        val pinned =
+            when (target?.kind) {
+                PttTargetKind.DM -> setOf(target.id)
+                PttTargetKind.GROUP -> koin.get<GroupRepository>().find(target.id)?.let { GroupMembersStore.decode(it.members) }
+                null -> null
+            }
+        setOfNotNull(call) + session.orEmpty() + pinned.orEmpty()
+    }
+}
 
 // The walkie a press talks in, where this build has one.
 private fun Scope.walkie(): PttWalkie? {

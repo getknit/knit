@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.AclDropWatch
 import app.getknit.knit.mesh.bluetooth.meshcore.NusLinkPolicy
 import app.getknit.knit.ptt.PttButtonEvent
 import app.getknit.knit.ptt.PttLinkState
@@ -29,6 +30,10 @@ import app.getknit.knit.ptt.PttLinkState
  *   and an unbonded puck after a stack restart (the cache went with it) wait for a **sighting** with no client: a
  *   hardware-filtered low-power scan for its address ([SCAN_WINDOW_MS] windows, starts at least [SCAN_START_GAP_MS]
  *   apart) or a companion-device appear event, and then dial direct. Never an endless background loop the stack refuses.
+ * - **A drop is not a refusal** (ADR 2026-12.9f2t, the 2026-12-15 amendment). [PttDialEnd.DroppedByStack] says the phone's
+ *   GATT table was full, nothing about the puck: the registration is made afresh after [dropWaitMs], and no other streak
+ *   moves. The BS-PTT, the one button tried, wakes only to a long press, and asleep it neither advertises nor heeds a short
+ *   one. A refusal most likely sends it back to sleep, so what connects on that registration is the next long press.
  */
 internal object PttLinkPolicy {
     /** A direct dial's window: short, since a sleeping puck answers none and the arbiter pauses the mesh scan for it. */
@@ -67,6 +72,17 @@ internal object PttLinkPolicy {
      * refused as too frequent (6) waits out the gap like any other.
      */
     const val SCAN_START_GAP_MS = 60_000L
+
+    /** The first drop's wait, doubled per drop in one run ([PttDropRun]) up to [DROP_CAP_MS]. */
+    const val DROP_BASE_MS = 1_000L
+
+    const val DROP_CAP_MS = 30_000L
+
+    /** This long with no drop ends a run. */
+    const val DROP_RUN_GAP_MS = 60_000L
+
+    /** A drop within this of a freed slot met the table as it was before: the watch's grace, and a second for its verdict. */
+    const val FREED_EXCUSE_MS = AclDropWatch.GRACE_MS + 1_000L
 
     /** A puck that twice in a row serves no known button service is not followed ([PttLinkState.FAILED]). */
     const val SERVICE_ABSENT_LIMIT = 2
@@ -132,8 +148,9 @@ internal object PttLinkPolicy {
 
     /**
      * The step after [end] of a dial in [mode] that ran [elapsedMs], with [failures], [serviceAbsent] and background
-     * refusals at once ([fastRefusals]) in a row.
+     * refusals at once ([fastRefusals]) in a row, and [drops] in the current run, this one included.
      */
+    @Suppress("LongParameterList") // the streaks, each moved by a different end
     fun after(
         end: PttDialEnd,
         mode: PttDialMode,
@@ -141,6 +158,7 @@ internal object PttLinkPolicy {
         failures: Int,
         serviceAbsent: Int,
         fastRefusals: Int = 0,
+        drops: Int = 0,
     ): Step {
         fun now() = Step.Retry(PttDialMode.BACKGROUND, 0L, failures, serviceAbsent)
 
@@ -156,6 +174,10 @@ internal object PttLinkPolicy {
 
             is PttDialEnd.Refused -> {
                 afterRefusal(mode, elapsedMs < INSTANT_REFUSAL_MS, failures, serviceAbsent, fastRefusals)
+            }
+
+            PttDialEnd.DroppedByStack -> {
+                Step.Retry(PttDialMode.BACKGROUND, dropWaitMs(drops), failures, serviceAbsent, fastRefusals)
             }
 
             // The dial reads the stack and the flag trails it by a broadcast: backing off keeps that from spinning.
@@ -199,10 +221,19 @@ internal object PttLinkPolicy {
     }
 
     /** The wait before the dial after [failures] failures in a row. */
-    fun backoffMs(failures: Int): Long {
-        if (failures <= 0) return 0L
-        var wait = FAILURE_BASE_MS
-        repeat(failures - 1) { wait = (wait * 2).coerceAtMost(FAILURE_CAP_MS) }
+    fun backoffMs(failures: Int): Long = doubled(failures, FAILURE_BASE_MS, FAILURE_CAP_MS)
+
+    /** The wait before the registration after the [drops]th drop of a run. */
+    fun dropWaitMs(drops: Int): Long = doubled(drops, DROP_BASE_MS, DROP_CAP_MS)
+
+    private fun doubled(
+        times: Int,
+        base: Long,
+        cap: Long,
+    ): Long {
+        if (times <= 0) return 0L
+        var wait = base
+        repeat(times - 1) { wait = (wait * 2).coerceAtMost(cap) }
         return wait
     }
 

@@ -47,7 +47,10 @@ internal class BleGattPayloadReader(
     data class Result(
         val outcome: GattPayloads.Outcome,
         val phase: String? = null,
-    )
+    ) {
+        /** Whether the peer was connected, so the read held one of the stack's GATT table entries. */
+        val connected: Boolean get() = outcome !is GattPayloads.Outcome.Failed || phase?.substringAfter('@') in CONNECTED_PHASES
+    }
 
     suspend fun read(device: BluetoothDevice): Result {
         arbiter.begin(ARBITER_TAG)
@@ -161,6 +164,9 @@ internal class BleGattPayloadReader(
 
     companion object {
         private const val ARBITER_TAG = "gatt-read"
+
+        // A read that failed in one of these had connected; "connect", "connectGatt" and a throw had not.
+        private val CONNECTED_PHASES = setOf("discover", "read")
 
         /**
          * The phase of a [GattPayloads.Outcome.Stranger] whose value said [BleAdvertPayload.FLAG_BLINDED] with bytes 1–16

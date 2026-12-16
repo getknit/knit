@@ -578,8 +578,10 @@
     <!-- Title while the button is armed; also all the lock screen shows. -->
     <string name="ptt_notif_armed">Push-to-talk button armed</string>
     <string name="ptt_notif_connected">Button connected. Hold it to talk.</string>
-    <!-- The button sleeps between presses; a press wakes it and it reconnects. -->
-    <string name="ptt_notif_waiting">Waiting for the button. Press it to wake it.</string>
+    <!-- The button sleeps when it is not used; some wake only to a long press, and then reconnect. -->
+    <string name="ptt_notif_waiting">Waiting for the button. Hold it for a moment to wake it.</string>
+    <!-- The phone holds a fixed number of Bluetooth connections, and all are taken (by Knit's links or other apps). -->
+    <string name="ptt_notif_no_slot">No free Bluetooth connection for the button. Knit will keep trying.</string>
     <string name="ptt_notif_disarm">Disarm</string>
     <string name="call_notif_unreachable">Can\'t reach them right now</string>
     <string name="call_notif_unproven">Waiting for their phone to respond</string>

@@ -457,7 +457,8 @@
     <string name="ptt_notif_channel">Botão de apertar para falar</string>
     <string name="ptt_notif_armed">Botão de apertar para falar ativado</string>
     <string name="ptt_notif_connected">Botão conectado. Segure para falar.</string>
-    <string name="ptt_notif_waiting">Aguardando o botão. Aperte-o para despertá-lo.</string>
+    <string name="ptt_notif_waiting">Aguardando o botão. Segure-o por um instante para despertá-lo.</string>
+    <string name="ptt_notif_no_slot">Nenhuma conexão Bluetooth livre para o botão. O Knit vai continuar tentando.</string>
     <string name="ptt_notif_disarm">Desativar</string>
     <string name="call_notif_unreachable">Não dá para alcançar a pessoa agora</string>
     <string name="call_notif_unproven">Aguardando o celular da pessoa responder</string>

@@ -577,9 +577,11 @@ no node and the refund through its own `GATT_CONFIRMED_TAG`, never as a clear re
 (Robolectric over a mocked client); the reader's radio side is device-verified only.
 
 A debug build can cap the link budget below `PromotionConfig.DEFAULT_MAX_LINKS` (6) from Diagnostics or
-`…debug.BLECAP` (`SettingsStore.debugBleLinkCap`, read as null in release). Only while a cap is set does the
+`…debug.BLECAP` (`SettingsStore.debugBleLinkCap`, read as null in release). In every build an armed push-to-talk button
+the stack dropped for want of a connection lowers it by a link until the disarm (`BleSlotReserve`, ADR 2026-12.9f2t);
+the lower of the two rules. Only while a cap is set does the
 transport count in-flight dials against it and pass `atCap` to `BleAdmissionPolicy.decide`, which turns an
-Admit (never a Replace) into a Refuse — release keeps the shipped table and the accept-then-shed overflow path.
+Admit (never a Replace) into a Refuse — release otherwise keeps the shipped table and the accept-then-shed overflow path.
 
 ## A frame crosses a BLE link once, and the loops sleep until something can change
 

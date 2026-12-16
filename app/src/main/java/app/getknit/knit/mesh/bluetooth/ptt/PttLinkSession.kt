@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.power.ElapsedWait
 import app.getknit.knit.mesh.runRound
 import app.getknit.knit.ptt.PttButtonEvent
@@ -7,6 +8,7 @@ import app.getknit.knit.ptt.PttButtonLink
 import app.getknit.knit.ptt.PttDeviceRef
 import app.getknit.knit.ptt.PttLinkState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -44,6 +46,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * once, an unbonded puck after a stack restart) the session holds no client, reads WAITING, and runs a sighting scan
  * ([PttDialer.sight]); a hit takes the same path as [advertising], and the dial that follows is direct.
  *
+ * **Drops.** A connection the stack dropped with its GATT table full ([PttDialEnd.DroppedByStack]) is reported to [slots],
+ * where the mesh makes room, and reads [PttLinkState.NO_SLOT] until a slot is freed or the puck links. A freed slot cuts
+ * the wait for the next registration short. The slot goes back on a disarm, a re-arm and every terminal end.
+ *
  * **Clocks.** [clock] is `elapsedRealtime`, which every event carries; the session's own waits (a failure's backoff, the
  * second low-power ask, the background registration's re-assert, the scan's pacing) run on [ElapsedWait] over it. A
  * direct connect's wait is `BoardGatt`'s, which stretches, bounded by the stack's own 30 s connect timeout.
@@ -53,6 +59,7 @@ internal class PttLinkSession(
     private val scope: CoroutineScope,
     private val clock: () -> Long,
     private val sdkInt: Int,
+    private val slots: BleSlotReserve = BleSlotReserve(clock),
     private val log: (String) -> Unit,
 ) : PttButtonLink {
     private class Stamped(
@@ -86,6 +93,7 @@ internal class PttLinkSession(
             sightings = seen
             _battery.value = null
             _state.value = PttLinkState.DIALING
+            dialer.watch(device.address)
             job = scope.launch { follow(device, g, seen) }
         }
     }
@@ -113,13 +121,24 @@ internal class PttLinkSession(
         job = null
         sightings = null
         dialer.closeAll() // synchronous: a disarm, or the service's onDestroy, leaves no client behind
+        letGo()
+    }
+
+    /** The puck is no longer followed: its edges go unheard, and the mesh has its link budget back. */
+    private fun letGo() {
+        dialer.watch(null)
+        slots.release()
     }
 
     private fun setState(
         g: Long,
         s: PttLinkState,
     ) {
-        synchronized(lock) { if (g == generation) _state.value = s }
+        synchronized(lock) {
+            if (g != generation) return
+            _state.value = s
+            if (s in TERMINAL) letGo()
+        }
     }
 
     private fun setBattery(
@@ -127,6 +146,10 @@ internal class PttLinkSession(
         percent: Int,
     ) {
         synchronized(lock) { if (g == generation) _battery.value = percent }
+    }
+
+    private fun reportDrop(g: Long) {
+        synchronized(lock) { if (g == generation) slots.onDrop() }
     }
 
     private fun emit(
@@ -182,6 +205,31 @@ internal class PttLinkSession(
         private var sightingNotBefore = 0L
         private var sightingEarned = false
 
+        // The stack dropped the last connection and nothing has been freed since: NO_SLOT, whatever the next dial does.
+        private val dropRun = PttDropRun()
+        private var noSlot = false
+        private var freedSeen = slots.freed.value
+        private var freedDial = false
+
+        // When a slot was freed under the dial running, or the last one: a drop it ends in soon after was already under way.
+        private var freedInDialAt: Long? = null
+
+        private fun waiting() = setState(g, if (noSlot) PttLinkState.NO_SLOT else PttLinkState.WAITING)
+
+        private fun dropsOver() {
+            dropRun.reset()
+            noSlot = false
+        }
+
+        /** The mesh gave a slot up: the next registration is worth making at once. */
+        private fun onFreed() {
+            freedSeen = slots.freed.value
+            val said = noSlot
+            dropsOver()
+            if (said) waiting()
+            log("ptt $who a slot was freed")
+        }
+
         private fun earnsDial(): Boolean = PttLinkPolicy.sightingDial(clock(), lastDirectAt, sightingNotBefore)
 
         // Arm dials direct; a puck whose address type can't be named waits for a sighting even then.
@@ -193,6 +241,7 @@ internal class PttLinkSession(
         private fun restarted() {
             failures = 0
             fastRefusals = 0
+            dropsOver() // the stack's table went with it
             if (!dialer.bonded(device.address)) cacheCold = true
             mode = background
         }
@@ -214,7 +263,8 @@ internal class PttLinkSession(
         // The next dial's mode; null after a wait that settled nothing (Bluetooth came back, or bounced meanwhile).
         private suspend fun nextDialMode(): PttDialMode? {
             if (!dialer.adapterOn.value) {
-                setState(g, PttLinkState.WAITING)
+                dropsOver()
+                waiting()
                 log("ptt $who waiting for bluetooth")
                 dialer.adapterOn.first { it }
                 restarted() // nothing a failure measured still holds
@@ -228,7 +278,7 @@ internal class PttLinkSession(
          * went off or bounced meanwhile.
          */
         private suspend fun awaitSighting(): PttDialMode? {
-            setState(g, PttLinkState.WAITING)
+            waiting()
             log("ptt $who waiting for a sighting")
             val edge = dialer.adapterOnEdges.value
             return coroutineScope {
@@ -299,7 +349,7 @@ internal class PttLinkSession(
             val viaSighting = dialMode == PttDialMode.DIRECT && sightingEarned
             sightingEarned = false
             if (dialMode == PttDialMode.DIRECT) lastDirectAt = started
-            setState(g, if (dialMode == PttDialMode.DIRECT) PttLinkState.DIALING else PttLinkState.WAITING)
+            if (dialMode == PttDialMode.DIRECT && !noSlot) setState(g, PttLinkState.DIALING) else waiting()
             val window = if (dialMode == PttDialMode.DIRECT) PttLinkPolicy.DIRECT_WINDOW_MS else PttLinkPolicy.BACKGROUND_WINDOW_MS
             val request = PttDialRequest(dialMode, window, requireBond, PttLinkPolicy.leAddressType(sdkInt, device.addressType))
             log("ptt $who dial ${dialMode.name.lowercase()} window=${window}ms")
@@ -343,7 +393,9 @@ internal class PttLinkSession(
             viaSighting: Boolean,
         ): Boolean {
             log("ptt $who dial ${dialMode.name.lowercase()} ended $end after ${elapsedMs}ms")
-            return when (val step = PttLinkPolicy.after(end, dialMode, elapsedMs, failures, serviceAbsent, fastRefusals)) {
+            val dropped = end == PttDialEnd.DroppedByStack
+            val drops = if (dropped) noteDrop() else 0
+            return when (val step = PttLinkPolicy.after(end, dialMode, elapsedMs, failures, serviceAbsent, fastRefusals, drops)) {
                 is PttLinkPolicy.Step.Terminal -> {
                     log("ptt $who ${step.state.name.lowercase()}")
                     setState(g, step.state)
@@ -364,16 +416,16 @@ internal class PttLinkSession(
                     failures = step.failures
                     serviceAbsent = step.serviceAbsent
                     fastRefusals = step.fastRefusals
-                    if (viaSighting && PttLinkPolicy.sightingDialFailed(end, elapsedMs)) {
-                        failures++
-                        sightingNotBefore = clock() + PttLinkPolicy.backoffMs(failures)
-                        log("ptt $who sighting dial failed: next not before ${PttLinkPolicy.backoffMs(failures)}ms")
-                    } else if (viaSighting && step.waitMs > 0) {
-                        sightingNotBefore = clock() + step.waitMs // already a failure: the next sighting waits it out too
-                    }
-                    mode = if (step.mode == PttDialMode.DIRECT) PttDialMode.DIRECT else background
+                    if (viaSighting && !dropped) backOffSightings(end, elapsedMs, step.waitMs)
+                    // A dropped puck was just heard, so one that only a sighting may dial is dialed direct again.
+                    mode =
+                        when {
+                            step.mode == PttDialMode.DIRECT -> PttDialMode.DIRECT
+                            dropped -> background ?: PttDialMode.DIRECT
+                            else -> background
+                        }
                     if (step.waitMs > 0) {
-                        setState(g, PttLinkState.WAITING)
+                        waiting()
                         pause(step.waitMs)
                     }
                     false
@@ -382,24 +434,65 @@ internal class PttLinkSession(
         }
 
         /**
+         * Counts a drop, tells the mesh, and returns how many its run holds. 0, with nothing counted or said, for one that
+         * was under way when a slot was freed ([PttLinkPolicy.FREED_EXCUSE_MS]): no second signal would clear NO_SLOT, and
+         * the slot is worth a registration at once. A later one met a table filled again, and asks.
+         */
+        private fun noteDrop(): Int {
+            if (freedInDialAt?.let { clock() - it <= PttLinkPolicy.FREED_EXCUSE_MS } == true) {
+                log("ptt $who dropped around the freed slot: again at once")
+                freedDial = true
+                return 0
+            }
+            val drops = dropRun.onDrop(clock())
+            noSlot = true
+            reportDrop(g)
+            log("ptt $who drop $drops in a row: again in ${PttLinkPolicy.dropWaitMs(drops)}ms")
+            return drops
+        }
+
+        /** A dial a sighting earned did not open: the next sighting waits before it earns another. */
+        private fun backOffSightings(
+            end: PttDialEnd,
+            elapsedMs: Long,
+            waitMs: Long,
+        ) {
+            if (PttLinkPolicy.sightingDialFailed(end, elapsedMs)) {
+                failures++
+                sightingNotBefore = clock() + PttLinkPolicy.backoffMs(failures)
+                log("ptt $who sighting dial failed: next not before ${PttLinkPolicy.backoffMs(failures)}ms")
+            } else if (waitMs > 0) {
+                sightingNotBefore = clock() + waitMs // already a failure: the next sighting waits it out too
+            }
+        }
+
+        /**
          * A failure's backoff on the elapsed clock (a relink waits on it, ADR 2026-10.pj9w), cut short by an adapter
-         * bounce (the stack restarted: dial again at once) or a sighting that earns a direct dial.
+         * bounce (the stack restarted: dial again at once), a freed slot or a sighting that earns a direct dial.
          */
         private suspend fun pause(ms: Long) {
             val edge = dialer.adapterOnEdges.value
             coroutineScope {
                 val bounce = async { dialer.adapterOnEdges.first { it != edge } }
+                val freed = async { awaitFreed() }
                 val wait = async { elapsedWait.receiveWithin(seen, ms) }
                 val cut =
                     select {
                         bounce.onAwait { Cut.BOUNCE }
+                        freed.onAwait { Cut.FREED }
                         wait.onAwait { if (it != null) Cut.SIGHTING else Cut.NONE }
                     }
                 bounce.cancel()
+                freed.cancel()
                 wait.cancel()
                 when (cut) {
                     Cut.BOUNCE -> {
                         restarted()
+                    }
+
+                    Cut.FREED -> {
+                        onFreed()
+                        freedDial = true
                     }
 
                     Cut.SIGHTING -> {
@@ -412,6 +505,10 @@ internal class PttLinkSession(
                     Cut.NONE -> {}
                 }
             }
+        }
+
+        private suspend fun awaitFreed() {
+            slots.freed.first { it != freedSeen }
         }
 
         /** Runs one dial against the adapter and sightings, and follows the link it opens until it ends. */
@@ -433,10 +530,17 @@ internal class PttLinkSession(
                         }
                     }
                 val connected = AtomicBoolean(false)
-                val dial = async { dialer.dial(device, request, inbox) { connected.set(true) } }
+                // Undispatched: the client is registered by the time this returns, so the wake lock can go.
+                val dial =
+                    async(start = CoroutineStart.UNDISPATCHED) { dialer.dial(device, request, inbox) { connected.set(true) } }
+                if (freedDial) dialer.dropRunOver()
+                freedDial = false
                 val adapter = adapterChange(edge)
                 try {
-                    val outcome = awaitDial(request, dial, adapter, connected)
+                    var outcome = awaitDial(request, dial, adapter, connected)
+                    // A stack going down drops its ACLs too: a bounce inside the drop's grace is a bounce.
+                    val bounced = !dialer.adapterOn.value || dialer.adapterOnEdges.value != edge
+                    if (outcome == Outcome.Ended(PttDialEnd.DroppedByStack) && bounced) outcome = Outcome.Bounced
                     when {
                         outcome is Outcome.Ended && outcome.end is PttDialEnd.Opened -> {
                             keepLink(outcome.end, inbox, forward, adapter)
@@ -473,14 +577,18 @@ internal class PttLinkSession(
                     async {
                         if (request.mode == PttDialMode.BACKGROUND) elapsedWait.sleep(request.windowMs) else awaitCancellation()
                     }
+                // A registration still standing needs no new one when a slot is freed: only the state and the run move.
+                val freed = async { awaitFreed() }
+                freedInDialAt = null
                 var expired = false
                 var result: Outcome? = null
                 while (result == null) {
                     val next =
-                        select {
+                        select<Outcome?> {
                             dial.onAwait { Outcome.Ended(it) }
                             adapter.onAwait { Outcome.Bounced }
                             seen.onReceive { Outcome.Sighted }
+                            if (freedInDialAt == null) freed.onAwait { null }
                             if (!expired) expiry.onAwait { Outcome.Expired }
                         }
                     // A sighting is acted on only while a background registration waits for the connect: during a
@@ -488,15 +596,21 @@ internal class PttLinkSession(
                     // reached. The re-assert likewise never cuts a setup in progress (and fires once).
                     val waiting = request.mode == PttDialMode.BACKGROUND && !connected.get()
                     if (next == Outcome.Expired) expired = true
+                    if (next == null) {
+                        freedInDialAt = clock()
+                        onFreed()
+                    }
                     val acts =
                         when (next) {
                             Outcome.Sighted -> waiting && earnsDial()
                             Outcome.Expired -> waiting
+                            null -> false
                             else -> true
                         }
                     if (acts) result = next
                 }
                 expiry.cancel()
+                freed.cancel()
                 checkNotNull(result)
             }
 
@@ -508,6 +622,8 @@ internal class PttLinkSession(
             adapter: Deferred<Unit>,
         ): Outcome =
             coroutineScope {
+                dropsOver()
+                dialer.dropRunOver()
                 setState(g, PttLinkState.CONNECTED)
                 opened.battery?.let { setBattery(g, it) }
                 log("ptt $who link up profile=${opened.profile} battery=${opened.battery}")
@@ -566,5 +682,9 @@ internal class PttLinkSession(
         data object Expired : Outcome
     }
 
-    private enum class Cut { NONE, BOUNCE, SIGHTING }
+    private enum class Cut { NONE, BOUNCE, FREED, SIGHTING }
+
+    private companion object {
+        val TERMINAL = setOf(PttLinkState.NEEDS_PAIRING, PttLinkState.FAILED)
+    }
 }

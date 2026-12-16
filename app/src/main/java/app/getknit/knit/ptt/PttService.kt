@@ -96,7 +96,11 @@ class PttService :
         val title = getString(R.string.ptt_notif_armed)
         val text =
             getString(
-                if (link == PttLinkState.CONNECTED) R.string.ptt_notif_connected else R.string.ptt_notif_waiting,
+                when (link) {
+                    PttLinkState.CONNECTED -> R.string.ptt_notif_connected
+                    PttLinkState.NO_SLOT -> R.string.ptt_notif_no_slot
+                    else -> R.string.ptt_notif_waiting
+                },
             )
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), FLAGS)
         val disarm = PendingIntent.getService(this, 1, Intent(this, PttService::class.java).setAction(ACTION_DISARM), FLAGS)

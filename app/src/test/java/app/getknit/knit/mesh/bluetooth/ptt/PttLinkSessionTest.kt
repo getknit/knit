@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.ptt.PttButtonEvent
 import app.getknit.knit.ptt.PttDeviceRef
 import app.getknit.knit.ptt.PttLinkState
@@ -14,6 +15,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,6 +24,7 @@ import org.junit.Test
  * an adapter bounce and a disarm leave behind, and the order events reach the controller in. The GATT half is
  * device-verified; this pins the decisions it is driven by.
  */
+@Suppress("LargeClass") // one session's rules, each over the same scripted dialer
 @OptIn(ExperimentalCoroutinesApi::class)
 class PttLinkSessionTest {
     private class Dial(
@@ -87,6 +90,20 @@ class PttLinkSessionTest {
         override fun closeAll() {
             closeAlls++
         }
+
+        var watched: String? = null
+
+        /** How many dials had been made at each release of the drop's wake lock. */
+        val releases = mutableListOf<Int>()
+        val runsOver: Int get() = releases.size
+
+        override fun watch(address: String?) {
+            watched = address
+        }
+
+        override fun dropRunOver() {
+            releases += dials.size
+        }
     }
 
     private class FakeLink : PttOpenLink {
@@ -104,11 +121,13 @@ class PttLinkSessionTest {
     }
 
     private val dialer = FakeDialer()
+    private lateinit var slots: BleSlotReserve
     private val puck = PttDeviceRef("F4:84:4C:41:19:D9", PttLinkPolicy.ADDRESS_TYPE_PUBLIC, "hm10")
 
     private fun TestScope.session(sdk: Int = 37): Pair<PttLinkSession, MutableList<PttButtonEvent>> {
         dialer.now = { testScheduler.currentTime }
-        val s = PttLinkSession(dialer, backgroundScope, { testScheduler.currentTime }, sdk) { }
+        slots = BleSlotReserve { testScheduler.currentTime }
+        val s = PttLinkSession(dialer, backgroundScope, { testScheduler.currentTime }, sdk, slots) { }
         val got = mutableListOf<PttButtonEvent>()
         backgroundScope.launch { s.events.collect { got += it } }
         return s to got
@@ -665,6 +684,252 @@ class PttLinkSessionTest {
             runCurrent()
             assertEquals(PttLinkState.FAILED, s.state.value)
             assertEquals(0, dialer.dials.size)
+        }
+
+    /** Arms [device] and takes it to a background registration. */
+    private fun TestScope.registered(device: PttDeviceRef = puck): PttLinkSession {
+        val (s, _) = session()
+        s.arm(device)
+        runCurrent()
+        answer(PttDialEnd.TimedOut)
+        runCurrent()
+        assertEquals(PttDialMode.BACKGROUND, lastRequest().mode)
+        return s
+    }
+
+    private fun TestScope.drop() {
+        answer(PttDialEnd.DroppedByStack)
+        runCurrent()
+    }
+
+    @Test
+    fun aDroppedRegistrationIsMadeAfreshWithinSecondsAndSaysNoSlot() =
+        runTest {
+            val s = registered()
+            assertEquals("only the armed puck's edges are followed", puck.address, dialer.watched)
+            drop()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            assertTrue("new mesh dials wait", slots.hushed())
+            assertTrue("the first drop asks for a slot", slots.pendingAsk() != null)
+            assertEquals(2, dialer.dials.size)
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            assertEquals(3, dialer.dials.size)
+            assertEquals(PttDialMode.BACKGROUND, lastRequest().mode)
+            assertEquals("the new registration does not say otherwise", PttLinkState.NO_SLOT, s.state.value)
+            drop()
+            // Drop after drop it never becomes an address the stack can't place: no sighting scan, and it keeps trying.
+            repeat(6) {
+                advanceTimeBy(PttLinkPolicy.DROP_CAP_MS)
+                runCurrent()
+                drop()
+            }
+            assertEquals(9, dialer.dials.size)
+            assertTrue(dialer.scans.isEmpty())
+        }
+
+    @Test
+    fun aFreedSlotRegistersAtOnceAndEndsTheRun() =
+        runTest {
+            val s = registered()
+            repeat(3) {
+                drop()
+                advanceTimeBy(PttLinkPolicy.dropWaitMs(it + 1))
+                runCurrent()
+            }
+            drop()
+            val dials = dialer.dials.size
+            checkNotNull(slots.onShed("6A:00:00:00:00:01", 6))
+            runCurrent()
+            assertEquals("the fourth drop waits 8 s", dials, dialer.dials.size)
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            val runs = dialer.runsOver
+            slots.onAclDown("6A:00:00:00:00:01")
+            runCurrent()
+            assertEquals("registered on the signal", dials + 1, dialer.dials.size)
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals("the wake lock goes with that registration", runs + 1, dialer.runsOver)
+            assertEquals("and only once it is made", dials + 1, dialer.releases.last())
+            // Another app took the slot: the run starts over, and no second link is asked for.
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            assertEquals("a first drop's wait again", dials + 2, dialer.dials.size)
+            drop()
+            assertEquals(null, slots.pendingAsk())
+            assertEquals(5, slots.cap(null))
+        }
+
+    @Test
+    fun aSlotFreedUnderAStandingRegistrationLeavesItStanding() =
+        runTest {
+            val s = registered()
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            drop()
+            checkNotNull(slots.onShed(null, 6))
+            advanceTimeBy(2 * PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            val dials = dialer.dials.size
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            slots.onOverdue(1L)
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals(dials, dialer.dials.size)
+            open(PttLinkItem.Subscribed(1L))
+            assertEquals(PttLinkState.CONNECTED, s.state.value)
+            assertEquals("the mesh stays a link smaller", 5, slots.cap(null))
+        }
+
+    @Test
+    fun aDropWhoseVerdictTrailsTheFreedSlotRegistersAtOnce() =
+        runTest {
+            val s = registered()
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            drop()
+            checkNotNull(slots.onShed(null, 6))
+            advanceTimeBy(2 * PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            val dials = dialer.dials.size
+            // The stack dropped this registration too; its two seconds end just after the slot is freed.
+            slots.onOverdue(1L)
+            runCurrent()
+            val runs = dialer.runsOver
+            advanceTimeBy(PttLinkPolicy.FREED_EXCUSE_MS)
+            drop()
+            assertEquals("registered with no wait", dials + 1, dialer.dials.size)
+            assertEquals("the wake lock goes with it", runs + 1, dialer.runsOver)
+            assertEquals("and only once it is made", dials + 1, dialer.releases.last())
+            assertEquals("no second signal is coming to clear it", PttLinkState.WAITING, s.state.value)
+            drop()
+            assertEquals("the next one is a drop like any other", PttLinkState.NO_SLOT, s.state.value)
+            assertEquals(dials + 1, dialer.dials.size)
+        }
+
+    @Test
+    fun aDropWellAfterTheFreedSlotIsADropLikeAnyOther() =
+        runTest {
+            // A read of the mesh's own gave its entry back, so no link went and no budget is held: the table may fill again.
+            val s = registered()
+            drop()
+            checkNotNull(slots.awaitDown(setOf("6A:00:00:00:00:01")))
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            slots.onAclDown("6A:00:00:00:00:01")
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals(null, slots.pendingAsk())
+            val dials = dialer.dials.size
+            advanceTimeBy(PttLinkPolicy.FREED_EXCUSE_MS + 1)
+            drop()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            assertTrue("this press asks, not the one after it", slots.pendingAsk() != null)
+            assertEquals("and waits like a first drop", dials, dialer.dials.size)
+        }
+
+    @Test
+    fun aLinkEndsTheRunOfDrops() =
+        runTest {
+            val s = registered()
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            val runs = dialer.runsOver
+            open(PttLinkItem.Subscribed(1L))
+            assertEquals(PttLinkState.CONNECTED, s.state.value)
+            assertEquals(runs + 1, dialer.runsOver)
+            answerDisconnect()
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            assertEquals("a first drop's wait again", 5, dialer.dials.size)
+        }
+
+    @Test
+    fun aBounceDuringTheGraceStaysABounce() =
+        runTest {
+            dialer.bondedNow = true
+            val s = registered()
+            // The stack restarted inside the two seconds: its count and the dial's verdict are read in one step.
+            dialer.adapterOnEdges.value = 1L
+            answer(PttDialEnd.DroppedByStack)
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertFalse("nothing is asked of the mesh", slots.hushed())
+            assertEquals("registered again at once", 3, dialer.dials.size)
+        }
+
+    @Test
+    fun aPuckThatNeedsASightingIsDialledDirectAgainAfterADrop() =
+        runTest {
+            val (s, _) = session()
+            s.arm(PttDeviceRef("F4:84:4C:41:19:D9", null, "hm10"))
+            runCurrent()
+            scanned(PttSight.HIT)
+            runCurrent()
+            val scans = dialer.scans.size
+            drop()
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            assertEquals(2, dialer.dials.size)
+            assertEquals(PttDialMode.DIRECT, lastRequest().mode)
+            assertEquals("no scan in between", scans, dialer.scans.size)
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+        }
+
+    @Test
+    fun aDisarmAReArmAndATerminalEndGiveTheSlotBack() =
+        runTest {
+            val s = registered()
+
+            fun shed() {
+                slots.onDrop()
+                checkNotNull(slots.onShed(null, 6))
+                assertEquals(5, slots.cap(null))
+            }
+            shed()
+            s.disarm()
+            assertEquals(null, slots.cap(null))
+            assertEquals(null, dialer.watched)
+            s.arm(puck)
+            runCurrent()
+            shed()
+            s.arm(puck)
+            runCurrent()
+            assertEquals("a re-arm starts with the whole budget", null, slots.cap(null))
+            assertEquals(puck.address, dialer.watched)
+            shed()
+            answer(PttDialEnd.NeedsPairing(5))
+            runCurrent()
+            assertEquals(PttLinkState.NEEDS_PAIRING, s.state.value)
+            assertEquals(null, slots.cap(null))
+            s.arm(puck)
+            runCurrent()
+            shed()
+            answer(PttDialEnd.Unsupported)
+            runCurrent()
+            assertEquals(PttLinkState.FAILED, s.state.value)
+            assertEquals(null, slots.cap(null))
+        }
+
+    @Test
+    fun anArmedPuckWithAFreeSlotAsksNothingOfTheMesh() =
+        runTest {
+            val before = BleSlotReserve { 0L }.hold.value
+            val s = registered()
+            open(PttLinkItem.Subscribed(1L))
+            answerDisconnect()
+            runCurrent()
+            answer(PttDialEnd.Refused(133)) // a refusal is not a drop
+            runCurrent()
+            assertEquals(before, slots.hold.value)
+            s.disarm()
+            assertEquals(before, slots.hold.value)
         }
 
     @Test

@@ -102,6 +102,7 @@ the user talks. So:
 ## What it costs
 
 - **Connection slots.** The button takes one of the host's 8 LE connections, beside the mesh's links and a LoRa board.
+  With none left, the mesh gives one link up until the disarm (the second 2026-12-15 amendment).
 - **Cue delay.** The cue adds about 400 ms between press and microphone. Without it, the press reached the microphone
   in 18–95 ms.
 - **Re-arming after a restart.** A process death or a reboot disarms, and re-arming needs Knit on screen.
@@ -125,3 +126,59 @@ takes of each, and accepted one proposal for each of the other eight.
 - **WAV, not Ogg.** 24 kHz mono, 16-bit, 250 KB in all. No decoder sits between a press and its tone, and none can fail
   there. A build without the button drops the files with the code that names them.
 - **The start cue stays within 0.2 s**, because the microphone waits for it (`PttCuePlayerTest`).
+
+## Amendment (2026-12-15): a full connection table, and the link the mesh gives up
+
+**The fault.** On the P9 (Android 17) the armed button went dead. Android's GATT table holds 8 LE connections for the whole
+phone, and all 8 were taken: five mesh links, a MeshCore board, and two other apps' devices. The stack accepted the
+button's connection, found no entry for it and let it go (`Disconnecting address … due to out of resources`). Knit got no
+callback, and its background registration was dead afterwards. A press did nothing until the 30-minute re-registration, even
+once a slot was free.
+
+**Noticing it.** Only the ACL broadcasts show the drop, and not reliably: for three of five refusals the disconnect came
+alone. So any edge for the armed address with no connect within 2 s is a drop. A direct dial is told (status 133, about
+27 ms before the edge), so a refusal waits 1 s for that edge. A link's own disconnect can come 535 ms into the next
+registration, and one came 5.14 s after Knit closed the client itself, so one is swallowed for 10 s after a client that had an
+ACL ends. Those seconds count awake time only: Android holds a broadcast to a background app for a moment of awake time, so
+on a phone that suspends as the button goes to sleep it arrives at the next wake. Mistaking one for a drop would cost the
+mesh a link. A client that never had one owes none, and
+the next disconnect is a drop: the direct dial after arming runs out in silence, and a press in the next second must not be
+missed. Any refusal with an edge counts as a drop, whatever its status: a connection that never establishes raises no ACL
+broadcast (by AOSP source and one P9 sample), so a puck at the edge of range is not taken for a full table. A drop is
+not a refusal: the address is fine, and no refusal streak moves. The button registers again after 1 s, doubling to 30 s. A
+30 s wake lock, once per run of drops, carries a screen-off phone through it.
+
+**A refused puck most likely goes back to sleep.** The design assumed it advertises for 18 s after a press, so that the
+same press could still connect. Observed on one button, the BS-PTT (2026-12-15): it takes a long press to wake, and asleep
+it ignores short presses and does not advertise. In the full-table trial on the P9 it was refused at 17:01:00, and nothing
+came for 36 s on the registration made 3 s later. So the press that meets a full table is lost, and only another long
+press brings the button back. The aim is that this next one connects.
+
+**Making room.** The maintainer accepted that the mesh gives up one link while the button is armed.
+
+- **The first drop asks for a slot at once.** The first version waited for a second drop within a minute. With a puck
+  that sleeps after a refusal that cost a second long press, and someone pressing every two minutes started a new run each time, so the mesh never gave
+  anything up and the button stayed dead.
+- **Knit's own short connections end first.** That version waited in case a dial or a GATT read of Knit's own had filled the
+  table. Now one that is running is let end. If it had connected, it held an entry, and its ACL going down frees that
+  entry: that is the slot, and no link goes. If the ACL is still up after 8 s, or the connection never came up, or became a
+  link, the same ask goes on. Nothing shows an app that the table has room, so this is as close as it gets: a drop's ACL
+  edges look alike whether or not the connection ever had an entry, and only Knit's own connections say which it was.
+- Then an orphaned ACL is released if there is one. Only then is one link closed. No new mesh dial or GATT read starts for
+  30 s, or while the ask stands. An ask no link could answer lapses after 75 s, and the next drop asks again.
+- **Who goes.** This phone cannot know who else in the mesh reaches a peer. It does know whether its own Wi-Fi Aware plane
+  sees that peer, so such a peer goes first, then the weakest link. An iPhone's link goes only when no other may. A peer in a
+  call or a walkie session, a peer of the button's conversation, a link moving a file, a link under 20 s old and the last
+  link never go.
+- **At most one link per arming.** An app cannot reserve an entry, so another app may take the freed one. The button then
+  keeps trying, and the mesh gives up no more.
+- **The budget stays one link smaller until the disarm**, a re-arm or a terminal end. Promotion, the dials in flight and
+  admission read one cap. At that budget the mesh dials nobody, not even a much stronger peer in a weak link's place: the
+  swap would take the button's entry until the old link's ACL is down, it could evict a peer in a call, and the peer given
+  up, near and strong, would start a chain of them. A link that ends reopens its place to anyone.
+- The button is told when the awaited ACL goes down, or 8 s after a link was closed. Closing the link does not free the entry; the
+  ACL does, 1.2 to 4.2 s later (ADR 2026-10.b8yf).
+
+*Rejected:* giving a link up at arming, which costs the mesh a link on every phone with room to spare. *Rejected:* returning
+the slot once the button has linked: a puck drops its link whenever it sleeps, and would meet a full table at the next
+press. *Left for later:* the LoRa boards meet the same fault, and their dials do not watch for it yet.

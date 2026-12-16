@@ -327,6 +327,14 @@ class BleGattPayloadReaderTest {
         assertEquals("the 33+ callback's value wins", BleGattPayloadReader.Result(GattPayloads.Outcome.Stranger, "value"), result)
     }
 
+    @Test
+    fun onlyAReadThatReachedItsPeerHeldAConnection() {
+        fun failed(phase: String) = BleGattPayloadReader.Result(GattPayloads.Outcome.Failed, phase).connected
+        listOf("discover", "read", "timeout@discover", "timeout@read").forEach { assertTrue(it, failed(it)) }
+        listOf("connect", "connectGatt", "timeout@connect", "error: gone").forEach { assertFalse(it, failed(it)) }
+        assertTrue(BleGattPayloadReader.Result(GattPayloads.Outcome.Stranger, "service").connected)
+    }
+
     private companion object {
         /** The stack's catch-all status (`GATT_ERROR`, 133), which `BluetoothGatt` does not name publicly. */
         const val GATT_ERROR = 133

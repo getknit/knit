@@ -19,6 +19,7 @@ import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import app.getknit.knit.mesh.lora.BondState
 import app.getknit.knit.mesh.lora.GattResult
 import kotlinx.coroutines.CompletableDeferred
@@ -148,6 +149,9 @@ internal class BoardGatt(
 
         val adapterOff: R
 
+        /** The stack dropped the connection with its table full: only a dial given an [AclDropWatch] ends so. */
+        val droppedByStack: R get() = timedOut
+
         /** Whether [result] keeps the link open; every other result closes it. */
         fun keepsOpen(result: R): Boolean
     }
@@ -226,6 +230,41 @@ internal class BoardGatt(
 
     fun adapterEnabled(): Boolean = adapter?.isEnabled == true
 
+    /**
+     * Feeds [onEdge] every LE ACL edge of [address] (true for up) until closed, on the main thread. For a kind that dials
+     * with an [AclDropWatch]. Exported for the reason `BluetoothMeshTransport.registerAclEdges` gives: `ACTION_ACL_*` comes
+     * from the Bluetooth app, which a not-exported receiver never hears. Guarded: refused, the kind only loses the watch.
+     */
+    fun watchAcl(
+        address: String,
+        onEdge: (Boolean) -> Unit,
+    ): AutoCloseable {
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(
+                    context: Context,
+                    intent: Intent,
+                ) {
+                    val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    if (!device?.address.equals(address, ignoreCase = true)) return
+                    // The transport rides the edge from API 33; below, every edge counts.
+                    val bredr =
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO) ==
+                            BluetoothDevice.TRANSPORT_BREDR
+                    if (!bredr) onEdge(intent.action == BluetoothDevice.ACTION_ACL_CONNECTED)
+                }
+            }
+        val filter =
+            IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            }
+        runCatching { ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED) }
+            .onFailure { Log.w(spec.tag, "acl edge receiver not registered: ${it.message}") }
+        return AutoCloseable { val _ = runCatching { appContext.unregisterReceiver(receiver) } }
+    }
+
     /** Runs [block] holding the arbiter under [tag], so the mesh's scan pauses for it (`BleConnectArbiter` counts holds). */
     suspend fun <T> holding(
         tag: String,
@@ -271,24 +310,28 @@ internal class BoardGatt(
      * `DEPRECATION`: compileSdk 37.1 deprecates every `connectGatt(Context, …)` overload in favour of the API-37
      * `connectGatt(BluetoothGattConnectionSettings, Executor, callback)`, which is eight releases above minSdk 29 — this
      * is still the only form that reaches the boards we support.
+     *
+     * [drops] is a kind's opt-in, the PTT button's only: the address's [AclDropWatch], which ends the wait as
+     * [Outcomes.droppedByStack] when the stack dropped the connection with its GATT table full and said nothing.
      */
-    @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION", "LongParameterList") // the second: the dial's parts, each a kind's own
     suspend fun <C : Route, R> connect(
         device: BluetoothDevice,
         autoConnect: Boolean,
         timeoutMs: Long,
         channel: (Link) -> C,
         outcomes: Outcomes<R>,
+        drops: AclDropWatch? = null,
         setup: suspend (C) -> R,
     ): R {
-        val link = Link()
+        val link = Link(drops)
         val ch = channel(link)
         link.route = ch
         var answered = false
         val gatt =
             stackCall("connectGatt", null) {
                 device.connectGatt(appContext, autoConnect, link.callback, BluetoothDevice.TRANSPORT_LE).also { answered = true }
-            } ?: return outcomes.notStarted(answered)
+            } ?: return outcomes.notStarted(answered).also { link.unwatch() }
         link.attach(gatt)
         var result: R?
         var opened = false
@@ -299,6 +342,7 @@ internal class BoardGatt(
                     is ConnectWait.Refused -> outcomes.refused(wait.status)
                     ConnectWait.TimedOut -> outcomes.timedOut
                     ConnectWait.AdapterOff -> outcomes.adapterOff
+                    ConnectWait.Dropped -> outcomes.droppedByStack
                 }
             opened = outcomes.keepsOpen(result)
             return result
@@ -328,7 +372,16 @@ internal class BoardGatt(
         }
 
     /** One GATT client connection: the callback, the connect/MTU/discover waits and the serialised ops. */
-    inner class Link internal constructor() {
+    inner class Link internal constructor(
+        private val drops: AclDropWatch? = null,
+    ) {
+        private val dropToken = drops?.dialStarted() ?: 0L
+
+        /** This client's part in [drops] is over: what its ACL still says belongs to no later dial. */
+        internal fun unwatch() {
+            drops?.ended(dropToken)
+        }
+
         @Volatile
         internal var route: Route? = null
 
@@ -384,6 +437,7 @@ internal class BoardGatt(
                                 val _ = runCatching { g.close() }
                                 return
                             }
+                            drops?.connected(dropToken)
                             connectResult.complete(ConnectWait.Connected)
                         }
 
@@ -498,21 +552,43 @@ internal class BoardGatt(
         internal suspend fun awaitConnected(
             timeoutMs: Long,
             adapterOn: StateFlow<Boolean>,
-        ): ConnectWait =
+        ): ConnectWait {
             // stretches: the controller dials through sleep; a late give-up delays hp88's hourly direct net and holds the arbiter.
-            withTimeoutOrNull(timeoutMs) {
-                coroutineScope {
-                    val off =
+            val wait = withTimeoutOrNull(timeoutMs) { firstEnd(adapterOn) } ?: ConnectWait.TimedOut
+            val dropped = drops != null && (wait == ConnectWait.Dropped || (wait is ConnectWait.Refused && drops.trailingEdge()))
+            return when {
+                !dropped -> wait
+
+                // A stack going down drops its ACLs too, and says so on the same edges.
+                adapterEnabled() -> ConnectWait.Dropped
+
+                else -> ConnectWait.AdapterOff
+            }
+        }
+
+        private suspend fun firstEnd(adapterOn: StateFlow<Boolean>): ConnectWait =
+            coroutineScope {
+                val off =
+                    async {
+                        adapterOn.first { !it }
+                        ConnectWait.AdapterOff
+                    }
+                val drop =
+                    drops?.let {
                         async {
-                            adapterOn.first { !it }
-                            ConnectWait.AdapterOff
+                            it.awaitDrop()
+                            ConnectWait.Dropped
                         }
-                    select {
-                        connectResult.onAwait { it }
-                        off.onAwait { it }
-                    }.also { off.cancel() }
+                    }
+                select {
+                    connectResult.onAwait { it }
+                    off.onAwait { it }
+                    drop?.onAwait { it }
+                }.also {
+                    off.cancel()
+                    drop?.cancel()
                 }
-            } ?: ConnectWait.TimedOut
+            }
 
         /**
          * Negotiates the ATT MTU, letting the link settle first and retrying a refused exchange rather than failing the
@@ -655,6 +731,7 @@ internal class BoardGatt(
         /** Disconnects and unregisters the client. Apart: a dead stack refusing the disconnect must not cost the close. */
         fun close() {
             closed = true
+            unwatch() // before the disconnect, whose edge can come at once
             val _ = runCatching { gatt?.disconnect() }
             val _ = runCatching { gatt?.close() }
             gatt = null
@@ -673,6 +750,9 @@ internal class BoardGatt(
         data object TimedOut : ConnectWait
 
         data object AdapterOff : ConnectWait
+
+        /** The stack dropped the connection with its GATT table full ([AclDropWatch]). */
+        data object Dropped : ConnectWait
     }
 }
 

@@ -433,7 +433,8 @@
     <string name="ptt_notif_channel">Tombol push-to-talk</string>
     <string name="ptt_notif_armed">Tombol push-to-talk aktif</string>
     <string name="ptt_notif_connected">Tombol terhubung. Tahan untuk bicara.</string>
-    <string name="ptt_notif_waiting">Menunggu tombol. Tekan untuk membangunkannya.</string>
+    <string name="ptt_notif_waiting">Menunggu tombol. Tahan sebentar untuk membangunkannya.</string>
+    <string name="ptt_notif_no_slot">Tidak ada koneksi Bluetooth yang kosong untuk tombol. Knit akan terus mencoba.</string>
     <string name="ptt_notif_disarm">Nonaktifkan</string>
     <string name="call_notif_unreachable">Tidak dapat dijangkau saat ini</string>
     <string name="call_notif_unproven">Menunggu respons dari ponselnya</string>

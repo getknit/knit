@@ -54,6 +54,12 @@ enum class PttLinkState {
     /** Registered with the controller, waiting for the button to wake and advertise. */
     WAITING,
 
+    /**
+     * The phone has no Bluetooth connection left for the button: the stack dropped its last one, until a slot is freed or
+     * the button links.
+     */
+    NO_SLOT,
+
     /** Connected and subscribed. */
     CONNECTED,
 

@@ -505,7 +505,7 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   `gatt-read`, `ptt-dial`.
 
 - **When touching `mesh/bluetooth/ptt/` (`PttProfiles`, `PttProfile`, `PttPress`, `PttLinkPolicy`, `PttEventOrder`,
-  `PttLinkSession`, `PttDialer`, `PttButtonGatt`, `pttButtonLink`) or the `ptt/PttButton.kt` seam it implements:** READ
+  `PttLinkSession`, `PttDialer`, `PttButtonGatt`, `pttButtonLink`, `PttDropRun`, `PttWakeOnce`) or the `ptt/PttButton.kt` seam it implements:** READ
   GitHub #71's plan (the bluetooth and security design passes of 2026-12-13), ADR 2026-09.hp88 (the two dial modes) and
   the `BoardGatt` entry above. A puck sleeps and advertises only after a press: one direct dial of at most 10 s on arm
   and on a sighting (`PttLinkSession.advertising`, or a hit of its own sighting scan, at most one per 30 s), else
@@ -532,7 +532,8 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   what came before the subscribe until `LinkUp`, and adds a read's `Down` only when nothing said down. No MTU exchange;
   every setup op bounded; `ptt-dial` held for connect and setup only; LOW_POWER asked after setup and again 4 s later.
   `disarm` closes every client synchronously and drops what an earlier arm queued (generations). An armed puck holds one
-  of the host's 8 LE connections while it is linked, beside the mesh's links; nothing reserves it. Logcat tag `PttButton`,
+  of the host's 8 LE connections while it is linked, beside the mesh's links. Nothing reserves it until the stack drops
+  the puck for want of one; the mesh then gives up a link and keeps that slot until the disarm (the next entry). Logcat tag `PttButton`,
   lines start `ptt `, the address cut to its last two octets. Tests: `PttProfilesTest`, `PttLinkPolicyTest`,
   `PttLinkSessionTest`, `BoardGattConnectTest`; the GATT half is device-verified only (P9 + BS-PTT).
 
@@ -561,6 +562,31 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   `ScanAccessTest`, `ScanAccessWiringTest`, `BleSideScanBlockTest`, `ScanPlanTest`, `NewcomerWatchTest`,
   `BleEndOfWindowTest`, `FieldEventSchemaTest`. The trial is the API 29 and 30 emulator rig
   (`/media/walter/data/knit-trials/2026-12-23-api30-scan-deaf/`).
+
+- **When touching `AclDropWatch`, `BoardGatt.watchAcl` / `ConnectWait.Dropped` / `Outcomes.droppedByStack`,
+  `PttDialEnd.DroppedByStack`, `PttLinkState.NO_SLOT`, `BleSlotReserve`, `SlotShedPolicy` (`answer`, `choose`), or
+  `answerSlotAsk` / `noteOwnEnd` / `shedForSlot` / `effectiveCap` / `slotsFull` / `evict` in `BluetoothMeshTransport`, or
+  `pttSlotSpares`:** READ ADR 2026-12.9f2t's second 2026-12-15 amendment. With the 8-entry GATT table full the stack drops
+  the puck with no callback and its background registration is dead. The ACL edges are the only sign and do not pair up, so
+  any edge since the dial began with no connect in 2 s is a drop, a 133 waits 1 s for its trailing edge, one disconnect is
+  swallowed for 10 s of **awake** time (`OWED_MS`, `uptimeMillis`: a background app's broadcast waits out a suspend; seen
+  5.14 s late) after the end of a client that had an ACL (never after one that had none, and not if its own already came), and the adapter going off wins. The watch is
+  opt-in and the button's alone; the LoRa boards have the same fault (follow-up). A drop moves no other streak: the
+  registration is made again after 1 s doubling to 30 s. **Every drop asks for a slot at once, the first too**: the
+  BS-PTT (one button, 2026-12-15) wakes only to a long press and asleep neither advertises nor heeds a short one, so a
+  refused one most likely sleeps again and the next drop is the user's next long press. It also hushes new mesh dials and GATT payload reads, for
+  30 s and while the ask stands (75 s at most). The answer, in order: a dial or read of ours in flight ends first, and if it
+  had connected (`Result.connected`, a dial's failed handshake, or its refused channel with the ACL up; `noteOwnEnd` before it is let go) its ACL going down is the
+  slot; then an orphan ACL; then one link, at most one per arming. An awaited ACL still up after 8 s frees nothing and the
+  same ask goes on. Never a peer in a call, a walkie session or the button's conversation, a busy link, one under
+  20 s or the last one; first a peer another short-range plane of this phone sees (`seenElsewhere`, unfiltered), then the
+  weakest, a doorbell link only when no other may go. The cap is captured once, lives in the singleton (a transport
+  restart keeps it) and goes on disarm, re-arm and terminal. **`debugCap` is read only through `BleSlotReserve`**, so the
+  promotion, the in-flight bound and the admission agree. At the reserved budget nobody is dialed, not even as a swap
+  (it would take the button's entry and could evict a spared peer), the scan floors and no payload is read; a link that
+  ends reopens its place. `Freed` is the awaited ACL's disconnect, or 8 s for a shed one. Lines: `bt slot …`, and the old
+  `bt evicting …`, byte for byte. Tests: `AclDropWatchTest`, `SlotShedPolicyTest`, `BleSlotReserveTest`,
+  `PttLinkSessionTest`, `BoardGattConnectTest`.
 
 - **When touching `BluetoothAudioMonitor`, `BtAudioState` (`of`, `contends`), `BtAudioPolicy`, `OwnDrops`,
   `MeshTransport.radioContended` / `BluetoothMeshTransport.onAudioChange`, or the audio reads of `huntNow` / `floorScan`
