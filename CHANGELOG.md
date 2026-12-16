@@ -38,6 +38,11 @@ document:
   own name and photo on your phone and never sends either, so your mentions and replies still use the name
   they chose.
 
+### Changed
+
+- A photo in a chat now always shows whole. Very tall or wide ones used to lose their edges until you tapped
+  them; now a tall one, such as a phone screenshot, gets a narrower bubble.
+
 ### Fixed
 
 - Knit no longer crashes on some Android 14 phones when you swipe back.
