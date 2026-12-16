@@ -129,6 +129,12 @@ internal class AdvertWriter<S : AdvertWriter.Sink>(
     /** Whether a rotation's tag is being chosen ([begin] or a blinding [up] not yet [install]ed). */
     fun pending(): Boolean = synchronized(lock) { pending }
 
+    /**
+     * Whether [aired] is on the air: the radio is up and nothing has taken the snapshot down since it was installed
+     * ([down], [silence]). [aired], [form] and [psm] outlive that, so a reader that means "on the air now" asks this too.
+     */
+    fun airing(): Boolean = synchronized(lock) { up && !stale && aired != null }
+
     /** Whether the radio is up ([up] since the last [down]). */
     fun isUp(): Boolean = synchronized(lock) { up }
 
@@ -197,6 +203,20 @@ internal class AdvertWriter<S : AdvertWriter.Sink>(
             }
         }
     }
+
+    /**
+     * The listener the snapshot names died while the radio stays up (ADR 2026-12.7fay): the sets stop, as at [down], and
+     * nothing airs until the next [install]. A PSM nobody answers costs every peer that dials it a failed dial, and a
+     * responder refuses our lonely dial while it still sights us. [gone] is read under the lock, where an install opens
+     * its listener, so a newer listener's advert is never taken down. Returns whether it went dark.
+     */
+    fun silence(gone: () -> Boolean): Boolean =
+        synchronized(lock) {
+            if (!up || !gone()) return false
+            down()
+            up = true
+            true
+        }
 
     /**
      * Swaps the snapshot [prepare] builds onto the air: the instances it replaces are retired first (stopped before the

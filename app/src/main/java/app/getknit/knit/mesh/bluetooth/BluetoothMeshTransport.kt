@@ -121,8 +121,8 @@ import java.util.concurrent.atomic.AtomicReference
  *   digest cue + L2CAP PSM + flags) and duty-cycled scanning ([BleScanner]); every scan hit feeds
  *   [BlePresenceTracker] (smoothed RSSI, dwell, linger). Identity is the advertised nodeId, so a rotated BLE
  *   random address is transparent. A blinding build airs a rotating tag in the id's place instead ([AdvertWriter],
- *   [AdvertRotation], ADR 2026-11.xp6d): fresh sets, a fresh PSM and fresh side slots at every slot edge, key change and
- *   bring-up, from one writer, never the id.
+ *   [AdvertRotation], ADR 2026-11.xp6d): fresh sets, a fresh PSM (Android 11 and later, ADR 2026-12.7fay) and fresh side
+ *   slots at every slot edge, key change and bring-up, from one writer, never the id.
  * - **Data** — an L2CAP CoC socket per linked peer. The [PromotionPolicy] promotes a peer to a persistent link
  *   once it has dwelled long enough and is close enough (RSSI), bounded by a connection budget with
  *   weakest-first eviction. Each socket feeds the shared [FramedLink] (frames + files + store-and-forward
@@ -479,6 +479,9 @@ class BluetoothMeshTransport internal constructor(
     private val _health = MutableStateFlow(TransportHealth.Healthy)
     override val health = _health.asStateFlow()
 
+    // [_health]'s one writer (ADR 2026-12.7fay): the adapter's state, and whether [servers] has a listener to advertise.
+    private val listenerHealth = ListenerHealth({ servers.listening }) { _health.value = it }
+
     // The peers this phone has positive evidence run Wi-Fi Aware (GitHub #44, [AwareCandidateTracker]): near (wakes a
     // dormant Aware plane) and heard (keeps it attached), published with [reachable] and [near] from one snapshot.
     // [seesNewcomers]: the last presence window's scan really ran, with the adapter on — false at once on its end.
@@ -577,11 +580,28 @@ class BluetoothMeshTransport internal constructor(
     )
 
     // The L2CAP responder's servers: the one the advert names, and while blinding the one a rotation just replaced, still
-    // accepting for a dial timeout ([PsmRotation], step 5b's W4). Guarded by its own monitor; taken inside [writer]'s
-    // lock by a rotation's install, never the other way round. [acceptJobs] holds each live server's accept loop.
-    private val servers = PsmRotation(::listenL2cap, ::closeServerSocket)
-    private val acceptJobs = ConcurrentHashMap<BluetoothServerSocket, Job>()
+    // accepting for a dial timeout ([PsmRotation], step 5b's W4); on Android 10 one listener, kept through every
+    // rotation and parked while the plane is down (ADR 2026-12.7fay). Guarded by its own monitor; taken inside [writer]'s
+    // lock by a rotation's install, never the other way round. It launches each listener's one [acceptLoop] itself.
+    private val listenerPolicy = ListenerPolicy(Build.VERSION.SDK_INT)
+    private val servers: PsmRotation<BluetoothServerSocket> =
+        PsmRotation(
+            ::listenL2cap,
+            ::closeServerSocket,
+            policy = listenerPolicy,
+            start = { scope.launch(Dispatchers.IO) { acceptLoop.run(it) } },
+        )
+    private val acceptLoop =
+        AcceptLoop<BluetoothServerSocket, BluetoothSocket>(
+            accept = { it.accept() },
+            refuse = ::refuseParked,
+            serve = ::serveAccepted,
+            ended = ::onAcceptLoopEnded,
+        )
     private val psmDraw = SecureRandom()
+
+    // When a plane with no listener tries for one again, on [advertLoop] (ADR 2026-12.7fay).
+    private val listenerKeeper = ListenerKeeper { Log.i(TAG, it) }
 
     // The blinded advert's writer (ADR 2026-11.xp6d, step 5b). [tagSchedule] is the one per transport, so per process,
     // never per bring-up (it caches each generation's mark); [rotation] times the slot turn, [staleLatch] asks for one key
@@ -846,7 +866,7 @@ class BluetoothMeshTransport internal constructor(
     override fun start() {
         landing.clear() // nothing landed before this session is one it will take
         if (!hasHardware) {
-            _health.value = TransportHealth.Unavailable
+            listenerHealth.radio(on = false)
             Log.w(TAG, "Bluetooth LE unsupported on this device; BT plane disabled")
             return
         }
@@ -898,7 +918,7 @@ class BluetoothMeshTransport internal constructor(
         codedKeeper.start(elapsed())
         // Before bringUp, so the first advert already says it; the collector below moves it from here.
         awareAdvertised = !awareWontRun.value
-        if (adapter?.isEnabled == true) bringUp() else _health.value = TransportHealth.Unavailable
+        if (adapter?.isEnabled == true) bringUp() else listenerHealth.radio(on = false)
         scanJob = scope.launch { scanLoop() }
         connectJob = scope.launch { connectLoop() }
         // Re-advertise our epoch once the carried set settles so a peer that now wants our data links to pull it.
@@ -1107,6 +1127,7 @@ class BluetoothMeshTransport internal constructor(
     override fun heal() {
         if (!hasHardware) return
         advertKeeper.dueNow(elapsed()) // the presence set is enabled again at once, whatever the stack last made of it
+        listenerKeeper.dueNow(elapsed())
         advertWake.trySend(Unit)
         wake()
     }
@@ -1491,10 +1512,14 @@ class BluetoothMeshTransport internal constructor(
     /**
      * The radio came up (transport start, adapter on). Blinding ([blinding]), the bring-up **is** a rotation (step 5b's
      * W3): the writer holds every push from now until the worker has chosen the tag, opened a fresh server behind its
-     * throwaways and installed fresh presence, Coded and side sets with it ([rotate]), so no set starts clear and then
-     * switches in place. Otherwise the clear advert goes up now, as it always has.
+     * throwaways (or taken a no-churn stack's parked one back, ADR 2026-12.7fay) and installed fresh presence, Coded and
+     * side sets with it ([rotate]), so no set starts clear and then switches in place. Otherwise the clear advert goes up
+     * now, as it always has.
      */
     private fun bringUp() {
+        // Before anything opens a listener: the rotation below may fail on the worker first, and its word stands.
+        listenerKeeper.start()
+        listenerHealth.radio(on = true)
         sideChannel?.bringUp() // probes the controller first, so the advert below already carries its flag
         probeCoded()
         if (blinding()) {
@@ -1503,19 +1528,24 @@ class BluetoothMeshTransport internal constructor(
         } else {
             upClear()
         }
-        _health.value = TransportHealth.Healthy
         wakeSide()
     }
 
     /**
-     * The clear advert's bring-up: a fresh server (no throwaways: a clear advert names the id anyway) and the clear
-     * snapshot, its instances reused when they last carried the clear form, fresh when they carried a tag (no set ever
-     * carries two forms).
+     * The clear advert's bring-up: a server (a fresh one with no throwaways, as a clear advert names the id anyway, or a
+     * no-churn stack's parked one) and the clear snapshot, its instances reused when they last carried the clear form,
+     * fresh when they carried a tag (no set ever carries two forms). With no server the radio is up and nothing airs,
+     * until [advertLoop]'s [listenerKeeper] gets one.
      */
     private fun upClear() {
-        closeServers()
-        val server = synchronized(servers) { servers.rotate(elapsed(), throwaways = 0) } ?: return
-        startAccepting(server)
+        servers.release() // the teardown before this did it; a live one left here would go to a grace nothing ends
+        val server = servers.rotate(elapsed(), throwaways = 0).server
+        listenerHealth.refresh()
+        if (server == null) {
+            writer.up(pendingTag = false, clear = null, ::encode, ::write)
+            advertWake.trySend(Unit)
+            return
+        }
         Log.i(TAG, "L2CAP responder listening on psm ${server.psm}")
         val reuse = writer.form()?.blinded == false
         val presence = writer.presence()?.takeIf { reuse } ?: newPresenceAdvertiser()
@@ -1529,6 +1559,7 @@ class BluetoothMeshTransport internal constructor(
             stamped = it
             mine.set(AdvertOrder.Mine.clear(localNodeId))
         })
+        goDark() // only if the listener died since it was taken: its own end came before there was an advert to stop
         // On the worker, after this (main-thread) install: a worker rotation may have installed and recorded a tag in
         // between, and this late task must not stop its turn, clear its own tags or overwrite its facts.
         scope.launch(worker) {
@@ -1548,19 +1579,49 @@ class BluetoothMeshTransport internal constructor(
             .getOrNull()
     }
 
-    /** Closes [ss] (a throwaway, a server whose grace ended, every server at teardown) and ends its accept loop. */
+    /**
+     * Closes [ss]: a throwaway, a server whose grace ended, every server at an 11+ teardown, or one that is dead already.
+     * Never a live one on a no-churn stack (ADR 2026-12.7fay). The close is what ends a blocked accept().
+     */
     private fun closeServerSocket(ss: BluetoothServerSocket) {
-        acceptJobs.remove(ss)?.cancel()
-        val _ = runCatching { ss.close() } // what ends a blocked accept(): a cancel does not
+        val _ = runCatching { ss.close() }
     }
 
-    private fun startAccepting(ss: BluetoothServerSocket) {
-        acceptJobs[ss] = scope.launch(Dispatchers.IO) { acceptLoop(ss) }
+    /**
+     * A listener's accept loop ended ([AcceptLoop]), on its thread. On a no-churn stack, unless it was parked, the advert
+     * goes dark at once and [listenerKeeper] gets another: the stack went down, or killed this listener alone (a reused
+     * socket id, a refused re-listen, a failed dial closing GAP handle 0).
+     */
+    private fun onAcceptLoopEnded(listener: HeldListener<BluetoothServerSocket>) {
+        if (!servers.onEnded(listener, elapsed())) return
+        closeServerSocket(listener.server)
+        if (listener.parked) return
+        goDark()
+        listenerKeeper.onLost(elapsed())
+        listenerHealth.refresh()
+        advertWake.trySend(Unit)
     }
 
-    /** Every server, current and in its grace, closed. */
-    private fun closeServers() {
-        synchronized(servers) { servers.closeAll() }.forEach(::closeServerSocket)
+    /**
+     * Takes the advert down when the listener it names is gone ([AdvertWriter.silence]), and stops the slot turn, which
+     * would otherwise spend a tag every recheck on a rotation that cannot install.
+     */
+    private fun goDark() {
+        if (!writer.silence { !servers.listening }) return
+        presenceAdvert = "off"
+        if (!codedAdvert.startsWith("dark")) codedAdvert = "off"
+        scope.launch(worker) {
+            if (servers.listening) return@launch // replaced already: that advert's turn runs
+            tagSchedule?.dropReservations()
+            rotation.onStopped()
+            announcedTag = null
+        }
+    }
+
+    /** [listenerKeeper]'s try, on the worker: a bring-up's rotation with no throwaways, which airs whichever form is wanted. */
+    private fun reopenListener() {
+        if (!writer.isUp() || writer.pending() || servers.listening) return
+        runRotation(AdvertRotation.Cause.BRINGUP, announced = false, token = writer.begin(), throwaways = 0)
     }
 
     /**
@@ -1570,7 +1631,7 @@ class BluetoothMeshTransport internal constructor(
     private fun closeRetiredServersAfterGrace() {
         scope.launch {
             elapsedWait.sleep(PsmRotation.GRACE_MS + SERVER_GRACE_SLACK_MS)
-            synchronized(servers) { servers.due(elapsed()) }.forEach(::closeServerSocket)
+            servers.due(elapsed()).forEach(::closeServerSocket)
         }
     }
 
@@ -1583,7 +1644,7 @@ class BluetoothMeshTransport internal constructor(
         writer.coded()?.setInterval(BleAdvertiser.CODED_INTERVAL)
         scanner.stop()
         sideChannel?.tearDown()
-        closeServers()
+        servers.release()
         // At adapter OFF (and before a bring-up): no reservation outlives the radio, and the slot turn has nothing on air.
         scope.launch(worker) {
             tagSchedule?.dropReservations()
@@ -1671,6 +1732,7 @@ class BluetoothMeshTransport internal constructor(
         cause: AdvertRotation.Cause,
         announced: Boolean,
         token: Int = writer.begin(),
+        throwaways: Int = psmDraw.nextInt(PsmRotation.MAX_THROWAWAYS + 1),
     ): Boolean {
         var installed = false
         try {
@@ -1684,7 +1746,7 @@ class BluetoothMeshTransport internal constructor(
             // `mine` is set under the writer's lock with the stamp, as `upClear` does, so two installs set it in the order
             // they stamped, whichever threads they ran on (bluetooth-reviewer, 2026-11-04).
             installed =
-                installFresh(token, form) {
+                installFresh(token, form, throwaways) {
                     stamped = it
                     mine.set(AdvertOrder.Mine(form, previous))
                 }
@@ -1692,6 +1754,8 @@ class BluetoothMeshTransport internal constructor(
                 // The radio went down first, or no server would open: nothing new airs, and the writer goes back to the
                 // snapshot on the air (none after a teardown: a bring-up's then stays dark until the next one).
                 metrics.onBleAdvertWrite(BleAdvertWrite.INSTALL_STALE)
+                // No set carried the tag: the next try in this slot airs it instead of spending another.
+                choice?.takeIf { it.resolvable }?.let { tagSchedule?.giveBack(NodeId.toBytes(it.form.advertised)) }
                 return false
             }
             afterInstall(cause, old, previous, form, choice, wall, stamped)
@@ -1699,6 +1763,9 @@ class BluetoothMeshTransport internal constructor(
         } finally {
             // Never a pending writer left behind: a rotation that did not install (or threw before it) hands pushes back.
             if (!installed) writer.abandon(token)
+            // After the abandon, so neither reads this rotation as still pending. A newer bring-up's own end will say.
+            if (writer.isUp() && !writer.pending()) listenerHealth.refresh()
+            advertWake.trySend(Unit) // [listenerKeeper] hears that there is a listener, or that there is none
         }
     }
 
@@ -1741,28 +1808,30 @@ class BluetoothMeshTransport internal constructor(
     }
 
     /**
-     * Installs fresh presence and Coded sets carrying [form] through [writer], with a fresh server behind its throwaways
-     * opened first (under the writer's lock, so a teardown that comes first leaves nothing open, and one that comes after
-     * closes it). False when the radio went down first or no server is open at all.
+     * Installs fresh presence and Coded sets carrying [form] through [writer], with a fresh server behind its [throwaways]
+     * opened first, or a no-churn stack's one taken back ([PsmRotation.rotate]; under the writer's lock, so a teardown that
+     * comes first leaves nothing open or unparked, and one that comes after releases it). False when the radio went down
+     * first or no server is open at all.
      */
     private fun installFresh(
         token: Int,
         form: AdvertOrder.Form,
+        throwaways: Int,
         onStamped: (Long) -> Unit,
     ): Boolean {
-        var fresh: BluetoothServerSocket? = null
+        var opened = false
         val installed =
             writer.install(token, prepare = {
                 // The new server opens before the old sets stop, and accepts from now; the old one keeps its grace.
-                fresh = synchronized(servers) { servers.rotate(elapsed(), psmDraw.nextInt(PsmRotation.MAX_THROWAWAYS + 1)) }
-                fresh?.let(::startAccepting) ?: metrics.onBleAdvertWrite(BleAdvertWrite.PSM_KEPT)
-                val server = fresh ?: synchronized(servers) { servers.current }
+                val turn = servers.rotate(elapsed(), throwaways)
+                opened = turn.outcome == PsmRotation.Outcome.OPENED
+                if (turn.outcome == PsmRotation.Outcome.REFUSED) metrics.onBleAdvertWrite(BleAdvertWrite.PSM_KEPT)
                 // Before the start: a Coded set comes up on the interval a fast window wants, at the power asked for.
                 if (!codedAdvert.startsWith("dark")) codedAdvert = "off"
                 val coded = newCodedAdvertiser().also { it.setInterval(codedInterval()) }
-                server?.let { AdvertWriter.Aired(newPresenceAdvertiser(), coded, form, it.psm) }
+                turn.server?.let { AdvertWriter.Aired(newPresenceAdvertiser(), coded, form, it.psm) }
             }, ::encode, ::write, onStamped)
-        if (fresh != null) closeRetiredServersAfterGrace()
+        if (opened) closeRetiredServersAfterGrace()
         return installed
     }
 
@@ -1935,7 +2004,7 @@ class BluetoothMeshTransport internal constructor(
     }
 
     /** Whether the radio is up with a blinded form on the air and no rotation's tag pending (one would read the new key). */
-    private fun airsTagNow(): Boolean = writer.isUp() && !writer.pending() && writer.form()?.blinded == true
+    private fun airsTagNow(): Boolean = writer.airing() && !writer.pending() && writer.form()?.blinded == true
 
     /**
      * The runtime switch moved [blinding]: a rotation to the wanted form, fresh sets either way. Not a key change, so it
@@ -1968,6 +2037,7 @@ class BluetoothMeshTransport internal constructor(
             val linked = links.values.toList()
             AdvertStatus.of(
                 aired = writer.aired(),
+                airing = writer.airing(),
                 radioUp = writer.isUp(),
                 pending = writer.pending(),
                 blinding = blinding(),
@@ -2006,11 +2076,11 @@ class BluetoothMeshTransport internal constructor(
                     radioUp = writer.isUp(),
                     pending = writer.pending(),
                     blinding = blinding(),
-                    airedBlinded = writer.aired()?.form?.blinded == true,
+                    airedBlinded = writer.airing() && writer.aired()?.form?.blinded == true,
                     settleLeftMs = settleLeftMs(),
                     announced = rotation.view().announced || announcedTag != null,
                     holding = rotationHeld(),
-                    retiredServerOpen = synchronized(servers) { servers.nextDueAt() } != null,
+                    retiredServerOpen = servers.nextDueAt() != null,
                     sinceInstallMs = lastInstallAt?.let { elapsed() - it },
                     formSentRecently = tagNextSends.sentWithin(System.currentTimeMillis()),
                 )
@@ -2036,7 +2106,12 @@ class BluetoothMeshTransport internal constructor(
                         seen = blindSwitchOn == want,
                         radioUp = writer.isUp(),
                         pending = writer.pending(),
-                        airedBlinded = writer.aired()?.form?.blinded,
+                        airedBlinded =
+                            writer
+                                .aired()
+                                ?.form
+                                ?.blinded
+                                ?.takeIf { writer.airing() },
                         blinding = blinding(),
                         extendedAdvertising = extAdvSupported,
                         timedOut = timedOut,
@@ -2052,8 +2127,9 @@ class BluetoothMeshTransport internal constructor(
         cause: AdvertRotation.Cause,
         announced: Boolean,
         token: Int,
+        throwaways: Int = psmDraw.nextInt(PsmRotation.MAX_THROWAWAYS + 1),
     ) {
-        runCatching { rotate(cause, announced, token) }.onFailure {
+        runCatching { rotate(cause, announced, token, throwaways) }.onFailure {
             // Never the id: the snapshot left from before the bring-up is stopped and stays so (the writer's stale rule).
             Log.w(TAG, "bt advert bring-up rotation failed: ${it.javaClass.simpleName}")
             writer.abandon(token)
@@ -2110,9 +2186,24 @@ class BluetoothMeshTransport internal constructor(
             side?.retryRefused()
             val sideWait = side?.retryWaitMs() ?: Long.MAX_VALUE
             val wait = minOf(advertKeeper.waitMs(elapsed(), linked), codedKeeper.waitMs(elapsed(), linked), sideWait)
-            // stretches: the re-assert turns (9utz): settle, refusal retry, net. pj9w kept the net monotonic; the no-link retry is open.
-            withTimeoutOrNull(wait) { advertWake.receive() }
+            val listenerWait = listenerWaitMs()
+            if (listenerWait != null) {
+                // Nobody can find or dial this phone until it has a listener, so this wait keeps running while the CPU sleeps.
+                elapsedWait.receiveWithin(advertWake, minOf(wait, listenerWait))
+            } else {
+                // stretches: the re-assert turns (9utz): settle, refusal retry, net. pj9w kept the net monotonic; the
+                // no-link retry is open.
+                withTimeoutOrNull(wait) { advertWake.receive() }
+            }
         }
+    }
+
+    /** Asks [listenerKeeper] whether to open a listener now, and how long until it wants one; null when nothing is due. */
+    private fun listenerWaitMs(): Long? {
+        val now = elapsed()
+        val open = listenerKeeper.poll(now, writer.isUp(), writer.pending(), servers.listening, servers.opensAt())
+        if (open) scope.launch(worker) { reopenListener() }
+        return listenerKeeper.waitMs(now)
     }
 
     /**
@@ -4500,19 +4591,27 @@ class BluetoothMeshTransport internal constructor(
         fun finish(): Boolean = settled.compareAndSet(false, true).also { job.cancel() }
     }
 
-    // Per server: a rotation's retired server keeps accepting through its grace (step 5b's W4); closing a server is what
-    // ends its loop (a blocked accept() throws), and a closed one is forgotten.
-    private fun acceptLoop(ss: BluetoothServerSocket) {
-        try {
-            while (scope.isActive) {
-                val socket = runCatching { ss.accept() }.getOrNull() ?: break
-                // The session the channel arrived in (#292); none (a stop closing this server raced the accept) is never current.
-                val session = fence.liveToken() ?: StartFence.NO_SESSION
-                scope.launch(Dispatchers.IO) { superviseAccepted(socket, session) }
-            }
-        } finally {
-            acceptJobs.remove(ss)
-        }
+    /** A client of a listener the advert names, or of a retired one in its grace (step 5b's W4), on the accept loop. */
+    private fun serveAccepted(socket: BluetoothSocket) {
+        // The session the channel arrived in (#292); none (a stop closing this server raced the accept) is never current.
+        val session = fence.liveToken() ?: StartFence.NO_SESSION
+        scope.launch(Dispatchers.IO) { superviseAccepted(socket, session) }
+    }
+
+    /**
+     * A client of a parked listener (ADR 2026-12.7fay), on the accept loop: closed here, nothing read and nothing sent. Its
+     * ACL gets the arm a stop gives one ([disarmAtStop]; the plane's edges and minute tick may be off), once per address a
+     * pause and for a bounded number of them, with the one log line.
+     */
+    private fun refuseParked(
+        listener: HeldListener<BluetoothServerSocket>,
+        socket: BluetoothSocket,
+    ) {
+        val device: BluetoothDevice? = socket.remoteDevice
+        val _ = runCatching { socket.close() }
+        if (device == null || !servers.armsParked(listener, device.address)) return
+        Log.i(TAG, "bt client ${device.address} closed (listener parked)")
+        armAcl(device, NO_HELLO, isLive = { true }, AclArm.STOP)
     }
 
     /**
@@ -5656,9 +5755,11 @@ class BluetoothMeshTransport internal constructor(
                                 val raised =
                                     fence.ifLive(token) {
                                         // Clean slate before re-acquiring: resets the scanner/advertiser `active` flags and
-                                        // closes any stale server, so bringUp() + the scan loop re-fetch fresh radio handles
-                                        // even if a fast off→on bounce skipped the STATE_OFF teardown (a stuck `scanning`
-                                        // flag would otherwise make BleScanner.start() short-circuit and never re-acquire).
+                                        // closes any stale server (Android 10 parks it), so bringUp() + the scan loop
+                                        // re-fetch fresh radio handles even if a fast off→on bounce skipped the STATE_OFF teardown
+                                        // (a stuck `scanning` flag would otherwise make BleScanner.start() short-circuit and never
+                                        // re-acquire).
+                                        servers.onAdapterOn()
                                         tearDownRadio()
                                         orphans.clear() // every ACL went with the adapter, and its edges may never have come
                                         bringUp()
@@ -5671,7 +5772,7 @@ class BluetoothMeshTransport internal constructor(
 
                     BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
                         Log.i(TAG, "bluetooth adapter off")
-                        _health.value = TransportHealth.Unavailable // Bluetooth switched off (or airplane mode)
+                        listenerHealth.radio(on = false) // Bluetooth switched off (or airplane mode)
                         newcomersOff("adapter off") // at once, not at the window's end (GitHub #44)
                         dropBlindSightings() // at once: a sighting queued before the off cannot put a phantom back
                         scope.launch {
@@ -6021,7 +6122,7 @@ class BluetoothMeshTransport internal constructor(
             TAG,
             "bt state links=${links.keys} reach=${_reachable.value.map { it.nodeId }} " +
                 "inFlight=${inFlightSnapshot()} backoff=[$backoffStr] a2dp=${audioMonitor.state.value} " +
-                "alone=${aloneForMs()}ms psm=${if (writer.form()?.blinded == true) "rotating" else writer.psm()} advert=$presenceAdvert " +
+                "alone=${aloneForMs()}ms psm=${psmState()} advert=$presenceAdvert " +
                 "doorbells=${doorbells.size} rings=${rings.get()}" +
                 (if (tuners.isNotEmpty()) " tuners=${tuners.size}" else "") +
                 " arms=${aclArmsAttached.get()}/${aclArms.get()} orphans=${orphans.watching} skipped=${orphans.armsSkipped} " +
@@ -6049,6 +6150,14 @@ class BluetoothMeshTransport internal constructor(
                 scanHold.remainingMs(now)?.let { " scanHold=${it / MS_PER_S}s" }.orEmpty(),
         )
     }
+
+    /** `psm=` on the `bt state` line: 0 with nothing on the air, and the number wherever rotations keep it (ADR 2026-12.7fay). */
+    private fun psmState(): String =
+        when {
+            !writer.airing() -> "0"
+            writer.form()?.blinded == true && !listenerPolicy.keepsListener -> "rotating"
+            else -> writer.psm().toString()
+        }
 
     /** The links whose PHY handle calls them fading ([LinkFade]), for the `bt state` line; empty when none is. */
     private fun fadeDiag(): String {

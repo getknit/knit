@@ -29,6 +29,11 @@ import java.security.SecureRandom
  * second [next] at the slot edge would air the next restart instead. A bring-up between the announcement and the
  * rotation finds the mark at the reserved slot, ahead of the clock, and airs a random tag: acceptable for that lead.
  *
+ * **A tag that never aired.** A rotation may find no listener to advertise after its tag was chosen (ADR 2026-12.7fay):
+ * the tag has to come first, since its mark's write must not run under the writer's lock, where the listener opens. The
+ * wiring hands it back ([giveBack]) and the next [next] in that slot under that key answers it again, so failed opens spend
+ * no restart. Only a tag no set ever carried may be handed back.
+ *
  * **Whose tag.** A tag is minted under this phone's own node id ([localId]), as a contact's [ExpectedTagTable] lists it.
  * [localId] is read at each choice, never at construction: the transport builds its schedule in a field initializer,
  * before `start` has set the id. An id with no canonical bytes throws, as the reader lists nothing for one.
@@ -99,12 +104,40 @@ internal class TagSchedule(
     /** Each generation's reservation, with the slot it was reserved for. */
     private val reserved = HashMap<Long, Pair<Long, Next>>()
 
+    private class Given(
+        val key: ByteArray,
+        val generation: Long,
+        val slot: Long,
+        val next: Next,
+    ) {
+        fun isFor(
+            key: ByteArray,
+            generation: Long,
+            slot: Long,
+        ): Boolean = this.slot == slot && this.generation == generation && this.key.contentEquals(key)
+    }
+
+    // The resolvable tag chosen last, and the one handed back unaired.
+    private var given: Given? = null
+    private var unaired: Given? = null
+
     /** The tag to air now (a bring-up, or a rotation nobody announced) under [key] of [generation]; its mark first. */
     fun next(
         key: ByteArray,
         generation: Long,
         wallMs: Long,
-    ): Next = choose(key, generation, wallMs, BlindTag.slotOf(wallMs))
+    ): Next {
+        val back = unaired
+        unaired = null
+        val slot = BlindTag.slotOf(wallMs)
+        if (back != null && back.isFor(key, generation, slot)) return back.next
+        return choose(key, generation, wallMs, slot)
+    }
+
+    /** [tag], handed out by [next] or [take], never reached a set: the next [next] may answer it. Any other tag is ignored. */
+    fun giveBack(tag: ByteArray) {
+        given?.takeIf { it.next.tag.contentEquals(tag) }?.let { unaired = it }
+    }
 
     /**
      * Reserves the tag for the slot after [wallMs]'s, to announce in `TAG_NEXT` and air with [take] at the rotation. Its
@@ -170,7 +203,7 @@ internal class TagSchedule(
         val tag = BlindTag.tag(key, owner, chosen.slot, chosen.restart)
         store.write(generation, chosen)
         marks[generation] = chosen
-        return Next(tag, resolvable = true, stale = false)
+        return Next(tag, resolvable = true, stale = false).also { given = Given(key.copyOf(), generation, slot, it) }
     }
 
     private fun markOf(generation: Long): Mark? =

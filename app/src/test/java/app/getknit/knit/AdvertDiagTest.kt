@@ -135,6 +135,7 @@ class AdvertDiagTest {
         formHandles: Int = 0,
     ) = AdvertStatus.of(
         aired = writer.aired(),
+        airing = writer.airing(),
         radioUp = writer.isUp(),
         pending = writer.pending(),
         blinding = mine.blinded,
@@ -201,6 +202,19 @@ class AdvertDiagTest {
         assertEquals(generation, f["keyGeneration"])
         assertEquals("SLOTTED", f["source"])
         assertNoTag(s, myTag, contactTag, strangerTag)
+    }
+
+    @Test
+    fun aDarkAdvertReportsNoFormNoPsmAndNoAiredGeneration() {
+        val slotted = TagChoice.choose(schedule, key, key, announced = false, wallMs = wall)
+        val writer = writerAiring(slotted.form)
+        assertTrue(writer.silence { true })
+        val s = status(writer, slotted.form, install = installOf(AdvertRotation.Cause.SLOT, slotted))
+        assertTrue(s.radioUp)
+        assertNull(s.form)
+        assertNull(s.psm)
+        assertNull(s.airedGeneration)
+        assertEquals("the installs so far are history", 2L, s.epoch)
     }
 
     @Test
@@ -321,6 +335,7 @@ class AdvertDiagTest {
         val s =
             AdvertStatus.of(
                 aired = writerAiring(mine).aired(),
+                airing = true,
                 radioUp = true,
                 pending = false,
                 blinding = true,

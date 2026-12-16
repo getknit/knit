@@ -169,6 +169,37 @@ class AdvertWriterTest {
     }
 
     @Test
+    fun aDeadListenersAdvertGoesDarkUntilTheNextInstallWhileTheRadioStaysUp() {
+        val token = writer.up(pendingTag = true, clear = null, ::encode, ::write)
+        assertTrue(install(token, schedule.random().let { AdvertOrder.Form(NodeId.fromBytes(it.tag), blinded = true) }))
+        val dead = writer.presence()!!
+        val begunBefore = writer.begin()
+        assertTrue(writer.silence { true })
+        assertTrue("the radio is still up", writer.isUp())
+        assertFalse(writer.pending())
+        assertFalse(writer.blindedOnAir.value)
+        assertFalse("the dead snapshot is kept, and not on the air", writer.airing())
+        assertEquals(1, dead.stopped)
+        assertFalse("no push puts a PSM nobody answers back on the air", push())
+        assertFalse("a rotation begun before it is stale", install(begunBefore, AdvertOrder.Form.clear(localId)))
+        assertTrue(install(writer.begin(), AdvertOrder.Form.clear(localId), psm = 0x90))
+        assertEquals(0x90, writer.psm())
+        assertTrue(writer.airing())
+        assertNoLateUpdate()
+    }
+
+    @Test
+    fun aNewListenersAdvertIsNotTakenDownForTheOldOnesDeath() {
+        val token = writer.up(pendingTag = true, clear = null, ::encode, ::write)
+        assertTrue(install(token, AdvertOrder.Form.clear(localId)))
+        assertFalse(writer.silence { false })
+        assertTrue("still on the air", push())
+        writer.down()
+        assertFalse("nothing to silence with the radio down", writer.silence { true })
+        assertFalse(writer.isUp())
+    }
+
+    @Test
     fun aThrowingMarkStoreYieldsARandomTagNeverTheId() {
         store.failing = true // a fresh pair demoted the generation between the feed and the write
         val token = writer.up(pendingTag = true, clear = null, ::encode, ::write)

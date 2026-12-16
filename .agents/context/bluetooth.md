@@ -421,13 +421,29 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   drop on every key change and at adapter OFF. `AdvertRotation`'s slot turn waits on the wall clock through an
   elapsed-aware wait (a privacy bound: never `delay`, never `// stretches:`), reserves at edge − 3.5 min, rotates at
   max(edge, reserve + 30 s) or at once on a late wake, and holds for a fast Coded window, a hunt, a dial of mine or an ACL
-  settle at most `fastHoldMs` from the due time. Each rotation opens a fresh L2CAP server behind 0–15 `SecureRandom`
+  settle at most `fastHoldMs` from the due time. On Android 11 and later (ADR 2026-12.7fay) each rotation opens a fresh L2CAP server behind 0–15 `SecureRandom`
   throwaways (`PsmRotation`), the old one accepting 30 s more; the side channel's slots get fresh sets and the pages on the
   air at the edge are not re-aired, nor any frame already started. Rotation causes and writer events are counts in STATE only (`bleRotationsByCause`,
   `bleAdvertWritesByEvent`), never logged beside a time, a generation or a slot, never in the field log. `TAG_NEXT` sent,
   the held-row resend and the blinding-only admission row are Part B2's (the next entry). Tests: `AdvertWriterTest`, `AdvertRotationTest`,
   `PsmRotationTest`, `RotationTurnTest`, `TagScheduleTest`, `SideCarouselTest`, `BleAdvertiserTest`, `BleSideChannelReassertTest`,
   `AdvertDiagTest`.
+
+- **When touching `ListenerPolicy`, `ReopenBudget`, `PsmRotation.rotate` / `release` / `onEnded`, `HeldListener`,
+  `AcceptLoop`, `ListenerKeeper`, `ListenerHealth`, `AdvertWriter.silence` / `airing`, `TagSchedule.giveBack`, `psmState`, the transport's `listenL2cap`,
+  `closeServerSocket`, `onAcceptLoopEnded`, `refuseParked`, `goDark`, `reopenListener` or `upClear`, or anything else that
+  opens or closes an L2CAP server:** READ ADR 2026-12.7fay (GitHub #70). Android 10 leaks a stack slot for every closed
+  LE listener, shared with every app's RFCOMM, so Android 10 (`LAST_KEEPING_SDK` = 29) keeps ONE: never close a live one there, open no
+  throwaway, park it at `stop()`, adapter OFF and `STATE_ON`'s teardown. The accept loop's end is the only evidence that
+  it is gone. `parked` is read after `accept()` returns and cleared by `rotate` alone, inside `writer.install`'s prepare
+  or the fenced raise; a parked client is closed unread, and its ACL gets a stop's arm, bounded per pause. A death darkens
+  the advert and spends a re-open budget (4 per adapter-on, 60 s doubling, one back after a 6 h life). On every API level a plane with no listener is
+  retried from `advertLoop` (10 s doubling to 5 min, the elapsed clock), and `_health` is written by `ListenerHealth`
+  alone. `aired` / `form` / `psm` outlive a dark
+  advert: ask `airing` for "on the air now". A tag whose open failed goes back unspent. Lock order: the writer's, then
+  `servers`; `PsmRotation.listening` is read with no lock, as a rotation holds the monitor through blocking opens.
+  Tests: `ListenerPolicyTest`, `KeptListenerTest`, `ListenerWiringTest` (the transport's calls, on its source), `ListenerKeeperTest`,
+  `PsmRotationTest`, `AdvertWriterTest`.
 
 - **When touching `TagNextSends`, `LinkFormNotes`, `LinkSilence.onHeldDial`, `AdvertAliases.stillAnnounced`,
   `LinkFormWaits`, `FramedLink.sendTagNext`, `BleAdmissionPolicy.Verdict.RefuseLegacy` / `RefuseHeld`'s

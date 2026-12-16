@@ -74,6 +74,37 @@ class TagScheduleTest {
     private fun assertNoRepeat() = assertEquals("no tag aired twice", aired.size, aired.toSet().size)
 
     @Test
+    fun aTagHandedBackUnairedIsTheNextOneInItsSlotAndSpendsNoRestart() {
+        val s = schedule()
+        val first = s.next(key, 1, wall)
+        repeat(20) {
+            s.giveBack(first.tag)
+            val again = s.next(key, 1, wall)
+            assertArrayEquals(first.tag, again.tag)
+            assertTrue(again.resolvable)
+        }
+        assertEquals("the one mark written", TagSchedule.Mark(slot, 0), store.marks[1])
+        assertFalse("aired now: never again", first.tag.contentEquals(s.next(key, 1, wall).tag))
+    }
+
+    @Test
+    fun aTagHandedBackIsDroppedPastItsSlotOrUnderAnotherKeyAndAStrangeOneIsIgnored() {
+        val s = schedule()
+        val first = s.next(key, 1, wall)
+        s.giveBack(first.tag)
+        val other = ByteArray(BlindTag.KEY_BYTES) { 77 }
+        assertFalse("a reused generation under new bytes", first.tag.contentEquals(s.next(other, 1, wall).tag))
+        val second = s.next(key, 1, wall)
+        s.giveBack(second.tag)
+        assertFalse(second.tag.contentEquals(s.next(key, 1, wall + BlindTag.SLOT_MS).tag))
+        val third = s.next(key, 1, wall + BlindTag.SLOT_MS)
+        s.giveBack(s.random().tag)
+        s.giveBack(first.tag) // aired long ago, not the last one chosen
+        val fourth = s.next(key, 1, wall + BlindTag.SLOT_MS)
+        for (aired in listOf(first, second, third)) assertFalse(aired.tag.contentEquals(fourth.tag))
+    }
+
+    @Test
     fun aNewGenerationStartsAtTheCurrentSlot() {
         val next = air(schedule(), wall)
         assertTrue(next.resolvable)

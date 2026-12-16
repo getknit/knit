@@ -38,6 +38,8 @@ document:
 ### Fixed
 
 - Knit no longer crashes on some Android 14 phones when you swipe back.
+- On Android 10, Knit no longer stops other Bluetooth apps, such as file sending and remote controls, from
+  connecting. People nearby can also find the phone over Bluetooth again after Knit has run for a while.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

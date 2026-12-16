@@ -37,17 +37,18 @@ internal object AdvertDiag {
  *  - The gates, each its own field so a dark writer says why: [extendedAdvertising] (null until read with the adapter on,
  *    sticky once true) and [keyHeld] (an own presence key is held). The build flag and the switch are the bridge's to add.
  *  - [blinding]: what the writer should air now; [form]: what the snapshot on the air carries, `clear` or `tag` (null
- *    before the first install); [radioUp] and [pending] (a rotation's tag is being chosen): why the two may differ.
- *  - [epoch] and [rotatedAtMs]: how many snapshots this process installed (every rotation, bring-up and flip adds one), and
- *    the wall clock of the last.
+ *    with nothing on the air: before the first install, the radio down, or a dead listener's advert taken down);
+ *    [radioUp] and [pending] (a rotation's tag is being chosen): why the two may differ.
+ *  - [epoch] and [rotatedAtMs], a history that a dark advert does not clear: how many snapshots this process installed
+ *    (every rotation, bring-up and flip adds one), and the wall clock of the last.
  *  - The key: [keyGeneration] (the held own key's, null with none) and [airedGeneration] (the one the aired tag was made
- *    under; null for a random tag or a clear advert).
+ *    under; null for a random tag, a clear advert or a dark one).
  *  - The last install ([Install]): [lastCause], and its tag's [source], [resolvable] and [stale] (null for a clear one).
  *    These and [airedGeneration] are null while the install's facts are in flight: the facts recorded are reported only
  *    when their stamp is the snapshot on the air's ([AdvertWriter.Aired.installs]).
  *  - The turn ([AdvertRotation.View]): [nextEdgeAtMs], [announced], [holding].
- *  - [psm]: the advertised PSM, blinded or clear (`bt state` still logs `psm=rotating` while blinding; the reply is a
- *    debug read).
+ *  - [psm]: the advertised PSM, blinded or clear, null with nothing on the air (`bt state` logs `psm=rotating` while a
+ *    blinding advert's PSM rotates; the reply is a debug read).
  *  - [aliases] and [formHandles]: the blinded advert reader's counts and table sizes, and the handles held, so a trial can
  *    watch those tables under a flood. Read as they stand: nothing lapses for a read, so an entry past its time counts
  *    until the reader's next event.
@@ -226,14 +227,16 @@ internal data class AdvertStatus(
         const val FORM_TAG = "tag"
 
         /**
-         * The status from the transport's state, read on its worker. [aired] is the writer's one snapshot ([AdvertWriter.aired]),
-         * so the form and the PSM come from one reference; [keyGeneration] the held own key's; [install] the last install's
-         * facts recorded (null before the first), reported only when they are [aired]'s own (the same stamp): null while
-         * the install's facts are in flight; [mine] my current form; [aliases] and [formHandles] the reader's counts.
+         * The status from the transport's state, read on its worker. [aired] is the writer's one snapshot
+         * ([AdvertWriter.aired]), so the form and the PSM come from one reference, reported only while [airing];
+         * [keyGeneration] the held own key's; [install] the last install's facts recorded (null before the first),
+         * reported only when they are [aired]'s own (the same stamp): null while the install's facts are in flight;
+         * [mine] my current form; [aliases] and [formHandles] the reader's counts.
          */
         @Suppress("LongParameterList") // the status's sources, each a different reader in the transport
         fun of(
             aired: AdvertWriter.Aired<*>?,
+            airing: Boolean,
             radioUp: Boolean,
             pending: Boolean,
             blinding: Boolean,
@@ -249,17 +252,18 @@ internal data class AdvertStatus(
             links: List<Link>,
         ): AdvertStatus {
             val facts = install?.takeIf { aired != null && it.installs == aired.installs }
+            val onAir = aired?.takeIf { airing }
             return AdvertStatus(
                 extendedAdvertising = extendedAdvertising,
                 keyHeld = keyHeld,
                 radioUp = radioUp,
                 pending = pending,
                 blinding = blinding,
-                form = aired?.let { if (it.form.blinded) FORM_TAG else FORM_CLEAR },
+                form = onAir?.let { if (it.form.blinded) FORM_TAG else FORM_CLEAR },
                 epoch = aired?.installs ?: 0L,
                 rotatedAtMs = aired?.takeIf { it.installs > 0 }?.installedAtMs,
                 keyGeneration = keyGeneration,
-                airedGeneration = facts?.airedGeneration,
+                airedGeneration = facts?.airedGeneration?.takeIf { airing },
                 lastCause = facts?.cause?.name,
                 source = facts?.source?.name,
                 resolvable = facts?.resolvable,
@@ -267,7 +271,7 @@ internal data class AdvertStatus(
                 nextEdgeAtMs = turn.nextEdgeAtMs,
                 announced = turn.announced,
                 holding = turn.holding,
-                psm = aired?.psm,
+                psm = onAir?.psm,
                 aliases = aliases,
                 formHandles = formHandles,
                 peers = sightings.map { peer(it, mine, links) },

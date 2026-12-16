@@ -1149,14 +1149,15 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   (`value`, and `stored`: null while the default stands, so a switch a harness left off is visible), `running` (the
   Bluetooth transport runs), then the transport's fields: `extendedAdvertising` (null until read with the adapter on,
   sticky once true), `keyHeld` (an own presence key), `radioUp`, `pending`, `blinding`, `form` (`clear` | `tag`, null
-  before the first install), `epoch` (snapshots this process installed: every rotation, bring-up and flip adds one) and
+  with nothing on the air: before the first install, Bluetooth off, or Android 10 with its listener dead, ADR 2026-12.7fay;
+  `psm` and `airedGeneration` are null with it), `epoch` (snapshots this process installed: every rotation, bring-up and flip adds one) and
   `rotatedAtMs` (the last install's wall clock), `keyGeneration` (the held own key's, null with none), `airedGeneration`
   (the generation the aired tag was made under; null for a random tag or a clear advert), the last install's `lastCause`
   (`AdvertRotation.Cause`: SLOT, BRINGUP, FRESH, FLIP, FORCED; a clear bring-up reads BRINGUP; null before the first),
   `source` (`TagChoice.Source`: ANNOUNCED, SLOTTED, NO_KEY, KEY_MOVED, MARK_FAILED), `resolvable` and `stale` (all three
   null for a clear install), the turn (`nextEdgeAtMs`, the global slot edge; `announced`, the coming slot's announcement
   made; `holding`, a due rotation waiting on a hold or a settle), `psm` (the advertised PSM, blinded or clear: the old one
-  keeps accepting 30 s after a rotation), `aliases` (the blinded reader's tables, counts and sizes only, every
+  keeps accepting 30 s after a rotation; Android 10 keeps one PSM through every rotation), `aliases` (the blinded reader's tables, counts and sizes only, every
   `AdvertAliases.Counters` field by its name plus `formHandles`, the `FormKeys` handles held, at most 512: the per-link
   `hints`, `heldLinks` and `lastTagNext` follow the live links; `claims` (128, past which only a held link's claim is taken) and `pending` (256)
   outlive a link by a claim lifetime, 16.5 min; a `voided` entry (256) lives that long from when it was made, link or no
@@ -1171,11 +1172,12 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   other side dial, so the observed dialer is `links[].dialedByMe` (or `bt connect ok` in logcat). Debug is for development
   (the maintainer, 2026-11-04): the reply, mirrored to `KnitBridge:I` with a time, carries these diagnostics, which release
   logs and the field log keep as counts only; it never carries a key, or a tag, its hex or a prefix past `zzzz`.
-  The oracle for the switch: `form` and `epoch`, and `bt state … psm=` stops (or starts) saying `rotating`. The knit-ios
+  The oracle for the switch: `form` and `epoch`, and `bt state … psm=` stops (or starts) saying `rotating` (on
+  Android 10 it always prints the number, so `form` and `epoch` alone there; `psm=0` is nothing on the air). The knit-ios
   `interop.py` keys peers off advert bytes 1–16 until its paired half lands: a phone it drives needs `ADVERT --ez blind
   false` first, restored with `--ez clear true` after. Any harness that turns the switch off clears it in a `finally`.
 - `…debug.ADVERT_ROTATE` — **one unannounced rotation** of the blinded advert now (`AdvertRotation.Cause.FORCED`, counted
-  in `STATE`'s `bleRotationsByCause` as `FORCED`): fresh presence, Coded and side sets, a fresh PSM, the next restart
+  in `STATE`'s `bleRotationsByCause` as `FORCED`): fresh presence, Coded and side sets, a fresh PSM (Android 10 keeps its own), the next restart
   index of the slot (as a bring-up takes), and a `TAG_NEXT` naming the new form to each linked peer `TagNextSends` lets one
   go to (proven, tag-aware, not blocked or departed, an own key held); an ineligible link is told nothing and keeps the old
   form as its link's form until it sees the new one. Refused, nothing rotated,

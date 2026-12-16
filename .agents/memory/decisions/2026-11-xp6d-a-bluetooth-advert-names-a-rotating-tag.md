@@ -269,7 +269,8 @@ wakes.
 - **The idle tag's longest life.** The wait adds no wakes, so a lone dozing phone keeps its tag until its first CPU
   wake after the edge: up to the Doze maintenance gap (about 6 h by default, a device property). A linked phone wakes
   at least for each re-offer, about 1–2 min past the edge.
-- **A fresh PSM per rotation** (the maintainer, 2026-11-03; `PsmRotation`). Before the old sets stop, a `SecureRandom`
+- **A fresh PSM per rotation** (the maintainer, 2026-11-03; `PsmRotation`; on Android 11 and later only since ADR
+  2026-12.7fay, as Android 10 keeps one listener and its PSM). Before the old sets stop, a `SecureRandom`
   count of 0–15 throwaway insecure L2CAP servers are opened and closed (AOSP's LE dynamic PSM allocator is round-robin
   from the last one, so a plain re-open is p + 1), then the new server opens and the fresh sets name it; the old server
   keeps accepting for Coded's dial watchdog plus 5 s (30 s), then closes. The residual: under the round-robin allocator
