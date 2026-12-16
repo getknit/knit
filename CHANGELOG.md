@@ -35,6 +35,11 @@ document:
 - Replies from MeshCore One and mc-webui that quote another post now show the quote in a card in the MeshCore
   room, the way Knit replies do. Tap the card to jump to that post when Knit can tell which one it was.
 
+### Changed
+
+- A photo in a chat now always shows whole. Very tall or wide ones used to lose their edges until you tapped
+  them; now a tall one, such as a phone screenshot, gets a narrower bubble.
+
 ### Fixed
 
 - Knit no longer crashes on some Android 14 phones when you swipe back.
