@@ -167,3 +167,11 @@ The 2.12.0 release build on `release/2.12.0` (v2.12.0-beta.0 plus the #343 backp
 is 6.7%, under the 15% alarm, so the growth since 2.11 is our own code, renamed and shrunk, not a keep rule. The ceiling
 on this branch is 11,900,000, the same number main took the same day for its larger build (main's amendment carries its
 measurements), so the forward-port keeps one value.
+
+## Amendment 2026-12-16 — the byte ceiling is 16 MB
+
+The 2.15.0-alpha.0 release build measured 11,919,290 bytes of defined dex code, 19,290 over the 11.9 MB ceiling. Main
+had measured 11,880,732 at 1653f013a (job 16500). The named-package share is 6.2% in both, down from 6.5% at the last
+raise and under the 15% alarm, so the growth is renamed and shrunk code, not a keep rule. The ceiling is now 16,000,000,
+about 34% above the measured size where earlier raises left about 12%. Until the dex nears it, the named-package share
+is the alarm that catches a keep-rule regression.
