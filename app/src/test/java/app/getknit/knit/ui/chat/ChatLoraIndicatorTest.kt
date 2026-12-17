@@ -39,6 +39,7 @@ class ChatLoraIndicatorTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = conversationId,
                     state =
                         ChatUiState(

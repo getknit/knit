@@ -41,6 +41,7 @@ class ChatCallButtonsTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = "bob",
                     state = ChatUiState(myNodeId = "me", canCall = canCall, canMeshCall = canMeshCall),
                     inputState = TextFieldState(""),

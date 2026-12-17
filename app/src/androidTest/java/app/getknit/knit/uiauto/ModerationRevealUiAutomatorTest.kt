@@ -30,6 +30,7 @@ class ModerationRevealUiAutomatorTest : SeededUiAutomatorTest() {
         assertNull("flagged body should be hidden before reveal", waitText(FLAGGED_BODY, SHORT_TIMEOUT_MS))
 
         // Tap the collapsed bubble → the real body appears.
+        requireEnabledTag("chat_send")
         collapsed.click()
         assertText(FLAGGED_BODY)
     }

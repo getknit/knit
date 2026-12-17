@@ -29,6 +29,7 @@ class NearbyChatInstrumentedTest : SeededUiTest() {
         // render. The echo await is generous: sendChat runs the on-device text moderator first
         // (isTextFlagged), whose tflite model cold-loads on a fresh, data-wiped process — slowest on the a10.
         compose.onNodeWithTag("chat_input").performTextInput(SMOKE_MESSAGE)
+        awaitEnabled("chat_send")
         compose.onNodeWithTag("chat_send").performClick()
         awaitText(SMOKE_MESSAGE, timeoutMs = 60_000)
     }

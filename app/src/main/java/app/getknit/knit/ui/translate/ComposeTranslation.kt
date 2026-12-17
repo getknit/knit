@@ -191,6 +191,7 @@ private fun LineAction(
 fun TranslateDraftButton(
     lit: Boolean,
     running: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Box(
@@ -199,7 +200,7 @@ fun TranslateDraftButton(
                 .size(48.dp)
                 .testTag("chat_translate_draft")
                 .clip(CircleShape)
-                .clickable(enabled = !running, onClick = onClick, role = Role.Button),
+                .clickable(enabled = enabled && !running, onClick = onClick, role = Role.Button),
         contentAlignment = Alignment.Center,
     ) {
         if (running) {
@@ -262,7 +263,7 @@ private fun ComposerPreviewFrame(content: @Composable () -> Unit) {
                             stringResource(R.string.translate_preview_draft),
                             modifier = Modifier.padding(start = 16.dp).weight(1f),
                         )
-                        TranslateDraftButton(lit = true, running = false, onClick = {})
+                        TranslateDraftButton(lit = true, running = false, enabled = true, onClick = {})
                     }
                 }
             }

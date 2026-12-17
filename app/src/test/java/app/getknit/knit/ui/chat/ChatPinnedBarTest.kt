@@ -54,6 +54,7 @@ class ChatPinnedBarTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = "ana",
                     state = ChatUiState(rows = rows, isRoom = false, myNodeId = "me", title = "Ana"),
                     inputState = TextFieldState(""),

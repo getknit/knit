@@ -23,6 +23,7 @@ class MessageDetailsUiAutomatorTest : SeededUiAutomatorTest() {
     @Test
     fun longPress_messageInfo_listsReactorsAndOpensAProfile() {
         openGroupChat()
+        requireEnabledTag("chat_send")
 
         // The chat opens on its newest message and the seeded one sits a few bubbles above it, so on a short
         // screen it is scrolled out — and a LazyColumn has no node for a row it has not composed.

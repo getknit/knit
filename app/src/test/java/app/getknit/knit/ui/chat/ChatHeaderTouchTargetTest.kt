@@ -49,6 +49,7 @@ class ChatHeaderTouchTargetTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = "bob",
                     state = state,
                     inputState = TextFieldState(""),

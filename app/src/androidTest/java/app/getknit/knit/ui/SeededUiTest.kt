@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.util.Log
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -123,6 +125,17 @@ abstract class SeededUiTest {
         useUnmergedTree: Boolean = false,
     ) = compose.waitUntil(timeoutMs) {
         compose.onAllNodesWithTag(tag, useUnmergedTree = useUnmergedTree).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    /**
+     * Waits until a node tagged [tag] takes taps. A chat that has just opened sits out taps for half a second (#418), its
+     * thread included, and `chat_send` is what says so: enabled once the chat takes them.
+     */
+    protected fun awaitEnabled(
+        tag: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ) = compose.waitUntil(timeoutMs) {
+        compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().isNotEmpty()
     }
 
     /** Waits until at least one node contains [text] (substring match). */

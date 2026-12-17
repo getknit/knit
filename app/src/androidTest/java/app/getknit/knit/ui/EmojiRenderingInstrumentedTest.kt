@@ -26,6 +26,7 @@ class EmojiRenderingInstrumentedTest : SeededUiTest() {
 
         awaitTag("chat_input")
         compose.onNodeWithTag("chat_input").performTextInput(JUMBOMOJI)
+        awaitEnabled("chat_send")
         compose.onNodeWithTag("chat_send").performClick()
         // Generous: the send runs the on-device text moderator first (cold tflite load on a wiped process).
         awaitText(JUMBOMOJI, timeoutMs = 60_000)

@@ -180,6 +180,8 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -364,6 +366,12 @@ private const val SEND_SPINNER_DELAY_MS = 300L
 // How long a message someone else wrote must stay on screen before it counts as read (ADR 2026-11.z6jw): long
 // enough that flinging past a thread reads nothing, short enough that glancing at a reply does.
 private const val READ_DWELL_MS = 600L
+
+// How long a chat that has just come up, with its draft back, sits out taps that do something (#418). It is drawn over
+// the button or row that opened it, so the second tap of a double tap there landed in it: on the round button, which sent
+// the waiting draft or opened the photo picker, or on a card's Join or Decline. Longer than the 300 ms the platform allows
+// between the taps of a double tap, because people's second taps are often later than that.
+private const val CHAT_SETTLE_MS = 500L
 
 /** What the composer's trailing button currently is — the three states it crossfades between. */
 private enum class SendAction { Sending, Send, Attach, Save }
@@ -700,10 +708,12 @@ fun ChatScreen(
     // stored text over once), and it defers to anything already in the field, so the share-sheet prefill
     // above wins on the one open that has one. The composer's collectors report this set like a keystroke;
     // the ViewModel knows the text it handed over and treats that report as no edit (no cue, no re-save).
+    var draftBack by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         val restored = viewModel.consumeRestoredDraft()
         // Text and styles in one edit, so the restore reports as the row it came from (ADR 2026-09.qtg9).
         if (restored.text.isNotEmpty() && inputState.text.isEmpty()) inputState.setTextAndBodySpans(restored.text, restored.spans)
+        draftBack = true
     }
     // Debug trailer director: on the Nearby room, drive the REAL composer from scripted DemoComposer
     // commands — type char-by-char (which fires the real typing cue via MessageInput's snapshotFlow) then
@@ -793,10 +803,13 @@ fun ChatScreen(
         return
     }
 
+    // Below the full-screen takeovers, so a second tap on the camera's or an editor's Done is sat out as well.
+    val chatSettled = rememberChatSettled(draftBack)
     ChatScreenContent(
         conversationId = conversationId,
         state = state,
         isSending = isSending,
+        chatSettled = chatSettled,
         inputState = inputState,
         pendingAttachment = pendingAttachment,
         stagedAttachmentRelay = stagedAttachmentRelay,
@@ -1188,12 +1201,50 @@ internal fun FreeUploadsNotice(
     )
 }
 
+/**
+ * Whether a tap in the chat may count yet: not until [CHAT_SETTLE_MS] after it is on screen with its draft back
+ * ([draftBack]). Counted from the draft, because that is what turns the round button from Attach into Send: on a slow
+ * phone it can change under a finger already on its way down. The text field, the top bar and scrolling never wait.
+ */
+@Composable
+internal fun rememberChatSettled(draftBack: Boolean): Boolean {
+    var settled by remember { mutableStateOf(false) }
+    LaunchedEffect(draftBack) {
+        if (!draftBack) return@LaunchedEffect
+        delay(CHAT_SETTLE_MS)
+        settled = true
+    }
+    return settled
+}
+
+/**
+ * Until the chat has [settled], takes the touch that begins a tap or a long press before anything inside sees it. A drag
+ * still scrolls, since a list waits for movement and not for an untouched press; TalkBack's actions never come this way.
+ * It stays on once the chat has settled and then lets every touch by: taking a pointer modifier away while a finger is
+ * down cancels what that finger is doing inside, and the scroll under way would stop there.
+ */
+@Composable
+private fun Modifier.noTapsUntil(settled: Boolean): Modifier {
+    val currentSettled by rememberUpdatedState(settled)
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (!currentSettled) event.changes.forEach { if (it.changedToDown()) it.consume() }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatScreenContent(
     conversationId: String,
     state: ChatUiState,
     isSending: Boolean = false,
+    // False for the chat's first moment, when a tap may still be meant for the screen before it (#418,
+    // [rememberChatSettled]). No default: no test composes the caller, so the compiler is what notices it left out.
+    chatSettled: Boolean,
     inputState: TextFieldState,
     pendingAttachment: AttachmentStore.Ingested?,
     // Reach of the staged photo, so the composer can caption it before the send rather than after.
@@ -1988,6 +2039,7 @@ internal fun ChatScreenContent(
                             MessageInput(
                                 state = inputState,
                                 isSending = isSending,
+                                settled = chatSettled,
                                 pendingAttachment = pendingAttachment.takeIf { editing == null },
                                 pendingAlbum = pendingAlbum.takeIf { editing == null }.orEmpty(),
                                 onRemoveFromAlbum = onRemoveFromAlbum,
@@ -2102,7 +2154,7 @@ internal fun ChatScreenContent(
         ) { padding ->
             // Column rather than a list item so the relay notice stays pinned: it states a standing fact
             // about the whole thread, and one that scrolled away would be found only by accident.
-            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            Column(modifier = Modifier.fillMaxSize().padding(padding).noTapsUntil(chatSettled)) {
                 // The two pinned notices come and go with the radios. animateContentSize on the band they share
                 // (rather than AnimatedVisibility on each) means the thread below slides down and back rather
                 // than jumping a notice's height in one frame — and it needs no retained copy of a notice's text
@@ -5400,6 +5452,8 @@ class ReceivedImage(
 private fun MessageInput(
     state: TextFieldState,
     isSending: Boolean = false,
+    // Whether the buttons beside the field take taps yet ([rememberChatSettled]).
+    settled: Boolean,
     pendingAttachment: AttachmentStore.Ingested?,
     stagedAttachmentRelay: AttachmentRelay = AttachmentRelay.Silent,
     // A commons: the staged caption says the room won't get an attachment its relay refuses, not the relays' own cause.
@@ -5953,6 +6007,7 @@ private fun MessageInput(
                             onLock = onLockVoice,
                             onStop = onStopVoice,
                             onCancel = onCancelVoice,
+                            settled = settled,
                             recording = voiceRecording != null,
                         )
                     }
@@ -5961,12 +6016,13 @@ private fun MessageInput(
                     // field, which matters more than it sounds: the mic owns a hold gesture, and muscle
                     // memory for a press-and-hold is positional.
                     if (showFile) {
-                        AttachFileButton(onClick = onFileClick)
+                        AttachFileButton(enabled = settled, onClick = onFileClick)
                     }
                     if (showTranslate) {
                         TranslateDraftButton(
                             lit = draftTranslate.hint != null,
                             running = draftTranslate.running,
+                            enabled = settled,
                             onClick = { onTranslateDraft(draftTranslate.hint?.from, draftTranslate.hint?.to) },
                         )
                     }
@@ -6040,6 +6096,7 @@ private fun MessageInput(
                                     scaleY = sendScale.value
                                 }.testTag("chat_send")
                                 .combinedClickable(
+                                    enabled = settled,
                                     role = Role.Button,
                                     interactionSource = sendInteraction,
                                     // Swallow taps while a send is in flight (the ViewModel guard also drops
@@ -6314,7 +6371,10 @@ private fun rememberCapRefusal(maxBytes: Int?): () -> Unit {
  * field rather than as buttons competing with send.
  */
 @Composable
-private fun AttachFileButton(onClick: () -> Unit) {
+private fun AttachFileButton(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
     Box(
         modifier =
             Modifier
@@ -6323,7 +6383,7 @@ private fun AttachFileButton(onClick: () -> Unit) {
                 .clip(CircleShape)
                 // The label rides the icon's contentDescription, not an onClickLabel: with both, TalkBack
                 // reads the name and then the same words again as the action.
-                .clickable(onClick = onClick, role = Role.Button),
+                .clickable(enabled = enabled, onClick = onClick, role = Role.Button),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -6389,6 +6449,8 @@ private fun MicButton(
     onLock: () -> Unit,
     onStop: () -> Unit,
     onCancel: () -> Unit,
+    // False while a press may still be meant for the screen before the chat ([rememberChatSettled]).
+    settled: Boolean,
     modifier: Modifier = Modifier,
     // True from the press until the recording it started ends. It stays composed throughout (that is what keeps
     // the gesture's pointer stream alive), so it fills in to show the press is being held.
@@ -6421,6 +6483,8 @@ private fun MicButton(
 
     val holdLabel = stringResource(R.string.chat_voice_record)
     val tapLabel = stringResource(R.string.chat_voice_record_start)
+    // Read in the gesture and never one of its keys: a key that changes cuts a hold short.
+    val currentSettled by rememberUpdatedState(settled)
     // Lock and cancel are crossed by sliding, with the finger over the very control that changed — the two
     // moments in the app a user is least able to *see* the state they just entered. `combinedClickable`'s
     // free long-press haptic never applies here: this is a raw pointerInput, not a click.
@@ -6453,7 +6517,7 @@ private fun MicButton(
                             val down = awaitFirstDown(requireUnconsumed = false)
                             // Ask (or refuse) before any recording state exists, so a denied press simply
                             // does nothing rather than leaving a half-armed recorder behind.
-                            if (!gate.runOrRequest { onStart(false) }) {
+                            if (!currentSettled || !gate.runOrRequest { onStart(false) }) {
                                 waitForUpOrCancellation()
                                 continue
                             }
@@ -7695,6 +7759,7 @@ fun ReactionPickerPreview() =
 fun MessageInputPreview() =
     KnitPreview {
         MessageInput(
+            settled = true,
             state = rememberTextFieldState("See you at 8"),
             pendingAttachment = null,
             candidates = emptyList(),
@@ -7712,6 +7777,7 @@ fun MessageInputPreview() =
 fun MessageInputStagedLockedPreview() =
     KnitPreview {
         MessageInput(
+            settled = true,
             state = rememberTextFieldState("The map for Saturday"),
             pendingAttachment =
                 AttachmentStore.Ingested(hash = "h-map", mime = "application/pdf", name = "trail-map.pdf", sizeBytes = 2_400_000),
@@ -7952,6 +8018,7 @@ fun ChatDaySeparatorsPreview() =
 fun ChatScreenDmPreview() =
     KnitPreview {
         ChatScreenContent(
+            chatSettled = true,
             conversationId = "node-ada",
             state =
                 ChatUiState(
@@ -7991,6 +8058,7 @@ fun ChatScreenDmPreview() =
 fun ChatScreenGroupTypingPreview() =
     KnitPreview {
         ChatScreenContent(
+            chatSettled = true,
             conversationId = "g-hiking",
             state =
                 ChatUiState(
@@ -8035,6 +8103,7 @@ fun ChatScreenGroupTypingPreview() =
 fun ChatScreenRoomEmptyPreview() =
     KnitPreview {
         ChatScreenContent(
+            chatSettled = true,
             conversationId = "nearby",
             state =
                 ChatUiState(
@@ -8078,6 +8147,7 @@ fun ChatScreenComposerCrowdedPreview() =
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f)) {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = "g-hiking",
                     state =
                         ChatUiState(
@@ -8153,6 +8223,7 @@ private val PREVIEW_KEYBOARD = 280.dp
 fun ChatScreenReplyDraftPreview() =
     KnitPreview {
         ChatScreenContent(
+            chatSettled = true,
             conversationId = "node-ada",
             state =
                 ChatUiState(

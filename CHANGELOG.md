@@ -48,6 +48,8 @@ document:
   just deleted. You now go back to the screen you opened that chat from.
 - A quick double tap on a chat, or on the button that starts a new one, could open the chat twice, and Back
   then showed the same chat again. It now opens once.
+- A double tap on Start chat could send the unfinished message you had left in that chat, or open the photo
+  picker. A chat now ignores taps on its buttons and messages for the first half second after it opens.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

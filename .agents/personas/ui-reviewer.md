@@ -147,7 +147,9 @@ answer differs from what the code assumes.
    `navigateFrom(entry, route)`: it takes taps until that one is laid out over it, and a quick second tap stacked the
    same chat twice. detekt holds both in `KnitApp`'s graph; an activity started from a tap has no such check.
    `launchSingleTop` on a route that takes an argument reuses the entry on top with its ViewModel still bound to the
-   old argument. A screen that can be the start destination needs an answer for Back. Evidence: 1f2666049 (GitHub #55:
+   old argument. A screen that can be the start destination needs an answer for Back. The other half of a double tap
+   lands on the screen that opened: ask what it draws under the button or row that opened it, and whether that sends,
+   deletes or leaves (#418: Start chat's second tap sent a saved draft). Evidence: 1f2666049 (GitHub #55:
    a double Back left a blank screen), #416 (a double tap on a chat), ca4ccafc0 (a notification opened the wrong chat),
    #59 (open), and this persona's first run: the guard alone left a removed contact's deleted DM open.
 6. **A window that takes focus.** A focusable `Popup`, `DropdownMenu`, `AlertDialog` or `ModalBottomSheet` is a window

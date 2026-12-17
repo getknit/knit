@@ -58,6 +58,7 @@ class ChatCallLineTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = conversationId,
                     state = state,
                     inputState = TextFieldState(""),

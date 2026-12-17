@@ -108,9 +108,10 @@ class AccessibilityInstrumentedTest : SeededUiTest() {
 
     @Test fun chatList() = audit(route = null) { awaitTag("chat_row_nearby") }
 
-    @Test fun nearbyChat() = audit(route = "chat/nearby") { awaitTag("chat_input") }
+    // Once the chat takes taps: ATF skips a disabled button's contrast, and the composer's are disabled until then.
+    @Test fun nearbyChat() = audit(route = "chat/nearby") { awaitEnabled("chat_send") }
 
-    @Test fun dmChat() = audit(route = "chat/samr1v00") { awaitTag("chat_input") }
+    @Test fun dmChat() = audit(route = "chat/samr1v00") { awaitEnabled("chat_send") }
 
     @Test fun contacts() = audit(route = "contacts") { awaitTag("contact_samr1v00") }
 

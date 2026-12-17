@@ -167,6 +167,16 @@ lines.
   `updatedAt` beats the newest message, and never touches the row's time or sort. Text and its style ranges only
   (the 2026-10-24 amendment): the staged attachment, the reply quote and the mention bindings stay draft-local to the
   screen.
+- **When adding a control to a chat, or a button or row that opens one (`rememberChatSettled`, `noTapsUntil`):** a chat
+  sits out taps until half a second after it is on screen with its draft back. The second tap of a double tap on what
+  opened it lands in it: on Start chat it sent the waiting draft or opened the photo picker, in the share picker it sent
+  the share, and on a row it can reach a card's Join or Decline (#418). `noTapsUntil` covers the thread and the notices
+  above it, where a drag still scrolls. Beside the field, the round button, the paperclip, the mic and Translate each take
+  `settled`, and a new one that sends, leaves the chat or opens the microphone takes it too. The field and the top bar
+  never wait. The wait counts from the draft's hand-over, since that turns Attach into Send. The camera, the review and
+  the photo editor replace `ChatScreenContent`, so it starts again on the way back. An instrumented test that taps in a
+  chat it has just opened waits for `chat_send` to be enabled (`awaitEnabled`, `requireEnabledTag`). Tests:
+  `ChatSettledTest`, `ChatScreenContentTest`.
 - **When touching message formatting — `mesh/protocol/StyleSpans` (`BodyStyle`, `StyleSpan`, `StyleRunsSerializer`),
   `ChatContent.styles` / `MessageContent.styles` (key `"s"`), `MessageContentV2` label 17, `messages.styles` /
   `drafts.styles` / `StyleStore`, `ui/chat/ComposerStyles`, or the styles `annotateMessageBody` draws:** READ ADR

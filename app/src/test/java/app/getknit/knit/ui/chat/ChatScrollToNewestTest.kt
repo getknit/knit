@@ -60,6 +60,7 @@ class ChatScrollToNewestTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = Conversations.NEARBY,
                     state = state(),
                     inputState = TextFieldState(""),

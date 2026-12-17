@@ -1,6 +1,9 @@
 package app.getknit.knit.ui.chat
 
+import android.Manifest
+import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredHeight
@@ -50,6 +53,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
@@ -92,6 +96,7 @@ import org.junit.runner.RunWith
 import org.koin.compose.KoinIsolatedContext
 import org.koin.dsl.koinApplication
 import org.koin.dsl.module
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.shadows.ShadowToast
@@ -115,6 +120,7 @@ class ChatScreenContentTest {
     private var cancelledReply = 0
     private var cancelledEdits = 0
     private var files = 0
+    private var voiceStarts = 0
     private var clearedLocations = 0
     private var locationClicks = 0
     private var searches = 0
@@ -154,12 +160,15 @@ class ChatScreenContentTest {
         mutedUntil: Long? = null,
         canMute: Boolean = false,
         stickers: StickerUi? = null,
+        // Read inside the composition, so a test can settle a chat that is already on screen.
+        chatSettled: () -> Boolean = { true },
     ): @androidx.compose.runtime.Composable () -> Unit =
         {
             KnitTheme {
                 ChatScreenContent(
                     conversationId = Conversations.NEARBY,
                     state = liveState?.invoke() ?: state,
+                    chatSettled = chatSettled(),
                     inputState = inputState,
                     pendingAttachment = pendingAttachment,
                     stagedLocation = stagedLocation,
@@ -177,6 +186,7 @@ class ChatScreenContentTest {
                     onAttachClick = { attaches++ },
                     onCameraClick = { cameras++ },
                     onFileClick = { files++ },
+                    onStartVoice = { voiceStarts++ },
                     onAcceptTransfer = { accepts++ },
                     showTransferConsent = showTransferConsent,
                     onAcceptTransferConsent = { consentsAccepted++ },
@@ -734,6 +744,107 @@ class ChatScreenContentTest {
 
         assertEquals(0, sends)
         assertEquals(1, attaches)
+    }
+
+    /** The second tap of a double tap on whatever opened the chat lands here, with the draft already back (#418). */
+    @Test
+    fun aDraftIsNotSentByATapBeforeTheChatHasSettled() {
+        var settled by mutableStateOf(false)
+        compose.setContent(content(input = "half a thought", chatSettled = { settled }))
+
+        compose.onNodeWithTag("chat_send").performClick()
+        assertEquals(0, sends)
+
+        settled = true
+        compose.onNodeWithTag("chat_send").performClick()
+        assertEquals(1, sends)
+    }
+
+    @Test
+    fun noPickerOrCameraOpensBeforeTheChatHasSettled() {
+        var settled by mutableStateOf(false)
+        val dm = ChatUiState(isRoom = false, myNodeId = "me", canSendFile = true)
+        compose.setContent(content(input = "", state = dm, chatSettled = { settled }))
+
+        fun pressEach() {
+            compose.onNodeWithTag("chat_send").performClick()
+            compose.onNodeWithTag("chat_send").performTouchInput { longClick() }
+            compose.onNodeWithTag("chat_attach_file").performClick()
+        }
+
+        pressEach()
+        assertEquals(listOf(0, 0, 0), listOf(attaches, cameras, files))
+
+        settled = true
+        pressEach()
+        assertEquals(listOf(1, 1, 1), listOf(attaches, cameras, files))
+    }
+
+    /** The mic acts on the finger coming down, so a stray tap is enough to open the microphone. */
+    @Test
+    fun theMicStartsNoRecordingBeforeTheChatHasSettled() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        shadowOf(app.packageManager).setSystemFeature(PackageManager.FEATURE_MICROPHONE, true)
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        var settled by mutableStateOf(false)
+        compose.setContent(content(input = "", state = ChatUiState(isRoom = false, myNodeId = "me"), chatSettled = { settled }))
+
+        compose.onNodeWithTag("chat_voice_record").performTouchInput { click() }
+        assertEquals(0, voiceStarts)
+
+        settled = true
+        compose.onNodeWithTag("chat_voice_record").performTouchInput { click() }
+        assertEquals(1, voiceStarts)
+    }
+
+    /** A card's buttons act at once, with nothing asked first, so they wait too. */
+    @Test
+    fun aCardInTheThreadTakesNoTapBeforeTheChatHasSettled() {
+        var settled by mutableStateOf(false)
+        val offer = ChatUiState(myNodeId = "me", rows = listOf(transferRow(transferView(TransferPhase.Offered))))
+        compose.setContent(content(input = "", state = offer, chatSettled = { settled }))
+
+        compose.onNodeWithTag("transfer_accept").performClick()
+        assertEquals(0, accepts)
+
+        settled = true
+        compose.onNodeWithTag("transfer_accept").performClick()
+        assertEquals(1, accepts)
+    }
+
+    @Test
+    fun theThreadScrollsAndTheFieldTakesFocusBeforeTheChatHasSettled() {
+        compose.setContent(content(input = "", state = ChatUiState(myNodeId = "me", rows = rows(60)), chatSettled = { false }))
+        compose.onNodeWithText("message 60").assertIsDisplayed()
+
+        compose.onNodeWithTag("chat_thread").performTouchInput { swipeDown() }
+        compose.onNodeWithText("message 60").assertDoesNotExist()
+
+        compose.onNodeWithTag("chat_input").performClick()
+        compose.onNodeWithTag("chat_input").assertIsFocused()
+    }
+
+    /** Someone who scrolls at once still has their finger down when the chat settles. */
+    @Test
+    fun aScrollUnderWayWhenTheChatSettlesGoesOn() {
+        var settled by mutableStateOf(false)
+        val state = ChatUiState(myNodeId = "me", rows = rows(60))
+        compose.setContent(content(input = "", state = state, chatSettled = { settled }))
+        val thread = compose.onNodeWithTag("chat_thread")
+
+        thread.performTouchInput {
+            down(topCenter)
+            repeat(5) { moveBy(Offset(0f, height / 40f)) }
+        }
+        settled = true
+        compose.waitForIdle()
+        compose.onNodeWithText("message 60").assertIsDisplayed()
+
+        thread.performTouchInput {
+            repeat(20) { moveBy(Offset(0f, height / 25f)) }
+            up()
+        }
+        compose.onNodeWithText("message 60").assertDoesNotExist()
     }
 
     /** Long-press is the camera's only entry point, so it has to reach past the button's own click. */

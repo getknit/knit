@@ -54,7 +54,7 @@ class SeededFlowsUiAutomatorTest : SeededUiAutomatorTest() {
         val input = requireTag("chat_input")
         input.click()
         input.text = SENT_BODY
-        requireTag("chat_send").click()
+        requireEnabledTag("chat_send").click()
         // First text send cold-loads the on-device tflite moderator, so the echo can lag ~a minute.
         assertText(SENT_BODY, SEND_ECHO_TIMEOUT_MS)
     }

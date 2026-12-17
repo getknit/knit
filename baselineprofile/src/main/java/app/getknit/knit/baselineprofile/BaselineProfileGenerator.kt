@@ -122,7 +122,8 @@ class BaselineProfileGenerator {
         val input = device.findObject(By.res(CHAT_INPUT)) ?: return
         input.click()
         input.text = MESSAGE
-        device.findObject(By.res(CHAT_SEND))?.click()
+        // The button takes no tap for the chat's first half second (#418).
+        device.wait(Until.findObject(By.res(CHAT_SEND).enabled(true)), TIMEOUT_MS)?.click()
         device.wait(Until.hasObject(By.textContains(MESSAGE)), ECHO_TIMEOUT_MS)
     }
 

@@ -161,6 +161,18 @@ abstract class SeededUiAutomatorTest {
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): UiObject2 = requireNotNull(waitTag(tag, timeoutMs)) { "no view with testTag '$tag' within ${timeoutMs}ms" }
 
+    /**
+     * Like [requireTag] for a view that takes taps. A chat that has just opened sits out taps for half a second (#418), its
+     * thread included, and `chat_send` is what says so: enabled once the chat takes them.
+     */
+    protected fun requireEnabledTag(
+        tag: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    ): UiObject2 =
+        requireNotNull(device.wait(Until.findObject(byTag(tag).enabled(true)), timeoutMs)) {
+            "no enabled view with testTag '$tag' within ${timeoutMs}ms"
+        }
+
     /** Like [waitText] but fails the test (not returns null) when the view never appears — a click target. */
     protected fun requireText(
         text: String,

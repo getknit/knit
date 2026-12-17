@@ -69,6 +69,7 @@ class ChatRelayIndicatorTest {
         compose.setContent {
             KnitTheme {
                 ChatScreenContent(
+                    chatSettled = true,
                     conversationId = Conversations.NEARBY,
                     state =
                         ChatUiState(
