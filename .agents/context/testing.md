@@ -613,6 +613,16 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   included. The receiver's crossing memo skips the copy toward the author, unless a calendar jump past the seen window
   lands first: then it crosses back and re-stamps the author's memo, and the author's own serve is skipped as a repeat
   (#316, `TimeLabTest`).
+- **A flood's own copy to one neighbour can be skipped as a repeat, so "the author wrote it to me" is not a state to
+  await** (GitLab job 16630, 2026-12-17). `LabTransport.send(wire, to = null)` serves the pipes one after the other with
+  no suspension between them, as a phone's `send` does, but that is not thread-atomic: on a 1 vCPU runner the OS
+  deschedules the sender between two pipes. The first neighbour's router then relays the frame to the second and the
+  second relays it back to the author, whose inbound marks the crossing (`LinkCrossings.marksInbound`: any `relay`
+  frame, either direction), and the author's own write to that neighbour is skipped as a repeat.
+  `MaliciousForkLabTest`'s leaver `groupupdate` waited on `alice.writesOf(n, frame.id)` and timed out with nothing to
+  show, on the node that had the frame all along. A scenario whose subject leaves no row to read — a frame custody's
+  group gate keeps out of every store — waits on *whoever* wrote it to that node, never on one sender. Forced with a
+  400 ms gap between the pipes: 3 of 3 runs red, 3 of 3 green after.
 - **A boards sweep's one air joins every island.** `KNIT_LAB_BOARDS=1` puts every board on one shared air, so a
   scenario whose subject is two islands no radio reaches (`DirectLinkLabTest`, `InternetLinkLabTest`,
   `LinkDownloadLimitLabTest`) builds those nodes `board = false`: otherwise a DM rides the air beside the link the

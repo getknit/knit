@@ -1474,8 +1474,12 @@ class MaliciousForkLabTest : StrandedLabBase() {
             alice.floodSigned(frame)
             for (n in listOf(bob, carol)) {
                 // Custody's group gate keeps the frame out of every store (ADR 2026-10.7mqm), so it is awaited at the
-                // crossing, then the drain: the router has handled it, its reconcile included.
-                lab.await(1) { alice.writesOf(n, frame.id) }
+                // crossing, then the drain: the router has handled it, its reconcile included. Whoever wrote it to this
+                // node counts, not Alice alone: a flood's pipes are served one after the other with nothing between
+                // them, so on a loaded runner the first node's relay can reach the second — and bounce back to Alice —
+                // before her own write to it, and the link's memo then skips that write as a repeat, either way
+                // (`LinkCrossings`, GitLab job 16630).
+                lab.await(1) { listOf(alice, bob, carol).filter { it !== n }.sumOf { it.writesOf(n, frame.id) } }
                 n.transport.awaitInboundDrained()
                 val row = checkNotNull(n.group(groupId))
                 assertEquals("${n.name} took the leaver's name", "Book Club", row.name)
