@@ -207,6 +207,12 @@ device from a known signal and checks what comes out against it:
 - `ui.voice.VoiceRecorderInstrumentedTest`: `MediaRecorder` from the microphone into the pipe, and the microphone freed
   on every exit, by the audio service's count of active recordings (since Android 10 a second capture starts beside a
   leaked one, so opening it again proves nothing).
+- `ui.chat.FullscreenVideoPlayerInstrumentedTest` and `ui.voice.VoicePlayerInstrumentedTest`: a clip and a note on the
+  platform's own `MediaPlayer` (`WatchedPlayer`), and the 2.14.0 ANR made on purpose: `MediaProcess` stops `mediaserver`
+  from a root shell and the main thread must still answer while the release does not. Those two cases skip on anything
+  but a rootable emulator from API 31 (I5), so the managed devices are where they run, never a phone or FTL. Holding
+  back the clip's reads instead leaves a release waiting on some runs and not on others; it serves only for a note
+  that never loads.
 - `ui.call.WalkieOpusInstrumentedTest`: the walkie's Opus encoder and decoder, a known tone through `TalkRecorder.nextFrom`
   back out of `TalkPlayer`'s tap at its pitch and length, every packet a 20 ms frame and one size under CBR; then a
   burst from the microphone.

@@ -75,6 +75,7 @@ import app.getknit.knit.data.ByteArrayMediaSource
 import app.getknit.knit.data.relay.AttachmentWait
 import app.getknit.knit.mesh.ArrivingFile
 import app.getknit.knit.mesh.protocol.VideoInfo
+import app.getknit.knit.ui.media.MediaPlayerTeardown
 import app.getknit.knit.ui.preview.KnitPreview
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
@@ -350,6 +351,7 @@ internal fun DurationBadge(
  * platform `MediaPlayer` through [ByteArrayMediaSource] — the voice note's path, so a decrypted video is never a file.
  * A tap on the picture pauses and resumes; the slider seeks; Save files it under `Movies/Knit`. [onShowInChat], when
  * given, is the way back to the message from outside the thread ("Media, links and files", ADR 2026-11.dgvf).
+ * Closing it hands the player to [MediaPlayerTeardown], since releasing one can block. [newPlayer] is a test's seam.
  */
 @Composable
 internal fun FullscreenVideoPlayer(
@@ -359,6 +361,7 @@ internal fun FullscreenVideoPlayer(
     onDismiss: () -> Unit,
     onSave: () -> Unit,
     onShowInChat: (() -> Unit)? = null,
+    newPlayer: () -> MediaPlayer = ::MediaPlayer,
 ) {
     var bytes by remember { mutableStateOf<ByteArray?>(null) }
     var failed by remember { mutableStateOf(false) }
@@ -366,17 +369,14 @@ internal fun FullscreenVideoPlayer(
         bytes = load()
         if (bytes == null) failed = true
     }
-    val player = remember { MediaPlayer() }
+    val player = remember { newPlayer() }
     var prepared by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var position by remember { mutableFloatStateOf(0f) }
     var duration by remember { mutableFloatStateOf(0f) }
     var surface by remember { mutableStateOf<Surface?>(null) }
     DisposableEffect(Unit) {
-        onDispose {
-            val _ = runCatching { player.release() }
-            surface?.release()
-        }
+        onDispose { MediaPlayerTeardown.release(player, surface) }
     }
     LaunchedEffect(bytes, surface) {
         val data = bytes ?: return@LaunchedEffect

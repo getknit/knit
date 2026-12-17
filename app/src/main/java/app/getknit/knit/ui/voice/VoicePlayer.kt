@@ -10,6 +10,7 @@ import app.getknit.knit.data.ByteArrayMediaSource
 import app.getknit.knit.data.blob.BlobDao
 import app.getknit.knit.mesh.crypto.AttachmentCrypto
 import app.getknit.knit.mesh.crypto.b64d
+import app.getknit.knit.ui.media.MediaPlayerTeardown
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,9 +20,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /**
  * Plays voice notes, one at a time, from the encrypted blob store.
@@ -38,6 +42,7 @@ import kotlinx.coroutines.withContext
 class VoicePlayer(
     context: Context,
     private val blobs: BlobDao,
+    private val newPlayer: () -> MediaPlayer = ::MediaPlayer,
 ) {
     /** The playback state one bubble needs: which note, how far in, and whether it is running. */
     data class Playback(
@@ -134,30 +139,16 @@ class VoicePlayer(
         return withContext(Dispatchers.Default) { AttachmentCrypto.open(raw, b64d(key)) }
     }
 
-    private fun startLocked(
+    private suspend fun startLocked(
         hash: String,
         bytes: ByteArray,
     ) {
         if (!requestFocus()) return
-        val p = MediaPlayer()
-        val ok =
-            runCatching {
-                p.setAudioAttributes(
-                    AudioAttributes
-                        .Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                p.setDataSource(ByteArrayMediaSource(bytes))
-                // Voice notes are seconds long and already in memory, so preparing synchronously costs a few
-                // milliseconds and saves an async state machine that would have to survive a second tap.
-                p.prepare()
-                p.start()
-            }.isSuccess
-        if (!ok) {
+        val p = newPlayer()
+        val started = load(p, bytes) && awaitPrepared(p) && runCatching { p.start() }.isSuccess
+        if (!started) {
             Log.w(TAG, "voice playback failed to start")
-            val _ = runCatching { p.release() }
+            MediaPlayerTeardown.release(p)
             abandonFocus()
             return
         }
@@ -167,6 +158,44 @@ class VoicePlayer(
         player = p
         _nowPlaying.value = Playback(hash, positionMs = 0, durationMs = p.duration.coerceAtLeast(0), playing = true)
         startTicker()
+    }
+
+    private fun load(
+        p: MediaPlayer,
+        bytes: ByteArray,
+    ): Boolean =
+        runCatching {
+            p.setAudioAttributes(
+                AudioAttributes
+                    .Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            p.setDataSource(ByteArrayMediaSource(bytes))
+        }.isSuccess
+
+    /**
+     * Prepares [p] without blocking the main thread, true once it can play. The caller holds [lock] throughout, so a
+     * tap that lands meanwhile waits its turn; the deadline is what keeps a media process that never answers from
+     * holding the lock, and every later note, for good.
+     */
+    private suspend fun awaitPrepared(p: MediaPlayer): Boolean {
+        val prepared =
+            withTimeoutOrNull(PREPARE_TIMEOUT_MS) {
+                suspendCancellableCoroutine { waiting ->
+                    p.setOnPreparedListener { if (waiting.isActive) waiting.resume(true) }
+                    p.setOnErrorListener { _, _, _ ->
+                        if (waiting.isActive) waiting.resume(false)
+                        true
+                    }
+                    if (runCatching { p.prepareAsync() }.isFailure && waiting.isActive) waiting.resume(false)
+                }
+            }
+        // An error from here on has no listener, which is how the platform is told to report it as the note's end.
+        p.setOnPreparedListener(null)
+        p.setOnErrorListener(null)
+        return prepared == true
     }
 
     private fun resumeLocked() {
@@ -189,8 +218,7 @@ class VoicePlayer(
     private fun stopLocked() {
         ticker?.cancel()
         ticker = null
-        val _ = runCatching { player?.stop() }
-        val _ = runCatching { player?.release() }
+        player?.let { MediaPlayerTeardown.release(it) }
         player = null
         _nowPlaying.value = null
         abandonFocus()
@@ -239,6 +267,9 @@ class VoicePlayer(
     private companion object {
         /** Scrubber refresh. Fast enough to look continuous, slow enough not to recompose every frame. */
         const val TICK_MS = 60L
+
+        /** How long a note may take to prepare. It is seconds long and already in memory, so this is a hang's bound. */
+        const val PREPARE_TIMEOUT_MS = 5_000L
 
         const val TAG = "VoicePlayer"
     }

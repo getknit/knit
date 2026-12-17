@@ -441,6 +441,11 @@ lines.
   `VideoTranscoderInstrumentedTest` and `VideoScreeningInstrumentedTest` (which also screens a labelled folder of real
   clips pushed to the device; run one test class on one device with `am instrument`, never `connectedDebugAndroidTest`
   with lab phones attached).
+- **When touching `MediaPlayerTeardown`, or code that holds a `MediaPlayer` (`FullscreenVideoPlayer`, `VoicePlayer`):**
+  release a player only through `MediaPlayerTeardown.release`, and prepare it with `prepareAsync`. Both `release()` and
+  `prepare()` wait on the platform's media process with no deadline, and closing a video on the main thread was an ANR on
+  a moto g57 (Play Console, 2.14.0). The teardown has a thread per release in flight, not one worker, so a hung release
+  never holds up the next. Tests: `MediaPlayerTeardownTest`, `FullscreenVideoPlayerTest`, `VoicePlayerTest`.
 - **When touching `BlobDao.observeSizes`, `BlobRepository.observeSizes`, or `ChatViewModel`'s `heldHashes` /
   `heldSizes`:** READ ADR 2026-09.fjcw. The chat's one blob-table subscription is keyed to the window's
   attachment hashes plus the staged one and a staged album's (`IN (:hashes)`, primary-key seeks), and an empty ask never builds a
