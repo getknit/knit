@@ -42,6 +42,8 @@ document:
   connecting. People nearby can also find the phone over Bluetooth again after Knit has run for a while.
 - Closing a video no longer freezes Knit on some phones. Starting or stopping a voice note carried the same
   risk, and that is fixed too.
+- A video could open with "Couldn't play this video" written over it while it played normally. The message now
+  shows only for a video that can't be played.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

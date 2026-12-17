@@ -378,10 +378,21 @@ internal fun FullscreenVideoPlayer(
     DisposableEffect(Unit) {
         onDispose { MediaPlayerTeardown.release(player, surface) }
     }
+    // The surface the player was set up with: a player takes one source, so a later launch may only move it. This reads
+    // `bytes` and `surface` as they are when it runs, so a launch for the surface alone can find the bytes there too, and
+    // the bytes' own launch follows with nothing left to do.
+    var shownOn by remember { mutableStateOf<Surface?>(null) }
     LaunchedEffect(bytes, surface) {
         val data = bytes ?: return@LaunchedEffect
         val target = surface ?: return@LaunchedEffect
-        if (prepared) return@LaunchedEffect
+        val before = shownOn
+        shownOn = target
+        if (before != null) {
+            if (before !== target) {
+                val _ = runCatching { player.setSurface(target) }
+            }
+            return@LaunchedEffect
+        }
         runCatching {
             player.setAudioAttributes(
                 AudioAttributes

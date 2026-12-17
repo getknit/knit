@@ -445,7 +445,9 @@ lines.
   release a player only through `MediaPlayerTeardown.release`, and prepare it with `prepareAsync`. Both `release()` and
   `prepare()` wait on the platform's media process with no deadline, and closing a video on the main thread was an ANR on
   a moto g57 (Play Console, 2.14.0). The teardown has a thread per release in flight, not one worker, so a hung release
-  never holds up the next. Tests: `MediaPlayerTeardownTest`, `FullscreenVideoPlayerTest`, `VoicePlayerTest`.
+  never holds up the next. `FullscreenVideoPlayer` sets its player up once and only moves it to a later surface: an
+  effect that set it up per key change threw over a playing video. Tests: `MediaPlayerTeardownTest`,
+  `FullscreenVideoPlayerTest`, `VoicePlayerTest`.
 - **When touching `BlobDao.observeSizes`, `BlobRepository.observeSizes`, or `ChatViewModel`'s `heldHashes` /
   `heldSizes`:** READ ADR 2026-09.fjcw. The chat's one blob-table subscription is keyed to the window's
   attachment hashes plus the staged one and a staged album's (`IN (:hashes)`, primary-key seeks), and an empty ask never builds a
