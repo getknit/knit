@@ -50,6 +50,8 @@ document:
   then showed the same chat again. It now opens once.
 - A double tap on Start chat could send the unfinished message you had left in that chat, or open the photo
   picker. A chat now ignores taps on its buttons and messages for the first half second after it opens.
+- On Add contact, Share link could take several seconds to open, or not open at all, while a message was
+  showing at the bottom of the screen. It now opens at once, and so does a new contact's profile.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

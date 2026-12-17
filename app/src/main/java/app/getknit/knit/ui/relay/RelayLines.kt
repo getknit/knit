@@ -43,6 +43,7 @@ import app.getknit.knit.mesh.spool.ScopeSync
 import app.getknit.knit.mesh.spool.SpoolConnection
 import app.getknit.knit.mesh.spool.SpoolErrCode
 import app.getknit.knit.ui.components.noAutofillMenu
+import app.getknit.knit.ui.components.snackbarMessages
 import app.getknit.knit.ui.shareText
 import app.getknit.knit.ui.theme.knitColors
 import app.getknit.knit.ui.util.countText
@@ -72,6 +73,7 @@ internal fun RelayEventsEffect(
     val refusedUrlMessage = stringResource(R.string.relays_invite_refused_url)
     val appliedMessage = stringResource(R.string.relays_invite_applied)
     LaunchedEffect(events) {
+        val say = snackbarMessages(snackbarHostState)
         events.collect { event ->
             when (event) {
                 is InternetRelayEvent.ShareInvite -> {
@@ -80,19 +82,19 @@ internal fun RelayEventsEffect(
 
                 is InternetRelayEvent.CopyInvite -> {
                     clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(clipLabel, event.url)))
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) snackbarHostState.showSnackbar(copiedMessage)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) say(copiedMessage)
                 }
 
                 is InternetRelayEvent.InviteRefused -> {
-                    snackbarHostState.showSnackbar(if (event.reason == RelayInvite.Reason.BAD_URL) refusedUrlMessage else refusedMessage)
+                    say(if (event.reason == RelayInvite.Reason.BAD_URL) refusedUrlMessage else refusedMessage)
                 }
 
                 is InternetRelayEvent.InviteApplied -> {
-                    snackbarHostState.showSnackbar(appliedMessage.format(Locale.getDefault(), event.host))
+                    say(appliedMessage.format(Locale.getDefault(), event.host))
                 }
 
                 is InternetRelayEvent.Moved -> {
-                    snackbarHostState.showSnackbar(moveMessage(context, event.result))
+                    say(moveMessage(context, event.result))
                 }
             }
         }

@@ -33,6 +33,9 @@ Paths are under `ui/`.
 - **A relative time that keeps up:** `rememberCurrentTimeMillis` and `compactTimeAgo`.
 - **A system state read on a settings page:** `rememberOnResume`, read again on every return to the app.
 - **A permission:** `MicGate`, `CameraGate`, `LocationGate`, with `PermissionDeniedDialog` for the refusal.
+- **A message at the bottom, from a collector that also answers other events:** `snackbarMessages`
+  (`SnackbarMessages.kt`), never `showSnackbar` itself. That waits about four seconds for its message to go, and held up
+  the share sheet and the new contact's profile behind it (#419). A collector of messages alone may call it directly.
 - **A picker, a link or a share sheet:** `launchOrSay` (`Pickers.kt`), `openUrl`, `shareText` (`Links.kt`). Each
   survives a phone with no app for it.
 - **A preview:** `KnitPreview`, or `PreviewMedia` where the screen draws pictures (`preview/PreviewSupport.kt`).

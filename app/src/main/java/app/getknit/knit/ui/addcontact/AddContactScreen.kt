@@ -60,11 +60,13 @@ import app.getknit.knit.ui.components.BarTitle
 import app.getknit.knit.ui.components.ButtonRow
 import app.getknit.knit.ui.components.leftToRight
 import app.getknit.knit.ui.components.noAutofillMenu
+import app.getknit.knit.ui.components.snackbarMessages
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.relay.RelayInviteSheet
 import app.getknit.knit.ui.scan.QrScanner
 import app.getknit.knit.ui.shareText
 import app.getknit.knit.ui.verify.EncryptionSection
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 import java.util.Locale
@@ -91,73 +93,10 @@ fun AddContactScreen(
     val myQrPayload by viewModel.myQrPayload.collectAsStateWithLifecycle()
     val relayInvite by viewModel.relayInvite.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-    val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
 
-    val selfMessage = stringResource(R.string.verify_self)
-    val mismatchMessage = stringResource(R.string.add_contact_mismatch)
-    val invalidMessage = stringResource(R.string.add_contact_invalid)
-    val addedMessage = stringResource(R.string.verify_added)
-    val scanMismatchMessage = stringResource(R.string.verify_mismatch)
-    val scanInvalidMessage = stringResource(R.string.verify_invalid)
-    // Share / copy of the contact link. Android 13+ shows its own copy confirmation, so the snackbar only
-    // fires below it (the CrashLogScreen idiom).
-    val shareMessage = stringResource(R.string.contact_link_share_text)
-    val shareTitle = stringResource(R.string.contact_link_chooser_title)
-    val copiedMessage = stringResource(R.string.contact_link_copied)
-    val clipLabel = stringResource(R.string.add_contact_clip_label)
-    val relayAddedMessage = stringResource(R.string.relays_invite_applied)
-    val relayRefusedMessage = stringResource(R.string.relays_invite_refused_url)
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is AddContactEvent.Imported -> {
-                    onImported(event.nodeId)
-                }
-
-                AddContactEvent.Self -> {
-                    snackbarHostState.showSnackbar(selfMessage)
-                }
-
-                is AddContactEvent.Mismatch -> {
-                    snackbarHostState.showSnackbar(mismatchMessage.format(Locale.getDefault(), event.displayName))
-                }
-
-                AddContactEvent.Invalid -> {
-                    snackbarHostState.showSnackbar(invalidMessage)
-                }
-
-                is AddContactEvent.Scanned -> {
-                    snackbarHostState.showSnackbar(
-                        when (event.result) {
-                            VerifyResult.VERIFIED -> addedMessage
-                            VerifyResult.MISMATCH -> scanMismatchMessage
-                            VerifyResult.SELF -> selfMessage
-                            VerifyResult.INVALID -> scanInvalidMessage
-                        },
-                    )
-                }
-
-                is AddContactEvent.ShareLink -> {
-                    shareText(context, shareMessage.format(Locale.getDefault(), event.url), shareTitle)
-                }
-
-                is AddContactEvent.CopyLink -> {
-                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(clipLabel, event.url)))
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) snackbarHostState.showSnackbar(copiedMessage)
-                }
-
-                is AddContactEvent.RelayAdded -> {
-                    snackbarHostState.showSnackbar(relayAddedMessage.format(Locale.getDefault(), event.host))
-                }
-
-                AddContactEvent.RelayRefused -> {
-                    snackbarHostState.showSnackbar(relayRefusedMessage)
-                }
-            }
-        }
-    }
+    AddContactEventsEffect(viewModel.events, snackbarHostState, onImported)
 
     // The scanner takes over the whole screen rather than launching an Activity — see [QrScanner].
     var scanning by remember { mutableStateOf(false) }
@@ -197,6 +136,81 @@ fun AddContactScreen(
             onConfirmRelay = viewModel::confirmRelay,
             onDismissRelay = viewModel::dismissRelay,
         )
+    }
+}
+
+/** Answers the view model's one-shot [events]: its messages, the share sheet, the clipboard, and [onImported]. */
+@Composable
+internal fun AddContactEventsEffect(
+    events: Flow<AddContactEvent>,
+    snackbarHostState: SnackbarHostState,
+    onImported: (nodeId: String) -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val selfMessage = stringResource(R.string.verify_self)
+    val mismatchMessage = stringResource(R.string.add_contact_mismatch)
+    val invalidMessage = stringResource(R.string.add_contact_invalid)
+    val addedMessage = stringResource(R.string.verify_added)
+    val scanMismatchMessage = stringResource(R.string.verify_mismatch)
+    val scanInvalidMessage = stringResource(R.string.verify_invalid)
+    // Share / copy of the contact link. Android 13+ shows its own copy confirmation, so the snackbar only
+    // fires below it (the CrashLogScreen idiom).
+    val shareMessage = stringResource(R.string.contact_link_share_text)
+    val shareTitle = stringResource(R.string.contact_link_chooser_title)
+    val copiedMessage = stringResource(R.string.contact_link_copied)
+    val clipLabel = stringResource(R.string.add_contact_clip_label)
+    val relayAddedMessage = stringResource(R.string.relays_invite_applied)
+    val relayRefusedMessage = stringResource(R.string.relays_invite_refused_url)
+    LaunchedEffect(Unit) {
+        val say = snackbarMessages(snackbarHostState)
+        events.collect { event ->
+            when (event) {
+                is AddContactEvent.Imported -> {
+                    onImported(event.nodeId)
+                }
+
+                AddContactEvent.Self -> {
+                    say(selfMessage)
+                }
+
+                is AddContactEvent.Mismatch -> {
+                    say(mismatchMessage.format(Locale.getDefault(), event.displayName))
+                }
+
+                AddContactEvent.Invalid -> {
+                    say(invalidMessage)
+                }
+
+                is AddContactEvent.Scanned -> {
+                    say(
+                        when (event.result) {
+                            VerifyResult.VERIFIED -> addedMessage
+                            VerifyResult.MISMATCH -> scanMismatchMessage
+                            VerifyResult.SELF -> selfMessage
+                            VerifyResult.INVALID -> scanInvalidMessage
+                        },
+                    )
+                }
+
+                is AddContactEvent.ShareLink -> {
+                    shareText(context, shareMessage.format(Locale.getDefault(), event.url), shareTitle)
+                }
+
+                is AddContactEvent.CopyLink -> {
+                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(clipLabel, event.url)))
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) say(copiedMessage)
+                }
+
+                is AddContactEvent.RelayAdded -> {
+                    say(relayAddedMessage.format(Locale.getDefault(), event.host))
+                }
+
+                AddContactEvent.RelayRefused -> {
+                    say(relayRefusedMessage)
+                }
+            }
+        }
     }
 }
 
