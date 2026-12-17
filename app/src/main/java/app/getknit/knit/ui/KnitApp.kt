@@ -110,7 +110,7 @@ import org.koin.compose.koinInject
 // (forward goes left, Back comes from the left), far too little to read as a page turn.
 private const val NAV_SLIDE_DIVISOR = 24
 
-private object Routes {
+internal object Routes {
     const val ONBOARDING = "onboarding"
     const val CHAT_LIST = "chatlist"
     const val CONTACTS = "contacts"
@@ -174,6 +174,20 @@ private object Routes {
     // notification route, the pickers, `demo_route` — the path alone still matches, and the thread opens
     // at its newest.
     const val CHAT = "chat/{conversationId}?messageId={messageId}"
+
+    /**
+     * [CHAT]'s arguments, declared by name and type. [leaveRemoved] pops by a filled-in route, and Navigation compares
+     * only an argument it was told the type of: undeclared, every chat would match, whoever it is with.
+     */
+    val chatArguments =
+        listOf(
+            navArgument("conversationId") { type = NavType.StringType },
+            navArgument("messageId") {
+                type = NavType.StringType
+                nullable = true
+                defaultValue = null
+            },
+        )
 
     fun chat(conversationId: String) = "chat/$conversationId"
 
@@ -540,15 +554,7 @@ fun KnitApp(startRoute: String? = null) {
             }
             composable(
                 route = Routes.CHAT,
-                arguments =
-                    listOf(
-                        navArgument("conversationId") { type = NavType.StringType },
-                        navArgument("messageId") {
-                            type = NavType.StringType
-                            nullable = true
-                            defaultValue = null
-                        },
-                    ),
+                arguments = Routes.chatArguments,
             ) { backStackEntry ->
                 // conversationId is the Nearby room, a peer's node id (a 1:1 DM), or a group id.
                 val conversationId =
@@ -628,15 +634,7 @@ fun KnitApp(startRoute: String? = null) {
                     // A shared group opens its details, stacked on this profile — unlike Message, which
                     // replaces it: you came here about the person, and Back should return to them.
                     onOpenGroup = { groupId -> navController.navigate(Routes.groupDetails(groupId)) },
-                    // Removing the contact deleted their DM (ADR 2026-09.adgd). When that DM is the screen below,
-                    // pop past it too, as Leave pops past a left group's chat; otherwise just return.
-                    onRemoved = {
-                        if (navController.parentIsDmWith(nodeId)) {
-                            navController.popBackStack(Routes.CHAT, inclusive = true)
-                        } else {
-                            navController.popBackStack()
-                        }
-                    },
+                    onRemoved = { navController.leaveRemoved(backStackEntry, nodeId) },
                 )
             }
             composable(
@@ -896,6 +894,22 @@ internal inline fun NavController.ifOnTop(
     action: NavController.() -> Unit,
 ) {
     if (currentBackStackEntry?.id == entry.id) action()
+}
+
+/**
+ * Leaves [entry], the profile of the contact just removed, and every copy of their DM on the stack with whatever was
+ * opened over it: removing the contact deleted the DM, and one message typed into what is left would make them a contact
+ * again (ADR 2026-09.adgd). With no DM of theirs open, the profile alone goes, and only while it is still on top, so a
+ * removal that lands after the user went Back moves nothing.
+ */
+internal fun NavController.leaveRemoved(
+    entry: NavBackStackEntry,
+    nodeId: String,
+) {
+    var closed = false
+    // The filled-in route matches their DM however it was opened, at a message or not, and no other chat.
+    while (popBackStack(Routes.chat(nodeId), inclusive = true)) closed = true
+    if (!closed) popFrom(entry)
 }
 
 /**

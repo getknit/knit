@@ -25,7 +25,7 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * A screen's Back pops only its own entry (GitHub #55). The screen leaving stays drawn and tappable through its exit
  * transition, so a second tap there must not pop the chat list under it, while a tap on a screen still arriving must
- * still leave.
+ * still leave. Removing a contact ([leaveRemoved]) also closes the DM it deleted, wherever that is on the stack.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -54,6 +54,13 @@ class NavPopFromTest {
                     composable(route) { entry ->
                         entries[route] = entry
                         Text("back", Modifier.testTag("back-$route").clickable { nav.popFrom(entry) })
+                    }
+                }
+                for (route in listOf(Routes.CHAT, Routes.MESSAGE_DETAILS, Routes.PROFILE_DETAILS)) {
+                    // The app's own arguments: which chat a pop takes depends on their being declared.
+                    composable(route, arguments = if (route == Routes.CHAT) Routes.chatArguments else emptyList()) { entry ->
+                        entries[route] = entry
+                        Text(route)
                     }
                 }
             }
@@ -110,7 +117,95 @@ class NavPopFromTest {
         assertEquals(listOf(LIST, CHAT), routes())
     }
 
+    /** Opens [steps] one after another over the list, the last of them the profile of [PEER]. */
+    private fun openProfileOver(vararg steps: String): NavBackStackEntry {
+        setHost()
+        for (step in steps.toList() + Routes.profileDetails(PEER)) {
+            compose.runOnUiThread { nav.navigate(step) }
+            settle()
+        }
+        return entries.getValue(Routes.PROFILE_DETAILS)
+    }
+
+    @Test
+    fun removingAContactClosesTheirDeletedDmToo() {
+        val profile = openProfileOver(Routes.chat(PEER))
+
+        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun theirDmClosesFromUnderAMessagesDetailsToo() {
+        val profile = openProfileOver(Routes.chat(PEER), Routes.messageDetails("m1"))
+
+        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun theirDmClosesFromUnderAnotherChatToo() {
+        val profile = openProfileOver(Routes.chat(PEER), Routes.chat(GROUP))
+
+        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun everyCopyOfTheirDmCloses() {
+        val profile = openProfileOver(Routes.chat(PEER, "m1"), Routes.messageDetails("m1"), Routes.chat(PEER))
+
+        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun removingAContactFromAnotherThreadReturnsToIt() {
+        val profile = openProfileOver(Routes.chat(GROUP))
+
+        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT), routes())
+    }
+
+    @Test
+    fun aRemovalThatLandsAfterBackStillClosesTheDeletedDm() {
+        val profile = openProfileOver(Routes.chat(PEER))
+
+        compose.runOnUiThread {
+            nav.popFrom(profile)
+            nav.leaveRemoved(profile, PEER)
+        }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun aRemovalThatLandsAfterBackLeavesAnyOtherScreenAlone() {
+        val profile = openProfileOver(Routes.chat(GROUP))
+
+        compose.runOnUiThread {
+            nav.popFrom(profile)
+            nav.leaveRemoved(profile, PEER)
+        }
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT), routes())
+    }
+
     private companion object {
+        const val PEER = "peer1"
+        const val GROUP = "g-1"
         const val LIST = "list"
         const val CHAT = "chat"
         const val SETTINGS = "settings"
