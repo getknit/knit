@@ -143,12 +143,13 @@ answer differs from what the code assumes.
 5. **Navigation that acts on the wrong entry.** A screen on its way out stays drawn, takes taps and keeps collecting
    until its transition ends. A pop goes through `popFrom(entry)` or `ifOnTop(entry) { … }`, including one that answers
    an event (saved, removed, closed). The guard is half the answer: then ask whether the screen the user is left on
-   still exists, however far down the stack it was deleted. A `navigate` that answers an event needs the guard as much
-   (a second tap stacks the same screen twice), and detekt does not look at those. `launchSingleTop` on a route that
-   takes an argument reuses the entry on top with its ViewModel still bound to the old argument. A screen that can be
-   the start destination needs an answer for Back. Evidence: 1f2666049 (GitHub #55: a double Back left a blank screen),
-   ca4ccafc0 (a notification opened the wrong chat), #59 (open), and this persona's first run: the guard alone left a
-   removed contact's deleted DM open.
+   still exists, however far down the stack it was deleted. A screen opens the next one through
+   `navigateFrom(entry, route)`: it takes taps until that one is laid out over it, and a quick second tap stacked the
+   same chat twice. detekt holds both in `KnitApp`'s graph; an activity started from a tap has no such check.
+   `launchSingleTop` on a route that takes an argument reuses the entry on top with its ViewModel still bound to the
+   old argument. A screen that can be the start destination needs an answer for Back. Evidence: 1f2666049 (GitHub #55:
+   a double Back left a blank screen), #416 (a double tap on a chat), ca4ccafc0 (a notification opened the wrong chat),
+   #59 (open), and this persona's first run: the guard alone left a removed contact's deleted DM open.
 6. **A window that takes focus.** A focusable `Popup`, `DropdownMenu`, `AlertDialog` or `ModalBottomSheet` is a window
    of its own: opened over the composer it drops the keyboard and reflows the chat. A chat surface opened from a long
    press or a menu draws in `MessageMenuHost`'s layer (`InWindowSheet`, `InWindowAlertDialog`). A non-focusable popup

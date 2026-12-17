@@ -38,10 +38,11 @@ Invariants for all Kotlin/Compose/data code. (Mesh-specific invariants are in `r
   squeezed check catches the shape only where a preview draws the content at its longest, so a screen like this is
   listed in `scripts/gen-screenshot-tests.py`'s `WORST_CASE` with previews that do (`context/testing.md`, "Compose
   preview screenshot tests"). A composable added to a screen gets a preview of the screen with it in the same change.
-- **A screen pops itself by name, never whatever is on top.** A screen on its way out stays drawn, takes taps and keeps
-  collecting until its transition ends, so a bare `popBackStack()` from a second tap or a late event closes the screen
-  underneath, and one deep that leaves a blank app (GitHub #55). Use `popFrom(entry)`, or `ifOnTop(entry) { … }`
-  (`ui/KnitApp.kt`). detekt's `BarePopBackStack` fails the rest.
+- **A screen navigates only while it is on top.** A screen on its way out stays drawn, takes taps and keeps collecting
+  until its transition ends. From a second tap or a late event, a bare `popBackStack()` closes the screen underneath,
+  and one deep that leaves a blank app (GitHub #55); a bare `navigate()` opens the next screen twice, or over wherever
+  the user went (#416). Use `popFrom(entry)` and `navigateFrom(entry, route)`, or `ifOnTop(entry) { … }`
+  (`ui/KnitApp.kt`). detekt's `BarePopBackStack` and `BareNavigate` fail the rest.
 - **Look for the helper before writing one.** Button rows, choice rows, gates, pickers, avatars, loading states and the
   rest are listed in `context/ui.md`; each carries a fix a copy would start without.
 - **Text the user reads or hears is a string resource, never a literal.** detekt's `HardcodedUiText` fails one in

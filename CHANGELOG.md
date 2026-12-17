@@ -46,6 +46,8 @@ document:
   shows only for a video that can't be played.
 - Removing a contact from a message's details, or from a group you share, could leave you in the chat Knit had
   just deleted. You now go back to the screen you opened that chat from.
+- A quick double tap on a chat, or on the button that starts a new one, could open the chat twice, and Back
+  then showed the same chat again. It now opens once.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

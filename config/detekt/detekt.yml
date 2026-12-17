@@ -171,6 +171,11 @@ coroutines:
 
 # Knit's own rules, from the :detekt-rules module (loaded through :app's detektPlugins; .agents/context/toolchain.md).
 knit:
+  BareNavigate:
+    active: true                           # #416: a second tap on the picker opened the same chat twice
+    guards:                                # calls that run their lambda only while the screen that asked is on top
+      - 'ifOnTop'                          # ui/KnitApp.kt, what navigateFrom opens through
+    excludes: *testSources                 # a test may drive a NavController however it likes
   BarePeriodicLoop:
     active: true                           # #206: a launched endless delay-loop whose round can throw dies for good
     guards:                                # calls that run their block and catch what it throws

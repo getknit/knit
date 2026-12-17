@@ -227,6 +227,8 @@ tasks through `detektPlugins(project(":detekt-rules"))`, and nowhere else.
   regenerate the file to silence a new finding.
 - `BarePopBackStack` fails a `popBackStack()` with no argument outside an `ifOnTop(entry) { … }` (GitHub #55;
   `rules/coding.md`). Its `guards` list names the calls that check the screen is still on top.
+- `BareNavigate` fails a `navigate(…)` inside a `composable(…) { }` and outside an `ifOnTop(entry) { … }` (#416;
+  `rules/coding.md`), with the same `guards` list. One outside any `composable` answers no screen and passes.
 - `HardcodedUiText` fails a string literal with a letter in it at a sink the user reads: the text of `Text` /
   `BasicText`, a `contentDescription`-style argument or semantics assignment, and a notification, shortcut, toast or
   dialog setter (its `methods` list, `name:index` for an argument past the first). Each branch of an `if`, a `when`

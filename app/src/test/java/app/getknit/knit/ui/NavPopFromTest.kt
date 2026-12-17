@@ -26,6 +26,8 @@ import org.robolectric.annotation.GraphicsMode
  * A screen's Back pops only its own entry (GitHub #55). The screen leaving stays drawn and tappable through its exit
  * transition, so a second tap there must not pop the chat list under it, while a tap on a screen still arriving must
  * still leave. Removing a contact ([leaveRemoved]) also closes the DM it deleted, wherever that is on the stack.
+ * Opening a screen ([navigateFrom]) is held to the same check: a second tap before the chat is drawn over the picker or
+ * the list, or an event that lands after the user left, must not open a chat again (#416).
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -49,7 +51,14 @@ class NavPopFromTest {
                 popEnterTransition = { fadeIn(tween(TRANSITION_MS)) },
                 popExitTransition = { fadeOut(tween(TRANSITION_MS)) },
             ) {
-                composable(LIST) { Text("list") }
+                composable(LIST) { entry ->
+                    Text("row", Modifier.testTag(ROW).clickable { nav.navigateFrom(entry, Routes.chat(PEER)) })
+                }
+                // The new-chat picker's shape: what it opens replaces it.
+                composable(Routes.CONTACTS) { entry ->
+                    entries[Routes.CONTACTS] = entry
+                    Text("start chat", Modifier.testTag(START_CHAT).clickable { startChat(entry) })
+                }
                 for (route in listOf(CHAT, SETTINGS)) {
                     composable(route) { entry ->
                         entries[route] = entry
@@ -67,6 +76,9 @@ class NavPopFromTest {
         }
         settle()
     }
+
+    private fun startChat(picker: NavBackStackEntry) =
+        nav.navigateFrom(picker, Routes.chat(PEER)) { popUpTo(Routes.CONTACTS) { inclusive = true } }
 
     private fun settle() = compose.mainClock.advanceTimeBy(TRANSITION_MS * 3L)
 
@@ -115,6 +127,46 @@ class NavPopFromTest {
         settle()
 
         assertEquals(listOf(LIST, CHAT), routes())
+    }
+
+    @Test
+    fun aSecondTapOnStartChatOpensTheChatOnce() {
+        setHost()
+        compose.runOnUiThread { nav.navigate(Routes.CONTACTS) }
+        settle()
+
+        compose.onNodeWithTag(START_CHAT).performClick()
+        compose.onNodeWithTag(START_CHAT).performClick()
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT), routes())
+    }
+
+    @Test
+    fun aSecondTapOnARowOpensItsChatOnce() {
+        setHost()
+
+        compose.onNodeWithTag(ROW).performClick()
+        compose.onNodeWithTag(ROW).performClick()
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT), routes())
+    }
+
+    @Test
+    fun aGroupCreatedAfterThePickerWasLeftOpensNothing() {
+        setHost()
+        compose.runOnUiThread { nav.navigate(Routes.CONTACTS) }
+        settle()
+        val picker = entries.getValue(Routes.CONTACTS)
+
+        compose.runOnUiThread {
+            nav.popFrom(picker)
+            startChat(picker)
+        }
+        settle()
+
+        assertEquals(listOf(LIST), routes())
     }
 
     /** Opens [steps] one after another over the list, the last of them the profile of [PEER]. */
@@ -209,6 +261,8 @@ class NavPopFromTest {
         const val LIST = "list"
         const val CHAT = "chat"
         const val SETTINGS = "settings"
+        const val ROW = "row"
+        const val START_CHAT = "start-chat"
         const val TRANSITION_MS = 300
     }
 }

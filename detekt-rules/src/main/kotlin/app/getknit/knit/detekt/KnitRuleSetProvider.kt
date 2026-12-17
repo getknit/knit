@@ -13,6 +13,7 @@ class KnitRuleSetProvider : RuleSetProvider {
         RuleSet(
             ruleSetId,
             mapOf(
+                RuleName("BareNavigate") to ::BareNavigate,
                 RuleName("BarePeriodicLoop") to ::BarePeriodicLoop,
                 RuleName("BarePopBackStack") to ::BarePopBackStack,
                 RuleName("HardcodedUiText") to ::HardcodedUiText,

@@ -39,13 +39,17 @@ Paths are under `ui/`.
 
 ## Entries
 
-- **When touching `KnitApp`'s `NavHost`, `popFrom`, `ifOnTop`, `Routes` or any `popBackStack`:** a screen leaving stays
-  drawn and takes taps through its exit transition, and its effects keep collecting (GitHub #55). A pop names the entry
-  it means: `popFrom(entry)`, or `ifOnTop(entry) { … }` when there is more to do, including for an event the screen
-  answers (saved, removed). The screen it leaves the user on must still exist: `leaveRemoved` closes every copy of a
-  removed contact's deleted DM (ADR 2026-09.adgd). It pops by a filled-in route, which matches on an argument only
-  where the destination declares it: `Routes.chatArguments`. detekt's `BarePopBackStack` fails any other no-argument
-  `popBackStack()`; one that names its route is safe. A route that takes an argument is never opened with
+- **When touching `KnitApp`'s `NavHost`, `popFrom`, `navigateFrom`, `ifOnTop`, `Routes`, any `popBackStack` or any
+  `navigate`:** a screen leaving stays drawn and takes taps through its exit transition, and its effects keep collecting
+  (GitHub #55). A pop names the entry it means: `popFrom(entry)`, or `ifOnTop(entry) { … }` when there is more to do,
+  including for an event the screen answers (saved, removed). The screen a pop leaves the user on must still exist:
+  `leaveRemoved` closes every copy of a removed contact's deleted DM (ADR 2026-09.adgd). It pops by a filled-in route,
+  which matches on an argument only where the destination declares it: `Routes.chatArguments`. detekt's
+  `BarePopBackStack` fails any other no-argument `popBackStack()`; one that names its route is safe. A screen opens the
+  next one through `navigateFrom(entry, route)` (#416). It takes taps until that one is laid out over it, 20 to 50 ms on
+  an emulator, and a second tap in that window stacked one chat twice; later, the tap lands on the new screen. detekt's
+  `BareNavigate` fails a `navigate` in a `composable { }` without the check. The app root's own (a share, a notification
+  tap, a card, an invite, the HUD) answer no screen and stay bare. A route that takes an argument is never opened with
   `launchSingleTop`, which replays the entry on top with the ViewModel of the old argument. A hit handed back to the
   thread underneath goes through its `savedStateHandle` (ADR 2026-10.4cyt). Open: #59, a root entry's Back. Regression:
   `NavPopFromTest`.

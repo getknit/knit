@@ -31,6 +31,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
+import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -444,14 +445,14 @@ fun KnitApp(startRoute: String? = null) {
             popEnterTransition = { popEnter },
             popExitTransition = { popExit },
         ) {
-            composable(Routes.ONBOARDING) {
+            composable(Routes.ONBOARDING) { entry ->
                 OnboardingScreen(
                     onReady = {
-                        navController.navigate(Routes.CHAT_LIST) {
+                        navController.navigateFrom(entry, Routes.CHAT_LIST) {
                             popUpTo(Routes.ONBOARDING) { inclusive = true }
                         }
                     },
-                    onRestore = { navController.navigate(Routes.backup(restoreOnly = true)) },
+                    onRestore = { navController.navigateFrom(entry, Routes.backup(restoreOnly = true)) },
                 )
             }
             composable(
@@ -463,33 +464,33 @@ fun KnitApp(startRoute: String? = null) {
                     restoreOnly = entry.arguments?.getString("restore") == "true",
                 )
             }
-            composable(Routes.CHAT_LIST) {
+            composable(Routes.CHAT_LIST) { entry ->
                 // Rate/review prompt: evaluated on each landing on the chat list — including returning from a
                 // thread, right after the mesh visibly worked — and never mid-conversation. ReviewPrompter
                 // self-gates (engagement policy, once per process, demo builds) and signals ReviewPromptInbox,
                 // which surfaces RateReviewDialog at the app root below.
                 LaunchedEffect(Unit) { reviewPrompter.maybePrompt() }
                 ChatListScreen(
-                    onOpenConversation = { id -> navController.navigate(Routes.chat(id)) },
-                    onSearch = { navController.navigate(Routes.search()) },
-                    onNewMessage = { navController.navigate(Routes.CONTACTS) },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                    onOpenYourMesh = { navController.navigate(Routes.YOUR_MESH) },
-                    onOpenDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) },
-                    onOpenMessageRequests = { navController.navigate(Routes.MESSAGE_REQUESTS) },
-                    onOpenDonate = { navController.navigate(Routes.DONATE) },
-                    onOpenAddContact = { navController.navigate(Routes.ADD_CONTACT) },
-                    onOpenWhatsNew = { navController.navigate(Routes.WHATS_NEW) },
+                    onOpenConversation = { id -> navController.navigateFrom(entry, Routes.chat(id)) },
+                    onSearch = { navController.navigateFrom(entry, Routes.search()) },
+                    onNewMessage = { navController.navigateFrom(entry, Routes.CONTACTS) },
+                    onOpenSettings = { navController.navigateFrom(entry, Routes.SETTINGS) },
+                    onOpenYourMesh = { navController.navigateFrom(entry, Routes.YOUR_MESH) },
+                    onOpenDiagnostics = { navController.navigateFrom(entry, Routes.DIAGNOSTICS) },
+                    onOpenMessageRequests = { navController.navigateFrom(entry, Routes.MESSAGE_REQUESTS) },
+                    onOpenDonate = { navController.navigateFrom(entry, Routes.DONATE) },
+                    onOpenAddContact = { navController.navigateFrom(entry, Routes.ADD_CONTACT) },
+                    onOpenWhatsNew = { navController.navigateFrom(entry, Routes.WHATS_NEW) },
                 )
             }
             composable(Routes.CONTACTS) { entry ->
                 ContactsScreen(
                     onBack = { navController.popFrom(entry) },
-                    onAddContact = { navController.navigate(Routes.ADD_CONTACT) },
+                    onAddContact = { navController.navigateFrom(entry, Routes.ADD_CONTACT) },
                     // Open the chosen conversation (a peer's node id for a DM, or a freshly created group's
                     // id) and drop the picker from the back stack, so Back from the chat returns to the list.
                     onPick = { conversationId ->
-                        navController.navigate(Routes.chat(conversationId)) {
+                        navController.navigateFrom(entry, Routes.chat(conversationId)) {
                             popUpTo(Routes.CONTACTS) { inclusive = true }
                         }
                     },
@@ -513,7 +514,7 @@ fun KnitApp(startRoute: String? = null) {
                     // Open the chosen conversation and drop the picker; ChatScreen drains the inbox into
                     // its draft on arrival.
                     onPick = { conversationId ->
-                        navController.navigate(Routes.chat(conversationId)) {
+                        navController.navigateFrom(entry, Routes.chat(conversationId)) {
                             popUpTo(Routes.SHARE) { inclusive = true }
                         }
                     },
@@ -537,10 +538,10 @@ fun KnitApp(startRoute: String? = null) {
                     // A plain navigate on purpose: the search entry — and its ViewModel, which holds the query —
                     // stays under the thread, so Back returns to the results as they were. No launchSingleTop,
                     // for the reason spelled out on the notification deep link above.
-                    onOpenConversation = { id -> navController.navigate(Routes.chat(id)) },
+                    onOpenConversation = { id -> navController.navigateFrom(entry, Routes.chat(id)) },
                     onOpenMessage = { id, messageId ->
                         if (inConversation == null) {
-                            navController.navigate(Routes.chat(id, messageId))
+                            navController.navigateFrom(entry, Routes.chat(id, messageId))
                         } else {
                             // Scoped: the thread is the entry underneath. Hand the hit back to it and pop, never
                             // navigate — a second entry for the same thread races the first over its draft.
@@ -568,13 +569,13 @@ fun KnitApp(startRoute: String? = null) {
                     jumpToMessageId = backStackEntry.arguments?.getString("messageId"),
                     handedJumpId = handedJump,
                     onHandedJumpConsumed = { backStackEntry.savedStateHandle.remove<String>(Routes.SEARCH_HIT) },
-                    onSearch = { navController.navigate(Routes.search(conversationId)) },
-                    onOpenMedia = { navController.navigate(Routes.chatMedia(conversationId)) },
+                    onSearch = { navController.navigateFrom(backStackEntry, Routes.search(conversationId)) },
+                    onOpenMedia = { navController.navigateFrom(backStackEntry, Routes.chatMedia(conversationId)) },
                     onBack = { navController.popFrom(backStackEntry) },
-                    onOpenProfile = { id -> navController.navigate(Routes.profileDetails(id)) },
-                    onOpenGroupDetails = { id -> navController.navigate(Routes.groupDetails(id)) },
-                    onOpenMessageDetails = { id -> navController.navigate(Routes.messageDetails(id)) },
-                    onOpenCommonsDetails = { id -> navController.navigate(Routes.commonsDetails(id)) },
+                    onOpenProfile = { id -> navController.navigateFrom(backStackEntry, Routes.profileDetails(id)) },
+                    onOpenGroupDetails = { id -> navController.navigateFrom(backStackEntry, Routes.groupDetails(id)) },
+                    onOpenMessageDetails = { id -> navController.navigateFrom(backStackEntry, Routes.messageDetails(id)) },
+                    onOpenCommonsDetails = { id -> navController.navigateFrom(backStackEntry, Routes.commonsDetails(id)) },
                 )
             }
             composable(
@@ -603,7 +604,7 @@ fun KnitApp(startRoute: String? = null) {
                 MessageDetailsScreen(
                     messageId = messageId,
                     onBack = { navController.popFrom(backStackEntry) },
-                    onOpenProfile = { id -> navController.navigate(Routes.profileDetails(id)) },
+                    onOpenProfile = { id -> navController.navigateFrom(backStackEntry, Routes.profileDetails(id)) },
                 )
             }
             composable(
@@ -633,7 +634,7 @@ fun KnitApp(startRoute: String? = null) {
                     },
                     // A shared group opens its details, stacked on this profile — unlike Message, which
                     // replaces it: you came here about the person, and Back should return to them.
-                    onOpenGroup = { groupId -> navController.navigate(Routes.groupDetails(groupId)) },
+                    onOpenGroup = { groupId -> navController.navigateFrom(backStackEntry, Routes.groupDetails(groupId)) },
                     onRemoved = { navController.leaveRemoved(backStackEntry, nodeId) },
                 )
             }
@@ -645,7 +646,7 @@ fun KnitApp(startRoute: String? = null) {
                 GroupDetailsScreen(
                     groupId = groupId,
                     onBack = { navController.popFrom(backStackEntry) },
-                    onOpenMemberProfile = { id -> navController.navigate(Routes.profileDetails(id)) },
+                    onOpenMemberProfile = { id -> navController.navigateFrom(backStackEntry, Routes.profileDetails(id)) },
                     // Leaving deletes the thread, so pop past this screen AND the chat, back to the list.
                     onLeft = { navController.popBackStack(Routes.CHAT_LIST, inclusive = false) },
                 )
@@ -658,7 +659,7 @@ fun KnitApp(startRoute: String? = null) {
                 CommonsDetailsScreen(
                     conversationId = conversationId,
                     onBack = { navController.popFrom(backStackEntry) },
-                    onOpenMemberProfile = { id -> navController.navigate(Routes.profileDetails(id)) },
+                    onOpenMemberProfile = { id -> navController.navigateFrom(backStackEntry, Routes.profileDetails(id)) },
                     // Leaving deletes the thread, so pop past this screen AND the chat, back to the list.
                     onLeft = { navController.popBackStack(Routes.CHAT_LIST, inclusive = false) },
                 )
@@ -666,19 +667,19 @@ fun KnitApp(startRoute: String? = null) {
             composable(Routes.SETTINGS) { entry ->
                 SettingsScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenProfile = { navController.navigate(Routes.PROFILE) },
-                    onOpenChats = { navController.navigate(Routes.CHAT_SETTINGS) },
-                    onOpenAppearance = { navController.navigate(Routes.APPEARANCE) },
-                    onOpenStartingPoint = { navController.navigate(Routes.STARTING_POINT) },
-                    onOpenBackgroundRunning = { navController.navigate(Routes.BACKGROUND_RUNNING) },
-                    onOpenRelays = { navController.navigate(Routes.INTERNET_RELAYS) },
-                    onOpenLora = { navController.navigate(Routes.LORA_RADIO) },
-                    onOpenCalls = { navController.navigate(Routes.CALLS) },
-                    onOpenAbout = { navController.navigate(Routes.ABOUT) },
-                    onOpenLicenses = { navController.navigate(Routes.LICENSES) },
-                    onOpenBackup = { navController.navigate(Routes.backup()) },
-                    onOpenBlockedUsers = { navController.navigate(Routes.BLOCKED_USERS) },
-                    onOpenWhatsNew = { navController.navigate(Routes.WHATS_NEW) },
+                    onOpenProfile = { navController.navigateFrom(entry, Routes.PROFILE) },
+                    onOpenChats = { navController.navigateFrom(entry, Routes.CHAT_SETTINGS) },
+                    onOpenAppearance = { navController.navigateFrom(entry, Routes.APPEARANCE) },
+                    onOpenStartingPoint = { navController.navigateFrom(entry, Routes.STARTING_POINT) },
+                    onOpenBackgroundRunning = { navController.navigateFrom(entry, Routes.BACKGROUND_RUNNING) },
+                    onOpenRelays = { navController.navigateFrom(entry, Routes.INTERNET_RELAYS) },
+                    onOpenLora = { navController.navigateFrom(entry, Routes.LORA_RADIO) },
+                    onOpenCalls = { navController.navigateFrom(entry, Routes.CALLS) },
+                    onOpenAbout = { navController.navigateFrom(entry, Routes.ABOUT) },
+                    onOpenLicenses = { navController.navigateFrom(entry, Routes.LICENSES) },
+                    onOpenBackup = { navController.navigateFrom(entry, Routes.backup()) },
+                    onOpenBlockedUsers = { navController.navigateFrom(entry, Routes.BLOCKED_USERS) },
+                    onOpenWhatsNew = { navController.navigateFrom(entry, Routes.WHATS_NEW) },
                 )
             }
             composable(Routes.APPEARANCE) { entry ->
@@ -687,7 +688,7 @@ fun KnitApp(startRoute: String? = null) {
             composable(Routes.CHAT_SETTINGS) { entry ->
                 ChatSettingsScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenStickerPacks = { navController.navigate(Routes.STICKER_PACKS) },
+                    onOpenStickerPacks = { navController.navigateFrom(entry, Routes.STICKER_PACKS) },
                 )
             }
             // Only in a build that takes packs: its view model is di/StickerPackWiring's.
@@ -715,14 +716,14 @@ fun KnitApp(startRoute: String? = null) {
             composable(Routes.ABOUT) { entry ->
                 AboutScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenLicenses = { navController.navigate(Routes.LICENSES) },
-                    onOpenLicense = { navController.navigate(Routes.license(it)) },
+                    onOpenLicenses = { navController.navigateFrom(entry, Routes.LICENSES) },
+                    onOpenLicense = { navController.navigateFrom(entry, Routes.license(it)) },
                 )
             }
             composable(Routes.LICENSES) { entry ->
                 LicensesScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenLicense = { navController.navigate(Routes.license(it)) },
+                    onOpenLicense = { navController.navigateFrom(entry, Routes.license(it)) },
                 )
             }
             composable(
@@ -741,7 +742,7 @@ fun KnitApp(startRoute: String? = null) {
                 composable(Routes.INTERNET_RELAYS) { entry ->
                     InternetRelayScreen(
                         onBack = { navController.popFrom(entry) },
-                        onOpenRelay = { navController.navigate(Routes.relayDetail(it)) },
+                        onOpenRelay = { navController.navigateFrom(entry, Routes.relayDetail(it)) },
                     )
                 }
                 // A relay's own screen shares the list's view model, so it reads the same rows and its verbs are the
@@ -784,8 +785,8 @@ fun KnitApp(startRoute: String? = null) {
             composable(Routes.DIAGNOSTICS) { entry ->
                 DiagnosticsScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenCrashLog = { navController.navigate(Routes.CRASH_LOG) },
-                    onOpenFieldLog = { navController.navigate(Routes.FIELD_LOG) },
+                    onOpenCrashLog = { navController.navigateFrom(entry, Routes.CRASH_LOG) },
+                    onOpenFieldLog = { navController.navigateFrom(entry, Routes.FIELD_LOG) },
                 )
             }
             if (DEV_VIEW_WIRED) {
@@ -802,7 +803,7 @@ fun KnitApp(startRoute: String? = null) {
             composable(Routes.YOUR_MESH) { entry ->
                 YourMeshScreen(
                     onBack = { navController.popFrom(entry) },
-                    onOpenDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) },
+                    onOpenDiagnostics = { navController.navigateFrom(entry, Routes.DIAGNOSTICS) },
                 )
             }
             composable(Routes.BLOCKED_USERS) { entry ->
@@ -813,12 +814,12 @@ fun KnitApp(startRoute: String? = null) {
                     onBack = { navController.popFrom(entry) },
                     // Tapping a request's avatar opens the sender's profile; its Message action accepts the
                     // request and opens the DM (see ProfileDetailsScreen.onMessage).
-                    onOpenProfile = { navController.navigate(Routes.profileDetails(it)) },
+                    onOpenProfile = { navController.navigateFrom(entry, Routes.profileDetails(it)) },
                     // Accepting drops the user straight into the thread they just accepted — the row is gone
                     // from the inbox anyway, so the inbox leaves the back stack and Back lands on the chat
                     // list (reachable again via its badge for any remaining requests).
                     onOpenConversation = { id ->
-                        navController.navigate(Routes.chat(id)) {
+                        navController.navigateFrom(entry, Routes.chat(id)) {
                             popUpTo(Routes.MESSAGE_REQUESTS) { inclusive = true }
                         }
                     },
@@ -836,7 +837,7 @@ fun KnitApp(startRoute: String? = null) {
                     // Land on the new contact's profile — it shows the intro's progress and the Message button —
                     // and drop this screen, so Back returns to wherever the user came from.
                     onImported = { id ->
-                        navController.navigate(Routes.profileDetails(id)) {
+                        navController.navigateFrom(entry, Routes.profileDetails(id)) {
                             popUpTo(Routes.ADD_CONTACT) { inclusive = true }
                         }
                     },
@@ -883,11 +884,22 @@ fun KnitApp(startRoute: String? = null) {
 internal fun NavController.popFrom(entry: NavBackStackEntry) = ifOnTop(entry) { popBackStack() }
 
 /**
+ * Opens [route] from [entry]'s screen, if it is still the one on top. See [ifOnTop]. Every screen of the graph opens
+ * the next one through this; detekt's `BareNavigate` fails one that does not.
+ */
+internal fun NavController.navigateFrom(
+    entry: NavBackStackEntry,
+    route: String,
+    options: NavOptionsBuilder.() -> Unit = {},
+) = ifOnTop(entry) { navigate(route, options) }
+
+/**
  * Runs [action] only while [entry] is still the screen on top. A screen on its way out stays drawn, and takes taps,
  * through its exit transition, and its effects keep collecting until it leaves composition: a second tap on its Back,
  * or a saved or closed event landing after the user already left, would otherwise act on the screen under it. From a
  * screen one deep that pops the chat list and leaves an empty NavHost, the state Navigation's "ViewModels after the
- * NavBackStackEntry is destroyed" crash was reproduced from (GitHub #55).
+ * NavBackStackEntry is destroyed" crash was reproduced from (GitHub #55). A screen opening another takes taps until that
+ * one is laid out over it: a quick second tap opened a chat twice, two copies racing each other over its draft (#416).
  */
 internal inline fun NavController.ifOnTop(
     entry: NavBackStackEntry,
