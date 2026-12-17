@@ -54,8 +54,8 @@ Paths are under `ui/`.
   with it.
 - **When holding a `MediaPlayer` or a `MediaRecorder`:** both wait on the platform's media process with no deadline. A
   player is released through `MediaPlayerTeardown` and prepared with `prepareAsync`; detekt fails `MediaPlayer.release`
-  and `prepare` anywhere else. The recorder has no such helper yet: `VoiceRecorder` starts, stops and releases on the
-  main thread. `messages.md` has the incident.
+  and `prepare` anywhere else. A recorder is driven only by `VoiceRecorder`, on threads of its own (#414), and detekt
+  fails its calls elsewhere. `messages.md` has the incident and the recorder's rules.
 - **When a screen's content can grow (`FittedFace`, `FaceOverCard` in `call/CallActivity.kt`, `belowTopBar` in
   `chat/ChatScreen.kt`):** the rule is "A screen that does not scroll measures its controls first" in
   `.agents/rules/coding.md`. A new screen is filed in `gen-screenshot-tests.py`'s `WORST_CASE` or `SAFE`

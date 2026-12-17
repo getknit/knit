@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -169,9 +170,9 @@ import app.getknit.knit.ui.redact.PhotoReview
 import app.getknit.knit.ui.share.OutsideUris
 import app.getknit.knit.ui.share.OwnFile
 import app.getknit.knit.ui.translate.LanguageNames
+import app.getknit.knit.ui.voice.VoicePhase
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.ui.voice.VoiceRecorder
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -965,9 +966,9 @@ class ChatViewModel(
     // A group's Mesh call button and band (ADR 2026-11.ry36, `GROUP_WALKIE_WIRED`): it joins the
     // group's call. Null everywhere else, which offers a group no call.
     private val groupWalkie: GroupWalkieEntry? = null,
-    // Builds the voice-note recorder over this ViewModel's scope, on first use. A plain parameter, read by [recorder]'s
-    // initializer alone; a test hands in its own, since the real one opens the microphone.
-    newRecorder: (CoroutineScope) -> VoiceRecorder = { scope -> VoiceRecorder(context, scope) },
+    // Builds the voice-note recorder, on first use. A plain parameter, read by [recorder]'s initializer alone; a test
+    // hands in its own, since the real one opens the microphone.
+    newRecorder: () -> VoiceRecorder = { VoiceRecorder(context) },
     // The thumbs messages carried, in memory (ADR 2026-11.sv25); null shows every arriving picture as before.
     previewThumbs: PreviewThumbs? = null,
 ) : ViewModel() {
@@ -1064,13 +1065,22 @@ class ChatViewModel(
     /**
      * Live state of an in-progress recording, or null when the mic is idle. [elapsedMs] drives the counter,
      * [amplitude] the level meter, and [locked] distinguishes hands-free recording (the user slid up) from
-     * hold-to-talk, where letting go ends it.
+     * hold-to-talk, where letting go ends it. How long [phase] stays either side of recording is the media process's to
+     * decide, and nothing said then is kept, so the composer must not say it is. While a note is finishing the composer
+     * stays taken: a second recording, or anything attached, would otherwise replace it as it was staged.
      */
     data class VoiceRecording(
         val elapsedMs: Long,
         val amplitude: Float,
         val locked: Boolean,
-    )
+        val phase: VoicePhase,
+    ) {
+        /** A finger may be on the mic, so its button must stay where it is. */
+        val holdable: Boolean get() = !locked && phase != VoicePhase.Finishing
+
+        /** Hands-free, so it takes a button to end it. */
+        val stoppable: Boolean get() = locked && phase != VoicePhase.Finishing
+    }
 
     private val _voiceRecording = MutableStateFlow<VoiceRecording?>(null)
     val voiceRecording: StateFlow<VoiceRecording?> = _voiceRecording.asStateFlow()
@@ -1337,10 +1347,13 @@ class ChatViewModel(
 
     // Built lazily so a chat that never records never opens a recorder, and torn down in onCleared: the
     // microphone is exclusive, and leaking it would block every other app until this process died.
-    private val recorder by lazy { newRecorder(viewModelScope) }
+    private val recorder by lazy(newRecorder)
 
-    // Ticks the recording UI. Cancelled by every path that ends a recording.
-    private var recordingTicker: Job? = null
+    // Opens the microphone, then ticks the recording UI. Cancelled by every path that ends a recording.
+    private var recordingJob: Job? = null
+
+    // When the mic was pressed, on the clock that only runs forward; see [stopVoiceRecordingAndStage].
+    private var recordingAskedAt = 0L
 
     /** One-shot UI messages (a string res id), surfaced as toasts — e.g. the result of saving an image. */
     private val autoMeshFirst = MutableStateFlow(false)
@@ -5028,25 +5041,27 @@ class ChatViewModel(
         }
 
     /**
-     * Starts recording a voice note. Returns false when the microphone couldn't be opened — held by a call
-     * or another app — so the composer can say so rather than showing a recorder that captures silence. The
-     * caller has already cleared the `RECORD_AUDIO` gate.
+     * Starts recording a voice note. The recording shows at once, as [VoicePhase.Starting], and the microphone opens
+     * behind it without the main thread waiting (#414). A release, a slide to cancel or leaving the chat ends it all the
+     * same while it is still opening. When the microphone can't be opened — held by a call or another app — the
+     * recording goes again and the composer says so, rather than showing a recorder that captures silence. The caller
+     * has already cleared the `RECORD_AUDIO` gate.
      *
      * [locked] starts a hands-free recording directly (the accessibility tap path); hold-to-talk starts
      * unlocked and flips via [lockVoiceRecording] when the user slides up.
      */
-    fun startVoiceRecording(locked: Boolean = false): Boolean {
-        if (_voiceRecording.value != null) return false
-        if (!recorder.start()) {
-            _events.tryEmit(R.string.chat_voice_record_failed)
-            return false
-        }
-        _voiceRecording.value = VoiceRecording(elapsedMs = 0L, amplitude = 0f, locked = locked)
-        recordingTicker?.cancel()
-        recordingTicker =
+    fun startVoiceRecording(locked: Boolean = false) {
+        if (_voiceRecording.value != null) return
+        _voiceRecording.value = VoiceRecording(elapsedMs = 0L, amplitude = 0f, locked = locked, phase = VoicePhase.Starting)
+        recordingAskedAt = SystemClock.elapsedRealtime()
+        recordingJob =
             viewModelScope.launch {
+                if (!recorder.start()) {
+                    _voiceRecording.value = null
+                    _events.tryEmit(R.string.chat_voice_record_failed)
+                    return@launch
+                }
                 while (true) {
-                    delay(VOICE_TICK_MS)
                     val elapsed = recorder.elapsedMs()
                     // Stop cleanly at the cap rather than letting the recorder run on: the note is still
                     // staged, so a user who talks past five minutes keeps what they said instead of losing it.
@@ -5055,10 +5070,14 @@ class ChatViewModel(
                         return@launch
                     }
                     _voiceRecording.value =
-                        _voiceRecording.value?.copy(elapsedMs = elapsed, amplitude = recorder.amplitude())
+                        _voiceRecording.value?.copy(
+                            elapsedMs = elapsed,
+                            amplitude = recorder.amplitude(),
+                            phase = VoicePhase.Recording,
+                        )
+                    delay(VOICE_TICK_MS)
                 }
             }
-        return true
     }
 
     /** Switches an in-progress hold-to-talk recording to hands-free; the user slid up off the button. */
@@ -5074,10 +5093,9 @@ class ChatViewModel(
      * accident is common, and an unsendable 0.2 s blip in the composer is worse than nothing happening.
      */
     fun stopVoiceRecordingAndStage() {
-        if (_voiceRecording.value == null) return
-        recordingTicker?.cancel()
-        recordingTicker = null
-        _voiceRecording.value = null
+        val ended = _voiceRecording.value?.takeIf { it.phase != VoicePhase.Finishing } ?: return
+        recordingJob?.cancel()
+        recordingJob = null
         // Decide on the *elapsed time* before touching the recorder. A press too short to have encoded a
         // frame is the common fumble, and taking it through stop() is what made it look like a hardware
         // failure: MediaRecorder.stop() throws a bare RuntimeException when the encoder produced nothing,
@@ -5086,41 +5104,50 @@ class ChatViewModel(
         val tooShort = recorder.elapsedMs() < MIN_VOICE_MS
         if (tooShort) {
             recorder.cancel()
+            _voiceRecording.value = null
+            // Held long enough, and the microphone still had not opened: the phone's fault, not the finger's.
+            val neverOpened = ended.phase == VoicePhase.Starting && SystemClock.elapsedRealtime() - recordingAskedAt >= MIN_VOICE_MS
+            _events.tryEmit(if (neverOpened) R.string.chat_voice_record_failed else R.string.chat_voice_too_short)
+            return
+        }
+        _voiceRecording.value = ended.copy(amplitude = 0f, phase = VoicePhase.Finishing)
+        viewModelScope.launch {
+            try {
+                stageRecording(recorder.stop())
+            } finally {
+                _voiceRecording.value = null
+            }
+        }
+    }
+
+    /** Stages the note in [bytes], or says why there is none; null is a recording that came to nothing. */
+    private suspend fun stageRecording(bytes: ByteArray?) {
+        if (bytes == null) {
+            _events.tryEmit(R.string.chat_voice_record_failed)
+            return
+        }
+        // Second gate, on the bytes rather than the clock: the encoder can lag the button, so a press
+        // held just past the threshold may still have produced less audio than it looked like.
+        // durationMs is pure header arithmetic, so this costs nothing.
+        if ((VoiceAudio.durationMs(bytes) ?: 0) < MIN_VOICE_MS) {
             _events.tryEmit(R.string.chat_voice_too_short)
             return
         }
-        viewModelScope.launch {
-            val bytes = recorder.stop()
-            if (bytes == null) {
-                _events.tryEmit(R.string.chat_voice_record_failed)
-                return@launch
-            }
-            // Second gate, on the bytes rather than the clock: the encoder can lag the button, so a press
-            // held just past the threshold may still have produced less audio than it looked like.
-            // durationMs is pure header arithmetic, so this costs nothing.
-            if ((VoiceAudio.durationMs(bytes) ?: 0) < MIN_VOICE_MS) {
-                _events.tryEmit(R.string.chat_voice_too_short)
-                return@launch
-            }
-            when (val result = attachments.ingestVoice(bytes)) {
-                is AttachmentStore.IngestResult.Success -> {
-                    // The description rides on the staged attachment itself: the review row reads it from
-                    // there, and MeshManager writes it onto the row it creates, against the (possibly
-                    // ciphertext) hash that row will actually hold.
-                    _pendingAttachment.value = result.ingested
-                }
+        when (val result = attachments.ingestVoice(bytes)) {
+            // The description rides on the staged attachment itself: the review row reads it from
+            // there, and MeshManager writes it onto the row it creates, against the (possibly
+            // ciphertext) hash that row will actually hold.
+            is AttachmentStore.IngestResult.Success -> stage(result, notifyFailure = false)
 
-                is AttachmentStore.IngestResult.Failed -> {
-                    _events.tryEmit(R.string.chat_voice_record_failed)
-                }
-            }
+            is AttachmentStore.IngestResult.Failed -> _events.tryEmit(R.string.chat_voice_record_failed)
         }
     }
 
     /** Abandons an in-progress recording — the user slid to cancel. Nothing is ingested, so there's no GC. */
     fun cancelVoiceRecording() {
-        recordingTicker?.cancel()
-        recordingTicker = null
+        if (_voiceRecording.value?.phase == VoicePhase.Finishing) return
+        recordingJob?.cancel()
+        recordingJob = null
         _voiceRecording.value = null
         recorder.cancel()
     }
@@ -5336,7 +5363,7 @@ class ChatViewModel(
      * navigated away from reads as a bug, not a feature.
      */
     override fun onCleared() {
-        recordingTicker?.cancel()
+        recordingJob?.cancel()
         recorder.cancel()
         voicePlayer.stop()
         locationJob?.cancel()

@@ -7,8 +7,10 @@ import app.getknit.knit.ui.voice.VoiceNoteLoadingPreview
 import app.getknit.knit.ui.voice.VoiceNoteTranscribeOfferPreview
 import app.getknit.knit.ui.voice.VoiceNoteTranscribedPreview
 import app.getknit.knit.ui.voice.VoiceNoteTranscribingPreview
+import app.getknit.knit.ui.voice.VoiceRecordingBarFinishingPreview
 import app.getknit.knit.ui.voice.VoiceRecordingBarLockedPreview
 import app.getknit.knit.ui.voice.VoiceRecordingBarPreview
+import app.getknit.knit.ui.voice.VoiceRecordingBarStartingPreview
 import com.android.tools.screenshot.PreviewTest
 
 // Screenshot tests over the previews in `ui.voice`.
@@ -32,6 +34,16 @@ fun VoiceNoteArriving() = VoiceNoteArrivingPreview()
 @ComponentShots
 @Composable
 fun VoiceRecordingBar() = VoiceRecordingBarPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun VoiceRecordingBarStarting() = VoiceRecordingBarStartingPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun VoiceRecordingBarFinishing() = VoiceRecordingBarFinishingPreview()
 
 @PreviewTest
 @ComponentShots

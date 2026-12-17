@@ -539,6 +539,18 @@ fun VoiceNotePreview(
     }
 }
 
+/** Where a voice note being recorded has got to. Only [Recording] has the microphone open and what is said kept. */
+enum class VoicePhase {
+    /** Pressed, and the microphone has not opened yet. */
+    Starting,
+
+    /** The microphone is open. */
+    Recording,
+
+    /** Ended by the user, and not yet staged: the recorder is still shutting down. */
+    Finishing,
+}
+
 /**
  * The left half of the composer while recording: a level-driven dot, the elapsed counter, and the way out —
  * "slide to cancel" while the button is still held, or an explicit ✕ once the recording is locked hands-free.
@@ -547,12 +559,16 @@ fun VoiceNotePreview(
  * composed for the whole press, because it owns the hold gesture and a composable that leaves composition has
  * its `pointerInput` cancelled — which is why stopping is not this row's job either: that control lives in
  * the trailing slot beside the field, where the thumb is.
+ *
+ * Either side of [VoicePhase.Recording] the dot is grey and unnamed: red, and "Recording" to TalkBack, mean that what is
+ * said now is kept. A note that is finishing has no way out left to offer, so the row says only how long it is.
  */
 @Composable
 fun VoiceRecordingBar(
     elapsedMs: Long,
     amplitude: Float,
     locked: Boolean,
+    phase: VoicePhase,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -583,11 +599,18 @@ fun VoiceRecordingBar(
                 label = "voiceLevel",
             )
             val recordingLabel = stringResource(R.string.chat_voice_recording)
+            val live = phase == VoicePhase.Recording
             Box(
-                modifier = Modifier.size(16.dp).semantics { contentDescription = recordingLabel },
+                modifier =
+                    Modifier
+                        .size(16.dp)
+                        .then(if (live) Modifier.semantics { contentDescription = recordingLabel } else Modifier),
                 contentAlignment = Alignment.Center,
             ) {
-                Surface(color = MaterialTheme.colorScheme.error, shape = CircleShape) {
+                Surface(
+                    color = if (live) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                    shape = CircleShape,
+                ) {
                     Box(Modifier.size(dot))
                 }
             }
@@ -597,6 +620,7 @@ fun VoiceRecordingBar(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(Modifier.weight(1f))
+            if (phase == VoicePhase.Finishing) return@Row
             if (locked) {
                 Box(
                     modifier =
@@ -775,14 +799,30 @@ fun VoiceNoteArrivingPreview() =
 @Composable
 fun VoiceRecordingBarPreview() =
     KnitPreview {
-        VoiceRecordingBar(elapsedMs = 3_200, amplitude = 0.6f, locked = false, onCancel = {})
+        VoiceRecordingBar(elapsedMs = 3_200, amplitude = 0.6f, locked = false, phase = VoicePhase.Recording, onCancel = {})
+    }
+
+/** The moment between the press and the microphone opening: nothing is being recorded yet, and the dot says so. */
+@Preview(showBackground = true)
+@Composable
+fun VoiceRecordingBarStartingPreview() =
+    KnitPreview {
+        VoiceRecordingBar(elapsedMs = 0, amplitude = 0f, locked = false, phase = VoicePhase.Starting, onCancel = {})
+    }
+
+/** The moment between the end of a recording and its note being staged: nothing more is recorded, and nothing is lost. */
+@Preview(showBackground = true)
+@Composable
+fun VoiceRecordingBarFinishingPreview() =
+    KnitPreview {
+        VoiceRecordingBar(elapsedMs = 12_000, amplitude = 0f, locked = true, phase = VoicePhase.Finishing, onCancel = {})
     }
 
 @Preview(showBackground = true)
 @Composable
 fun VoiceRecordingBarLockedPreview() =
     KnitPreview {
-        VoiceRecordingBar(elapsedMs = 12_000, amplitude = 0.3f, locked = true, onCancel = {})
+        VoiceRecordingBar(elapsedMs = 12_000, amplitude = 0.3f, locked = true, phase = VoicePhase.Recording, onCancel = {})
     }
 
 /** A voice note written out on tap (ADR 2026-10.am8d). */

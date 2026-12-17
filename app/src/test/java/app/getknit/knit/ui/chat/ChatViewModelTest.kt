@@ -135,6 +135,7 @@ import app.getknit.knit.ui.redact.FaceSearch
 import app.getknit.knit.ui.redact.PhotoReview
 import app.getknit.knit.ui.share.OutsideUris
 import app.getknit.knit.ui.share.OwnFile
+import app.getknit.knit.ui.voice.VoicePhase
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.ui.voice.VoiceRecorder
 import io.mockk.coEvery
@@ -145,9 +146,11 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -178,8 +181,10 @@ import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.Duration
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
@@ -433,7 +438,7 @@ class ChatViewModelTest {
         mutes = mutes,
         stickers = stickers,
         stickerPacks = stickerPacks,
-        newRecorder = { scope -> recorder ?: VoiceRecorder(context, scope) },
+        newRecorder = { recorder ?: VoiceRecorder(context) },
         translation = translation,
         previewThumbs = previewThumbs,
     )
@@ -578,14 +583,17 @@ class ChatViewModelTest {
 
     // --- Recording a voice note ---------------------------------------------------------------------------------------
 
-    /** A recorder that opens, reporting [elapsedMs] and stopping with [bytes]; the real one would open the microphone. */
+    /**
+     * A recorder that opens once [opens] says so, reporting [elapsedMs] and stopping with [bytes]; the real one would open
+     * the microphone.
+     */
     private fun recorder(
         elapsedMs: Long = 0L,
         bytes: ByteArray? = null,
-        opens: Boolean = true,
+        opens: Deferred<Boolean> = CompletableDeferred(true),
     ): VoiceRecorder =
         mockk<VoiceRecorder>(relaxed = true).also { r ->
-            every { r.start() } returns opens
+            coEvery { r.start() } coAnswers { opens.await() }
             every { r.elapsedMs() } returns elapsedMs
             coEvery { r.stop() } returns bytes
         }
@@ -624,9 +632,10 @@ class ChatViewModelTest {
     fun aMicrophoneHeldElsewhereSaysSoAndShowsNoRecorder() =
         runTest {
             val events = mutableListOf<Int>()
-            val vm = recordingVm(recorder(opens = false), events)
+            val vm = recordingVm(recorder(opens = CompletableDeferred(false)), events)
 
-            assertFalse(vm.startVoiceRecording())
+            vm.startVoiceRecording()
+            runCurrent()
 
             assertNull("no recorder is drawn over silence", vm.voiceRecording.value)
             assertEquals(listOf(R.string.chat_voice_record_failed), events)
@@ -643,7 +652,7 @@ class ChatViewModelTest {
             val recorder = recorder(elapsedMs = MIN_VOICE_MS - 1)
             val vm = recordingVm(recorder, events)
 
-            assertTrue(vm.startVoiceRecording())
+            vm.startVoiceRecording()
             vm.stopVoiceRecordingAndStage()
             advanceUntilIdle()
 
@@ -652,6 +661,176 @@ class ChatViewModelTest {
             assertEquals(listOf(R.string.chat_voice_too_short), events)
             assertNull(vm.pendingAttachment.value)
             assertNull(vm.voiceRecording.value)
+        }
+
+    /**
+     * Between the press and the microphone opening, the composer shows a recording that is starting, not one that is
+     * running: the media process decides how long that takes (#414), and nothing said during it is kept. A slide up to
+     * lock lands in it like any other moment, and a second press changes nothing.
+     */
+    @Test
+    fun aRecordingShowsAsStartingUntilTheMicrophoneOpens() =
+        runTest {
+            val opens = CompletableDeferred<Boolean>()
+            val recorder = recorder(elapsedMs = 40L, opens = opens)
+            val vm = recordingVm(recorder, mutableListOf())
+
+            vm.startVoiceRecording()
+            advanceTimeBy(ONE_SECOND)
+            runCurrent()
+            assertEquals(
+                ChatViewModel.VoiceRecording(elapsedMs = 0L, amplitude = 0f, locked = false, phase = VoicePhase.Starting),
+                vm.voiceRecording.value,
+            )
+
+            vm.lockVoiceRecording()
+            vm.startVoiceRecording()
+            opens.complete(true)
+            runCurrent()
+
+            assertEquals(
+                ChatViewModel.VoiceRecording(elapsedMs = 40L, amplitude = 0f, locked = true, phase = VoicePhase.Recording),
+                vm.voiceRecording.value,
+            )
+            coVerify(exactly = 1) { recorder.start() }
+            vm.cancelVoiceRecording()
+        }
+
+    /**
+     * The finger wins over a microphone still opening: every way a recording ends, ends one that has not begun. What was
+     * waiting for it ends too: told late that the microphone never opened, it would say so over a recording nobody is
+     * making any more, and take the next one down with it.
+     */
+    @Test
+    fun aRecordingThatEndsWhileItIsStartingStaysEnded() =
+        runTest {
+            val letGoTooSoon = listOf(R.string.chat_voice_too_short)
+            val endings =
+                listOf<Triple<String, (ChatViewModel) -> Unit, List<Int>>>(
+                    Triple("a release", { it.stopVoiceRecordingAndStage() }, letGoTooSoon),
+                    Triple("a slide to cancel", { it.cancelVoiceRecording() }, emptyList()),
+                    Triple("leaving the chat", { it.onChatBackground() }, letGoTooSoon),
+                )
+            for ((ending, end, says) in endings) {
+                val events = mutableListOf<Int>()
+                val first = CompletableDeferred<Boolean>()
+                val recorder = recorder()
+                coEvery { recorder.start() } coAnswers { first.await() } coAndThen { awaitCancellation() }
+                val vm = recordingVm(recorder, events)
+                vm.startVoiceRecording()
+                runCurrent()
+
+                end(vm)
+                assertNull("$ending did not end it", vm.voiceRecording.value)
+                verify(exactly = 1) { recorder.cancel() }
+                coVerify(exactly = 0) { recorder.stop() }
+
+                vm.startVoiceRecording()
+                runCurrent()
+                // What the recorder answers a start it was told to abandon.
+                first.complete(false)
+                runCurrent()
+
+                assertEquals("the next press, after $ending", VoicePhase.Starting, vm.voiceRecording.value?.phase)
+                assertEquals(ending, says, events)
+                vm.cancelVoiceRecording()
+            }
+        }
+
+    /**
+     * A recorder can take seconds to shut down on a slow media process. The composer stays taken until the note is staged,
+     * or a second note, recorded in what looked like an idle composer, would replace the first without a word.
+     */
+    @Test
+    fun aNoteStillBeingFinishedIsNotLostToTheNextPress() =
+        runTest {
+            val bytes = adts(frames = 32)
+            val staged = AttachmentStore.Ingested(hash = "first", mime = VoiceAudio.MIME)
+            coEvery { attachments.ingestVoice(bytes) } returns AttachmentStore.IngestResult.Success(staged, flagged = false)
+            val finished = CompletableDeferred<ByteArray?>()
+            val recorder = recorder(elapsedMs = 1_400L)
+            coEvery { recorder.stop() } coAnswers { finished.await() }
+            val vm = recordingVm(recorder, mutableListOf())
+            vm.startVoiceRecording()
+            runCurrent()
+
+            vm.stopVoiceRecordingAndStage()
+            // Each of these reaches the ViewModel while the note is finishing: a press, its slide away, and Home.
+            vm.startVoiceRecording()
+            vm.cancelVoiceRecording()
+            vm.onChatBackground()
+            runCurrent()
+            assertEquals(
+                ChatViewModel.VoiceRecording(elapsedMs = 1_400L, amplitude = 0f, locked = false, phase = VoicePhase.Finishing),
+                vm.voiceRecording.value,
+            )
+            coVerify(exactly = 1) { recorder.start() }
+            coVerify(exactly = 1) { recorder.stop() }
+            verify(exactly = 0) { recorder.cancel() }
+
+            finished.complete(bytes)
+            runCurrent()
+            assertEquals(staged, vm.pendingAttachment.value)
+            assertNull("the composer is free again", vm.voiceRecording.value)
+        }
+
+    /** One slot: a note takes the place of a link's card the composer staged by itself, and the card's blob goes. */
+    @Test
+    fun aNoteTakesTheSlotOfAStagedLinkCard() =
+        runTest {
+            aCardIsAvailable()
+            val bytes = adts(frames = 32)
+            val note = AttachmentStore.Ingested(hash = "note", mime = VoiceAudio.MIME)
+            coEvery { attachments.ingestVoice(bytes) } returns AttachmentStore.IngestResult.Success(note, flagged = false)
+            val vm = recordingVm(recorder(elapsedMs = 1_400L, bytes = bytes), mutableListOf())
+            vm.onDraftChanged(Draft("look https://example.com/a"))
+            advanceUntilIdle()
+            assertEquals(staged, vm.pendingAttachment.value)
+
+            vm.startVoiceRecording()
+            runCurrent()
+            vm.stopVoiceRecordingAndStage()
+            runCurrent()
+
+            assertEquals(note, vm.pendingAttachment.value)
+            coVerify(exactly = 1) { blobs.deleteIfUnreferenced("h-card") }
+        }
+
+    /** A recording that came to nothing frees the composer too, and says so. */
+    @Test
+    fun aNoteThatCannotBeFinishedFreesTheComposer() =
+        runTest {
+            val events = mutableListOf<Int>()
+            val vm = recordingVm(recorder(elapsedMs = 1_400L, bytes = null), events)
+            vm.startVoiceRecording()
+            runCurrent()
+
+            vm.stopVoiceRecordingAndStage()
+            runCurrent()
+
+            assertEquals(listOf(R.string.chat_voice_record_failed), events)
+            assertNull(vm.voiceRecording.value)
+            assertNull(vm.pendingAttachment.value)
+        }
+
+    /** "Hold the button" is for a press let go too soon, not for one held while the microphone never opened. */
+    @Test
+    fun aPressHeldLongEnoughOverAMicrophoneThatNeverOpenedIsNotToldToHold() =
+        runTest {
+            val events = mutableListOf<Int>()
+            val vm = recordingVm(recorder(opens = CompletableDeferred()), events)
+
+            vm.startVoiceRecording()
+            ShadowSystemClock.advanceBy(Duration.ofMillis(MIN_VOICE_MS - 1))
+            vm.stopVoiceRecordingAndStage()
+            runCurrent()
+            assertEquals(listOf(R.string.chat_voice_too_short), events)
+
+            vm.startVoiceRecording()
+            ShadowSystemClock.advanceBy(Duration.ofMillis(MIN_VOICE_MS))
+            vm.stopVoiceRecordingAndStage()
+            runCurrent()
+            assertEquals(listOf(R.string.chat_voice_too_short, R.string.chat_voice_record_failed), events)
         }
 
     /**
@@ -725,7 +904,7 @@ class ChatViewModelTest {
             coVerify(exactly = 0) { recorder.stop() }
             verify(exactly = 0) { recorder.cancel() }
 
-            assertTrue(vm.startVoiceRecording(locked = true))
+            vm.startVoiceRecording(locked = true)
             vm.onChatBackground()
             // Not advanceUntilIdle: a recorder left running keeps its ticker, which never lets the scheduler go idle.
             runCurrent()
@@ -760,7 +939,7 @@ class ChatViewModelTest {
             val recorder = recorder(elapsedMs = 1_000L)
             val store = ViewModelStore()
             val vm = held(store, vm(recorder = recorder))
-            assertTrue(vm.startVoiceRecording())
+            vm.startVoiceRecording()
             verify(exactly = 0) { recorder.cancel() }
 
             store.clear()

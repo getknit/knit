@@ -28,23 +28,13 @@ import java.util.Base64
  * over the frame headers with no decoder, no Android dependency, and no container metadata to trust — which
  * is also what gives [peaks] a time base, since an ADTS stream states no duration of its own.
  */
-@Suppress("MagicNumber") // ADTS header bit offsets/masks and the PCM scale are format constants.
+@Suppress("MagicNumber") // The PCM scale is a format constant.
 object VoiceAudio {
     /** The MIME every voice note is stored and transmitted under. */
     const val MIME = "audio/aac"
 
     /** Bars in a stored waveform. Enough resolution for the bubble's width, and [PEAK_COUNT] bytes on disk. */
     const val PEAK_COUNT = 64
-
-    /** Samples one AAC-LC frame decodes to — fixed by the format, and what makes [durationMs] arithmetic. */
-    private const val AAC_SAMPLES_PER_FRAME = 1024
-
-    /** An ADTS header is 7 bytes, or 9 when the (optional) CRC is present; the length field covers both. */
-    private const val ADTS_HEADER_BYTES = 7
-
-    /** MPEG-4 sample-rate table, indexed by an ADTS header's 4-bit `sampling_frequency_index`. */
-    private val SAMPLE_RATES =
-        intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
 
     /**
      * Queues one compressed sample from [extractor] into [codec], returning true once the end of the stream
@@ -137,10 +127,7 @@ object VoiceAudio {
      * walk rather than throwing, so a truncated transfer reports the duration of the part that *is* intact
      * instead of nothing at all.
      */
-    fun durationMs(bytes: ByteArray): Int? {
-        val frames = countFrames(bytes) ?: return null
-        return (frames.frames * AAC_SAMPLES_PER_FRAME * 1000L / frames.sampleRate).toInt()
-    }
+    fun durationMs(bytes: ByteArray): Int? = AdtsFrames.of(bytes)?.durationMs?.toInt()
 
     /**
      * [PEAK_COUNT] bar heights (0..255) for the audio in [bytes], or null when it can't be decoded. Unlike
@@ -299,42 +286,17 @@ object VoiceAudio {
         }
     }
 
-    /** What [countFrames] recovers from an ADTS stream: how many frames it holds, and at what rate. */
-    private class FrameCount(
-        val frames: Long,
-        val sampleRate: Int,
-    )
-
     /**
-     * Walks the ADTS headers, counting frames and recovering the sample rate. Suppressed for multiple jumps
-     * deliberately: a bad syncword and a bad frame length are distinct malformed-input cases, and folding
-     * them into one condition would hide which check actually stopped the walk.
+     * The first [ms] of the ADTS stream in [bytes], cut between two frames so what is left is a valid stream. [bytes]
+     * itself when it plays no longer than that, or is not ADTS at all.
      */
-    @Suppress("LoopWithTooManyJumpStatements")
-    private fun countFrames(bytes: ByteArray): FrameCount? {
-        var offset = 0
-        var frames = 0L
-        var sampleRate = 0
-        while (offset + ADTS_HEADER_BYTES <= bytes.size) {
-            // Syncword: 12 set bits. Anything else means we are not looking at a frame boundary.
-            val b0 = bytes[offset].toInt() and 0xFF
-            val b1 = bytes[offset + 1].toInt() and 0xFF
-            if (b0 != 0xFF || (b1 and 0xF0) != 0xF0) break
-            if (sampleRate == 0) {
-                val index = (bytes[offset + 2].toInt() and 0x3C) shr 2
-                sampleRate = SAMPLE_RATES.getOrNull(index) ?: return null
-            }
-            // aac_frame_length is 13 bits straddling bytes 3, 4 and 5, and counts the header itself.
-            val length =
-                ((bytes[offset + 3].toInt() and 0x03) shl 11) or
-                    ((bytes[offset + 4].toInt() and 0xFF) shl 3) or
-                    ((bytes[offset + 5].toInt() and 0xFF) shr 5)
-            if (length < ADTS_HEADER_BYTES || offset + length > bytes.size) break
-            frames++
-            offset += length
-        }
-        if (frames == 0L || sampleRate == 0) return null
-        return FrameCount(frames, sampleRate)
+    fun firstMs(
+        bytes: ByteArray,
+        ms: Long,
+    ): ByteArray {
+        val whole = AdtsFrames.of(bytes) ?: return bytes
+        if (whole.durationMs <= ms) return bytes
+        return bytes.copyOf(AdtsFrames.of(bytes, withinMs = ms)?.length ?: 0)
     }
 
     /**

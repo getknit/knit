@@ -206,10 +206,11 @@ device from a known signal and checks what comes out against it:
   while the work runs; on 2026-12-12 (API 33) the screen-and-raster bound cost 114–115 MiB and a refusal 0.
 - `ui.voice.VoiceRecorderInstrumentedTest`: `MediaRecorder` from the microphone into the pipe, and the microphone freed
   on every exit, by the audio service's count of active recordings (since Android 10 a second capture starts beside a
-  leaked one, so opening it again proves nothing).
+  leaked one, so opening it again proves nothing). Two cases freeze `mediaserver` (`MediaProcess`, below) and drive the
+  recorder from the main thread, which must still answer (#414).
 - `ui.chat.FullscreenVideoPlayerInstrumentedTest` and `ui.voice.VoicePlayerInstrumentedTest`: a clip and a note on the
   platform's own `MediaPlayer` (`WatchedPlayer`), and the 2.14.0 ANR made on purpose: `MediaProcess` stops `mediaserver`
-  from a root shell and the main thread must still answer while the release does not. Those two cases skip on anything
+  from a root shell and the main thread must still answer while the release does not. Those cases skip on anything
   but a rootable emulator from API 31 (I5), so the managed devices are where they run, never a phone or FTL. Holding
   back the clip's reads instead leaves a release waiting on some runs and not on others; it serves only for a note
   that never loads.

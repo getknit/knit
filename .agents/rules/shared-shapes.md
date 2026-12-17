@@ -49,7 +49,9 @@ or an unannotated hop, and it does not take a `Service` callback for the main th
 - a new main-thread entry point gets `@MainThread`;
 - a function that blocks gets `@WorkerThread`, or hands its work off as `net/OffMainIo` does;
 - a teardown that waits on another process goes to a thread of its own, one per call in flight and not tied to the scope
-  that is ending, as `ui/media/MediaPlayerTeardown` does. detekt fails `MediaPlayer.release` and `prepare` elsewhere.
+  that is ending, as `ui/media/MediaPlayerTeardown` does. detekt fails `MediaPlayer.release` and `prepare` elsewhere;
+- a thing that waits on another process from its first call to its last is one piece of work off the main thread, told
+  when to end, as a recording in `ui/voice/VoiceRecorder` is. detekt fails `MediaRecorder`'s calls elsewhere.
 
 **Moving work off the main thread changes interleavings.** A callback that used to run wholly before or after the
 moved work, because both shared the main thread, can now arrive in the middle of it. Name what each such callback

@@ -24,8 +24,8 @@
 #    decode of peer-supplied image bytes can't reappear (ADR 051). It is an *import* rule, chosen when detekt ran
 #    without types; ForbiddenMethodCall, which needs them, could now catch a fully-qualified call too.
 #    scripts/dex-bitmap-gate.sh is the matching check on the release dex, where library code is visible.
-#  - ForbiddenMethodCall: the two MediaPlayer calls that wait on another process (.agents/rules/shared-shapes.md,
-#    shape 1). MediaRecorder's belong here too once VoiceRecorder stops making them on the main thread.
+#  - ForbiddenMethodCall: the MediaPlayer and MediaRecorder calls that wait on another process
+#    (.agents/rules/shared-shapes.md, shape 1), outside the files that make them off the main thread.
 #  - Every rule runs type-resolved on every source folder (.agents/context/toolchain.md). Those that guard
 #    production behaviour (a user's locale, an ignored result) skip the test folders, and the size rules skip
 #    src/debug, the adb bridge and demo harness. Each list below says why.
@@ -111,6 +111,7 @@ style:
     active: true                           # off by default; needs types, so it catches a call through any receiver
     excludes:
       - '**/ui/media/MediaPlayerTeardown.kt'     # the one file allowed to release a player
+      - '**/ui/voice/VoiceRecorder.kt'           # the one file allowed to drive a recorder, on threads of its own
       - '**/test/**'                             # a test may drive a player however it likes
       - '**/testDebug/**'
       - '**/androidTest/**'
@@ -124,6 +125,20 @@ style:
         reason: >-
           Prepare a player with prepareAsync and a deadline, as ui/voice/VoicePlayer does: prepare() waits on the
           media process the same way release() does (02af0c4e7).
+      - value: 'android.media.MediaRecorder.prepare'
+        reason: &recorder >-
+          Record through ui/voice/VoiceRecorder. Every MediaRecorder call waits on the platform's media process with no
+          deadline, so it makes them on threads of its own (#414).
+      - value: 'android.media.MediaRecorder.start'
+        reason: *recorder
+      - value: 'android.media.MediaRecorder.stop'
+        reason: *recorder
+      - value: 'android.media.MediaRecorder.reset'
+        reason: *recorder
+      - value: 'android.media.MediaRecorder.release'
+        reason: *recorder
+      - value: 'android.media.MediaRecorder.getMaxAmplitude'
+        reason: *recorder
   MagicNumber:
     ignorePropertyDeclaration: true        # theme/Color.kt + Type.kt literals
     ignoreLocalVariableDeclaration: true

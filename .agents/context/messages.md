@@ -448,6 +448,17 @@ lines.
   never holds up the next. `FullscreenVideoPlayer` sets its player up once and only moves it to a later surface: an
   effect that set it up per key change threw over a playing video. Tests: `MediaPlayerTeardownTest`,
   `FullscreenVideoPlayerTest`, `VoicePlayerTest`.
+- **When touching `VoiceRecorder`, `ChatViewModel.startVoiceRecording` / `stopVoiceRecordingAndStage` /
+  `VoiceRecording`, `VoicePhase`, or `MicButton`:** READ ADR 034 (the pipe, ADTS, the gesture that must outlive itself). Every
+  `MediaRecorder` call, `maxAmplitude` included, waits on the media process, so a recording is one coroutine on the
+  process's own threads (`VoiceRecorder.Capture`, #414): it waits for the last one's teardown, opens the microphone,
+  records until it is told to end, and lets the microphone go. `start`, `stop` and `cancel` only talk to it. `start`
+  gives up after 5 s and `stop` keeps what reached the pipe after 5 s, and a microphone that opens after its press has
+  ended is closed at once. A slow media process records on after `stop`, so the note is cut at the release
+  (`VoiceAudio.firstMs`), timed from before the platform was asked to start. `VoicePhase` is what the composer shows:
+  the dot is red, and "Recording" to TalkBack, only while the microphone is open, and the composer stays taken through
+  `Finishing`, or a second note would replace the first as it was staged. Tests: `VoiceRecorderTest`,
+  `VoiceAudioTest`, `ChatViewModelTest`'s recording cases; on an emulator `VoiceRecorderInstrumentedTest`.
 - **When touching `BlobDao.observeSizes`, `BlobRepository.observeSizes`, or `ChatViewModel`'s `heldHashes` /
   `heldSizes`:** READ ADR 2026-09.fjcw. The chat's one blob-table subscription is keyed to the window's
   attachment hashes plus the staged one and a staged album's (`IN (:hashes)`, primary-key seeks), and an empty ask never builds a

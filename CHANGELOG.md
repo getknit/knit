@@ -40,7 +40,7 @@ document:
 - Knit no longer crashes on some Android 14 phones when you swipe back.
 - On Android 10, Knit no longer stops other Bluetooth apps, such as file sending and remote controls, from
   connecting. People nearby can also find the phone over Bluetooth again after Knit has run for a while.
-- Closing a video no longer freezes Knit on some phones. Starting or stopping a voice note carried the same
+- Closing a video no longer freezes Knit on some phones. Playing or recording a voice note carried the same
   risk, and that is fixed too.
 - A video could open with "Couldn't play this video" written over it while it played normally. The message now
   shows only for a video that can't be played.

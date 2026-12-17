@@ -1325,7 +1325,7 @@ internal fun ChatScreenContent(
     // Closes the room's relay notice for good. Defaulted so previews and the content tests that never
     // render a dismissable notice need not name it.
     onDismissRelayNotice: () -> Unit = {},
-    // Voice notes. `voiceRecording` is non-null only while the mic is live, and replaces the whole input row
+    // Voice notes. `voiceRecording` is non-null only from the press on the mic to its end, and replaces the text field
     // while it is; `voicePlayback` is the app-wide "which note is sounding" state each bubble matches its own
     // hash against. All defaulted so the previews and the content-level tests need not name them.
     voiceRecording: ChatViewModel.VoiceRecording? = null,
@@ -5475,7 +5475,7 @@ private fun MessageInput(
     // would flood inside Knit and silently never leave — an affordance that lies about what it does.
     attachEnabled: Boolean = true,
     // Voice notes. Off in the broadcast room (see the call site). While `voiceRecording` is non-null the
-    // whole input row is replaced by the recording bar — there is nothing useful to type mid-recording, and
+    // text field is replaced by the recording bar — there is nothing useful to type mid-recording, and
     // leaving the field live would put the keyboard over the cancel affordance.
     voiceEnabled: Boolean = false,
     voiceRecording: ChatViewModel.VoiceRecording? = null,
@@ -5815,10 +5815,11 @@ private fun MessageInput(
             }
             // The mic is offered when the composer is otherwise idle, and *kept* for as long as a recording
             // it started is running — until it locks, at which point the stop button takes over the trailing
-            // slot and an inline mic beside a running bar would be a second, inert control.
+            // slot and an inline mic beside a running bar would be a second, inert control. The same goes for a
+            // note that is finishing: the finger has lifted, and a press would start nothing until it is staged.
             val showMic =
                 voiceEnabled &&
-                    if (voiceRecording != null) !voiceRecording.locked else !canSend && !showSending
+                    if (voiceRecording != null) voiceRecording.holdable else !canSend && !showSending
             // The paperclip keeps the mic's rule: offered while the composer is idle, gone once there is
             // something to send. That matches how attaching already works here — the trailing button is
             // Attach only until you type — so a file is picked first and captioned after, like a photo.
@@ -5861,6 +5862,7 @@ private fun MessageInput(
                             elapsedMs = voiceRecording.elapsedMs,
                             amplitude = voiceRecording.amplitude,
                             locked = voiceRecording.locked,
+                            phase = voiceRecording.phase,
                             onCancel = onCancelVoice,
                             modifier = Modifier.weight(1f),
                         )
@@ -5974,10 +5976,10 @@ private fun MessageInput(
                     // No send button mid-recording: there is nothing to send yet, and the note stages for
                     // review when the finger lifts. Once the recording is *locked* the finger has already
                     // lifted and the gesture has ended, so this slot becomes the stop button — the control
-                    // lands where the thumb already is. Until then it holds an empty slot of the same width,
+                    // lands where the thumb already is. Otherwise it holds an empty slot of the same width,
                     // because collapsing it would widen the field and slide the mic out from under the
                     // finger still holding it.
-                    if (voiceRecording.locked) {
+                    if (voiceRecording.stoppable) {
                         VoiceStopButton(
                             onClick = onStopVoice,
                             modifier = Modifier.align(Alignment.CenterVertically),
@@ -6388,7 +6390,7 @@ private fun MicButton(
     onStop: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
-    // True while a recording this button started is live. It stays composed throughout (that is what keeps
+    // True from the press until the recording it started ends. It stays composed throughout (that is what keeps
     // the gesture's pointer stream alive), so it fills in to show the press is being held.
     recording: Boolean = false,
 ) {

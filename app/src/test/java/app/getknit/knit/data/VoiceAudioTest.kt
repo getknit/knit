@@ -1,9 +1,11 @@
 package app.getknit.knit.data
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,6 +56,24 @@ class VoiceAudioTest {
         val whole = adts(frames = 10)
         val cut = whole.copyOf(whole.size - 20)
         assertEquals(9 * 1024 * 1000L / 22050L, VoiceAudio.durationMs(cut)?.toLong())
+    }
+
+    @Test
+    fun `the first part of a stream is cut between frames, never past the time asked for`() {
+        // 22.05 kHz frames are 46.4 ms each, so 1000 ms holds 21 of them and not the 22nd. One alone counts as 46 ms, as
+        // `durationMs` has it.
+        val stream = adts(frames = 100)
+        assertArrayEquals(adts(frames = 21), VoiceAudio.firstMs(stream, 1_000))
+        assertArrayEquals(ByteArray(0), VoiceAudio.firstMs(stream, 45))
+        assertArrayEquals(adts(frames = 1), VoiceAudio.firstMs(stream, 46))
+    }
+
+    @Test
+    fun `a stream no longer than the time asked for, or not ADTS, is left alone`() {
+        val stream = adts(frames = 21)
+        assertSame(stream, VoiceAudio.firstMs(stream, 1_000))
+        val text = "not audio at all, just text".toByteArray()
+        assertSame(text, VoiceAudio.firstMs(text, 1))
     }
 
     @Test
