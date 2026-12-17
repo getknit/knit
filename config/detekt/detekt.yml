@@ -24,6 +24,8 @@
 #    decode of peer-supplied image bytes can't reappear (ADR 051). It is an *import* rule, chosen when detekt ran
 #    without types; ForbiddenMethodCall, which needs them, could now catch a fully-qualified call too.
 #    scripts/dex-bitmap-gate.sh is the matching check on the release dex, where library code is visible.
+#  - ForbiddenMethodCall: the two MediaPlayer calls that wait on another process (.agents/rules/shared-shapes.md,
+#    shape 1). MediaRecorder's belong here too once VoiceRecorder stops making them on the main thread.
 #  - Every rule runs type-resolved on every source folder (.agents/context/toolchain.md). Those that guard
 #    production behaviour (a user's locale, an ignored result) skip the test folders, and the size rules skip
 #    src/debug, the adb bridge and demo harness. Each list below says why.
@@ -105,6 +107,23 @@ style:
       - value: 'android.os.UserManager'
         reason: >-
           Same file, same reason as android.app.admin.* — the user-restriction read is half of that probe.
+  ForbiddenMethodCall:
+    active: true                           # off by default; needs types, so it catches a call through any receiver
+    excludes:
+      - '**/ui/media/MediaPlayerTeardown.kt'     # the one file allowed to release a player
+      - '**/test/**'                             # a test may drive a player however it likes
+      - '**/testDebug/**'
+      - '**/androidTest/**'
+      - '**/screenshotTest/**'
+    methods:
+      - value: 'android.media.MediaPlayer.release'
+        reason: >-
+          Release a player through ui/media/MediaPlayerTeardown.release. The call waits on the platform's media
+          process with no deadline, and on the main thread that was an ANR on closing a video (02af0c4e7).
+      - value: 'android.media.MediaPlayer.prepare'
+        reason: >-
+          Prepare a player with prepareAsync and a deadline, as ui/voice/VoicePlayer does: prepare() waits on the
+          media process the same way release() does (02af0c4e7).
   MagicNumber:
     ignorePropertyDeclaration: true        # theme/Color.kt + Type.kt literals
     ignoreLocalVariableDeclaration: true
@@ -143,6 +162,11 @@ knit:
       - 'runCatching'
       - 'runRound'                         # mesh/MeshCoroutines.kt, what everyRound runs each round through
     excludes: *testSources                 # a test's loop ending early fails that test; production loops are the hazard
+  BarePopBackStack:
+    active: true                           # GitHub #55: a second tap on Back popped the screen underneath
+    guards:                                # calls that run their lambda only while the screen that asked is on top
+      - 'ifOnTop'                          # ui/KnitApp.kt, what popFrom pops through
+    excludes: *testSources                 # a test may drive a NavController however it likes
   HardcodedUiText:
     active: true                           # a literal the user reads never reaches a translator (MissingTranslation is an error)
     excludes: *testSources                 # no user reads a test's literal

@@ -77,6 +77,8 @@ Features and surfaces:
 - **Moderation** (models, word lists, send- and receive-side screening): READ `.agents/context/moderation.md`.
 - **Storage** (SQLCipher, Keystore secrets, backup/restore, clones, sign-out): READ `.agents/context/storage.md`.
 - **Diagnostics** (crashes, ANRs, the field log, the developer view): READ `.agents/context/diagnostics.md`.
+- **Any screen or composable** (`ui/`): READ `.agents/context/ui.md` (the shared helpers, navigation, windows), then the
+  feature's own file.
 - **App shell** (onboarding, permissions, supervision, About/licenses, Your mesh, avatars, shortcuts): READ
   `.agents/context/app-shell.md`.
 - **Wear OS** (`wearstatus/`, `mesh/wear/`, `:wear`, the watch faces): READ `.agents/context/wear.md`.
@@ -87,9 +89,9 @@ Tests, devices and review:
   two nodes exchange gets a `mesh/lab/` scenario ending in `assertConverged`.
 - **When adding/renaming a `@Preview` or touching screenshot tests:** READ the "Compose preview screenshot tests"
   section of `.agents/context/testing.md`.
-- **When creating or modifying a test, code in an owned subsystem, code that acts on what a peer, a server or another
-  app wrote, or code that sends, stores or shows something about the user:** obey `.agents/rules/personas.md` — which
-  reviewer to ADOPT before the change is done (a Stop hook enforces it).
+- **When creating or modifying a test, code in an owned subsystem, anything under `ui/`, code that acts on what a peer,
+  a server or another app wrote, or code that sends, stores or shows something about the user:** obey
+  `.agents/rules/personas.md` — which reviewer to ADOPT before the change is done (a Stop hook enforces it).
 - **When delegating to an owner, spawning a reviewer or relaying findings:** obey `.agents/rules/review-rounds.md`.
 - **When driving the app on a device:** obey `.agents/rules/devices.md`, then RUN the `debug-bridge` skill.
 - **For maintainer-only workflows:** if `.private/AGENTS.md` exists, load it as a nested router.

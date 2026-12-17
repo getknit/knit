@@ -77,6 +77,13 @@ logged them.
   calling the change done — every blob and custody fix so far was code that passed single-node tests and cost the
   mesh a copy per neighbour, a stranded picture or a digest that never converged. A Stop hook enforces the review for
   the gated paths.
+- **When creating or modifying anything under `ui/`** (ViewModels and the activities there included; not the call's
+  audio, WebRTC and speech engine classes, `ui/devview/` or the generated `ui/theme/PresetSchemes.kt`; the exact list is
+  its `review-gate.conf` line): READ `.agents/context/ui.md` while you write it, then ADOPT (Claude Code: spawn) the
+  `ui-reviewer` persona in `.agents/personas/ui-reviewer.md` before calling the change done. Almost every UI fix so far
+  was code that passed its tests and then froze, jumped or squeezed its buttons in someone's hand. Run it on the plan
+  first for a new screen, sheet or dialog (`review-rounds.md`, section 1). A Stop hook enforces the review. The UI has
+  no owner: the main session writes it.
 - **When creating or modifying code at a trust boundary** — `mesh/InboundPipeline.kt`, `MeshRouter`, `IngressBudget`,
   `SeenSet`, `RoomAttachments`, `mesh/protocol/`, the link door (`LinkHandshake`, `LinkClaims`, `LinkFraming` and the
   link codecs), the BLE advert and GATT payloads, `mesh/crypto/LinkProof.kt` / `ContactCard.kt` / `scope/`,

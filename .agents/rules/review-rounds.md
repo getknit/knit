@@ -21,6 +21,8 @@ findings unrelated to the last round kept arriving, and the test reviewers tight
   nothing: the gate watches code, and none has moved.
 - A blocking design finding changes the plan before the owner starts. The brief carries the non-blocking ones, so the
   owner designs against them.
+- The UI has no owner, so `ui-reviewer` gives its design pass on the main session's own plan: for a new screen, sheet or
+  dialog, before the code is written.
 - Skip it for a fix of a few lines whose shape the issue already names.
 
 ## 2. The code checks go first, then the subsystem reviewer, then the test reviewers
@@ -31,8 +33,8 @@ findings unrelated to the last round kept arriving, and the test reviewers tight
   `.claude/hooks/review-gate.sh --checks` as its last edit, and the hook reuses that pass rather than running Gradle
   again on the same tree.
 
-- Stage 1 is the subsystem reviewers (`bluetooth`, `wifi-aware`, `lora`, `crypto`, `blobs`) and `security`; stage 2
-  is the test reviewers (`mesh-lab-reviewer`, `unit-test-reviewer`). `review-gate.conf` records each reviewer's stage.
+- Stage 1 is the subsystem reviewers (`bluetooth`, `wifi-aware`, `lora`, `crypto`, `blobs`), `ui` and `security`; stage
+  2 is the test reviewers (`mesh-lab-reviewer`, `unit-test-reviewer`). `review-gate.conf` records each reviewer's stage.
 - Stage 2 runs once no stage-1 review is pending. The gate lists only stage 1 while a stage-1 reviewer is pending
   (owed, or asked for and not yet stamped), so the test reviewers never review tests written for a design the
   subsystem reviewer is about to reject.

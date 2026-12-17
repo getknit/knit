@@ -20,7 +20,6 @@ import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtReturnExpression
 import org.jetbrains.kotlin.psi.KtTryExpression
-import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtWhileExpression
 import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 import org.jetbrains.kotlin.psi.psiUtil.getParentOfType
@@ -100,14 +99,6 @@ class BarePeriodicLoop(
         val block = statement.parent as? KtBlockExpression ?: return false
         val literal = block.parent as? KtFunctionLiteral ?: return false
         return calleeOf(literal) in LAUNCHERS
-    }
-
-    /** The name of the call [literal] is passed to as an argument, or null when it is not an argument. */
-    private fun calleeOf(literal: KtFunctionLiteral): String? {
-        val lambda = literal.parent as? KtLambdaExpression ?: return null
-        val argument = (lambda.parent as? KtLabeledExpression)?.parent ?: lambda.parent
-        if (argument !is KtValueArgument) return null
-        return argument.getParentOfType<KtCallExpression>(true)?.calleeExpression?.text
     }
 
     /** Whether a `break` or a `return` in the body takes control out of [loop]. */

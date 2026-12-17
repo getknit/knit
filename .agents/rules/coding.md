@@ -38,6 +38,12 @@ Invariants for all Kotlin/Compose/data code. (Mesh-specific invariants are in `r
   squeezed check catches the shape only where a preview draws the content at its longest, so a screen like this is
   listed in `scripts/gen-screenshot-tests.py`'s `WORST_CASE` with previews that do (`context/testing.md`, "Compose
   preview screenshot tests"). A composable added to a screen gets a preview of the screen with it in the same change.
+- **A screen pops itself by name, never whatever is on top.** A screen on its way out stays drawn, takes taps and keeps
+  collecting until its transition ends, so a bare `popBackStack()` from a second tap or a late event closes the screen
+  underneath, and one deep that leaves a blank app (GitHub #55). Use `popFrom(entry)`, or `ifOnTop(entry) { … }`
+  (`ui/KnitApp.kt`). detekt's `BarePopBackStack` fails the rest.
+- **Look for the helper before writing one.** Button rows, choice rows, gates, pickers, avatars, loading states and the
+  rest are listed in `context/ui.md`; each carries a fix a copy would start without.
 - **Text the user reads or hears is a string resource, never a literal.** detekt's `HardcodedUiText` fails one in
   `Text`, a `contentDescription` or a notification; a helper that words something returns a `@StringRes` id or takes
   a `Context`. Positional placeholders, `<plurals>` for counts, no sentence assembled in code.
@@ -82,13 +88,14 @@ Invariants for all Kotlin/Compose/data code. (Mesh-specific invariants are in `r
 
 ## Threads
 
-- **Nothing on the main thread blocks or touches the network.** A socket call there throws
+- **Nothing on the main thread blocks, touches the network or waits on the media process.** A socket call there throws
   `NetworkOnMainThreadException` in every build, and the JVM tests never see it (d2d51d75c: a direct link's BYE sent
   through Restart mesh). Follow a new `close()` or `stop()` back to every main-thread caller. The mesh's start, stop
-  and restart run on `OffMainMeshController`'s worker (ADR 2026-11.tmkt). Mark a function that blocks `@WorkerThread`
-  and a main-thread entry point `@MainThread`, so lint's `ThreadConstraint` can check the direct calls between them;
-  it follows neither a coroutine lambda nor an unannotated hop. The full shape is shared shape 1 in
-  `rules/shared-shapes.md`.
+  and restart run on `OffMainMeshController`'s worker (ADR 2026-11.tmkt). A `MediaPlayer` is released through
+  `ui/media/MediaPlayerTeardown` and prepared with `prepareAsync` (02af0c4e7; detekt's `ForbiddenMethodCall`). Mark a
+  function that blocks `@WorkerThread` and a main-thread entry point `@MainThread`, so lint's `ThreadConstraint` can
+  check the direct calls between them; it follows neither a coroutine lambda nor an unannotated hop. The full shape is
+  shared shape 1 in `rules/shared-shapes.md`.
 
 ## Coroutines
 

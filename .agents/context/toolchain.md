@@ -225,6 +225,8 @@ tasks through `detektPlugins(project(":detekt-rules"))`, and nowhere else.
   found when it arrived are in `config/detekt/baseline.xml` (#207). An entry is keyed on the loop's text, so editing a
   baselined loop fails detekt until it is guarded: guard it then and delete its entry. Never add an entry, and never
   regenerate the file to silence a new finding.
+- `BarePopBackStack` fails a `popBackStack()` with no argument outside an `ifOnTop(entry) { … }` (GitHub #55;
+  `rules/coding.md`). Its `guards` list names the calls that check the screen is still on top.
 - `HardcodedUiText` fails a string literal with a letter in it at a sink the user reads: the text of `Text` /
   `BasicText`, a `contentDescription`-style argument or semantics assignment, and a notification, shortcut, toast or
   dialog setter (its `methods` list, `name:index` for an argument past the first). Each branch of an `if`, a `when`

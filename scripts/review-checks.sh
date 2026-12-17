@@ -83,7 +83,7 @@ check() {
 
 # --- Stage 1: the tests of every touched class, and the classes each persona always runs. ---
 tests=()
-for r in bluetooth-reviewer wifi-aware-reviewer lora-reviewer crypto-reviewer blobs-reviewer security-reviewer; do
+for r in bluetooth-reviewer wifi-aware-reviewer lora-reviewer crypto-reviewer blobs-reviewer ui-reviewer security-reviewer; do
   is_owed "$r" || continue
   while read -r f; do
     cls=$(basename "$f" .kt)
@@ -100,6 +100,10 @@ for r in bluetooth-reviewer wifi-aware-reviewer lora-reviewer crypto-reviewer bl
     crypto-reviewer)
       tests+=('*.RatchetEngineTest' '*.RatchetSessionsResetTest' '*.SessionTransactorOrderTest' '*.PendingGroupKeysTest'
         '*.WireSerializationTest' '*.GoldenVectorTest' '*.KeyedVectorTest' '*.IosEmittedVectorTest')
+      ;;
+    # Its layout audit is not here: ci.yml's `preview-layout` job runs it over every preview on the same pull request.
+    ui-reviewer)
+      owed "$r" | grep -q '/ui/KnitApp\.kt' && tests+=('*.NavPopFromTest')
       ;;
     security-reviewer)
       if owed "$r" | grep -q '/mesh/protocol/'; then
