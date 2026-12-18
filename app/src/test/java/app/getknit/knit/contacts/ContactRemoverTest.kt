@@ -88,6 +88,8 @@ class ContactRemoverTest {
                 // The deleted thread's mute goes with it (ADR 2026-11.sp7k).
                 mutes.unmute(RIVER)
                 peers.setVerified(RIVER, false)
+                // The user's own name for them is our signal too (ADR 2026-12.ak69).
+                peers.clearNickname(RIVER)
                 settings.unaccept(RIVER)
             }
         }
@@ -114,6 +116,7 @@ class ContactRemoverTest {
             // anchor a backup would carry goes (ADR 2026-11.dgj2): local state the peer never sees.
             coVerify { peers.verifiedNodeIds() }
             coVerify { peers.setVerified(RIVER, false) }
+            coVerify { peers.clearNickname(RIVER) }
             confirmVerified(peers)
             coVerify { mesh.cancelIntro(RIVER) }
             // The reads still owed to them are dropped (ADR 2026-11.z6jw): local, nothing is sent.

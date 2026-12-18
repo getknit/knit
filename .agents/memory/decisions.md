@@ -359,6 +359,7 @@ carries; never renumber an old one.
 | [2026-12.7fay](decisions/2026-12-7fay-android-10-keeps-one-l2cap-listener.md) | Android 10 keeps one L2CAP listener, parked and never churned | ble, bluetooth, privacy |
 | [2026-12.8rpk](decisions/2026-12-8rpk-appearance-presets.md) | Appearance presets: accent palettes, pure black, chat text size and patterns | ui, theme, settings |
 | [2026-12.ajfq](decisions/2026-12-ajfq-a-tick-to-someone-who-added-us-does-not-answer-their-add.md) | A tick to someone who added us does not answer their add | crypto, receipts, contacts, privacy, groups |
+| [2026-12.ak69](decisions/2026-12-ak69-a-peer-s-nickname-is-local-and-never-leaves-the-phone.md) | A peer's nickname is local and never leaves the phone | contacts, ui |
 | [2026-12.aubq](decisions/2026-12-aubq-a-staged-photo-is-edited-in-place.md) | A staged photo is edited in place, from its staged bytes | attachments, ui, privacy |
 | [2026-12.awwd](decisions/2026-12-awwd-an-edit-is-a-numbered-reply-that-replaces-the-message-it-quotes.md) | an edit is a numbered reply that replaces the message it quotes | messages, wire, crypto, convergence |
 | [2026-12.cpjy](decisions/2026-12-cpjy-a-receiver-resolves-a-pack-sticker-from-its-own-pack.md) | A receiver resolves a pack sticker from its own pack | attachments, wire, crypto, lora, privacy |

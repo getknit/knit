@@ -61,6 +61,12 @@ object PeerLabels {
      * **[presenter] decides what a peer's stored name is shown as** (ADR 2026-11.y4pc): with Content filtering on, a
      * flagged name is presented blank, so it takes the alias path a blank name already takes. It is applied to every
      * peer and never to [self], and [PeerLabelIndex.labelFor] applies it to the stored name a caller passes too.
+     *
+     * **[nicknames] are the user's own names for peers** (ADR 2026-12.ak69): a nicknamed id is labelled under its
+     * nickname in place of its stored name, whatever name a caller passes, and the [presenter] never hides it (the user
+     * wrote it, as with [self]). It clashes like any name, so a stranger who takes it reads apart. A nicknamed id with no
+     * peer row is still a member. Never for [self]. An index built with nicknames is for this phone's eyes only: what
+     * leaves the phone is labelled by an index built without them (`PeerDirectory.publicLabel`).
      */
     fun index(
         peers: Iterable<Pair<String, String>>,
@@ -68,9 +74,11 @@ object PeerLabels {
         stale: Set<String> = emptySet(),
         presenter: NamePresenter = NamePresenter.AS_STORED,
         groupPresenter: NamePresenter = NamePresenter.AS_STORED,
+        nicknames: Map<String, String> = emptyMap(),
     ): PeerLabelIndex {
         val stored = LinkedHashMap<String, String>()
-        for ((id, name) in peers) stored[id] = presenter.present(name)
+        for ((id, name) in peers) stored[id] = nicknames[id] ?: presenter.present(name)
+        for ((id, nickname) in nicknames) stored.putIfAbsent(id, nickname)
         if (self != null) stored[self.first] = self.second
         val phrases = HashMap<String, List<String>>()
         val names = HashMap<String, String>()
@@ -87,7 +95,8 @@ object PeerLabels {
         val consumed = if (yielding.isEmpty()) full else universe.yielding(full, yielding)
         val idsByText = HashMap<String, MutableSet<String>>()
         for (id in stored.keys) idsByText.getOrPut(universe.text(id, consumed.getValue(id))) { LinkedHashSet() }.add(id)
-        return PeerLabelIndex(stored, idsByKey, idsByText, consumed, phrases, presenter, self?.first, groupPresenter)
+        val own = nicknames.filterKeys { it != self?.first }
+        return PeerLabelIndex(stored, idsByKey, idsByText, consumed, phrases, presenter, self?.first, groupPresenter, own)
     }
 }
 
@@ -213,11 +222,12 @@ data class PeerLabelIndex(
     private val presenter: NamePresenter = NamePresenter.AS_STORED,
     private val selfId: String? = null,
     private val groupPresenter: NamePresenter = NamePresenter.AS_STORED,
+    private val nicknames: Map<String, String> = emptyMap(),
 ) {
     /**
      * The label for [nodeId] given its stored profile name (defaults to the universe's own record of it). A name a
      * caller passes goes through the index's [NamePresenter] first, as every member's did, so a raw row name and the
-     * universe's record agree.
+     * universe's record agree. A nicknamed id ignores the name passed: its label is its nickname's.
      */
     fun labelFor(
         nodeId: String,
@@ -246,7 +256,12 @@ data class PeerLabelIndex(
         nodeId: String,
         rawName: String?,
     ): Resolved {
-        val storedName = if (nodeId == selfId) rawName else rawName?.let(presenter::present)
+        val storedName =
+            when (nodeId) {
+                selfId -> rawName
+                in nicknames -> nicknames.getValue(nodeId)
+                else -> rawName?.let(presenter::present)
+            }
         val name = displayNameFor(storedName, nodeId)
         val words = phrases[nodeId] ?: Alias.tokens(nodeId)
         val k =

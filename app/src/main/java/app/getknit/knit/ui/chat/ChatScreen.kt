@@ -248,8 +248,6 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PeerRename
 import app.getknit.knit.data.message.QuoteLabels
 import app.getknit.knit.data.message.groupNameForDisplay
-import app.getknit.knit.data.message.quoteHasAttachment
-import app.getknit.knit.data.message.quoteSnippet
 import app.getknit.knit.data.relay.AttachmentRelay
 import app.getknit.knit.data.relay.AttachmentWait
 import app.getknit.knit.data.relay.FreeUploadOffer
@@ -263,7 +261,6 @@ import app.getknit.knit.di.TRANSLATE_WIRED
 import app.getknit.knit.identity.PeerLabel
 import app.getknit.knit.location.GeoUri
 import app.getknit.knit.mesh.ArrivingFile
-import app.getknit.knit.mesh.MeshcoreQuotes
 import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.lora.LoraSizeHint
 import app.getknit.knit.mesh.protocol.Album
@@ -2381,30 +2378,7 @@ internal fun ChatScreenContent(
                                             relayIsCommons = state.isCommons,
                                             quickReactions = quickReactions,
                                             onMoreReactions = { emojiSheetFor = it },
-                                            onReply = { msg ->
-                                                // A MeshCore post is quoted past its own leading `@[name]`.
-                                                val quoted = if (state.isMeshcoreRoom) MeshcoreQuotes.snippetText(msg.body) else msg.body
-                                                onStartReply(
-                                                    ReplyRef(
-                                                        messageId = msg.id,
-                                                        // A heard post sits in our sender column by convention: never quoted
-                                                        // as ours. A bridged room's quote never leaves the phone.
-                                                        authorId = if (msg.origin != null) "" else msg.senderNodeId,
-                                                        author = msg.senderPlainName,
-                                                        // The rule a recipient holding the original rebuilds it by.
-                                                        snippet =
-                                                            quoteSnippet(
-                                                                quoted,
-                                                                msg.attachmentName,
-                                                                msg.attachmentMime,
-                                                                msg.attachmentAnimated,
-                                                                flagged = msg.moderationFlagged,
-                                                                labels = quoteLabels,
-                                                            ),
-                                                        hasAttachment = quoteHasAttachment(msg.attachmentHash, msg.attachmentMime),
-                                                    ),
-                                                )
-                                            },
+                                            onReply = { msg -> onStartReply(msg.replyRef(state.isMeshcoreRoom, quoteLabels)) },
                                             onEdit = onStartEdit?.takeIf { row.editable },
                                             onQuoteClick = jumpTo,
                                             pinned = pinned.any { it.messageId == row.id },
@@ -4008,9 +3982,10 @@ internal fun MessageBubble(
                             LocationCard(
                                 point = point,
                                 onOpen = {
-                                    // The pin is labelled with who was there. No maps app at all is answered with
-                                    // the coordinates on the clipboard and a line saying so, never a dead tap.
-                                    if (!openLocation(context, point, row.senderName)) {
+                                    // The pin is labelled with who was there, by their public name: the label goes to
+                                    // another app, so never the user's nickname (ADR 2026-12.ak69). No maps app at all is
+                                    // answered with the coordinates on the clipboard and a line saying so, never a dead tap.
+                                    if (!openLocation(context, point, row.locationPinLabel())) {
                                         onCopy(GeoUri.coordinates(point))
                                         Toast.makeText(context, noMapsMessage, Toast.LENGTH_LONG).show()
                                     }
@@ -5736,22 +5711,30 @@ private fun MessageInput(
                                 ) {
                                     Avatar(
                                         avatarHash = candidate.avatarHash,
-                                        name = candidate.displayName,
+                                        name = candidate.nickname ?: candidate.displayName,
                                         nodeId = candidate.nodeId,
                                         size = 32.dp,
                                     )
                                     Spacer(Modifier.width(12.dp))
                                     // The alias is always shown here — this is where the right Alice gets picked —
-                                    // muted like a discriminator; a collided label already carries its own.
+                                    // muted like a discriminator; a collided label already carries its own. A nicknamed
+                                    // person reads as the nickname with the label the mention will carry muted beside it,
+                                    // since that label, not the nickname, is what the others see (ADR 2026-12.ak69).
+                                    val nickname = candidate.nickname
                                     val shown =
-                                        if (candidate.discriminator == null) {
-                                            PeerLabel.text(candidate.displayName, candidate.alias)
-                                        } else {
-                                            candidate.displayName
+                                        when {
+                                            nickname != null -> PeerLabel.text(nickname, candidate.displayName)
+                                            candidate.discriminator == null -> PeerLabel.text(candidate.displayName, candidate.alias)
+                                            else -> candidate.displayName
                                         }
                                     PeerNameText(
                                         text = shown,
-                                        discriminator = candidate.discriminator ?: candidate.alias,
+                                        discriminator =
+                                            if (nickname != null) {
+                                                candidate.displayName
+                                            } else {
+                                                candidate.discriminator ?: candidate.alias
+                                            },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )

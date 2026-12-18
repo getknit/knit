@@ -1,6 +1,7 @@
 package app.getknit.knit.data
 
 import androidx.room3.withWriteTransaction
+import app.getknit.knit.TextLimits
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.settings.InboundSettings
@@ -49,7 +50,7 @@ class PeerRepositoryTest : RoomDbTest() {
         every { profile.contentFilteringEnabled } returns filtering
         val identity = mockk<IdentitySource>(relaxed = true)
         coEvery { identity.nodeId() } returns "me"
-        return PeerRepository(db.peerDao(), profile, identity, maxPeers, shown = shown)
+        return PeerRepository(db.peerDao(), profile, identity, maxPeers, shown = shown, nicknames = db.peerNicknameDao(), clock = { NOW })
     }
 
     /** The inputs a [LabelFade] reads, held by the test: anchors, the clock and the tick. */
@@ -79,7 +80,7 @@ class PeerRepositoryTest : RoomDbTest() {
             every { profile.contentFilteringEnabled } returns filtering
             val identity = mockk<IdentitySource>(relaxed = true)
             coEvery { identity.nodeId() } returns "me"
-            return PeerRepository(db.peerDao(), profile, identity, fade = labelFade, shown = shown)
+            return PeerRepository(db.peerDao(), profile, identity, fade = labelFade, shown = shown, nicknames = db.peerNicknameDao())
         }
     }
 
@@ -220,6 +221,114 @@ class PeerRepositoryTest : RoomDbTest() {
             assertEquals("Carol", labels.labelFor("c").text)
             assertEquals("Me", labels.labelFor("me").text)
             assertEquals(Alias.aliasFor("zz"), labels.labelFor("zz").text) // never pinned → alias, undiscriminated
+        }
+
+    // ADR 2026-12.ak69: the user's nicknames label peers on this phone; the public label keeps their own names.
+    @Test
+    fun `a nickname labels the peer here while the public label and mention texts keep their own name`() =
+        runTest {
+            db.peerDao().upsert(PeerEntity(nodeId = "a", name = "Alice"))
+            val repo = repo()
+
+            assertEquals("Mom", repo.setNickname("a", "  Mom  "))
+            val directory = repo.observeDirectory().first()
+
+            assertEquals("Mom", directory.label("a").text)
+            assertEquals("Mom", directory.nickname("a"))
+            assertEquals("Alice", directory.publicLabel("a").text)
+            assertEquals("Alice", directory.mentionTexts("a").first())
+            assertFalse(directory.mentionTexts("a").any { it.contains("Mom") })
+            assertEquals("Mom", repo.labelIndex().labelFor("a", "Alice").text) // a notification agrees with the list
+            assertEquals(mapOf("a" to "Mom"), repo.observeNicknames().first())
+            assertEquals(
+                NOW,
+                db
+                    .peerNicknameDao()
+                    .all()
+                    .single()
+                    .setAt,
+            )
+        }
+
+    @Test
+    fun `the directory follows a nickname set, changed and cleared`() =
+        runTest {
+            db.peerDao().upsert(PeerEntity(nodeId = "a", name = "Alice"))
+            val repo = repo()
+            val directories = Channel<PeerDirectory>(Channel.UNLIMITED)
+            backgroundScope.launch { repo.observeDirectory().collect { directories.send(it) } }
+            assertEquals("Alice", directories.receive().label("a").text)
+
+            repo.setNickname("a", "Mom")
+            assertEquals("Mom", directories.receive().label("a").text)
+            repo.setNickname("a", "Mum")
+            assertEquals("Mum", directories.receive().label("a").text)
+            repo.clearNickname("a")
+            val cleared = directories.receive()
+            assertEquals("Alice", cleared.label("a").text)
+            assertNull(cleared.nickname("a"))
+            assertTrue(cleared.publicLabels === cleared.labels) // no nicknames, one index
+        }
+
+    @Test
+    fun `a blank nickname clears it and one is cleaned and cut as a received name is`() =
+        runTest {
+            val repo = repo()
+            repo.setNickname("a", "Mom")
+
+            assertNull(repo.setNickname("a", "\u200B \u3164"))
+            assertNull(repo.nickname("a"))
+
+            assertEquals("Mom", repo.setNickname("a", "\u202EMom\u0007"))
+            val long = repo.setNickname("a", "x".repeat(100))
+            assertEquals(TextLimits.DISPLAY_NAME, long?.length)
+        }
+
+    @Test
+    fun `a nickname outlives the peer row a sweep evicts`() =
+        runTest {
+            val dao = db.peerDao()
+            dao.upsert(PeerEntity(nodeId = "old", name = "Alice", updatedAt = 1L))
+            dao.upsert(PeerEntity(nodeId = "new", name = "Bob", updatedAt = 2L))
+            val repo = repo(maxPeers = 1)
+            repo.setNickname("old", "Mom")
+
+            repo.sweepCap(protected = emptySet())
+
+            assertNull(dao.findByNodeId("old"))
+            assertEquals(
+                "Mom",
+                repo
+                    .observeDirectory()
+                    .first()
+                    .label("old")
+                    .text,
+            )
+        }
+
+    @Test
+    fun `a peer the user nicknamed never goes stale`() =
+        runTest {
+            val fade = Fade(backgroundScope)
+            val dao = db.peerDao()
+            dao.upsert(PeerEntity(nodeId = "fresh", name = "Sam", lastSeenAt = NOW)) // a stranger heard just now
+            dao.upsert(PeerEntity(nodeId = "named", name = "Bob", lastSeenAt = NOW - 30 * DAY)) // quiet, but named by us
+            val repo = fade.repo()
+            repo.setNickname("named", "Sam")
+
+            val labels = repo.labelIndex()
+
+            // Were the named peer stale, the fresh stranger would read plain; named, the clash stays live on both.
+            assertEquals(Alias.aliasFor("fresh"), labels.labelFor("fresh").discriminator)
+            assertEquals(Alias.aliasFor("named"), labels.labelFor("named").discriminator)
+            assertEquals(
+                Alias.aliasFor("fresh"),
+                repo
+                    .observeDirectory()
+                    .first()
+                    .label("fresh")
+                    .discriminator,
+            )
         }
 
     @Test

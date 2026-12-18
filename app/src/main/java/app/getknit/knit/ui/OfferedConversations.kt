@@ -85,7 +85,7 @@ internal class OfferedConversations(
     /**
      * Emits whenever an input that can move a watched thread in or out of the list, or change its face, has changed:
      * the blocked and accepted sets, a commons joined, left or renamed, and — for the rows [watch] names alone — a
-     * group's name, photo, roster or departure and a peer's name or avatar. Only those rows are read: every inbound
+     * group's name, photo, roster or departure and a peer's name, nickname or avatar. Only those rows are read: every inbound
      * profile frame upserts its peer row and every group frame its group row, and a read of the whole table with the
      * label index rebuilt over it, on each, is the chat list's cost while it is on screen, not a background one. A
      * label that moves because some *other* peer took the same name is not watched; the next pass (the window's stop,
@@ -99,7 +99,12 @@ internal class OfferedConversations(
                 .observeGroups(watch.groupIds)
                 .map { list -> list.map { GroupFace(it.groupId, it.name, it.members, it.left, it.photoShownHash) }.toSet() }
                 .distinctUntilChanged(),
-            peers.observeFaces(watch.peerIds).map { it.toSet() }.distinctUntilChanged(),
+            // A watched peer's face, and the user's nickname for them (ADR 2026-12.ak69), which their shortcut wears.
+            combine(
+                peers.observeFaces(watch.peerIds).map { it.toSet() },
+                peers.observeNicknames().map { nicks -> nicks.filterKeys { it in watch.peerIds } },
+                ::Pair,
+            ).distinctUntilChanged(),
             (commons?.observeAll() ?: flowOf(emptyList()))
                 .map { rooms -> rooms.map { it.conversationId to it.name } }
                 .distinctUntilChanged(),

@@ -46,17 +46,23 @@ class CrashReportsTest {
         File(context.cacheDir, "crash").deleteRecursively()
     }
 
-    private fun reports(peers: PeerRepository = mockk { every { observePeers() } returns flowOf(listOf(namedPeer, namelessPeer)) }) =
-        CrashReports(context, store, identity, peers, settings)
+    private fun reports(
+        peers: PeerRepository =
+            mockk {
+                every { observePeers() } returns flowOf(listOf(namedPeer, namelessPeer))
+                // The user's own name for a peer is a name this device knows too (ADR 2026-12.ak69).
+                every { observeNicknames() } returns flowOf(mapOf(NAMED to NICKNAME))
+            },
+    ) = CrashReports(context, store, identity, peers, settings)
 
     /** A crash whose message names everyone this device knows, the way a stray `toString` would. */
     private fun recordCrash() {
-        val names = listOf("Rosalind", Alias.aliasFor(NAMELESS), "Wilhelmina", Alias.aliasFor(ME))
+        val names = listOf("Rosalind", Alias.aliasFor(NAMELESS), "Wilhelmina", Alias.aliasFor(ME), NICKNAME)
         store.record(testEnvironment(), "main", throwableWith("sent to ${names.joinToString(" and ")} failed"))
     }
 
     private fun assertNamesGone(text: String) {
-        for (name in listOf("Rosalind", Alias.aliasFor(NAMELESS), "Wilhelmina", Alias.aliasFor(ME))) {
+        for (name in listOf("Rosalind", Alias.aliasFor(NAMELESS), "Wilhelmina", Alias.aliasFor(ME), NICKNAME)) {
             assertFalse("$name leaked:\n$text", text.contains(name))
         }
         assertTrue(text.contains("names known to this device were removed"))
@@ -110,5 +116,6 @@ class CrashReportsTest {
         const val ME = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
         const val NAMED = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
         const val NAMELESS = "cccccccccccccccccccccccccc"
+        const val NICKNAME = "Mumsypoo"
     }
 }

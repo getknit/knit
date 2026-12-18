@@ -57,7 +57,8 @@ fun activeMentionQuery(
  * Filters mention [candidates] by [query] (the text after '@'). Matching is case-insensitive and
  * whitespace-stripped on both sides, so "@Joy" matches "Joyful Ferret"; a candidate's alias matches too,
  * so "@really" narrows two Alices to the one with that alias (ADR 058) — space-stripped as well, since an
- * alias grown past one token carries spaces and a query never can; a blank query returns all.
+ * alias grown past one token carries spaces and a query never can; the user's nickname for a candidate matches too
+ * (ADR 2026-12.ak69); a blank query returns all.
  */
 fun filterCandidates(
     candidates: List<MentionCandidate>,
@@ -73,7 +74,11 @@ fun filterCandidates(
             it.alias
                 .replace(" ", "")
                 .lowercase()
-                .contains(q)
+                .contains(q) ||
+            it.nickname
+                ?.replace(" ", "")
+                ?.lowercase()
+                ?.contains(q) == true
     }
 }
 

@@ -123,11 +123,21 @@ lines.
   stranger's DM still confirms through the sealed ✓✓. Paired with knit-ios. Regression: `IntroSyncTest`,
   `ContactRequestStoreTest`, `InboundPipelineTest`'s contact-request cases, `RatchetSessionsExportTest`,
   `OneSidedAddLabTest`.
+- **When touching a peer's nickname — `PeerNicknameEntity` / `PeerNicknameDao` (`peer_nicknames`, DB v46),
+  `PeerRepository.setNickname` / `clearNickname` / `observeNicknames`, `PeerLabels.index`'s `nicknames`,
+  `PeerDirectory.publicLabel` / `publicLabels` / `nickname`, `MentionCandidate.nickname`, `ChatRow.senderPublicName`,
+  or `ui/profile/NicknameDialog`:** READ ADR 2026-12.ak69. A nickname never leaves the phone: `label()` and
+  `labelIndex()` carry it, so anything that puts a peer's name into a frame, a message body, a mention, a quoted reply,
+  an intent to another app (`ChatRow.locationPinLabel`), a log or a USB or bridge reply reads `publicLabel` (and `mentionTexts`, which reads the public index). The nickname
+  labels its id whatever name a caller passes, is never hidden by Content filtering, clashes like any name, outlives
+  the peer row, anchors the peer against the fade, and goes with a contact removal but not a block. Regression:
+  `PeerLabelsTest`'s and `PeerRepositoryTest`'s nickname cases, `ChatViewModelTest.aNicknamedSender…`.
 - **When touching `contacts/ContactRemover`, `ContactRemovals`, the profile's Remove contact (`ContactRemoval`),
   `SettingsStore.unaccept`, `IntroSync.cancel` / `MeshController.cancelIntro`, `contactStanding` /
   `groupsAcceptedOnlyThrough` in `ui/contacts/ContactUniverse.kt`, or what `MeshManager.onCommonsMember`
   accepts:** READ ADR 2026-09.adgd. A contact is derived, so removal clears our own signals — a group that
-  rested on the peer is accepted first, the accept is cleared last, the DM thread goes — and never the peer
+  rested on the peer is accepted first, the accept is cleared last, the DM thread and our nickname for them go (ADR
+  2026-12.ak69) — and never the peer
   row, the session, custody or the block list; nothing is sent. A group co-member stays a contact (only
   their own leave shrinks a roster), and a commons member is accepted on first sighting only. A removal runs on the
   application scope, never the profile's, and records its node id in `ContactRemovals` once the writes are done; the

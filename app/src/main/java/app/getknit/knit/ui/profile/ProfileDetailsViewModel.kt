@@ -147,6 +147,13 @@ data class ProfileDetailsUiState(
     // known peer shares the name (ADR 058).
     val alias: String = Alias.aliasFor(nodeId),
     val discriminator: String? = null,
+    // The user's own name for this person (ADR 2026-12.ak69), already [displayName]'s name when set, and the label they
+    // go by everywhere else ([ownName], `Name (Alias)` on a clash), which the header shows under a nickname and the
+    // nickname dialog names. [ownName] is [displayName] while no nickname is set.
+    val nickname: String? = null,
+    val ownName: String = displayName,
+    // Whether the overflow offers a nickname: anyone but ourselves.
+    val canNickname: Boolean = true,
     val status: String,
     val avatarHash: String?,
     // Live presence, by the best evidence we have — the same four tiers Diagnostics sorts its sections
@@ -358,6 +365,10 @@ class ProfileDetailsViewModel(
                 displayName = label.text,
                 alias = label.alias,
                 discriminator = label.discriminator,
+                nickname = directory.nickname(nodeId),
+                ownName = directory.publicLabel(nodeId).text,
+                // Fails closed until our own id is known, as the removal does: never offered on our own profile.
+                canNickname = myId != null && nodeId != myId.nodeId,
                 status = directory.shown(peer?.status.orEmpty()),
                 avatarHash = peer?.avatarHash,
                 reach = reach,
@@ -386,6 +397,19 @@ class ProfileDetailsViewModel(
                 isBlocked = false,
             ),
         )
+
+    /**
+     * Sets the user's nickname for this peer (ADR 2026-12.ak69); a blank one clears it. On the application scope, as the
+     * removal is: a Back pressed right after Save must not cancel the write. Nothing is sent.
+     */
+    fun setNickname(nickname: String) {
+        appScope.launch { peers.setNickname(nodeId, nickname) }
+    }
+
+    /** Clears the user's nickname for this peer: they read under their own name again. */
+    fun clearNickname() {
+        appScope.launch { peers.clearNickname(nodeId) }
+    }
 
     /**
      * Accepts this peer's DM (idempotent). Tapping Message means we've chosen to converse, so any

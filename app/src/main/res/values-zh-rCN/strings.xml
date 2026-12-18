@@ -1150,6 +1150,13 @@
     <string name="profile_details_section_details">详细信息</string>
     <string name="profile_details_first_met">首次发现时间</string>
     <string name="profile_details_last_met">最近发现时间</string>
+    <string name="profile_details_nickname_add">添加备注名</string>
+    <string name="profile_details_nickname_edit">编辑备注名</string>
+    <string name="profile_details_nickname_title">备注名</string>
+    <string name="profile_details_nickname_body">只有你能看到这个名字，且仅在这部手机上显示。其他人看到的仍是 %1$s。</string>
+    <string name="profile_details_nickname_label">备注名</string>
+    <string name="profile_details_nickname_remove">移除备注名</string>
+    <string name="profile_details_own_name">自称：%1$s</string>
     <string name="profile_details_remove_contact">移除联系人</string>
     <string name="profile_details_remove_title">要移除联系人「%1$s」吗？</string>
     <string name="profile_details_remove_body">%1$s 将从联系人中移除，你们的聊天记录也会从本机删除。Knit 不会通知对方。如果对方再次发来消息，你会收到一条消息请求。</string>

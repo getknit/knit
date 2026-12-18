@@ -79,8 +79,9 @@ class CrashReports(
     /**
      * Every name this device could recognise: stored peer names, the generated alias each peer is shown
      * under when it has no stored name (`displayNameFor` falls back to it, so on screen the alias *is*
-     * the contact name), and our own. A label that grew past the alias to read apart from a look-alike
-     * (`PeerLabels`) carries further tokens this pass does not know; accepted, they name nobody on their own.
+     * the contact name), the user's own nicknames for peers (ADR 2026-12.ak69), and our own. A label that grew
+     * past the alias to read apart from a look-alike (`PeerLabels`) carries further tokens this pass does not
+     * know; accepted, they name nobody on their own.
      *
      * Returns `null` — not an empty set — when the database or DataStore cannot be read, so [footer] can
      * say the name pass did not run rather than silently claiming a guarantee it did not deliver.
@@ -92,6 +93,7 @@ class CrashReports(
                 known += peer.name
                 known += Alias.aliasFor(peer.nodeId)
             }
+            known += peers.observeNicknames().first().values
             known += settings.displayName.first()
             known += Alias.aliasFor(identity.nodeId())
             KnownSecrets(known.filter { it.isNotBlank() }.toSet())

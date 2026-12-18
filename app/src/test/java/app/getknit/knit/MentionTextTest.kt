@@ -91,6 +91,16 @@ class MentionTextTest {
         )
 
     @Test
+    fun aNicknameMatchesTheQueryWhileTheInsertedNameStaysPublic() {
+        // ADR 2026-12.ak69: "@mom" finds Alice by the user's nickname; what the picker inserts is still her label.
+        val nicknamed = candidates + MentionCandidate("n3", "Alice", null, alias = "QuietlyBoldCedar", nickname = "Mom")
+        val hit = filterCandidates(nicknamed, "mom").single()
+        assertEquals("n3", hit.nodeId)
+        assertEquals("Alice", hit.displayName)
+        assertEquals(listOf("n3"), filterCandidates(nicknamed, "ali").map { it.nodeId })
+    }
+
+    @Test
     fun filterMatchesAcrossSpacesCaseInsensitively() {
         assertEquals(listOf("n1"), filterCandidates(candidates, "joy").map { it.nodeId })
         // "ferret" lives after a space in the display name; whitespace is stripped before matching.

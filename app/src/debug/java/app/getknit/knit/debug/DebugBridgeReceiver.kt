@@ -2062,7 +2062,9 @@ class DebugBridgeReceiver :
         return JSONObject()
             .put("conv", conv)
             .put("kind", kind.name)
-            .put("title", conversation.title)
+            // The reply is logged: its title names people publicly, never by the user's nickname (ADR 2026-12.ak69). The
+            // notification itself keeps the nickname, as the shade shows it.
+            .put("title", conversationFaces.resolve(conv, me, peers.observeDirectory().first().publicLabels).title)
             .put("faces", JSONArray(conversation.faces.map { it.nodeId }))
             .put("photo", conversation.avatarBytes != null)
             .put("muted", false)

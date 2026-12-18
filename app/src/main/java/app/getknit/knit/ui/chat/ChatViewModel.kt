@@ -60,6 +60,7 @@ import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MessagePlace
 import app.getknit.knit.data.message.PeerRename
+import app.getknit.knit.data.message.QuoteLabels
 import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.TransferRecord
 import app.getknit.knit.data.message.UpdateRequestRecord
@@ -69,6 +70,8 @@ import app.getknit.knit.data.message.groupTitle
 import app.getknit.knit.data.message.hiddenByFilter
 import app.getknit.knit.data.message.meshRoomChannel
 import app.getknit.knit.data.message.newestOriginChannel
+import app.getknit.knit.data.message.quoteHasAttachment
+import app.getknit.knit.data.message.quoteSnippet
 import app.getknit.knit.data.message.receivedPlane
 import app.getknit.knit.data.message.writtenBy
 import app.getknit.knit.data.reaction.ReactionEntity
@@ -114,6 +117,7 @@ import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.LoraRadioReached
 import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.mesh.MeshcoreMentions
+import app.getknit.knit.mesh.MeshcoreQuotes
 import app.getknit.knit.mesh.MeshcoreReactionOutcome
 import app.getknit.knit.mesh.PublicPostOutcome
 import app.getknit.knit.mesh.PublicPostRefusal
@@ -359,6 +363,41 @@ private fun meshcoreQuoteView(
         state = if (mine || id.isNotEmpty()) QuoteState.Verified else QuoteState.Unverified,
     )
 
+/**
+ * The label a shared location's pin carries into the maps app the card opens: the author's public name, never the user's
+ * nickname for them (ADR 2026-12.ak69), since the intent hands it to another app.
+ */
+internal fun ChatRow.locationPinLabel(): String = senderPublicName
+
+/**
+ * The quote a reply to this row puts on the wire. Its author is [ChatRow.senderPublicName], never the user's nickname for
+ * them (ADR 2026-12.ak69). [meshcoreRoom] quotes a MeshCore post past its own leading `@[name]`.
+ */
+internal fun ChatRow.replyRef(
+    meshcoreRoom: Boolean,
+    labels: QuoteLabels,
+): ReplyRef {
+    val quoted = if (meshcoreRoom) MeshcoreQuotes.snippetText(body) else body
+    return ReplyRef(
+        messageId = id,
+        // A heard post sits in our sender column by convention: never quoted as ours. A bridged room's quote never leaves
+        // the phone.
+        authorId = if (origin != null) "" else senderNodeId,
+        author = senderPublicName,
+        // The rule a recipient holding the original rebuilds it by.
+        snippet =
+            quoteSnippet(
+                quoted,
+                attachmentName,
+                attachmentMime,
+                attachmentAnimated,
+                flagged = moderationFlagged,
+                labels = labels,
+            ),
+        hasAttachment = quoteHasAttachment(attachmentHash, attachmentMime),
+    )
+}
+
 data class ChatRow(
     val id: String,
     /**
@@ -372,10 +411,14 @@ data class ChatRow(
     val senderName: String,
     val senderNodeId: String,
     // The ` (Alias)` suffix already inside [senderName] when another known peer shares the sender's name
-    // (ADR 058), which the bubble draws muted — and the plain name for the one sink that must stay plain:
-    // the author snapshot a reply puts on the wire ([app.getknit.knit.mesh.protocol.ReplyRef.author]).
+    // (ADR 058), which the bubble draws muted — and the plain name for the screen's own words about the author. The
+    // one sink that leaves the phone, the author snapshot a reply puts on the wire
+    // ([app.getknit.knit.mesh.protocol.ReplyRef.author]), takes [senderPublicName].
     val senderDiscriminator: String? = null,
     val senderPlainName: String = senderName,
+    // [senderPlainName] as everyone else knows the author: the public label's name, never the user's nickname for them
+    // (ADR 2026-12.ak69). The author snapshot a reply puts on the wire is this one.
+    val senderPublicName: String = senderPlainName,
     // True when this row's author is a Knit peer whose pinned key the local user confirmed out of band
     // ([app.getknit.knit.data.peer.PeerEntity.verified]), in a thread where the name above a bubble is the
     // only thing that says who wrote it — a group. A DM says it once in the header instead, and our own
@@ -636,7 +679,9 @@ data class ReactionSummary(
  * A person who can be "@"-mentioned: a thread sender or group member, resolved to a name. [displayName] is
  * the label the picker inserts after the "@" — `Name (Alias)` when another known peer shares the name
  * (ADR 058), in which case [discriminator] is that suffix; [alias] is always shown beside the name in the
- * picker so the right person can be chosen, and matches the typed query too.
+ * picker so the right person can be chosen, and matches the typed query too. [displayName] is always the peer's public
+ * label, never the user's [nickname] (ADR 2026-12.ak69): what is inserted goes out in the message, and the nickname never
+ * leaves the phone. The picker shows the nickname beside it, and it matches the query too.
  */
 data class MentionCandidate(
     val nodeId: String,
@@ -644,6 +689,7 @@ data class MentionCandidate(
     val avatarHash: String?,
     val alias: String = Alias.aliasFor(nodeId),
     val discriminator: String? = null,
+    val nickname: String? = null,
 )
 
 /** A peer currently shown as "typing" in this thread, resolved to a display [name] + [avatarHash] for the
@@ -2078,6 +2124,10 @@ class ChatViewModel(
                         senderNodeId = m.senderId,
                         senderDiscriminator = contact?.discriminator ?: senderLabel?.discriminator,
                         senderPlainName = contact?.name ?: senderLabel?.name ?: name,
+                        senderPublicName =
+                            origin?.peerId?.let { directory.publicLabel(it).name }
+                                ?: senderLabel?.let { directory.publicLabel(m.senderId).name }
+                                ?: name,
                         // Groups only: the room's speakers are whoever is in range, the bridged room's are
                         // not Knit peers at all, and a DM's header already carries the badge.
                         senderVerified = isGroup && !mine && origin == null && peersByNode[m.senderId]?.verified == true,
@@ -2244,15 +2294,17 @@ class ChatViewModel(
                     .filter { it != me && it !in blocked }
                     .distinct()
                     .map { id ->
-                        val resolved = label(id)
+                        // What the picker inserts leaves the phone: the public label, never the nickname (ADR 2026-12.ak69).
+                        val resolved = directory.publicLabel(id)
                         MentionCandidate(
                             nodeId = id,
                             displayName = resolved.text,
                             avatarHash = peersByNode[id]?.avatarHash,
                             alias = resolved.alias,
                             discriminator = resolved.discriminator,
+                            nickname = directory.nickname(id),
                         )
-                    }.sortedBy { it.displayName.lowercase() }
+                    }.sortedBy { (it.nickname ?: it.displayName).lowercase() }
                     .toList()
             // The header's cluster: the roster minus us, by node id. Up to four directory lookups, so the
             // memoised label() above is not worth threading through.

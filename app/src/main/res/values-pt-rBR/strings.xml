@@ -1194,6 +1194,13 @@
     <string name="profile_details_section_details">Detalhes</string>
     <string name="profile_details_first_met">Primeiro encontro</string>
     <string name="profile_details_last_met">Último encontro</string>
+    <string name="profile_details_nickname_add">Adicionar nome personalizado</string>
+    <string name="profile_details_nickname_edit">Editar nome personalizado</string>
+    <string name="profile_details_nickname_title">Nome personalizado</string>
+    <string name="profile_details_nickname_body">Só você vê esse nome, e só neste celular. As outras pessoas continuam vendo %1$s.</string>
+    <string name="profile_details_nickname_label">Nome personalizado</string>
+    <string name="profile_details_nickname_remove">Remover nome personalizado</string>
+    <string name="profile_details_own_name">Se apresenta como %1$s</string>
     <string name="profile_details_remove_contact">Remover contato</string>
     <string name="profile_details_remove_title">Remover %1$s dos contatos?</string>
     <string name="profile_details_remove_body">%1$s sai dos seus contatos, e sua conversa com essa pessoa é excluída deste celular. O Knit não avisa a pessoa. Se ela escrever de novo, vai chegar como solicitação de mensagem.</string>

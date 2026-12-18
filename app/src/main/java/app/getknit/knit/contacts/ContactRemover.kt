@@ -77,6 +77,8 @@ class ContactRemover(
             // A mute of the thread just deleted goes with it (ADR 2026-11.sp7k).
             settings.chatMutes.unmute(nodeId)
             peers.setVerified(nodeId, false)
+            // The user's own name for them goes too (ADR 2026-12.ak69): it is our signal, as the accept is.
+            peers.clearNickname(nodeId)
             settings.unaccept(nodeId)
             removals?.offer(nodeId)
         }

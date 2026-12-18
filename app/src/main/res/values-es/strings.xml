@@ -1194,6 +1194,13 @@
     <string name="profile_details_section_details">Detalles</string>
     <string name="profile_details_first_met">Primer encuentro</string>
     <string name="profile_details_last_met">Último encuentro</string>
+    <string name="profile_details_nickname_add">Añadir apodo</string>
+    <string name="profile_details_nickname_edit">Editar apodo</string>
+    <string name="profile_details_nickname_title">Apodo</string>
+    <string name="profile_details_nickname_body">Solo tú ves este nombre, y solo en este teléfono. Los demás siguen viendo %1$s.</string>
+    <string name="profile_details_nickname_label">Apodo</string>
+    <string name="profile_details_nickname_remove">Quitar apodo</string>
+    <string name="profile_details_own_name">Se hace llamar %1$s</string>
     <string name="profile_details_remove_contact">Quitar contacto</string>
     <string name="profile_details_remove_title">¿Quitar a %1$s de tus contactos?</string>
     <string name="profile_details_remove_body">%1$s sale de tus contactos y tu chat con esa persona se borra de este teléfono. Knit no se lo notifica. Si vuelve a escribirte, llegará como solicitud de mensaje.</string>

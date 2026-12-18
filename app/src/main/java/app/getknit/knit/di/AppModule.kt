@@ -363,6 +363,7 @@ val appModule =
         single { RestoreStager(androidContext(), BackupWriter::openSqlCipher) }
         single { get<KnitDatabase>().messageDao() }
         single { get<KnitDatabase>().peerDao() }
+        single { get<KnitDatabase>().peerNicknameDao() }
         single { get<KnitDatabase>().reactionDao() }
         single { get<KnitDatabase>().pinDao() }
         single { get<KnitDatabase>().blobDao() }
@@ -406,7 +407,15 @@ val appModule =
                     ticks = LabelFade.hourly(),
                     transact = { block -> db.withWriteTransaction { block() } },
                 )
-            PeerRepository(get(), get<SettingsStore>(), get<Identity>(), fade = fade, changes = get(), shown = get())
+            PeerRepository(
+                get(),
+                get<SettingsStore>(),
+                get<Identity>(),
+                fade = fade,
+                changes = get(),
+                shown = get(),
+                nicknames = get(),
+            )
         }
         // Crash reports. The capture-side CrashStore is built by hand in KnitApplication.onCreate BEFORE
         // startKoin, so a crash inside startup itself is still captured; this is the reader side over the

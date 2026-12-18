@@ -1216,6 +1216,13 @@
     <string name="profile_details_section_details">Подробиці</string>
     <string name="profile_details_first_met">Перша зустріч</string>
     <string name="profile_details_last_met">Остання зустріч</string>
+    <string name="profile_details_nickname_add">Додати прізвисько</string>
+    <string name="profile_details_nickname_edit">Змінити прізвисько</string>
+    <string name="profile_details_nickname_title">Прізвисько</string>
+    <string name="profile_details_nickname_body">Це ім’я бачите лише ви і лише на цьому телефоні. Усі інші й далі бачать %1$s.</string>
+    <string name="profile_details_nickname_label">Прізвисько</string>
+    <string name="profile_details_nickname_remove">Видалити прізвисько</string>
+    <string name="profile_details_own_name">Власне ім’я: %1$s</string>
     <string name="profile_details_remove_contact">Видалити контакт</string>
     <string name="profile_details_remove_title">Видалити контакт %1$s?</string>
     <string name="profile_details_remove_body">Контакт %1$s буде видалено, а ваш чат із цією людиною — стерто з цього телефона. Knit не повідомляє її про це. Якщо вона напише знову, це надійде як запит на листування.</string>

@@ -1194,6 +1194,13 @@
     <string name="profile_details_section_details">Détails</string>
     <string name="profile_details_first_met">Première rencontre</string>
     <string name="profile_details_last_met">Dernière rencontre</string>
+    <string name="profile_details_nickname_add">Ajouter un surnom</string>
+    <string name="profile_details_nickname_edit">Modifier le surnom</string>
+    <string name="profile_details_nickname_title">Surnom</string>
+    <string name="profile_details_nickname_body">Vous seul voyez ce nom, et uniquement sur ce téléphone. Les autres voient toujours %1$s.</string>
+    <string name="profile_details_nickname_label">Surnom</string>
+    <string name="profile_details_nickname_remove">Supprimer le surnom</string>
+    <string name="profile_details_own_name">Se fait appeler %1$s</string>
     <string name="profile_details_remove_contact">Supprimer le contact</string>
     <string name="profile_details_remove_title">Supprimer %1$s des contacts ?</string>
     <string name="profile_details_remove_body">%1$s quitte vos contacts, et votre discussion est supprimée de ce téléphone. Knit ne prévient pas cette personne. Si elle vous écrit à nouveau, son message arrive comme demande de message.</string>

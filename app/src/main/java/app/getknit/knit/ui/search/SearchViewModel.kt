@@ -246,7 +246,10 @@ class SearchViewModel(
             .map { (thread, _) -> ChatHit(thread.id, thread.text, thread.discriminator, thread.avatarHash, thread.kind, thread.faces) }
             .toList()
 
-    /** The picker's contacts, matched on the name or the alias — "riv sam" and "quiet lantern" both find Sam. */
+    /**
+     * The picker's contacts, matched on the name or the alias — "riv sam" and "quiet lantern" both find Sam — and, for a
+     * peer the user nicknamed, on their own name too (ADR 2026-12.ak69): the nickname is the name shown.
+     */
     private fun peopleFor(
         s: Snapshot,
         tokens: List<String>,
@@ -267,8 +270,10 @@ class SearchViewModel(
             .asSequence()
             .map { s.directory.label(it) }
             .map { label -> label to SearchQuery.fold(label.name) }
-            .filter { (label, foldedName) -> SearchQuery.matches(tokens, foldedName, SearchQuery.fold(label.alias)) }
-            .sortedWith(compareBy({ (_, folded) -> SearchQuery.rank(folded, tokens) }, { (label, _) -> label.name.lowercase() }))
+            .filter { (label, foldedName) ->
+                val own = s.directory.nickname(label.nodeId)?.let { SearchQuery.fold(s.directory.publicLabel(label.nodeId).name) }
+                SearchQuery.matches(tokens, foldedName, SearchQuery.fold(label.alias), own.orEmpty())
+            }.sortedWith(compareBy({ (_, folded) -> SearchQuery.rank(folded, tokens) }, { (label, _) -> label.name.lowercase() }))
             .take(PEOPLE_LIMIT)
             .map { (label, _) -> label.toHit(s.directory) }
             .toList()

@@ -32,6 +32,8 @@ object BackupTables {
             // restored phone is ready on until the peer's next publish.
             "peer_pq_pins",
             "peer_pq_keys",
+            // The user's own names for peers (ADR 2026-12.ak69): their word about a person, carried as a pin is.
+            "peer_nicknames",
             "met_peers",
             "groups",
             "group_member_clocks",

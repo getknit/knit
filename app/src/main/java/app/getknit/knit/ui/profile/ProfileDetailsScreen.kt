@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -186,6 +188,8 @@ fun ProfileDetailsScreen(
             onBlock = viewModel::block,
             onUnblock = viewModel::unblock,
             onRemoveContact = viewModel::removeContact,
+            onSetNickname = viewModel::setNickname,
+            onClearNickname = viewModel::clearNickname,
             onMarkVerified = viewModel::markVerified,
             onClearVerification = viewModel::clearVerification,
             mutedUntil = mutedUntil,
@@ -223,10 +227,14 @@ internal fun ProfileDetailsScreenContent(
     canMute: Boolean = false,
     onMute: (MuteFor) -> Unit = {},
     onUnmute: () -> Unit = {},
+    // The user's own name for this person (ADR 2026-12.ak69); a blank one clears it.
+    onSetNickname: (String) -> Unit = {},
+    onClearNickname: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var showAvatarFullscreen by remember { mutableStateOf(false) }
     var showRemove by remember { mutableStateOf(false) }
+    var showNickname by rememberSaveable { mutableStateOf(false) }
     // A standing that drops out from under an open dialog (they were blocked, or removed from elsewhere)
     // closes it, rather than leaving the flag set to reopen it the next time Remove is offered.
     LaunchedEffect(state.removal) { if (state.removal == ContactRemoval.NotOffered) showRemove = false }
@@ -262,6 +270,27 @@ internal fun ProfileDetailsScreenContent(
                             )
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            if (state.canNickname) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(
+                                                if (state.nickname == null) {
+                                                    R.string.profile_details_nickname_add
+                                                } else {
+                                                    R.string.profile_details_nickname_edit
+                                                },
+                                            ),
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                                    onClick = {
+                                        menuOpen = false
+                                        showNickname = true
+                                    },
+                                    modifier = Modifier.testTag("profile_details_nickname"),
+                                )
+                            }
                             if (state.removal != ContactRemoval.NotOffered) {
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.profile_details_remove_contact)) },
@@ -377,6 +406,22 @@ internal fun ProfileDetailsScreenContent(
             contentDescription = stringResource(R.string.chat_image_viewer_desc),
             title = state.displayName,
             onDismiss = { showAvatarFullscreen = false },
+        )
+    }
+
+    if (showNickname) {
+        NicknameDialog(
+            current = state.nickname,
+            ownName = state.ownName,
+            onSave = {
+                showNickname = false
+                onSetNickname(it)
+            },
+            onRemove = {
+                showNickname = false
+                onClearNickname()
+            },
+            onDismiss = { showNickname = false },
         )
     }
 
@@ -563,6 +608,17 @@ private fun PeerHeader(
             maxLines = Int.MAX_VALUE,
             badge = badge,
         )
+
+        // Under a nickname, the name they chose for themselves (ADR 2026-12.ak69): the one everyone else sees.
+        if (state.nickname != null) {
+            Text(
+                text = stringResource(R.string.profile_details_own_name, state.ownName),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("profile_details_own_name"),
+            )
+        }
 
         // Four separate centred rows became one wrapping strip of pills. Each is present only when it has
         // something to say — the verified-badge shape the open-to-chat line already used — so an ordinary
@@ -1054,6 +1110,41 @@ fun ProfileDetailsScreenNoKeyPreview() =
                     hasKey = false,
                     verified = false,
                     safetyNumber = null,
+                    myQrPayload = null,
+                ),
+            snackbarHostState = remember { SnackbarHostState() },
+            onBack = {},
+            onMessage = {},
+            onOpenGroup = {},
+            onScan = {},
+            onBlock = {},
+            onUnblock = {},
+            onRemoveContact = {},
+            onMarkVerified = {},
+            onClearVerification = {},
+        )
+    }
+
+// A nicknamed contact (ADR 2026-12.ak69): the nickname is the name, and the line under it says what they call
+// themselves — here a long, clashing label, the longest that line gets.
+@Preview(showBackground = true)
+@Composable
+fun ProfileDetailsScreenNicknamePreview() =
+    KnitPreview {
+        ProfileDetailsScreenContent(
+            state =
+                ProfileDetailsUiState(
+                    nodeId = "c3d4e5f6a1b2",
+                    displayName = "Mom",
+                    nickname = "Mom",
+                    ownName = "Margaret Hamilton (QuietlyBoldCedar)",
+                    status = "Back on Sunday",
+                    avatarHash = null,
+                    reach = Reach.Direct,
+                    isBlocked = false,
+                    hasKey = true,
+                    verified = true,
+                    safetyNumber = "12345 67890 12345 67890 12345 67890",
                     myQrPayload = null,
                 ),
             snackbarHostState = remember { SnackbarHostState() },

@@ -139,12 +139,12 @@ internal class AppUsbControlApi :
         }
 
     override suspend fun contacts(): List<JsonObject> {
-        val directory = peers.observeDirectory().first()
+        val directory = publicDirectory()
         val reachable = reachable()
         val blocked = blocked()
         return directContacts
             .read()
-            .sortedBy { directory.label(it).text.lowercase() }
+            .sortedBy { directory.publicLabel(it).text.lowercase() }
             .map { id -> contactJson(id, directory, reachable, blocked, contact = true) }
     }
 
@@ -207,7 +207,7 @@ internal class AppUsbControlApi :
     }
 
     override suspend fun contact(nodeId: String): JsonObject =
-        contactJson(nodeId, peers.observeDirectory().first(), reachable(), blocked(), contact = nodeId in directContacts.read())
+        contactJson(nodeId, publicDirectory(), reachable(), blocked(), contact = nodeId in directContacts.read())
 
     override suspend fun groupsWith(nodeId: String): List<String> = groups.groupsWith(nodeId).map { it.groupId }
 
@@ -228,14 +228,14 @@ internal class AppUsbControlApi :
     override suspend fun typing(): JsonObject {
         val shown = shownTyping(mesh.typing.value, settings.typingIndicatorsEnabled.first(), blocked())
         if (shown.isEmpty()) return JsonObject(emptyMap())
-        val directory = peers.observeDirectory().first()
+        val directory = publicDirectory()
         return buildJsonObject {
             shown.toSortedMap().forEach { (conversation, nodes) ->
                 putJsonArray(conversation) {
                     nodes.sorted().forEach { node ->
                         addJsonObject {
                             put("node", node)
-                            put("label", directory.label(node).text)
+                            put("label", directory.publicLabel(node).text)
                         }
                     }
                 }
@@ -275,12 +275,12 @@ internal class AppUsbControlApi :
         val plainOnly = request.replyTo != null || request.mentions.isNotEmpty() || request.styles.isNotEmpty()
         if (kind == ConversationKind.MESHTASTIC && plainOnly) fail(Codes.BAD_REQUEST, "the Meshtastic room takes plain text only")
         if (kind == ConversationKind.COMMONS && commons.find(conversation) == null) fail(Codes.NOT_FOUND, "not in that commons")
-        val directory = peers.observeDirectory().first()
+        val directory = publicDirectory()
         val replyTo = request.replyTo?.let { quoteOf(it, conversation, me, directory) }
         // A mention is the label the sender rendered after its "@" (ADR 058), so the body must carry exactly that.
         val mentions =
             request.mentions.distinct().map { node ->
-                val label = directory.label(node).text
+                val label = directory.publicLabel(node).text
                 if ("@$label" !in request.text) fail(Codes.BAD_REQUEST, "mention @$label is not in the text")
                 Mention(node, label)
             }
@@ -607,7 +607,7 @@ internal class AppUsbControlApi :
         return ReplyRef(
             messageId = row.id,
             authorId = row.senderId,
-            author = if (row.senderId == me) selfName(me) else directory.label(row.senderId).name,
+            author = if (row.senderId == me) selfName(me) else directory.publicLabel(row.senderId).name,
             snippet =
                 quoteSnippet(
                     row.body,
@@ -684,12 +684,18 @@ internal class AppUsbControlApi :
         message: String,
     ): Nothing = throw UsbControlError(code, message)
 
+    /**
+     * The directory with every label public (ADR 2026-12.ak69): the user's nicknames never leave the phone, and the
+     * client's titles, labels, mentions and quotes all name people as everyone else does.
+     */
+    private suspend fun publicDirectory(): PeerDirectory = peers.observeDirectory().first().let { it.copy(labels = it.publicLabels) }
+
     /** Every thread the chat list shows (accepted) and every message request, titled, read at one moment. */
     private suspend fun chatList(): ChatList {
         val me = identity.nodeId()
         val blocked = blocked()
         val table = messages.observeConversationTable(CHAT_KINDS, flowOf(blocked), flowOf(me)).first()
-        val directory = peers.observeDirectory().first()
+        val directory = publicDirectory()
         val groupRows = groups.observeGroups().first()
         val accepted = settings.acceptedConversations.first()
         val facts = lora.facts.first()
@@ -721,7 +727,7 @@ internal class AppUsbControlApi :
         return ChatList(
             me = me,
             table = table,
-            speakers = Speakers(me, selfName(me)) { directory.label(it).text },
+            speakers = Speakers(me, selfName(me)) { directory.publicLabel(it).text },
             lastRead = settings.lastReadAll.first(),
             entries = visible.map { it to STATE_ACCEPTED } + requests.map { it to STATE_REQUEST },
             attachments = attachmentFacts(table.heads.values),
@@ -767,7 +773,7 @@ internal class AppUsbControlApi :
         blocked: Set<String>,
         contact: Boolean,
     ): JsonObject {
-        val label = directory.label(id)
+        val label = directory.publicLabel(id)
         val row = directory.byNode[id]
         return buildJsonObject {
             put("id", id)
@@ -787,8 +793,8 @@ internal class AppUsbControlApi :
 
     private suspend fun speakers(): Speakers {
         val me = identity.nodeId()
-        val directory = peers.observeDirectory().first()
-        return Speakers(me, selfName(me)) { directory.label(it).text }
+        val directory = publicDirectory()
+        return Speakers(me, selfName(me)) { directory.publicLabel(it).text }
     }
 
     private suspend fun selfName(me: String): String = displayNameFor(settings.displayName.first(), me)

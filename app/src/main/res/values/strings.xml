@@ -1468,6 +1468,17 @@
          the presence badge is the only claim about now. -->
     <string name="profile_details_first_met">First met</string>
     <string name="profile_details_last_met">Last met</string>
+    <!-- A nickname (ADR 2026-12.ak69): the user's own name for a person, shown in place of the name they chose, on this
+         phone only. Never sent; the person and everyone else keep seeing the person's own name. -->
+    <string name="profile_details_nickname_add">Add nickname</string>
+    <string name="profile_details_nickname_edit">Edit nickname</string>
+    <string name="profile_details_nickname_title">Nickname</string>
+    <!-- %1$s is the person's own name, as everyone else sees it. -->
+    <string name="profile_details_nickname_body">Only you see this name, and only on this phone. Everyone else still sees %1$s.</string>
+    <string name="profile_details_nickname_label">Nickname</string>
+    <string name="profile_details_nickname_remove">Remove nickname</string>
+    <!-- Under a nickname on the profile: %1$s is the name the person chose for themselves. -->
+    <string name="profile_details_own_name">Calls themselves %1$s</string>
     <!-- Remove contact (ADR 2026-09.adgd): local only, nothing is sent. The DM thread goes, from this phone
          only; a shared group keeps the person a contact, since only their own leave changes its roster. -->
     <string name="profile_details_remove_contact">Remove contact</string>

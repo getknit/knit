@@ -393,4 +393,53 @@ class PeerLabelsTest {
         assertEquals("", idx.shownGroup("Book club"))
         assertEquals("Book club", PeerLabels.index(emptyList()).shownGroup("Book club"))
     }
+
+    // ADR 2026-12.ak69: the user's nicknames label the ids they name, on this phone only.
+
+    @Test
+    fun aNicknameReplacesTheStoredNameWhateverNameACallerPasses() {
+        val idx = PeerLabels.index(listOf("a" to "Alice", "b" to "Bob"), nicknames = mapOf("a" to "Mom"))
+        assertEquals("Mom", idx.labelFor("a").text)
+        assertNull(idx.labelFor("a").discriminator)
+        assertEquals("Mom", idx.labelFor("a", "Alice").text)
+        assertEquals("Mom", idx.labelFor("a", "Someone else").text)
+        assertEquals("Bob", idx.labelFor("b").text)
+    }
+
+    @Test
+    fun aNicknameClashesWithAStrangerWhoTakesItAndBothReadApart() {
+        val idx = PeerLabels.index(listOf("a" to "Alice", "s" to "mom"), nicknames = mapOf("a" to "Mom"))
+        assertEquals("Mom (${Alias.aliasFor("a")})", idx.labelFor("a").text)
+        assertEquals("mom (${Alias.aliasFor("s")})", idx.labelFor("s").text)
+        // Alice's own name is free again on this phone: nobody here is labelled "Alice".
+        val plain = PeerLabels.index(listOf("a" to "Alice", "s" to "Alice"), nicknames = mapOf("a" to "Mom"))
+        assertEquals("Alice", plain.labelFor("s").text)
+    }
+
+    @Test
+    fun aNicknameThatMatchesOurOwnNameReadsApartFromUs() {
+        val idx = PeerLabels.index(listOf("a" to "Alice"), self = "me" to "Sam", nicknames = mapOf("a" to "Sam"))
+        assertNotEquals(idx.labelFor("me").text, idx.labelFor("a").text)
+        assertEquals(Alias.aliasFor("a"), idx.labelFor("a").discriminator)
+    }
+
+    @Test
+    fun aNicknameIsNeverHiddenByThePresenterAndNeverAppliesToSelf() {
+        val idx =
+            PeerLabels.index(
+                listOf("a" to "Fuck69"),
+                self = "me" to "Sam",
+                presenter = hideFlagged,
+                nicknames = mapOf("a" to "Fuckface", "me" to "Boss"),
+            )
+        assertEquals("Fuckface", idx.labelFor("a").text)
+        assertEquals("Sam", idx.labelFor("me").text)
+    }
+
+    @Test
+    fun aNicknamedIdWithNoPeerRowIsStillLabelledAndClashedWith() {
+        val idx = PeerLabels.index(listOf("s" to "Mom"), nicknames = mapOf("gone" to "Mom"))
+        assertEquals("Mom (${Alias.aliasFor("gone")})", idx.labelFor("gone").text)
+        assertEquals("Mom (${Alias.aliasFor("s")})", idx.labelFor("s").text)
+    }
 }

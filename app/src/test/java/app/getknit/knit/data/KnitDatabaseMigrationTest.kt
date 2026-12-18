@@ -1651,12 +1651,36 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 45 to 46 adds an empty nickname table`() =
+        runTest {
+            helper.createDatabase(45).use { }
+            helper.runMigrationsAndValidate(46, listOf(KnitMigrations.MIGRATION_45_46)).use { c ->
+                c.prepare("SELECT COUNT(*) FROM peer_nicknames").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("no build before this kept one", 0L, s.getLong(0))
+                }
+                // The writer's shape (ADR 2026-12.ak69): set, then set again in place.
+                c.execSQL("INSERT INTO peer_nicknames (nodeId, nickname, setAt) VALUES ('peer-1', 'Mom', 5)")
+                c.execSQL(
+                    "INSERT INTO peer_nicknames (nodeId, nickname, setAt) VALUES ('peer-1', 'Mum', 6) " +
+                        "ON CONFLICT(nodeId) DO UPDATE SET nickname = excluded.nickname, setAt = excluded.setAt",
+                )
+                c.prepare("SELECT nickname, setAt FROM peer_nicknames WHERE nodeId = 'peer-1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("Mum", s.getText(0))
+                    assertEquals(6L, s.getLong(1))
+                    assertFalse(s.step())
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 45
+        const val CURRENT_VERSION = 46
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

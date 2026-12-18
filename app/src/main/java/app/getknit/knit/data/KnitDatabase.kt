@@ -40,6 +40,8 @@ import app.getknit.knit.data.peer.MetPeerEntity
 import app.getknit.knit.data.peer.PeerBadgeEntity
 import app.getknit.knit.data.peer.PeerDao
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.peer.PeerNicknameDao
+import app.getknit.knit.data.peer.PeerNicknameEntity
 import app.getknit.knit.data.peer.PeerPqDao
 import app.getknit.knit.data.peer.PeerPqKeysEntity
 import app.getknit.knit.data.peer.PeerPqPinEntity
@@ -93,7 +95,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 45
+internal const val KNIT_DB_SCHEMA_VERSION = 46
 
 @Database(
     entities = [
@@ -113,6 +115,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 45
         DmScopeAnchorEntity::class, SpoolUploadEntity::class, SpoolAccountedEntity::class, ReadMarkEntity::class,
         MeshcoreSetupEntity::class, StickerEntity::class, PeerPqPinEntity::class, PeerPqKeysEntity::class,
         PendingEditEntity::class, EditSeenEntity::class, StickerPackEntity::class, StickerPackItemEntity::class,
+        PeerNicknameEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -365,6 +368,9 @@ internal const val KNIT_DB_SCHEMA_VERSION = 45
     // v45: photo albums (ADR 2026-12.tpnz). `messages` gains `albumId`, `albumIndex` and `albumCount`, the album a picture
     //     was sent in as its `al` tag named it. Carried in a backup; null on arrival. Migrated by
     //     KnitMigrations.MIGRATION_44_45.
+    // v46: one `peer_nicknames` table, the name the user calls a peer on this phone (ADR 2026-12.ak69). Beside `peers`,
+    //     never a column on it (its rows are evicted and fully replaced by every profile). Local only, never on the wire;
+    //     carried in a backup. Empty on arrival. Migrated by KnitMigrations.MIGRATION_45_46.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -376,6 +382,8 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
 
     abstract fun peerDao(): PeerDao
+
+    abstract fun peerNicknameDao(): PeerNicknameDao
 
     abstract fun reactionDao(): ReactionDao
 

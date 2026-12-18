@@ -3,9 +3,12 @@ package app.getknit.knit.screenshot
 import androidx.compose.runtime.Composable
 import app.getknit.knit.ui.profile.AvatarCropDialogPreview
 import app.getknit.knit.ui.profile.BadgeSheetContentPreview
+import app.getknit.knit.ui.profile.NicknameDialogPreview
+import app.getknit.knit.ui.profile.NicknameDialogSetPreview
 import app.getknit.knit.ui.profile.OpenToChatRowPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenBlockedPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenIndirectPreview
+import app.getknit.knit.ui.profile.ProfileDetailsScreenNicknamePreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenNoKeyPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenOnlineVerifiedPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenSupporterPreview
@@ -22,6 +25,16 @@ import com.android.tools.screenshot.PreviewTest
 @ComponentShots
 @Composable
 fun AvatarCropDialog() = AvatarCropDialogPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun NicknameDialog() = NicknameDialogPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun NicknameDialogSet() = NicknameDialogSetPreview()
 
 @PreviewTest
 @ScreenShots
@@ -47,6 +60,11 @@ fun ProfileDetailsScreenSupporter() = ProfileDetailsScreenSupporterPreview()
 @ScreenShots
 @Composable
 fun ProfileDetailsScreenNoKey() = ProfileDetailsScreenNoKeyPreview()
+
+@PreviewTest
+@ScreenShots
+@Composable
+fun ProfileDetailsScreenNickname() = ProfileDetailsScreenNicknamePreview()
 
 @PreviewTest
 @ScreenShots

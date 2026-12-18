@@ -1172,6 +1172,13 @@
     <string name="profile_details_section_details">Details</string>
     <string name="profile_details_first_met">Erstes Treffen</string>
     <string name="profile_details_last_met">Letztes Treffen</string>
+    <string name="profile_details_nickname_add">Spitzname hinzufügen</string>
+    <string name="profile_details_nickname_edit">Spitzname bearbeiten</string>
+    <string name="profile_details_nickname_title">Spitzname</string>
+    <string name="profile_details_nickname_body">Nur du siehst diesen Namen, und nur auf diesem Smartphone. Alle anderen sehen weiterhin %1$s.</string>
+    <string name="profile_details_nickname_label">Spitzname</string>
+    <string name="profile_details_nickname_remove">Spitzname entfernen</string>
+    <string name="profile_details_own_name">Nennt sich %1$s</string>
     <string name="profile_details_remove_contact">Kontakt entfernen</string>
     <string name="profile_details_remove_title">%1$s aus deinen Kontakten entfernen?</string>
     <string name="profile_details_remove_body">%1$s wird aus deinen Kontakten entfernt und dein Chat wird von diesem Smartphone gelöscht. Knit benachrichtigt diese Person nicht. Schreibt sie dir wieder, kommt das als Nachrichtenanfrage an.</string>

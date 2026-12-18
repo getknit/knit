@@ -323,7 +323,8 @@ internal fun meshcoreRoomClashKeys(
     directory: PeerDirectory,
     me: String?,
 ): Set<String> {
-    val people = directory.peers.map { it.nodeId } + listOfNotNull(me)
+    // The user's nicknames are names the screens render for a person too (ADR 2026-12.ak69), row or no row.
+    val people = (directory.peers.map { it.nodeId } + directory.nicknames.keys + listOfNotNull(me)).distinct()
     val names =
         listOf(context.getString(R.string.chat_self_name)) + ownNames + directory.peers.map { it.name } +
             people.flatMap { id -> directory.label(id).let { label -> listOf(label.text, label.name) } }

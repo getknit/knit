@@ -1150,6 +1150,13 @@
     <string name="profile_details_section_details">Detail</string>
     <string name="profile_details_first_met">Pertama bertemu</string>
     <string name="profile_details_last_met">Terakhir bertemu</string>
+    <string name="profile_details_nickname_add">Tambahkan nama panggilan</string>
+    <string name="profile_details_nickname_edit">Edit nama panggilan</string>
+    <string name="profile_details_nickname_title">Nama panggilan</string>
+    <string name="profile_details_nickname_body">Hanya Anda yang melihat nama ini, dan hanya di ponsel ini. Orang lain tetap melihat %1$s.</string>
+    <string name="profile_details_nickname_label">Nama panggilan</string>
+    <string name="profile_details_nickname_remove">Hapus nama panggilan</string>
+    <string name="profile_details_own_name">Menyebut dirinya %1$s</string>
     <string name="profile_details_remove_contact">Hapus kontak</string>
     <string name="profile_details_remove_title">Hapus %1$s dari kontak?</string>
     <string name="profile_details_remove_body">%1$s tidak lagi menjadi kontak Anda, dan chat Anda dengannya dihapus dari ponsel ini. Knit tidak memberi tahu orang itu. Jika dia menulis lagi, pesannya masuk sebagai permintaan pesan.</string>

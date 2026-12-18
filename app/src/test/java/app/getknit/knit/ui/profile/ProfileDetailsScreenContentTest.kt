@@ -3,6 +3,7 @@ package app.getknit.knit.ui.profile
 import android.content.Context
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -10,6 +11,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.R
@@ -44,11 +47,14 @@ class ProfileDetailsScreenContentTest {
         isBlocked: Boolean = false,
         inCommon: InCommon = InCommon.EMPTY,
         removal: ContactRemoval = ContactRemoval.NotOffered,
+        nickname: String? = null,
     ) = ProfileDetailsUiState(
+        nickname = nickname,
+        ownName = "Ada Lovelace",
         openToChat = openToChat,
         loraNodeLabel = loraNodeLabel,
         nodeId = "8f3a2b1c9d4e",
-        displayName = "Ada Lovelace",
+        displayName = nickname ?: "Ada Lovelace",
         status = "Hiking this weekend",
         avatarHash = null,
         reach = reach,
@@ -73,11 +79,16 @@ class ProfileDetailsScreenContentTest {
         inCommon: InCommon = InCommon.EMPTY,
         removal: ContactRemoval = ContactRemoval.NotOffered,
         onRemoveContact: () -> Unit = {},
+        nickname: String? = null,
+        onSetNickname: (String) -> Unit = {},
+        onClearNickname: () -> Unit = {},
     ) {
         compose.setContent {
             KnitTheme {
                 ProfileDetailsScreenContent(
-                    state = state(openToChat, loraNodeLabel, reach, verified, isBlocked, inCommon, removal),
+                    state = state(openToChat, loraNodeLabel, reach, verified, isBlocked, inCommon, removal, nickname),
+                    onSetNickname = onSetNickname,
+                    onClearNickname = onClearNickname,
                     snackbarHostState = SnackbarHostState(),
                     onBack = {},
                     onMessage = onMessage,
@@ -379,5 +390,62 @@ class ProfileDetailsScreenContentTest {
         compose.onNodeWithText("Group 3").assertIsDisplayed()
         compose.onNodeWithText("Group 4").assertDoesNotExist()
         compose.onNodeWithText(context.resources.getQuantityString(R.plurals.profile_details_remove_more_groups, 2, 2)).assertIsDisplayed()
+    }
+
+    // --- Nickname (ADR 2026-12.ak69) ---
+
+    @Test
+    fun aNicknamedProfileNamesWhatTheyCallThemselves() {
+        setContent(nickname = "Mom")
+        compose.onNodeWithTag("profile_details_own_name").assertTextContains(
+            context.getString(R.string.profile_details_own_name, "Ada Lovelace"),
+        )
+        openMenu()
+        compose.onNodeWithText(context.getString(R.string.profile_details_nickname_edit)).assertIsDisplayed()
+    }
+
+    @Test
+    fun withoutANicknameTheMenuOffersOneAndNoOwnNameLineShows() {
+        setContent()
+        compose.onNodeWithTag("profile_details_own_name").assertDoesNotExist()
+        openMenu()
+        compose.onNodeWithText(context.getString(R.string.profile_details_nickname_add)).assertIsDisplayed()
+    }
+
+    @Test
+    fun theNicknameDialogSavesWhatWasTyped() {
+        val saved = mutableListOf<String>()
+        setContent(onSetNickname = { saved += it })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_save").assertIsNotEnabled()
+        compose.onNodeWithTag("profile_details_nickname_remove").assertDoesNotExist()
+        compose.onNodeWithTag("profile_details_nickname_field").performTextInput("Mom")
+        compose.onNodeWithTag("profile_details_nickname_save").performClick()
+        assertEquals(listOf("Mom"), saved)
+        compose.onNodeWithTag("profile_details_nickname_field").assertDoesNotExist()
+    }
+
+    @Test
+    fun theNicknameDialogRemovesASetNickname() {
+        var cleared = 0
+        setContent(nickname = "Mom", onClearNickname = { cleared++ })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_remove").performClick()
+        assertEquals(1, cleared)
+    }
+
+    @Test
+    fun emptyingTheFieldAndSavingRemovesTheNickname() {
+        var cleared = 0
+        val saved = mutableListOf<String>()
+        setContent(nickname = "Mom", onSetNickname = { saved += it }, onClearNickname = { cleared++ })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_field").performTextClearance()
+        compose.onNodeWithTag("profile_details_nickname_save").performClick()
+        assertEquals(1, cleared)
+        assertEquals(emptyList<String>(), saved)
     }
 }

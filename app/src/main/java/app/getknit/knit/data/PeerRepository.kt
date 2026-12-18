@@ -1,5 +1,6 @@
 package app.getknit.knit.data
 
+import app.getknit.knit.TextLimits
 import app.getknit.knit.data.changes.DataChange
 import app.getknit.knit.data.changes.DataChangeSink
 import app.getknit.knit.data.peer.PeerAdvertised
@@ -7,8 +8,10 @@ import app.getknit.knit.data.peer.PeerBadgeEntity
 import app.getknit.knit.data.peer.PeerDao
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.peer.PeerFace
+import app.getknit.knit.data.peer.PeerNicknameDao
 import app.getknit.knit.data.settings.InboundSettings
 import app.getknit.knit.identity.IdentitySource
+import app.getknit.knit.identity.NameKey
 import app.getknit.knit.identity.NamePresenter
 import app.getknit.knit.identity.PeerLabelIndex
 import app.getknit.knit.identity.PeerLabels
@@ -32,8 +35,10 @@ import java.util.concurrent.ConcurrentHashMap
  * name is discriminated too. With a [fade] (production), a stranger quiet for a week stops adding an alias to
  * anyone else's label (ADR 2026-10.k8ge); without one every known identity counts forever, as before. With [shown]
  * (production), a flagged name is labelled as its alias while Content filtering is on (ADR 2026-11.y4pc), in every
- * index this builds and for every name a caller passes to one.
+ * index this builds and for every name a caller passes to one. With [nicknames] (production), the user's own names for
+ * peers label them on this phone (ADR 2026-12.ak69); [PeerDirectory.publicLabels] keeps the names everyone else knows.
  */
+@Suppress("LongParameterList") // the label universe's inputs, each optional outside production
 class PeerRepository(
     private val dao: PeerDao,
     private val profile: InboundSettings,
@@ -43,6 +48,8 @@ class PeerRepository(
     // Told each peer whose row a write here changed (`DataChange`); a no-op outside a debug build.
     private val changes: DataChangeSink = DataChangeSink.NONE,
     private val shown: ShownNames? = null,
+    private val nicknames: PeerNicknameDao? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     // The `lastSeenAt` stamps [noteSeen] collected since the last [flushSeen], the newest per sender.
     private val heard = ConcurrentHashMap<String, Long>()
@@ -68,40 +75,75 @@ class PeerRepository(
     fun observeDirectory(): Flow<PeerDirectory> {
         val myName = profile.displayName.distinctUntilChanged()
         val me = flow { emit(identity.nodeId()) }
-        val rows = combine(dao.observeAll(), filtering()) { peers, on -> peers to presenter(on) }
+        val rows =
+            combine(dao.observeAll(), filtering(), observeNicknames()) { peers, on, nicks ->
+                Rows(peers, presenter(on), nicks)
+            }
         val fade =
-            fade ?: return combine(rows, myName, me) { (peers, presenter), name, id ->
-                PeerDirectory(
-                    peers,
-                    PeerLabels.index(
-                        peers.map {
-                            it.nodeId to it.name
-                        },
-                        id to name,
-                        presenter = presenter,
-                        groupPresenter = groupPresenter(presenter),
-                    ),
-                )
+            fade ?: return combine(rows, myName, me) { r, name, id ->
+                directoryOf(DirectoryInputs(r.peers, id to name, emptySet(), r.presenter, r.nicknames))
             }
-        return combine(rows, myName, me, fade.anchors.observe(), fade.ticks) { (peers, presenter), name, id, anchors, _ ->
+        return combine(rows, myName, me, fade.anchors.observe(), fade.ticks) { r, name, id, anchors, _ ->
             val now = fade.clock()
-            val stale = peers.filter { fade.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }.mapTo(HashSet()) { it.nodeId }
-            DirectoryInputs(peers, id to name, stale, presenter)
+            // A peer the user named is an anchor (ADR 2026-12.ak69): naming someone is a contact signal.
+            val stale =
+                r.peers
+                    .filter { it.nodeId !in r.nicknames && fade.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }
+                    .mapTo(HashSet()) { it.nodeId }
+            DirectoryInputs(r.peers, id to name, stale, r.presenter, r.nicknames)
         }.distinctUntilChanged()
-            .map {
-                PeerDirectory(
-                    it.peers,
-                    PeerLabels.index(
-                        it.peers.map { p ->
-                            p.nodeId to p.name
-                        },
-                        it.self,
-                        it.stale,
-                        it.presenter,
-                        groupPresenter(it.presenter),
-                    ),
-                )
-            }
+            .map(::directoryOf)
+    }
+
+    /** The user's nicknames by node id (ADR 2026-12.ak69), as they change; empty without a nickname table. */
+    fun observeNicknames(): Flow<Map<String, String>> =
+        nicknames?.observeAll()?.map { rows -> rows.associate { it.nodeId to it.nickname } }?.distinctUntilChanged()
+            ?: flowOf(emptyMap())
+
+    /** The user's nickname for [nodeId], or null. */
+    suspend fun nickname(nodeId: String): String? = nicknames?.nicknameOf(nodeId)
+
+    /**
+     * Sets the user's nickname for [nodeId] (ADR 2026-12.ak69), cleaned as a received name is and cut to
+     * [TextLimits.DISPLAY_NAME]; one that reads blank by [NameKey] clears it. Returns what was stored, or null when
+     * cleared. Local only: nothing is sent, and nothing but this phone's labels changes.
+     */
+    suspend fun setNickname(
+        nodeId: String,
+        nickname: String,
+    ): String? {
+        val dao = nicknames ?: return null
+        val clean = TextLimits.cleanReceived(nickname, TextLimits.DISPLAY_NAME)
+        if (NameKey.isBlankName(clean)) {
+            dao.delete(nodeId)
+            return null
+        }
+        dao.upsert(nodeId, clean, clock())
+        return clean
+    }
+
+    /** Clears the user's nickname for [nodeId]: the peer reads under their own name again. */
+    suspend fun clearNickname(nodeId: String) {
+        nicknames?.delete(nodeId)
+    }
+
+    // Both indexes over one universe: the shown one with the user's nicknames, the public one without. One index when
+    // there are none, so a phone with no nicknames pays nothing.
+    private fun directoryOf(inputs: DirectoryInputs): PeerDirectory {
+        val pairs = inputs.peers.map { it.nodeId to it.name }
+
+        fun index(nicks: Map<String, String>) =
+            PeerLabels.index(
+                pairs,
+                inputs.self,
+                inputs.stale,
+                inputs.presenter,
+                groupPresenter(inputs.presenter),
+                nicks,
+            )
+        val public = index(emptyMap())
+        val shown = if (inputs.nicknames.isEmpty()) public else index(inputs.nicknames)
+        return PeerDirectory(inputs.peers, shown, public, inputs.nicknames)
     }
 
     // Content filtering, as far as names go: never on without a name screen (tests, and builds that wire none).
@@ -122,15 +164,19 @@ class PeerRepository(
 
     /**
      * A one-shot [PeerLabelIndex] for a suspend path (a notification, a contact-card preview), by the same rule as
-     * [observeDirectory] — the fade included, so a notification title never disagrees with the list it opens.
+     * [observeDirectory] — the fade and the user's nicknames included, so a notification title never disagrees with the
+     * list it opens. For this phone's surfaces only: never the source of a name that leaves it (ADR 2026-12.ak69).
      */
     suspend fun labelIndex(): PeerLabelIndex {
         val rows = dao.namesAll()
+        val nicks = nicknames?.all()?.associate { it.nodeId to it.nickname }.orEmpty()
         val stale =
             fade?.let { f ->
                 val anchors = f.anchors.current()
                 val now = f.clock()
-                rows.filter { f.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }.mapTo(HashSet()) { it.nodeId }
+                rows
+                    .filter { it.nodeId !in nicks && f.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }
+                    .mapTo(HashSet()) { it.nodeId }
             }
         val presenter = presenter(filtering().first())
         return PeerLabels.index(
@@ -139,6 +185,7 @@ class PeerRepository(
             stale.orEmpty(),
             presenter,
             groupPresenter(presenter),
+            nicks,
         )
     }
 
@@ -347,11 +394,18 @@ class PeerRepository(
     }
 
     /** One judgement of [observeDirectory]'s inputs; equal judgements build one index. */
+    private data class Rows(
+        val peers: List<PeerEntity>,
+        val presenter: NamePresenter,
+        val nicknames: Map<String, String>,
+    )
+
     private data class DirectoryInputs(
         val peers: List<PeerEntity>,
         val self: Pair<String, String>,
         val stale: Set<String>,
         val presenter: NamePresenter,
+        val nicknames: Map<String, String>,
     )
 
     private companion object {

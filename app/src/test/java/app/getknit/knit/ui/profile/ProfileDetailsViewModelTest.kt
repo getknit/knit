@@ -665,6 +665,64 @@ class ProfileDetailsViewModelTest {
             coVerify(exactly = 1) { remover.remove(nodeId) }
         }
 
+    // --- Nickname (ADR 2026-12.ak69) ---
+
+    @Test
+    fun aNicknameNamesThePeerAndTheirOwnLabelStaysBesideIt() =
+        runTest {
+            every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it, nicknames = mapOf(nodeId to "Mom")) }
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer(nodeId, name = "Ada"))
+            advanceUntilIdle()
+
+            val s = vm.state.value
+            assertEquals("Mom", s.displayName)
+            assertEquals("Mom", s.nickname)
+            assertEquals("Ada", s.ownName)
+            assertTrue(s.canNickname)
+        }
+
+    @Test
+    fun withoutANicknameTheOwnNameIsTheDisplayName() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer(nodeId, name = "Ada"))
+            advanceUntilIdle()
+
+            assertNull(vm.state.value.nickname)
+            assertEquals("Ada", vm.state.value.ownName)
+        }
+
+    @Test
+    fun ourOwnProfileOffersNoNickname() =
+        runTest {
+            coEvery { identity.nodeId() } returns nodeId
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer(nodeId, name = "Ada"))
+            advanceUntilIdle()
+
+            assertEquals("Ada", vm.state.value.displayName) // the state did settle
+            assertFalse(vm.state.value.canNickname)
+        }
+
+    @Test
+    fun savingAndClearingANicknameWriteThroughTheRepository() =
+        runTest {
+            val vm = vm(appScope = backgroundScope)
+
+            vm.setNickname("Mom")
+            vm.clearNickname()
+            advanceUntilIdle()
+
+            coVerifyOrder {
+                peers.setNickname(nodeId, "Mom")
+                peers.clearNickname(nodeId)
+            }
+        }
+
     private companion object {
         /** Comfortably past every presence window, so an unset stamp can never read as recent. */
         const val NOW = 100L * 60 * 60_000L

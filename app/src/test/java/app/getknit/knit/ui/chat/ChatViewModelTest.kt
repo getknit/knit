@@ -47,6 +47,7 @@ import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.GroupFace
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.QuoteLabels
 import app.getknit.knit.data.message.TransferPhase
 import app.getknit.knit.data.message.TransferRecord
 import app.getknit.knit.data.message.withReply
@@ -3454,6 +3455,38 @@ class ChatViewModelTest {
             assertEquals("Carol", candidates.getValue("carol").displayName)
             assertNull(candidates.getValue("carol").discriminator)
             assertEquals(Alias.aliasFor("carol"), candidates.getValue("carol").alias)
+        }
+
+    /**
+     * ADR 2026-12.ak69: the user's nickname for a sender names them on this phone, but what leaves it — the label a
+     * mention inserts and the author a reply quotes — is the name everyone else knows.
+     */
+    @Test
+    fun aNicknamedSenderReadsUnderTheNicknameWhileMentionsAndRepliesCarryTheirOwnName() =
+        runTest {
+            every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it, nicknames = mapOf("bob" to "Dad")) }
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer("bob", name = "Bob"))
+            messagesFlow.value = listOf(msg(senderId = "bob", body = "yo", id = "m1", sentAt = 100, conversationId = Conversations.NEARBY))
+            advanceUntilIdle()
+
+            val row =
+                vm.state.value.rows
+                    .single { it.id == "m1" }
+            assertEquals("Dad", row.senderName)
+            assertEquals("Bob", row.senderPublicName)
+            // A location card's pin goes to a maps app in a `geo:` intent: public too.
+            assertEquals("Bob", row.locationPinLabel())
+            // The quote a reply to this row puts on the wire names Bob, never Dad.
+            val quote = row.replyRef(meshcoreRoom = false, labels = QuoteLabels.ENGLISH)
+            assertEquals("Bob", quote.author)
+            assertEquals("bob", quote.authorId)
+            val candidate =
+                vm.state.value.mentionCandidates
+                    .single { it.nodeId == "bob" }
+            assertEquals("Bob", candidate.displayName)
+            assertEquals("Dad", candidate.nickname)
         }
 
     @Test

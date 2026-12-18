@@ -34,6 +34,8 @@ document:
   The call screen now says when nobody in the call has it.
 - Replies from MeshCore One and mc-webui that quote another post now show the quote in a card in the MeshCore
   room, the way Knit replies do. Tap the card to jump to that post when Knit can tell which one it was.
+- You can give someone a nickname from their profile. It replaces their name across Knit on your phone,
+  and Knit never sends it: your mentions and replies still use the name they chose.
 
 ### Fixed
 

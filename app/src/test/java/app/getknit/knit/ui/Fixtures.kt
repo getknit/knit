@@ -128,13 +128,17 @@ fun directoryOf(
     me: String? = "me",
     myName: String = "",
     screen: ShownNames? = null,
-): PeerDirectory =
-    PeerDirectory(
-        peers,
+    // The user's nicknames (ADR 2026-12.ak69): the shown index is built with them, the public one without.
+    nicknames: Map<String, String> = emptyMap(),
+): PeerDirectory {
+    fun index(nicks: Map<String, String>) =
         PeerLabels.index(
             peers.map { it.nodeId to it.name },
             me?.let { it to myName },
             presenter = screen?.person ?: NamePresenter.AS_STORED,
             groupPresenter = screen?.group ?: NamePresenter.AS_STORED,
-        ),
-    )
+            nicknames = nicks,
+        )
+    val public = index(emptyMap())
+    return PeerDirectory(peers, if (nicknames.isEmpty()) public else index(nicknames), public, nicknames)
+}
