@@ -8,7 +8,8 @@
 2. Emulator smoke test for UI/startup (launch, Koin init, screen rendering, no crash) — the app
    runs fine on an emulator, and it can even join the *real* BLE mesh there if you pass a USB Bluetooth
    dongle through to it (see **Real BLE from an emulator** below); its Bluetooth is otherwise a simulation
-   that no physical phone can reach.
+   that no physical phone can reach. Whether Knit leaves Bluetooth usable for other apps on Android 10 and 11
+   needs no dongle: **Good-neighbour check** below.
 3. Two physical phones for discovery → connect → relay and profile/avatar exchange.
 4. **Seeded UI instrumentation suite** (`app/src/androidTest/…/ui/`) for populated-screen rendering across
    devices/API levels — locally on an emulator (`:app:connectedDebugAndroidTest -PseedDemo=true`) or on
@@ -2002,3 +2003,55 @@ logcat and that side's bridge log and btsnoop.
   side's dials fail, which the btsnoop tally tells apart.
 - **`ctl dial-phys 0x01`** limits a dial's initiating PHYs (an experiment knob: 1M-only dials relinked no better).
 
+## Good-neighbour check on virtual air (`scripts/soft-air/`)
+
+Does Knit leave Bluetooth usable for the phone's other apps? GitHub #70: from 2.13.0, blinding's throwaway listeners
+used up Android 10's LE listener slots, which every app's RFCOMM shares, so file sends to a PC and Unified Remote broke
+on the reporter's phones while Knit read Healthy. No JVM test, lab phone or device farm caught it: the leak lives in
+Android 10's own Bluetooth stack, which only Android 10 runs (ADR 2026-12.7fay).
+
+`scripts/soft-air/good-neighbour.sh --api 29|30 --apk app-debug.apk` boots a throwaway emulator (`-wipe-data`) whose
+real AOSP Bluetooth stack runs on virtual air: no dongle and no radio, so it runs anywhere with KVM. The pieces:
+
+- **`soft-air.py`** is a Bumble software controller the emulator's stack talks to over TCP. On the same virtual
+  link a Bumble host plays the NEIGHBOUR: an RFCOMM server (channel 5) standing in for a PC's file receiver.
+- **`java/HciHal.java`** is the HIDL HAL (1.0 on Android 10, whose emulator image ships none; 1.1 on 11, where it
+  replaces the image's), run as `app_process` from `device-setup.sh`. It also writes the HAL's manifest entry and
+  the two feature flags Android 10's image lacks, through bind mounts.
+- **`java/Neighbour.java`** asks from outside Knit's process whether an LE listener, an RFCOMM listener and an
+  RFCOMM connect to the neighbour (256 KiB, acked) still work.
+
+The run checks the neighbour before Knit starts (else the rig failed, exit 2), installs with `-g`, opens the app
+with `demo_route` (no onboarding), confirms through the debug bridge that the mesh runs, waits `--seconds` (120), and
+checks again. It also fails a build whose health reads Healthy with no advert on the air, which is how #70 hid. Exit 0
+when the verdict is the expected one, 1 when not. Logs, logcat, the HAL log and a btsnoop of the emulator's HCI
+(`btmon -r`) land in `build/soft-air/api<N>-<stamp>/`.
+
+- **The positive control proves the check can fail.** `--control churn` opens and closes 30 LE listeners in place
+  of Knit. On 29 the 12th is refused and the neighbour's LE listen and RFCOMM connect fail (the connect in 0 ms, as
+  in the report); on 30 all 30 open and it passes. Run it first when the rig changes.
+- **First results (2026-12-17):** 2.14.0's debug build fails on 29; main with 52bd6dc19 passes on 29 and 30. The
+  leak count and the symptoms match the nRF dongle runs of 2026-12-15 exactly.
+- **What it cannot see:** anything below the HCI (controller firmware) and vendors' changes to the stack. Qualcomm
+  fixed this leak in its own fork in 2019 and broke socket ids another way until 2020 (#70's Android 11 half is
+  still unexplained). Those need the phones.
+- **Bumble's controller needed answers before Android 10 would run on it.** Each is in `soft-air.py` with the
+  symptom it cures and is pinned by `scripts/test_soft_air.py`:
+  - a dual-mode feature set at most three pages long (`controller.cc` aborts on page 3);
+  - Read Encryption Key Size listed as supported (another abort);
+  - an Unknown HCI Command for every command Bumble ignores, vendor ones included (the 2 s command timer otherwise
+    restarts the stack in a loop);
+  - success for the classic set-up writes and vendor capabilities (0xFD53);
+  - a Page Timeout for a page to an absent address (Bumble raises and never answers);
+  - Read Remote Version Information and the other per-link commands. Without them the stack never reads the peer's
+    features and never opens L2CAP, so an RFCOMM connect hangs.
+- **Its Python is hash-pinned and its port is local.** `uv run --locked` installs only `soft-air.py.lock`'s set; CI
+  installs `requirements.txt` with `--require-hashes` into a venv and names it in `KNIT_SOFT_AIR_PYTHON`. The
+  controller listens on 127.0.0.1 only (the emulator's 10.0.2.2 is the host's loopback): Bumble's server takes any
+  number of connections into one stream, so a LAN host could otherwise drive it mid-run.
+- **Where it runs:** its own adb server (5038) and consoles 5602 / 5604, like the pair above, and
+  `Knit_SoftAir_29` / `_30` AVDs it creates on first use (`KNIT_SOFT_AIR_AVD_DIR`; on the workstation,
+  `/media/walter/data/avd`). One run per API level at a time. The emulator gets 3 GB: a wiped Android 10 image
+  compiles everything on its first boot, and in 2 GB lmkd killed Knit in the foreground, which the run reports as
+  a rig failure (the mesh not running), never as a verdict. Don't edit `good-neighbour.sh` while a run is
+  going: bash reads the script as it goes, and the edit lands mid-run as a syntax error.

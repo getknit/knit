@@ -443,7 +443,8 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   advert: ask `airing` for "on the air now". A tag whose open failed goes back unspent. Lock order: the writer's, then
   `servers`; `PsmRotation.listening` is read with no lock, as a rotation holds the monitor through blocking opens.
   Tests: `ListenerPolicyTest`, `KeptListenerTest`, `ListenerWiringTest` (the transport's calls, on its source), `ListenerKeeperTest`,
-  `PsmRotationTest`, `AdvertWriterTest`.
+  `PsmRotationTest`, `AdvertWriterTest`. On the real stack: `scripts/soft-air/good-neighbour.sh --api 29` and `--api 30`
+  with the debug APK (no dongle; testing.md, "Good-neighbour check"), which failed 2.14.0 and passes the fix.
 
 - **When touching `TagNextSends`, `LinkFormNotes`, `LinkSilence.onHeldDial`, `AdvertAliases.stillAnnounced`,
   `LinkFormWaits`, `FramedLink.sendTagNext`, `BleAdmissionPolicy.Verdict.RefuseLegacy` / `RefuseHeld`'s

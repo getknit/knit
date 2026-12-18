@@ -1,0 +1,2 @@
+// Compile-only stub of a hidden platform class for HciHal.java; never dexed (the device has the real one).
+package android.os; public class HwBlob { public HwBlob(int size){} public native int getInt32(long o); public native void copyToInt8Array(long o, byte[] a, int n); public native void putInt32(long o,int v); public native void putBool(long o, boolean v); public native void putInt8Array(long o, byte[] v); public native void putBlob(long o, HwBlob b); public native long handle(); }
