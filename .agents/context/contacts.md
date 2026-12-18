@@ -123,14 +123,16 @@ lines.
   stranger's DM still confirms through the sealed ✓✓. Paired with knit-ios. Regression: `IntroSyncTest`,
   `ContactRequestStoreTest`, `InboundPipelineTest`'s contact-request cases, `RatchetSessionsExportTest`,
   `OneSidedAddLabTest`.
-- **When touching `contacts/ContactRemover`, the profile's Remove contact (`ContactRemoval`),
+- **When touching `contacts/ContactRemover`, `ContactRemovals`, the profile's Remove contact (`ContactRemoval`),
   `SettingsStore.unaccept`, `IntroSync.cancel` / `MeshController.cancelIntro`, `contactStanding` /
   `groupsAcceptedOnlyThrough` in `ui/contacts/ContactUniverse.kt`, or what `MeshManager.onCommonsMember`
   accepts:** READ ADR 2026-09.adgd. A contact is derived, so removal clears our own signals — a group that
   rested on the peer is accepted first, the accept is cleared last, the DM thread goes — and never the peer
   row, the session, custody or the block list; nothing is sent. A group co-member stays a contact (only
-  their own leave shrinks a roster), and a commons member is accepted on first sighting only. Regression:
-  `ContactRemoverTest`, `ContactUniverseTest`, `BlockAndRequestLabTest`.
+  their own leave shrinks a roster), and a commons member is accepted on first sighting only. A removal runs on the
+  application scope, never the profile's, and records its node id in `ContactRemovals` once the writes are done; the
+  app root leaves the deleted DM from that (#415). Regression: `ContactRemoverTest`, `ContactUniverseTest`,
+  `BlockAndRequestLabTest`, `NavPopFromTest`.
 - **When touching `contacts/DirectContacts` (`directContactIds`), `SettingsStore.acceptFromCommons` /
   `commonsAccepts` / `backfillCommonsAccepts`, or which `settings.accept` a new path calls:** READ ADR 2026-11.xp6d
   ("The presence key"). The presence key goes to direct contacts only: the user's own accepts, verified peers and DM

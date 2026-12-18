@@ -41,6 +41,7 @@ import androidx.navigation.navArgument
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.badge.PeerBadges
+import app.getknit.knit.contacts.ContactRemovals
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.di.CALL_SETTINGS_WIRED
@@ -201,6 +202,9 @@ internal object Routes {
 
     const val PROFILE_DETAILS = "profileDetails/{nodeId}"
 
+    /** [PROFILE_DETAILS]'s argument, which [leaveRemoved] reads to tell whose profile is on top. */
+    val profileDetailsArguments = listOf(navArgument("nodeId") { type = NavType.StringType })
+
     fun profileDetails(nodeId: String) = "profileDetails/$nodeId"
 
     const val GROUP_DETAILS = "groupDetails/{groupId}"
@@ -245,6 +249,8 @@ fun KnitApp(startRoute: String? = null) {
     val reviewPrompter = koinInject<ReviewPrompter>()
     val reviewInbox = koinInject<ReviewPromptInbox>()
     val startGate = koinInject<MeshStartGate>()
+    // Removing a contact deletes their DM; this leaves it however far down the stack it is (#415).
+    LeaveRemovedContacts(navController, koinInject<ContactRemovals>())
     val showReviewPrompt by reviewInbox.pending.collectAsStateWithLifecycle()
     // Past onboarding once the radio permissions are granted (demo builds skip the gate). Radios only:
     // notifications and the battery exemption are optional rows on the onboarding permissions page, never a
@@ -609,7 +615,7 @@ fun KnitApp(startRoute: String? = null) {
             }
             composable(
                 route = Routes.PROFILE_DETAILS,
-                arguments = listOf(navArgument("nodeId") { type = NavType.StringType }),
+                arguments = Routes.profileDetailsArguments,
             ) { backStackEntry ->
                 val nodeId = backStackEntry.arguments?.getString("nodeId") ?: return@composable
                 ProfileDetailsScreen(
@@ -635,7 +641,6 @@ fun KnitApp(startRoute: String? = null) {
                     // A shared group opens its details, stacked on this profile — unlike Message, which
                     // replaces it: you came here about the person, and Back should return to them.
                     onOpenGroup = { groupId -> navController.navigateFrom(backStackEntry, Routes.groupDetails(groupId)) },
-                    onRemoved = { navController.leaveRemoved(backStackEntry, nodeId) },
                 )
             }
             composable(
@@ -909,19 +914,37 @@ internal inline fun NavController.ifOnTop(
 }
 
 /**
- * Leaves [entry], the profile of the contact just removed, and every copy of their DM on the stack with whatever was
- * opened over it: removing the contact deleted the DM, and one message typed into what is left would make them a contact
- * again (ADR 2026-09.adgd). With no DM of theirs open, the profile alone goes, and only while it is still on top, so a
- * removal that lands after the user went Back moves nothing.
+ * Leaves the screens of each contact just removed ([ContactRemovals]), whichever screen asked for the removal and whether
+ * or not it is still open (#415). The record is read only while the app is started, so a removal that finished while
+ * it was stopped is acted on when it comes back.
  */
-internal fun NavController.leaveRemoved(
-    entry: NavBackStackEntry,
-    nodeId: String,
+@Composable
+internal fun LeaveRemovedContacts(
+    navController: NavController,
+    removals: ContactRemovals,
 ) {
+    val pending by removals.pending.collectAsStateWithLifecycle()
+    LaunchedEffect(pending) {
+        for (nodeId in pending) {
+            navController.leaveRemoved(nodeId)
+            removals.consume(nodeId)
+        }
+    }
+}
+
+/**
+ * Leaves the screens of [nodeId], a contact just removed: every copy of their DM on the stack, with whatever was opened
+ * over it, since the removal deleted the DM and one message typed into what is left would make them a contact again
+ * (ADR 2026-09.adgd). With no DM of theirs open, their profile goes if it is on top. Any other screen stays, so a
+ * removal that lands after the user went Back from the profile moves nothing but the deleted DM.
+ */
+internal fun NavController.leaveRemoved(nodeId: String) {
     var closed = false
     // The filled-in route matches their DM however it was opened, at a message or not, and no other chat.
     while (popBackStack(Routes.chat(nodeId), inclusive = true)) closed = true
-    if (!closed) popFrom(entry)
+    if (closed) return
+    val top = currentBackStackEntry ?: return
+    if (top.destination.route == Routes.PROFILE_DETAILS && top.arguments?.getString("nodeId") == nodeId) popFrom(top)
 }
 
 /**

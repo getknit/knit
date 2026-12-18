@@ -41,12 +41,16 @@ class ContactRemover(
     // Drops what the peer-update coordinator holds for them (ADR 2026-11.29m7), so an ask of theirs still waiting
     // cannot write its card back into the thread this removal deletes.
     private val forgetUpdates: (String) -> Unit = {},
+    // Told once the writes are done, so the app leaves the deleted DM whichever screen asked (#415). Null in a rig
+    // that wires none.
+    private val removals: ContactRemovals? = null,
 ) {
     /**
      * Removes [nodeId] from contacts. Every step is idempotent and the explicit accept — the signal most often
      * present — is cleared last, so a removal cut short leaves the person a contact, still offered Remove,
      * and a second run finishes it. No transaction: the accepted set is in DataStore and cannot join one,
-     * and every state between two steps is one the rules already allow.
+     * and every state between two steps is one the rules already allow. A caller runs it on the application scope:
+     * the screen that asked can be gone before it finishes (#415).
      */
     suspend fun remove(nodeId: String) {
         val me = identity.nodeId()
@@ -74,6 +78,7 @@ class ContactRemover(
             settings.chatMutes.unmute(nodeId)
             peers.setVerified(nodeId, false)
             settings.unaccept(nodeId)
+            removals?.offer(nodeId)
         }
     }
 }

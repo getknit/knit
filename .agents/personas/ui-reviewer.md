@@ -135,7 +135,8 @@ answer differs from what the code assumes.
    collector of that state. Evidence: 2bd613c52 (#42: a restored draft sent a typing cue and re-stamped its row).
 4. **Work or state with the wrong lifetime.**
    - *Cut off:* a write the user was told is done, launched on `viewModelScope` or a composition's scope, dies when they
-     press Back. It belongs on the application scope. Evidence: e4b46a00d (GitHub #26: the cropped photo was lost).
+     press Back. It belongs on the application scope. Evidence: e4b46a00d (GitHub #26: the cropped photo was lost),
+     #415 (Back right after Remove contact could cancel the removal).
    - *Left running:* a recording, a player, a camera or a location fix that outlives its screen, Home or the lock
      screen. Evidence: fa4f3f8e9 (a voice note recorded on, for up to five minutes, after its chat was left).
    - *Forgotten or repeated:* `remember` loses an open dialog or typed text on rotation, and an activity recreated on an

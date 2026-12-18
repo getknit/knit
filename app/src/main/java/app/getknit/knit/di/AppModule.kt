@@ -14,6 +14,7 @@ import app.getknit.knit.badge.BadgeKeys
 import app.getknit.knit.badge.PeerBadges
 import app.getknit.knit.contacts.ContactCards
 import app.getknit.knit.contacts.ContactImporter
+import app.getknit.knit.contacts.ContactRemovals
 import app.getknit.knit.contacts.ContactRemover
 import app.getknit.knit.contacts.DirectContacts
 import app.getknit.knit.crash.CrashReports
@@ -288,10 +289,20 @@ val appModule =
         single { ContactCards(get(), get(), get<MessageCrypto>()::signRaw, home = get<HomeStore>().home) }
         single { ContactImporter(get(), get(), get(), get(), BuildConfig.INTERNET_PLANE) }
         // Its inverse: clears our own contact signals locally, tells no one (ADR 2026-09.adgd).
+        single { ContactRemovals() }
         single {
-            ContactRemover(get(), get(), get(), get(), get(), get(), get(), get()) { id ->
-                if (BuildConfig.PEER_UPDATE) get<PeerUpdates>().forget(id)
-            }
+            ContactRemover(
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                forgetUpdates = { id -> if (BuildConfig.PEER_UPDATE) get<PeerUpdates>().forget(id) },
+                removals = get(),
+            )
         }
         // Relay invites (docs/RELAY_INVITE.md): the link handoff inbox and the one apply sequence both doors
         // share. The commons store rides only while `BuildConfig.COMMONS` is on — null is the wx8e seam.

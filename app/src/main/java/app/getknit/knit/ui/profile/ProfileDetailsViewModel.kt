@@ -42,6 +42,7 @@ import app.getknit.knit.ui.contacts.ContactStanding
 import app.getknit.knit.ui.contacts.contactStanding
 import app.getknit.knit.ui.contacts.observeContactSignals
 import app.getknit.knit.ui.reachOf
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -196,6 +197,9 @@ class ProfileDetailsViewModel(
     identity: Identity,
     messages: MessageRepository,
     private val remover: ContactRemover,
+    // The application scope, for the removal: on [viewModelScope], a Back pressed right after the confirmation could
+    // cancel it before its first write, and the person stayed a contact with nothing said (#415).
+    private val appScope: CoroutineScope,
     // The per-spool status flow, not the repository that produces it: the production flow is an infinite
     // poller, and under a test's virtual clock its `delay` is instant, so a test driving this VM with
     // `advanceUntilIdle()` could never reach idle. Taking the flow lets a test supply a finite one.
@@ -219,11 +223,6 @@ class ProfileDetailsViewModel(
     // Our node id alone, resolved on the main dispatcher (as the contacts picker resolves it) rather than
     // with [me]'s key bundle on IO: the contact standing keys on it, and nothing about it needs the bundle.
     private val myNodeId = MutableStateFlow<String?>(null)
-
-    private val _removed = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-
-    /** Emits once a [removeContact] has finished writing, so the screen can close. */
-    val removed: SharedFlow<Unit> = _removed.asSharedFlow()
 
     private val _events = MutableSharedFlow<Int>(extraBufferCapacity = 1)
 
@@ -455,13 +454,11 @@ class ProfileDetailsViewModel(
 
     /**
      * Removes this peer from contacts (`ContactRemover`, ADR 2026-09.adgd): our accept, their verification, the
-     * DM thread and a pending intro go; nothing is sent. [removed] fires once the writes are done.
+     * DM thread and a pending intro go; nothing is sent. It runs on [appScope], so leaving the profile does not cut it
+     * short, and the app root, not this screen, leaves the deleted DM once it is done (`ContactRemovals`, #415).
      */
     fun removeContact() {
-        viewModelScope.launch {
-            remover.remove(nodeId)
-            _removed.tryEmit(Unit)
-        }
+        appScope.launch { remover.remove(nodeId) }
     }
 
     /** Marks this peer's pinned key as verified out of band (safety numbers matched / QR scanned). */

@@ -129,7 +129,7 @@ private const val NAMED_GROUPS_MAX = 3
  * (experimental),
  * and Remove contact and Block/Unblock in the overflow menu.
  * Reached by tapping a peer's avatar in a chat, or a sender's avatar in the Message Requests inbox.
- * [onRemoved] runs once a confirmed removal has finished writing — the DM it deleted may be the screen below.
+ * A confirmed removal is left to the app root, which closes this profile and the DM it deleted (`ContactRemovals`).
  */
 @Composable
 fun ProfileDetailsScreen(
@@ -137,16 +137,12 @@ fun ProfileDetailsScreen(
     onBack: () -> Unit,
     onMessage: (nodeId: String) -> Unit,
     onOpenGroup: (groupId: String) -> Unit,
-    onRemoved: () -> Unit,
     viewModel: ProfileDetailsViewModel = koinViewModel { parametersOf(nodeId) },
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val scanResult by viewModel.scanResult.collectAsStateWithLifecycle()
     val mutedUntil by viewModel.mutedUntil.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
-
-    // Outside the scanner branch below, so a removal that lands while the scanner is up still closes.
-    LaunchedEffect(Unit) { viewModel.removed.collect { onRemoved() } }
 
     val resources = LocalResources.current
     LaunchedEffect(Unit) { viewModel.events.collect { snackbarHostState.showSnackbar(resources.getString(it)) } }

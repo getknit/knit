@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 
@@ -65,7 +66,9 @@ class ContactRemoverTest {
         coEvery { peers.verifiedNodeIds() } returns listOf(RIVER)
     }
 
-    private fun remover() = ContactRemover(settings, peers, messages, groups, drafts, mesh, notifier, identity, forgetUpdates)
+    private val removals = ContactRemovals()
+
+    private fun remover() = ContactRemover(settings, peers, messages, groups, drafts, mesh, notifier, identity, forgetUpdates, removals)
 
     @Test
     fun clearsEveryOwnSignalAfterPinningTheGroupAndTheAcceptLast() =
@@ -133,6 +136,38 @@ class ContactRemoverTest {
             coVerify(exactly = 0) { messages.deleteByConversation(any()) }
             coVerify(exactly = 0) { peers.setVerified(any(), any()) }
             confirmVerified(mesh)
+            assertEquals(emptySet<String>(), removals.pending.value)
+        }
+
+    /** The app leaves the deleted DM on this record (#415), so it is made only once every write has landed. */
+    @Test
+    fun theRemovalIsRecordedOnlyOnceItsLastWriteIsDone() =
+        runTest {
+            var recordedBeforeTheAcceptWent: Set<String>? = null
+            coEvery { settings.unaccept(RIVER) } coAnswers {
+                recordedBeforeTheAcceptWent = removals.pending.value
+                mockk(relaxed = true)
+            }
+
+            remover().remove(RIVER)
+
+            assertEquals(emptySet<String>(), recordedBeforeTheAcceptWent)
+            assertEquals(setOf(RIVER), removals.pending.value)
+        }
+
+    @Test
+    fun aRemovalCutShortBeforeItsWritesIsNotRecorded() =
+        runTest {
+            val gate = CompletableDeferred<List<String>>()
+            coEvery { peers.verifiedNodeIds() } coAnswers { gate.await() }
+
+            val job = launch { remover().remove(RIVER) }
+            runCurrent()
+            job.cancel() // cancelled during the reads: nothing was written, so there is nothing to leave
+            advanceUntilIdle()
+
+            coVerify(exactly = 0) { settings.unaccept(any()) }
+            assertEquals(emptySet<String>(), removals.pending.value)
         }
 
     @Test
@@ -149,6 +184,7 @@ class ContactRemoverTest {
 
             coVerify { messages.deleteByConversation(RIVER) }
             coVerify { settings.unaccept(RIVER) }
+            assertEquals(setOf(RIVER), removals.pending.value)
         }
 
     private companion object {

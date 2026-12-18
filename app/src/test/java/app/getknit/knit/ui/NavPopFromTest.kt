@@ -16,6 +16,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.getknit.knit.contacts.ContactRemovals
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -25,7 +26,9 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * A screen's Back pops only its own entry (GitHub #55). The screen leaving stays drawn and tappable through its exit
  * transition, so a second tap there must not pop the chat list under it, while a tap on a screen still arriving must
- * still leave. Removing a contact ([leaveRemoved]) also closes the DM it deleted, wherever that is on the stack.
+ * still leave. Removing a contact ([leaveRemoved]) also closes the DM it deleted, wherever that is on the stack, and
+ * [LeaveRemovedContacts] does it from the app root once the removal is done, whether or not the profile is still open
+ * (#415).
  * Opening a screen ([navigateFrom]) is held to the same check: a second tap before the chat is drawn over the picker or
  * the list, or an event that lands after the user left, must not open a chat again (#416).
  */
@@ -38,11 +41,13 @@ class NavPopFromTest {
 
     private lateinit var nav: NavHostController
     private val entries = mutableMapOf<String, NavBackStackEntry>()
+    private val removals = ContactRemovals()
 
     private fun setHost() {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             nav = rememberNavController()
+            LeaveRemovedContacts(nav, removals)
             NavHost(
                 navController = nav,
                 startDestination = LIST,
@@ -66,8 +71,14 @@ class NavPopFromTest {
                     }
                 }
                 for (route in listOf(Routes.CHAT, Routes.MESSAGE_DETAILS, Routes.PROFILE_DETAILS)) {
-                    // The app's own arguments: which chat a pop takes depends on their being declared.
-                    composable(route, arguments = if (route == Routes.CHAT) Routes.chatArguments else emptyList()) { entry ->
+                    // The app's own arguments: which chat a pop takes, and whose profile is on top, depend on them.
+                    val arguments =
+                        when (route) {
+                            Routes.CHAT -> Routes.chatArguments
+                            Routes.PROFILE_DETAILS -> Routes.profileDetailsArguments
+                            else -> emptyList()
+                        }
+                    composable(route, arguments = arguments) { entry ->
                         entries[route] = entry
                         Text(route)
                     }
@@ -170,9 +181,12 @@ class NavPopFromTest {
     }
 
     /** Opens [steps] one after another over the list, the last of them the profile of [PEER]. */
-    private fun openProfileOver(vararg steps: String): NavBackStackEntry {
+    private fun openProfileOver(vararg steps: String): NavBackStackEntry = openOver(*steps, Routes.profileDetails(PEER))
+
+    /** Opens [steps] one after another over the list; returns the last profile among them. */
+    private fun openOver(vararg steps: String): NavBackStackEntry {
         setHost()
-        for (step in steps.toList() + Routes.profileDetails(PEER)) {
+        for (step in steps) {
             compose.runOnUiThread { nav.navigate(step) }
             settle()
         }
@@ -181,9 +195,9 @@ class NavPopFromTest {
 
     @Test
     fun removingAContactClosesTheirDeletedDmToo() {
-        val profile = openProfileOver(Routes.chat(PEER))
+        openProfileOver(Routes.chat(PEER))
 
-        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
         settle()
 
         assertEquals(listOf(LIST), routes())
@@ -191,9 +205,9 @@ class NavPopFromTest {
 
     @Test
     fun theirDmClosesFromUnderAMessagesDetailsToo() {
-        val profile = openProfileOver(Routes.chat(PEER), Routes.messageDetails("m1"))
+        openProfileOver(Routes.chat(PEER), Routes.messageDetails("m1"))
 
-        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
         settle()
 
         assertEquals(listOf(LIST), routes())
@@ -201,9 +215,9 @@ class NavPopFromTest {
 
     @Test
     fun theirDmClosesFromUnderAnotherChatToo() {
-        val profile = openProfileOver(Routes.chat(PEER), Routes.chat(GROUP))
+        openProfileOver(Routes.chat(PEER), Routes.chat(GROUP))
 
-        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
         settle()
 
         assertEquals(listOf(LIST), routes())
@@ -211,9 +225,9 @@ class NavPopFromTest {
 
     @Test
     fun everyCopyOfTheirDmCloses() {
-        val profile = openProfileOver(Routes.chat(PEER, "m1"), Routes.messageDetails("m1"), Routes.chat(PEER))
+        openProfileOver(Routes.chat(PEER, "m1"), Routes.messageDetails("m1"), Routes.chat(PEER))
 
-        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
         settle()
 
         assertEquals(listOf(LIST), routes())
@@ -221,9 +235,9 @@ class NavPopFromTest {
 
     @Test
     fun removingAContactFromAnotherThreadReturnsToIt() {
-        val profile = openProfileOver(Routes.chat(GROUP))
+        openProfileOver(Routes.chat(GROUP))
 
-        compose.runOnUiThread { nav.leaveRemoved(profile, PEER) }
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
         settle()
 
         assertEquals(listOf(LIST, Routes.CHAT), routes())
@@ -235,7 +249,7 @@ class NavPopFromTest {
 
         compose.runOnUiThread {
             nav.popFrom(profile)
-            nav.leaveRemoved(profile, PEER)
+            nav.leaveRemoved(PEER)
         }
         settle()
 
@@ -248,15 +262,83 @@ class NavPopFromTest {
 
         compose.runOnUiThread {
             nav.popFrom(profile)
-            nav.leaveRemoved(profile, PEER)
+            nav.leaveRemoved(PEER)
         }
         settle()
 
         assertEquals(listOf(LIST, Routes.CHAT), routes())
     }
 
+    @Test
+    fun anotherPersonsProfileOnTopStays() {
+        openOver(Routes.chat(GROUP), Routes.profileDetails(OTHER))
+
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT, Routes.PROFILE_DETAILS), routes())
+    }
+
+    @Test
+    fun aScreenOpenedOverTheirProfileStays() {
+        openOver(Routes.chat(GROUP), Routes.profileDetails(PEER), SETTINGS)
+
+        compose.runOnUiThread { nav.leaveRemoved(PEER) }
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT, Routes.PROFILE_DETAILS, SETTINGS), routes())
+    }
+
+    // --- From the app root, once the removal is done (#415) ---
+
+    @Test
+    fun aRemovalDoneWhileTheProfileIsOpenClosesItAndTheirDm() {
+        openProfileOver(Routes.chat(PEER))
+
+        removals.offer(PEER)
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+        assertEquals(emptySet<String>(), removals.pending.value)
+    }
+
+    @Test
+    fun aRemovalDoneAfterBackStillClosesTheDmTheUserWentBackTo() {
+        val profile = openProfileOver(Routes.chat(PEER))
+        compose.runOnUiThread { nav.popFrom(profile) }
+        settle()
+
+        removals.offer(PEER)
+        settle()
+
+        assertEquals(listOf(LIST), routes())
+    }
+
+    @Test
+    fun aRemovalDoneAfterBackLeavesAnyOtherScreenAlone() {
+        val profile = openProfileOver(Routes.chat(GROUP))
+        compose.runOnUiThread { nav.popFrom(profile) }
+        settle()
+
+        removals.offer(PEER)
+        settle()
+
+        assertEquals(listOf(LIST, Routes.CHAT), routes())
+        assertEquals(emptySet<String>(), removals.pending.value)
+    }
+
+    @Test
+    fun aRemovalRecordedBeforeTheAppIsDrawnIsReadOnTheFirstDraw() {
+        removals.offer(PEER)
+
+        setHost()
+
+        assertEquals(emptySet<String>(), removals.pending.value)
+    }
+
     private companion object {
         const val PEER = "peer1"
+        const val OTHER = "peer2"
         const val GROUP = "g-1"
         const val LIST = "list"
         const val CHAT = "chat"

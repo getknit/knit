@@ -46,8 +46,10 @@ Paths are under `ui/`.
   `navigate`:** a screen leaving stays drawn and takes taps through its exit transition, and its effects keep collecting
   (GitHub #55). A pop names the entry it means: `popFrom(entry)`, or `ifOnTop(entry) { … }` when there is more to do,
   including for an event the screen answers (saved, removed). The screen a pop leaves the user on must still exist:
-  `leaveRemoved` closes every copy of a removed contact's deleted DM (ADR 2026-09.adgd). It pops by a filled-in route,
-  which matches on an argument only where the destination declares it: `Routes.chatArguments`. detekt's
+  `leaveRemoved` closes every copy of a removed contact's deleted DM (ADR 2026-09.adgd), from the app root
+  (`LeaveRemovedContacts`) on `ContactRemovals`, a state the removal sets when its writes are done, since the profile
+  that asked may already be gone (#415). It pops by a filled-in route, which matches on an argument only where the
+  destination declares it: `Routes.chatArguments`, `Routes.profileDetailsArguments`. detekt's
   `BarePopBackStack` fails any other no-argument `popBackStack()`; one that names its route is safe. A screen opens the
   next one through `navigateFrom(entry, route)` (#416). It takes taps until that one is laid out over it, 20 to 50 ms on
   an emulator, and a second tap in that window stacked one chat twice; later, the tap lands on the new screen. detekt's

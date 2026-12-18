@@ -61,7 +61,9 @@ purges its members, so rejoining makes them contacts again.
 The profile offers Remove only while the person is a contact by the same rule (`contactStanding`, pinned to
 agree with `contactIds` over every signal combination in `ContactUniverseTest`), never for ourselves and
 never until our own id resolves. When the profile sits on that person's DM — the thread the removal just
-deleted — closing it pops past the chat too, as Leave does for a left group (`KnitApp.leaveRemoved`).
+deleted — closing it pops past the chat too, as Leave does for a left group (`KnitApp.leaveRemoved`). The removal
+runs on the application scope and the app root does the closing, from `ContactRemovals`, so a Back pressed during
+the removal neither cuts it short nor leaves the user in the deleted chat (#415).
 
 **What is never touched**, and why each is the obvious alternative that does not work:
 

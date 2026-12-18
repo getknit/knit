@@ -305,6 +305,7 @@ val uiModule =
                 get(),
                 get(),
                 get(),
+                get<CoroutineScope>(),
                 get<RelayStatusRepository>().statuses,
                 androidContext(),
                 calls = if (CALLS_WIRED) get<CallManager>() else null,

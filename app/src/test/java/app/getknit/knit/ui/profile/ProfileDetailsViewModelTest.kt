@@ -3,6 +3,9 @@
 package app.getknit.knit.ui.profile
 
 import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import app.getknit.knit.R
 import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
@@ -36,6 +39,7 @@ import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +49,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -118,6 +123,7 @@ class ProfileDetailsViewModelTest {
     private fun vm(
         calls: CallManager? = null,
         pins: PinRepository? = null,
+        appScope: CoroutineScope = CoroutineScope(UnconfinedTestDispatcher()),
     ) = ProfileDetailsViewModel(
         nodeId,
         peers,
@@ -128,6 +134,7 @@ class ProfileDetailsViewModelTest {
         identity,
         messages,
         remover,
+        appScope,
         spoolsFlow,
         context,
         clock = { NOW },
@@ -624,22 +631,37 @@ class ProfileDetailsViewModelTest {
             assertEquals(ContactRemoval.NotOffered, vm.state.value.removal)
         }
 
+    /**
+     * #415: Back pressed right after the confirmation cleared the ViewModel, and with it a removal still reading, so
+     * the person stayed a contact. The removal runs on the application scope now and finishes however soon the
+     * profile goes.
+     */
     @Test
-    fun removedFiresOnlyOnceTheRemoverHasFinished() =
+    fun aRemovalFinishesWhenTheProfileIsLeftPartWay() =
         runTest {
-            val gate = CompletableDeferred<Unit>()
-            coEvery { remover.remove(nodeId) } coAnswers { gate.await() }
-            val vm = collecting()
-            var fired = 0
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.removed.collect { fired++ } }
+            val reading = CompletableDeferred<Unit>()
+            var finished = false
+            coEvery { remover.remove(nodeId) } coAnswers {
+                reading.await()
+                finished = true
+            }
+            val store = ViewModelStore()
+            val vm =
+                ViewModelProvider.create(
+                    store,
+                    object : ViewModelProvider.Factory {
+                        @Suppress("UNCHECKED_CAST")
+                        override fun <T : ViewModel> create(modelClass: Class<T>): T = vm(appScope = this@runTest) as T
+                    },
+                )[ProfileDetailsViewModel::class]
 
             vm.removeContact()
+            runCurrent()
+            store.clear() // Back: the profile is gone while the removal still reads
+            reading.complete(Unit)
             advanceUntilIdle()
-            assertEquals("still writing", 0, fired)
 
-            gate.complete(Unit)
-            advanceUntilIdle()
-            assertEquals(1, fired)
+            assertTrue("the removal was cut short with its screen", finished)
             coVerify(exactly = 1) { remover.remove(nodeId) }
         }
 
