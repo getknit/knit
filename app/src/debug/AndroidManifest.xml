@@ -118,6 +118,7 @@
                 <action android:name="app.getknit.knit.debug.UPDATE" />
                 <action android:name="app.getknit.knit.debug.FIELDLOG" />
                 <action android:name="app.getknit.knit.debug.CONTACT" />
+                <action android:name="app.getknit.knit.debug.FACE" />
             </intent-filter>
         </receiver>
     </application>

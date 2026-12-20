@@ -119,7 +119,8 @@ Extras and reply fields: the action's bullet in `.agents/context/debug-bridge.md
   `-Ptranslate=true` builds only), `USBCTL` (the USB control spike's switch: knit-cli over Android Open Accessory),
   `UPDATE` (peer updates: the state, and the chat's Ask, Send, Not now and Install).
 - **Identity, crypto, data:** `INTRO` (contact cards), `CONTACT` (a peer's contact standing; Accept, Decline, Block,
-  Unblock, Remove, Verify), `RATCHET`, `BACKUP`.
+  Unblock, Remove, Verify), `FACE` (the user's own photo for a peer: state, set, clear, and the ask that probes it never
+  leaves the phone), `RATCHET`, `BACKUP`.
 - **Diagnostics:** `FIELDLOG` (the field log's switch, a filtered tail, and an export to pull for `scripts/fieldlog.py`).
 - **Fault injection and trials:** `NANFAIL`, `NANSTORM`, `NANREFUSE`, `NANICM`, `NANDIAL`, `NANINIT`,
   `NANMSG`, `NANDORM` (Wi-Fi Aware dormancy: hold awake, force dormant, the duty interval), `MODEL`. Each has a negative control in its bullet; run it too.

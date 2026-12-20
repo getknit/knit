@@ -496,6 +496,8 @@ import java.util.Locale
  * - [ACTION_UPDATE] — peer updates (ADR 2026-11.29m7, [UpdateBridge]): the state, and the chat's Ask, Send, Not now and
  *   Install by `--es op`.
  * - [ACTION_FIELDLOG] — the field log (ADR 2026-10.a239, [FieldLogBridge]): its switch, a filtered tail, an export to pull.
+ * - [ACTION_FACE] — the photo the user gives a peer on this phone (ADR 2026-12.zffz): state, set, clear, and the ask that
+ *   probes it never leaves the phone (`FaceBridge`)
  * - [ACTION_CONTACT] — a peer's contact standing, and Accept, Decline, Block, Unblock, Remove and Verify by `--es op`
  *   ([ContactBridge]).
  *
@@ -657,6 +659,10 @@ class DebugBridgeReceiver :
 
                         ACTION_CONTACT -> {
                             ContactBridge.handle(intent)
+                        }
+
+                        ACTION_FACE -> {
+                            FaceBridge.handle(intent)
                         }
 
                         ACTION_DEMOCALL -> {
@@ -6014,6 +6020,7 @@ class DebugBridgeReceiver :
         const val ACTION_UPDATE = "app.getknit.knit.debug.UPDATE"
         const val ACTION_FIELDLOG = "app.getknit.knit.debug.FIELDLOG"
         const val ACTION_CONTACT = "app.getknit.knit.debug.CONTACT"
+        const val ACTION_FACE = "app.getknit.knit.debug.FACE"
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_MINUTES = "minutes"

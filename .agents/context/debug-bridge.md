@@ -882,6 +882,21 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   cache/fieldlog/bridge-export.log > p7.log`); feed those to `scripts/fieldlog.py summary` or `pair`. Turn it `on` on
   every phone before the trial starts: nothing is recorded while it is off. Never map a pseudonym back to a node id in a
   note that leaves the workstation.
+- `…debug.FACE` — **the photo the user gives a peer on this phone** (ADR 2026-12.zffz; `debug/FaceBridge.kt`) and the
+  probe that it never leaves it. `--es op state` (the default) `--es peer <nodeId>` replies `local`, `theirs` and, for
+  a local photo, `inBlobs` and `servable` (both must read false) and `bytes`; the hash only with `--ez reveal true`,
+  for a trial that hands it to another phone. `set --es peer <id> --es path <file in app storage>` is the profile's
+  Add photo with the picture centre-cropped (stage the file as for `SENDIMG`); `clear` its Remove photo. `ask --es
+  peer <holderId> --es hash <hash> [--ei waitMs <ms>]` (5 s default, 8 s cap: a receiver's time) wants the hash as a
+  tap would, naming the holder (`MeshManager.debugWantBlob`), and replies `held` when the bytes reach `blobs` or the
+  wait ends; a hash already held is an `error`. `held --es hash <hash>` reads it again, for a wait longer than a
+  broadcast may take. Asking for another phone's local hash must answer `held: false`; the negative control's positive
+  twin is a hash that phone holds in `blobs` and this one dropped (a sent picture deleted here with `DELETE`). The ask
+  is a want of our own with no row and no deadline, like a tap on a group's picture: it lasts until the 30-min fetch
+  sweep or a restart, and each neighbour asked for a hash it lacks wants it too (the pull-through echo, #278), so read
+  `wantedBlobs` and the `blob ask` lines as clean only after that. A control fetched with no row naming it sits in
+  `blobs` as an orphan, servable, until the next mesh start (`deleteOrphans`): PAUSE/RESUME after it, or pick a hash
+  one of the asker's own rows names.
 - `…debug.CONTACT` — **who a peer is to this phone**, and the person's own contact actions (ADR 010, ADR 2026-09.adgd,
   `context/contacts.md`; `debug/ContactBridge.kt`), each the call its screen makes; none sends anything. `--es op state`
   (the default) with `--es peer <nodeId>` replies `standing`: `known` (a peer row), `name`, `accepted`,

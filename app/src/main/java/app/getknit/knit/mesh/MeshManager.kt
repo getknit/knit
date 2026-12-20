@@ -8585,6 +8585,20 @@ class MeshManager(
         router.debugDeaf = if (prefixes.isEmpty()) null else { _, from -> prefixes.any { from.startsWith(it) } }
     }
 
+    /**
+     * Debug builds only (a bridge trial, `…debug.FACE --es op ask`): wants [hash] as a tap on an attachment would, naming
+     * [holder] as the one we know holds it, so the exchange queries and asks the neighbours it would for a real want.
+     * The leak probe of ADR 2026-12.zffz: a hash only another phone's `peer_local_photos` holds must never arrive.
+     */
+    internal suspend fun debugWantBlob(
+        hash: String,
+        holder: String,
+    ) {
+        if (!BuildConfig.DEBUG) return
+        blobExchange.want(hash, author = holder, approved = true)
+        transport.expectBulkTransfer(holder)
+    }
+
     /** This phone's identity signature over a lane handshake's [transcript] (ADR 2026-12.fc65). */
     fun laneSign(transcript: ByteArray): ByteArray = messageCrypto.signRaw(transcript)
 
