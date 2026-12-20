@@ -134,6 +134,23 @@ plan. Its one component, `app`, reads `app/src/main/res/values/strings.xml` as t
   `strings.xml` directly, so they neither overwrite a reviewer's work nor conflict with Weblate's pending commit.
   Anything that changes Weblate's state (commit, push, pull, lock, upload) is confirmed with the maintainer first.
 
+## Google Play's translations stay off
+
+Play Console's app-string translation service was on from at least 2.12.0 until the maintainer turned it off on
+2026-12-20. Play added its own full string set for `en`, `fi`, `nl`, `pt`, `sv` and `tr` to the language splits it
+generates. Those strings were keyed by resource name and never refreshed when our English changed. The injected
+`(en)` set wins over `values/` on every English device, and `(pt)` wins on every Portuguese device outside Brazil.
+One of its stale strings, `notif_summary`, still read `%1$d messages in %2$d chats`, so `MessageNotifier.postSummary`
+crashed with `IllegalFormatConversionException` in 2.14.0 (Play vitals, Pixel 10 Pro XL, 2026-12-19). Another,
+`add_contact_relay_hint`, still had a `%2$s` that we no longer pass.
+
+- Keep the service off. Every translation goes through Weblate and `translation-check.py`.
+- Our AAB never shows this: `aapt2 dump resources` on the release bundle is clean. To see what Play delivers, list
+  `gpc generated-apks list <versionCode>` and download a `config.<lang>` split through the API's
+  `generatedApks…:download?alt=media` (gpc's own `download` writes an empty file), then dump it. A split that holds
+  only AndroidX's ~31 resources is normal. One that holds our `string/` names in a language we don't ship means Play
+  is translating again.
+
 ## Writing a string
 
 - Every word the user reads or hears is a string resource: text, a `contentDescription`, a semantics label, a
