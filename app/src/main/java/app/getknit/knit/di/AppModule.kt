@@ -364,6 +364,7 @@ val appModule =
         single { get<KnitDatabase>().messageDao() }
         single { get<KnitDatabase>().peerDao() }
         single { get<KnitDatabase>().peerNicknameDao() }
+        single { get<KnitDatabase>().peerLocalPhotoDao() }
         single { get<KnitDatabase>().reactionDao() }
         single { get<KnitDatabase>().pinDao() }
         single { get<KnitDatabase>().blobDao() }
@@ -415,6 +416,7 @@ val appModule =
                 changes = get(),
                 shown = get(),
                 nicknames = get(),
+                localPhotos = get(),
             )
         }
         // Crash reports. The capture-side CrashStore is built by hand in KnitApplication.onCreate BEFORE

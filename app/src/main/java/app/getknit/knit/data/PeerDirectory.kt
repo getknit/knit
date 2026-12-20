@@ -20,6 +20,11 @@ data class PeerDirectory(
     val publicLabels: PeerLabelIndex = labels,
     /** The user's own names for peers, by node id: on this phone's surfaces only, never on the wire. */
     val nicknames: Map<String, String> = emptyMap(),
+    /**
+     * The hash of the user's own photo for a peer, by node id (ADR 2026-12.zffz): on this phone's surfaces only, never on
+     * the wire. Its bytes are in `peer_local_photos`, never in `blobs`.
+     */
+    val localFaces: Map<String, String> = emptyMap(),
 ) {
     /** The peer rows by node id — the `peersByNode` map every ViewModel used to build itself. */
     val byNode: Map<String, PeerEntity> by lazy { peers.associateBy { it.nodeId } }
@@ -45,6 +50,19 @@ data class PeerDirectory(
         val row = byNode[nodeId]
         return if (row != null) publicLabels.labelFor(nodeId, row.name) else publicLabels.labelFor(nodeId)
     }
+
+    /**
+     * The hash of the face [nodeId] wears on this phone: the user's photo for them (ADR 2026-12.zffz), else the photo they
+     * advertised and this phone holds ([PeerEntity.avatarHash]). What every avatar here draws; the image loader finds
+     * either. Never the source of a hash that acts on the blob plane or leaves the phone: that is [publicFaceHash].
+     */
+    fun faceHash(nodeId: String): String? = localFaces[nodeId] ?: byNode[nodeId]?.avatarHash
+
+    /** The photo [nodeId] wears for everyone else: their own, held and screened, never the user's local one. */
+    fun publicFaceHash(nodeId: String): String? = byNode[nodeId]?.avatarHash
+
+    /** Whether the user gave [nodeId] a photo of their own. */
+    fun hasLocalFace(nodeId: String): Boolean = nodeId in localFaces
 
     /** The user's nickname for [nodeId], or null when it has none. */
     fun nickname(nodeId: String): String? = nicknames[nodeId]

@@ -6,6 +6,7 @@ import app.getknit.knit.ui.profile.BadgeSheetContentPreview
 import app.getknit.knit.ui.profile.NicknameDialogPreview
 import app.getknit.knit.ui.profile.NicknameDialogSetPreview
 import app.getknit.knit.ui.profile.OpenToChatRowPreview
+import app.getknit.knit.ui.profile.ProfileDetailsPhotoMenuPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenBlockedPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenIndirectPreview
 import app.getknit.knit.ui.profile.ProfileDetailsScreenNicknamePreview
@@ -65,6 +66,11 @@ fun ProfileDetailsScreenNoKey() = ProfileDetailsScreenNoKeyPreview()
 @ScreenShots
 @Composable
 fun ProfileDetailsScreenNickname() = ProfileDetailsScreenNicknamePreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ProfileDetailsPhotoMenu() = ProfileDetailsPhotoMenuPreview()
 
 @PreviewTest
 @ScreenShots

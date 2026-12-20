@@ -17,6 +17,7 @@ import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -147,6 +148,39 @@ class OfferedConversationsTest {
             assertEquals("a decided photo is not a shown one (ADR 2026-09.nxcq)", 2, changes.size)
 
             groupsFlow.value = groupsFlow.value.map { it.copy(name = "Crag rats") }
+            runCurrent()
+            assertEquals(3, changes.size)
+        }
+
+    // ADR 2026-12.zffz: a shortcut wears the user's own photo for its peer, so setting or clearing one refreshes it.
+    @Test
+    fun theWatchWakesForTheUsersOwnPhotoOfAWatchedPeerOnly() =
+        runTest(StandardTestDispatcher(dispatcher.scheduler)) {
+            val dao = store.db.peerDao()
+            dao.upsert(peer("sam", "Sam"))
+            val realPeers = PeerRepository(dao, settings, identity, localPhotos = store.db.peerLocalPhotoDao())
+            every { groups.observeGroups(any<Set<String>>()) } returns flowOf(emptyList())
+            val offered =
+                OfferedConversations(context, store.repo, realPeers, groups, settings, identity, MutableStateFlow(LoraFacts()), null)
+            val changes = mutableListOf<Unit>()
+            backgroundScope.launch {
+                offered
+                    .changes(
+                        ShortcutWatch(peerIds = setOf("sam"), groupIds = emptySet()),
+                    ).collect { changes += it }
+            }
+            runCurrent()
+            assertEquals(1, changes.size)
+
+            realPeers.setLocalPhoto("river", "unwatched", byteArrayOf(1))
+            runCurrent()
+            assertEquals("a peer with no shortcut is not a face", 1, changes.size)
+
+            realPeers.setLocalPhoto("sam", "mine", byteArrayOf(2))
+            runCurrent()
+            assertEquals(2, changes.size)
+
+            realPeers.clearLocalPhoto("sam")
             runCurrent()
             assertEquals(3, changes.size)
         }

@@ -116,7 +116,7 @@ class GroupDetailsViewModel(
                     GroupMemberRow(
                         nodeId = id,
                         displayName = label.text,
-                        avatarHash = peersByNode[id]?.avatarHash,
+                        avatarHash = directory.faceHash(id),
                         online = id in onlineIds,
                         isSelf = id == myId,
                         discriminator = label.discriminator,

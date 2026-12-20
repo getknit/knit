@@ -132,17 +132,26 @@ lines.
   labels its id whatever name a caller passes, is never hidden by Content filtering, clashes like any name, outlives
   the peer row, anchors the peer against the fade, and goes with a contact removal but not a block. Regression:
   `PeerLabelsTest`'s and `PeerRepositoryTest`'s nickname cases, `ChatViewModelTest.aNicknamedSender…`.
+- **When touching a peer's local photo — `PeerLocalPhotoEntity` / `PeerLocalPhotoDao` (`peer_local_photos`, DB v47),
+  `PeerRepository.setLocalPhoto` / `clearLocalPhoto` / `observeLocalPhotos` / `faceHash` / `faceBytes`,
+  `PeerDirectory.faceHash` / `publicFaceHash` / `localFaces`, `AvatarStore.encodeLocalFace`, `BlobFetcher`'s local
+  fallback, or a renderer that reads a peer's `avatarHash`:** READ ADR 2026-12.zffz. The photo never leaves the phone:
+  its bytes are never in `blobs` (whatever `blobs` holds is served to any asker and swept), so a want, a serve, a
+  delete, custody or anything sent reads `publicFaceHash` or the row. Every face this phone draws reads `faceHash` (or
+  `faceBytes` for a notification, a shortcut, a call notification); `byNode[id]?.avatarHash` in a renderer skips it. It
+  is not screened, outlives the peer row, anchors the peer against the fade, and goes with a contact removal but not a
+  block. Regression: `PeerRepositoryTest`'s and `ConversationFacesTest`'s local photo cases,
+  `PeerBoundDecoderTest.aLocalPhotoDrawsByItsHashButNeverForAnEncryptedAttachment`.
 - **When touching `contacts/ContactRemover`, `ContactRemovals`, the profile's Remove contact (`ContactRemoval`),
   `SettingsStore.unaccept`, `IntroSync.cancel` / `MeshController.cancelIntro`, `contactStanding` /
   `groupsAcceptedOnlyThrough` in `ui/contacts/ContactUniverse.kt`, or what `MeshManager.onCommonsMember`
   accepts:** READ ADR 2026-09.adgd. A contact is derived, so removal clears our own signals — a group that
-  rested on the peer is accepted first, the accept is cleared last, the DM thread and our nickname for them go (ADR
-  2026-12.ak69) — and never the peer
-  row, the session, custody or the block list; nothing is sent. A group co-member stays a contact (only
-  their own leave shrinks a roster), and a commons member is accepted on first sighting only. A removal runs on the
-  application scope, never the profile's, and records its node id in `ContactRemovals` once the writes are done; the
-  app root leaves the deleted DM from that (#415). Regression: `ContactRemoverTest`, `ContactUniverseTest`,
-  `BlockAndRequestLabTest`, `NavPopFromTest`.
+  rested on the peer is accepted first, the accept is cleared last, the DM thread and our nickname and photo for
+  them go (ADR 2026-12.ak69, 2026-12.zffz) — and never the peer row, the session, custody or the block list; nothing
+  is sent. A group co-member stays a contact (only their own leave shrinks a roster), and a commons member is accepted
+  on first sighting only. A removal runs on the application scope, never the profile's, and records its node id in
+  `ContactRemovals` once the writes are done; the app root leaves the deleted DM from that (#415). Regression:
+  `ContactRemoverTest`, `ContactUniverseTest`, `BlockAndRequestLabTest`, `NavPopFromTest`.
 - **When touching `contacts/DirectContacts` (`directContactIds`), `SettingsStore.acceptFromCommons` /
   `commonsAccepts` / `backfillCommonsAccepts`, or which `settings.accept` a new path calls:** READ ADR 2026-11.xp6d
   ("The presence key"). The presence key goes to direct contacts only: the user's own accepts, verified peers and DM

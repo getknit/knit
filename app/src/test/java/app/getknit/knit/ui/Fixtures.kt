@@ -130,6 +130,8 @@ fun directoryOf(
     screen: ShownNames? = null,
     // The user's nicknames (ADR 2026-12.ak69): the shown index is built with them, the public one without.
     nicknames: Map<String, String> = emptyMap(),
+    // The user's own photos for peers by node id (ADR 2026-12.zffz): the faces this phone draws over theirs.
+    localFaces: Map<String, String> = emptyMap(),
 ): PeerDirectory {
     fun index(nicks: Map<String, String>) =
         PeerLabels.index(
@@ -140,5 +142,5 @@ fun directoryOf(
             nicknames = nicks,
         )
     val public = index(emptyMap())
-    return PeerDirectory(peers, if (nicknames.isEmpty()) public else index(nicknames), public, nicknames)
+    return PeerDirectory(peers, if (nicknames.isEmpty()) public else index(nicknames), public, nicknames, localFaces)
 }

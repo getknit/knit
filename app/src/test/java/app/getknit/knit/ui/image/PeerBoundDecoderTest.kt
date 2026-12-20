@@ -7,6 +7,7 @@ import app.getknit.knit.data.LinkCardStore
 import app.getknit.knit.data.RoomDbTest
 import app.getknit.knit.data.blankPng
 import app.getknit.knit.data.blob.BlobEntity
+import app.getknit.knit.data.peer.PeerLocalPhotoDao
 import app.getknit.knit.data.sticker.StickerPackEntity
 import app.getknit.knit.data.sticker.StickerPackItemEntity
 import coil3.ImageLoader
@@ -20,6 +21,7 @@ import coil3.request.Options
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import okio.Buffer
@@ -47,7 +49,7 @@ class PeerBoundDecoderTest : RoomDbTest() {
             .Builder(context)
             .diskCache(null)
             .memoryCache(null)
-            .components { knitImageComponents(db.blobDao(), cards, db.stickerPackDao()) }
+            .components { knitImageComponents(db.blobDao(), cards, db.stickerPackDao(), db.peerLocalPhotoDao()) }
             .build()
     }
 
@@ -88,6 +90,21 @@ class PeerBoundDecoderTest : RoomDbTest() {
             assertTrue("$refused", refused is ErrorResult && refused.throwable is PastBoundPicture)
             val drawn = load(BlobImage(AT_CAP, "image/png"))
             assertTrue("$drawn", drawn is SuccessResult)
+        }
+
+    // ADR 2026-12.zffz: a face names the user's own photo for a peer by the same hash as a blob, kept out of `blobs`.
+    @Test
+    fun aLocalPhotoDrawsByItsHashButNeverForAnEncryptedAttachment() =
+        runBlocking {
+            db.peerLocalPhotoDao().upsert("peer", LOCAL, photoJpeg(), 0L)
+            val drawn = load(BlobImage(LOCAL))
+            assertTrue("$drawn", drawn is SuccessResult)
+            // An encrypted attachment's hash names ciphertext in `blobs`: a missing one is never looked up in the local
+            // table. Asked of the fetcher itself, since a decrypt that fails would hide a lookup behind the same null.
+            val localPhotos = mockk<PeerLocalPhotoDao>()
+            val keyed = BlobImage(LOCAL, key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            assertNull(BlobFetcher(db.blobDao(), localPhotos, keyed, Options(context)).fetch())
+            coVerify(exactly = 0) { localPhotos.bytes(any()) }
         }
 
     @Test
@@ -153,3 +170,4 @@ private const val SCREEN = 512
 private const val PAST = "past"
 private const val AT_CAP = "at-cap"
 private const val PACK = "pack-key"
+private const val LOCAL = "local-photo"

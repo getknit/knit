@@ -34,6 +34,8 @@ object BackupTables {
             "peer_pq_keys",
             // The user's own names for peers (ADR 2026-12.ak69): their word about a person, carried as a pin is.
             "peer_nicknames",
+            // The user's own photos for peers (ADR 2026-12.zffz): their picture of a person, carried as a nickname is.
+            "peer_local_photos",
             "met_peers",
             "groups",
             "group_member_clocks",

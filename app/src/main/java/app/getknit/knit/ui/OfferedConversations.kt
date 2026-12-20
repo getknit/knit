@@ -99,11 +99,13 @@ internal class OfferedConversations(
                 .observeGroups(watch.groupIds)
                 .map { list -> list.map { GroupFace(it.groupId, it.name, it.members, it.left, it.photoShownHash) }.toSet() }
                 .distinctUntilChanged(),
-            // A watched peer's face, and the user's nickname for them (ADR 2026-12.ak69), which their shortcut wears.
+            // A watched peer's face, and the user's nickname and photo for them (ADR 2026-12.ak69, 2026-12.zffz), which
+            // their shortcut wears.
             combine(
                 peers.observeFaces(watch.peerIds).map { it.toSet() },
                 peers.observeNicknames().map { nicks -> nicks.filterKeys { it in watch.peerIds } },
-                ::Pair,
+                peers.observeLocalPhotos().map { faces -> faces.filterKeys { it in watch.peerIds } },
+                ::Triple,
             ).distinctUntilChanged(),
             (commons?.observeAll() ?: flowOf(emptyList()))
                 .map { rooms -> rooms.map { it.conversationId to it.name } }

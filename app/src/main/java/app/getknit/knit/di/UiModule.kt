@@ -8,6 +8,7 @@ import app.getknit.knit.call.OwnIceServers
 import app.getknit.knit.call.VoiceNoteSpeech
 import app.getknit.knit.contacts.DirectContacts
 import app.getknit.knit.data.AttachmentIdentities
+import app.getknit.knit.data.AvatarStore
 import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.LinkCardStore
 import app.getknit.knit.data.LocalMessageDelete
@@ -311,6 +312,7 @@ val uiModule =
                 calls = if (CALLS_WIRED) get<CallManager>() else null,
                 pins = get<PinRepository>(),
                 mutes = get<ChatMutes>(),
+                avatars = get<AvatarStore>(),
             )
         }
         // MessageDetailsViewModel takes the long-pressed message's id as a runtime param.

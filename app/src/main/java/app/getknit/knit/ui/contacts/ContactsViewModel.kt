@@ -145,7 +145,6 @@ class ContactsViewModel(
             // *loading*, not empty — an empty list here would flash the "no contacts yet" state.
             if (me == null) return@combine ContactsUiState(isLoading = true)
             val online = neighbors.map { it.nodeId }.toSet()
-            val byNode = directory.byNode
             val contactIds = contactIds(b.conversations, b.authored, b.groups, b.groupSenders, b.accepted, directory.verified, blocked, me)
             ContactsUiState(
                 contacts =
@@ -155,7 +154,7 @@ class ContactsViewModel(
                             Contact(
                                 nodeId = id,
                                 displayName = label.text,
-                                avatarHash = byNode[id]?.avatarHash,
+                                avatarHash = directory.faceHash(id),
                                 online = id in online,
                                 discriminator = label.discriminator,
                             )

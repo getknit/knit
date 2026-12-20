@@ -3,6 +3,9 @@
 package app.getknit.knit.ui.profile
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -11,7 +14,9 @@ import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallRefusal
 import app.getknit.knit.contacts.ContactRemover
+import app.getknit.knit.data.AvatarStore
 import app.getknit.knit.data.GroupRepository
+import app.getknit.knit.data.LocalFace
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.PinRepository
@@ -56,6 +61,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -66,6 +72,7 @@ import org.junit.Test
  * `SafetyNumberTest`; these tests assert only the deterministic, flow-driven surface — presence/block/key
  * state and `onScanned` — none of which depends on that background load resolving.
  */
+@Suppress("LargeClass") // one ViewModel's whole state and action contract over one shared vm() harness, as ChatViewModelTest
 class ProfileDetailsViewModelTest {
     private val nodeId = "peer-1"
     private val peers = mockk<PeerRepository>(relaxed = true)
@@ -77,6 +84,7 @@ class ProfileDetailsViewModelTest {
     private val metPeers = mockk<MetPeerRepository>(relaxed = true)
     private val messages = mockk<MessageRepository>(relaxed = true)
     private val remover = mockk<ContactRemover>(relaxed = true)
+    private val avatars = mockk<AvatarStore>()
 
     private val peersFlow = MutableStateFlow(emptyList<PeerEntity>())
     private val blockedFlow = MutableStateFlow(emptySet<String>())
@@ -140,6 +148,7 @@ class ProfileDetailsViewModelTest {
         clock = { NOW },
         calls = calls,
         pins = pins,
+        avatars = avatars,
     )
 
     @Test
@@ -680,7 +689,7 @@ class ProfileDetailsViewModelTest {
             assertEquals("Mom", s.displayName)
             assertEquals("Mom", s.nickname)
             assertEquals("Ada", s.ownName)
-            assertTrue(s.canNickname)
+            assertTrue(s.canPersonalise)
         }
 
     @Test
@@ -705,7 +714,7 @@ class ProfileDetailsViewModelTest {
             advanceUntilIdle()
 
             assertEquals("Ada", vm.state.value.displayName) // the state did settle
-            assertFalse(vm.state.value.canNickname)
+            assertFalse(vm.state.value.canPersonalise)
         }
 
     @Test
@@ -721,6 +730,95 @@ class ProfileDetailsViewModelTest {
                 peers.setNickname(nodeId, "Mom")
                 peers.clearNickname(nodeId)
             }
+        }
+
+    // --- The user's own photo for a peer (ADR 2026-12.zffz) ---
+    // The app scope is the test's own here: each write is a foreground child the test waits on, so a "nothing stored"
+    // is read after the work it rules out has run.
+
+    @Test
+    fun aLocalPhotoIsTheFaceAndTheirOwnStaysReachable() =
+        runTest {
+            every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it, localFaces = mapOf(nodeId to "mine")) }
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer(nodeId, name = "Ada", avatarHash = "theirs"))
+            advanceUntilIdle()
+
+            val s = vm.state.value
+            assertEquals("mine", s.avatarHash)
+            assertTrue(s.localPhoto)
+            assertEquals("theirs", s.theirPhotoHash)
+        }
+
+    @Test
+    fun withoutALocalPhotoTheFaceIsTheirOwn() =
+        runTest {
+            val vm = vm()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            peersFlow.value = listOf(peer(nodeId, name = "Ada", avatarHash = "theirs"))
+            advanceUntilIdle()
+
+            assertEquals("theirs", vm.state.value.avatarHash)
+            assertFalse(vm.state.value.localPhoto)
+        }
+
+    @Test
+    fun aCroppedPhotoIsEncodedStoredForThePeerAndSaidToBeLocal() =
+        runTest {
+            val bitmap = mockk<Bitmap>()
+            every { bitmap.width } returns 400
+            every { bitmap.height } returns 400
+            val uri = mockk<Uri>()
+            val bytes = byteArrayOf(1, 2)
+            coEvery { avatars.loadForCrop(uri) } returns bitmap
+            coEvery { avatars.encodeLocalFace(bitmap, any()) } returns LocalFace("h", bytes)
+            val vm = vm(appScope = this)
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+
+            vm.pickLocalPhoto(uri)
+            advanceUntilIdle()
+            assertSame(bitmap, vm.cropTarget.value)
+            vm.confirmLocalCrop(scale = 1f, offset = Offset.Zero, diameter = 400f)
+            advanceUntilIdle()
+
+            assertNull(vm.cropTarget.value)
+            coVerify(exactly = 1) { peers.setLocalPhoto(nodeId, "h", bytes) }
+            assertEquals(listOf(R.string.profile_details_photo_set), events)
+        }
+
+    @Test
+    fun aPictureThatWillNotOpenSaysSoAndStoresNothing() =
+        runTest {
+            val uri = mockk<Uri>()
+            coEvery { avatars.loadForCrop(uri) } returns null
+            val vm = vm(appScope = this)
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+
+            vm.pickLocalPhoto(uri)
+            advanceUntilIdle()
+            vm.confirmLocalCrop(scale = 1f, offset = Offset.Zero, diameter = 400f)
+            advanceUntilIdle()
+
+            assertNull(vm.cropTarget.value)
+            assertEquals(listOf(R.string.profile_details_photo_unreadable), events)
+            coVerify(exactly = 0) { peers.setLocalPhoto(any(), any(), any()) }
+        }
+
+    @Test
+    fun removingTheLocalPhotoWritesThroughTheRepositoryAndSaysSo() =
+        runTest {
+            val vm = vm(appScope = this)
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+
+            vm.clearLocalPhoto()
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { peers.clearLocalPhoto(nodeId) }
+            assertEquals(listOf(R.string.profile_details_photo_removed), events)
         }
 
     private companion object {

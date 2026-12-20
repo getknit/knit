@@ -7101,7 +7101,8 @@ class MeshManager(
         val rows = peerIds.mapNotNull { peers.find(it) }
         if (rows.isEmpty()) return
         val names = rows.map { labels.labelFor(it.nodeId, it.name).text }
-        val avatar = rows.singleOrNull()?.avatarHash?.let { blobs.bytes(it) }
+        // The face this phone draws for them: the user's own photo first (ADR 2026-12.zffz).
+        val avatar = rows.singleOrNull()?.let { peers.faceBytes(it.nodeId, blobs::bytes) }
         notifier.notifyOpenToChat(names, avatar)
     }
 

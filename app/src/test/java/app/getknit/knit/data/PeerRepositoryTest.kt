@@ -50,7 +50,16 @@ class PeerRepositoryTest : RoomDbTest() {
         every { profile.contentFilteringEnabled } returns filtering
         val identity = mockk<IdentitySource>(relaxed = true)
         coEvery { identity.nodeId() } returns "me"
-        return PeerRepository(db.peerDao(), profile, identity, maxPeers, shown = shown, nicknames = db.peerNicknameDao(), clock = { NOW })
+        return PeerRepository(
+            db.peerDao(),
+            profile,
+            identity,
+            maxPeers,
+            shown = shown,
+            nicknames = db.peerNicknameDao(),
+            localPhotos = db.peerLocalPhotoDao(),
+            clock = { NOW },
+        )
     }
 
     /** The inputs a [LabelFade] reads, held by the test: anchors, the clock and the tick. */
@@ -80,7 +89,15 @@ class PeerRepositoryTest : RoomDbTest() {
             every { profile.contentFilteringEnabled } returns filtering
             val identity = mockk<IdentitySource>(relaxed = true)
             coEvery { identity.nodeId() } returns "me"
-            return PeerRepository(db.peerDao(), profile, identity, fade = labelFade, shown = shown, nicknames = db.peerNicknameDao())
+            return PeerRepository(
+                db.peerDao(),
+                profile,
+                identity,
+                fade = labelFade,
+                shown = shown,
+                nicknames = db.peerNicknameDao(),
+                localPhotos = db.peerLocalPhotoDao(),
+            )
         }
     }
 
@@ -326,6 +343,101 @@ class PeerRepositoryTest : RoomDbTest() {
                 repo
                     .observeDirectory()
                     .first()
+                    .label("fresh")
+                    .discriminator,
+            )
+        }
+
+    // ADR 2026-12.zffz: the user's photo for a peer is their face on this phone; the public face stays the peer's own.
+    @Test
+    fun `a local photo is the peer's face here while the public face and the blobs table keep theirs`() =
+        runTest {
+            db.peerDao().upsert(PeerEntity(nodeId = "a", name = "Alice", avatarHash = "theirs"))
+            val repo = repo()
+            val mine = byteArrayOf(1, 2, 3)
+
+            repo.setLocalPhoto("a", "mine", mine)
+            val directory = repo.observeDirectory().first { it.hasLocalFace("a") }
+
+            assertEquals("mine", directory.faceHash("a"))
+            assertEquals("theirs", directory.publicFaceHash("a"))
+            assertEquals("mine", repo.faceHash("a")) // a call screen agrees with the list
+            assertArrayEquals(mine, repo.localPhotoBytes("mine"))
+            assertArrayEquals(mine, repo.faceBytes("a") { byteArrayOf(9) }) // a notification draws ours, not the blob
+            assertNull("never in blobs, so never served or swept", db.blobDao().bytes("mine"))
+            assertEquals(
+                NOW,
+                db
+                    .peerLocalPhotoDao()
+                    .all()
+                    .single()
+                    .setAt,
+            )
+
+            repo.clearLocalPhoto("a")
+            val cleared = repo.observeDirectory().first { !it.hasLocalFace("a") }
+            assertEquals("theirs", cleared.faceHash("a"))
+            assertArrayEquals(byteArrayOf(9), repo.faceBytes("a") { byteArrayOf(9) })
+            assertNull(repo.localPhotoBytes("mine"))
+        }
+
+    @Test
+    fun `the directory follows a local photo set, changed and cleared`() =
+        runTest {
+            db.peerDao().upsert(PeerEntity(nodeId = "a", name = "Alice"))
+            val repo = repo()
+            val directories = Channel<PeerDirectory>(Channel.UNLIMITED)
+            backgroundScope.launch { repo.observeDirectory().collect { directories.send(it) } }
+            assertNull(directories.receive().faceHash("a"))
+
+            repo.setLocalPhoto("a", "one", byteArrayOf(1))
+            assertEquals("one", directories.receive().faceHash("a"))
+            repo.setLocalPhoto("a", "two", byteArrayOf(2))
+            assertEquals("two", directories.receive().faceHash("a"))
+            repo.clearLocalPhoto("a")
+            assertNull(directories.receive().faceHash("a"))
+        }
+
+    @Test
+    fun `a local photo outlives the peer row a sweep evicts and a profile upsert replaces`() =
+        runTest {
+            val dao = db.peerDao()
+            dao.upsert(PeerEntity(nodeId = "old", name = "Alice", updatedAt = 1L))
+            dao.upsert(PeerEntity(nodeId = "new", name = "Bob", updatedAt = 2L))
+            val repo = repo(maxPeers = 1)
+            repo.setLocalPhoto("old", "mine", byteArrayOf(1))
+            repo.setLocalPhoto("new", "ours", byteArrayOf(2))
+
+            repo.sweepCap(protected = emptySet())
+            dao.upsert(PeerEntity(nodeId = "new", name = "Bob", avatarHash = "theirs", updatedAt = 3L))
+
+            assertNull(dao.findByNodeId("old"))
+            val directory = repo.observeDirectory().first { it.byNode["new"]?.avatarHash == "theirs" }
+            assertEquals("mine", directory.faceHash("old"))
+            assertEquals("ours", directory.faceHash("new"))
+            assertEquals("theirs", directory.publicFaceHash("new"))
+        }
+
+    @Test
+    fun `a peer the user gave a photo never goes stale`() =
+        runTest {
+            val fade = Fade(backgroundScope)
+            val dao = db.peerDao()
+            dao.upsert(PeerEntity(nodeId = "fresh", name = "Sam", lastSeenAt = NOW)) // a stranger heard just now
+            dao.upsert(PeerEntity(nodeId = "pictured", name = "Sam", lastSeenAt = NOW - 30 * DAY)) // quiet, but pictured
+            val repo = fade.repo()
+            repo.setLocalPhoto("pictured", "mine", byteArrayOf(1))
+
+            val labels = repo.labelIndex()
+
+            // Were the pictured peer stale, the fresh stranger would read plain; pictured, the clash stays live on both.
+            assertEquals(Alias.aliasFor("fresh"), labels.labelFor("fresh").discriminator)
+            assertEquals(Alias.aliasFor("pictured"), labels.labelFor("pictured").discriminator)
+            assertEquals(
+                Alias.aliasFor("fresh"),
+                repo
+                    .observeDirectory()
+                    .first { it.hasLocalFace("pictured") }
                     .label("fresh")
                     .discriminator,
             )

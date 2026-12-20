@@ -2048,7 +2048,7 @@ class DebugBridgeReceiver :
         val labels = peers.labelIndex()
         val from = intent.getStringExtra(EXTRA_FROM) ?: memberIds.firstOrNull { it != me } ?: conv
         val fromName = labels.labelFor(from).text
-        val fromAvatar = peers.find(from)?.avatarHash?.let { blobs.bytes(it) }
+        val fromAvatar = peers.faceBytes(from, blobs::bytes)
         val body = intent.getStringExtra(EXTRA_TEXT) ?: "Shade check"
         val conversation = conversationFaces.resolve(conv, me, labels)
         val now = System.currentTimeMillis()

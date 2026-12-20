@@ -49,8 +49,12 @@ class ProfileDetailsScreenContentTest {
         inCommon: InCommon = InCommon.EMPTY,
         removal: ContactRemoval = ContactRemoval.NotOffered,
         nickname: String? = null,
+        localPhoto: Boolean = false,
+        theirPhotoHash: String? = null,
     ) = ProfileDetailsUiState(
         nickname = nickname,
+        localPhoto = localPhoto,
+        theirPhotoHash = theirPhotoHash,
         ownName = "Ada Lovelace",
         openToChat = openToChat,
         loraNodeLabel = loraNodeLabel,
@@ -83,13 +87,31 @@ class ProfileDetailsScreenContentTest {
         nickname: String? = null,
         onSetNickname: (String) -> Unit = {},
         onClearNickname: () -> Unit = {},
+        localPhoto: Boolean = false,
+        theirPhotoHash: String? = null,
+        onPickPhoto: () -> Unit = {},
+        onClearPhoto: () -> Unit = {},
     ) {
         compose.setContent {
             KnitTheme {
                 ProfileDetailsScreenContent(
-                    state = state(openToChat, loraNodeLabel, reach, verified, isBlocked, inCommon, removal, nickname),
+                    state =
+                        state(
+                            openToChat = openToChat,
+                            loraNodeLabel = loraNodeLabel,
+                            reach = reach,
+                            verified = verified,
+                            isBlocked = isBlocked,
+                            inCommon = inCommon,
+                            removal = removal,
+                            nickname = nickname,
+                            localPhoto = localPhoto,
+                            theirPhotoHash = theirPhotoHash,
+                        ),
                     onSetNickname = onSetNickname,
                     onClearNickname = onClearNickname,
+                    onPickPhoto = onPickPhoto,
+                    onClearPhoto = onClearPhoto,
                     snackbarHostState = SnackbarHostState(),
                     onBack = {},
                     onMessage = onMessage,
@@ -391,6 +413,41 @@ class ProfileDetailsScreenContentTest {
         compose.onNodeWithText("Group 3").assertIsDisplayed()
         compose.onNodeWithText("Group 4").assertDoesNotExist()
         compose.onNodeWithText(context.resources.getQuantityString(R.plurals.profile_details_remove_more_groups, 2, 2)).assertIsDisplayed()
+    }
+
+    // --- The user's own photo for a person (ADR 2026-12.zffz) ---
+
+    @Test
+    fun withoutALocalPhotoTheMenuOffersOneAndNothingToRemove() {
+        var picked = 0
+        setContent(theirPhotoHash = "theirs", onPickPhoto = { picked++ })
+        openMenu()
+        compose.onNodeWithText(context.getString(R.string.profile_details_photo_add)).assertIsDisplayed()
+        compose.onNodeWithTag("profile_details_photo_remove").assertDoesNotExist()
+        compose.onNodeWithTag("profile_details_photo_theirs").assertDoesNotExist()
+        compose.onNodeWithTag("profile_details_photo").performClick()
+        assertEquals(1, picked)
+        compose.onNodeWithTag("profile_details_photo").assertDoesNotExist() // the menu closed
+    }
+
+    @Test
+    fun aLocalPhotoIsChangedOrRemovedFromTheMenu() {
+        var cleared = 0
+        setContent(localPhoto = true, onClearPhoto = { cleared++ })
+        openMenu()
+        compose.onNodeWithText(context.getString(R.string.profile_details_photo_change)).assertIsDisplayed()
+        compose.onNodeWithTag("profile_details_photo_theirs").assertDoesNotExist() // they advertise none
+        compose.onNodeWithTag("profile_details_photo_remove").performClick()
+        assertEquals(1, cleared)
+    }
+
+    @Test
+    fun theirOwnPhotoStaysReachableUnderALocalOne() {
+        setContent(localPhoto = true, theirPhotoHash = "theirs")
+        openMenu()
+        compose.onNodeWithTag("profile_details_photo_theirs").performClick()
+        compose.onNodeWithContentDescription(context.getString(R.string.chat_image_viewer_desc)).assertExists()
+        compose.onNodeWithTag("profile_details_photo_theirs").assertDoesNotExist()
     }
 
     // --- Nickname (ADR 2026-12.ak69) ---

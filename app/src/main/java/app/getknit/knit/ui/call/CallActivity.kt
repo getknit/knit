@@ -288,7 +288,7 @@ class CallActivity :
                 return@LaunchedEffect
             }
             name = callerName(peers, peerId)
-            avatarHash = peers.find(peerId)?.avatarHash
+            avatarHash = peers.faceHash(peerId)
             caller = runCatching { callerContext(this@CallActivity, peerId, peers, messages, groups, settings, identity) }.getOrNull()
         }
         // Whose burst plays now, by name, in a group session: the talk line says who is talking.
@@ -304,7 +304,7 @@ class CallActivity :
         LaunchedEffect(inCall) {
             if (inCall == null) return@LaunchedEffect
             me = CallParticipant(identity.nodeId(), settings.displayName.first(), settings.ownAvatarHash.first())
-            others = inCall.map { CallParticipant(it, callerName(peers, it), peers.find(it)?.avatarHash) }
+            others = inCall.map { CallParticipant(it, callerName(peers, it), peers.faceHash(it)) }
         }
         // Over the lock screen the last message stays hidden; unlocking with the call up shows it without a restart.
         val keyguard = remember { getSystemService(KeyguardManager::class.java) }

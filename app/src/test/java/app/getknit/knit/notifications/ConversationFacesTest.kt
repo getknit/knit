@@ -37,11 +37,19 @@ class ConversationFacesTest {
             ME to "Me",
         )
 
+    // The user's own photos for peers (ADR 2026-12.zffz), by node id.
+    private val localPhotos = mutableMapOf<String, ByteArray>()
+
     init {
         coEvery { peers.find(any()) } returns null
         coEvery { peers.find(ALICE) } returns PeerEntity(ALICE, name = "Alice", avatarHash = "alice-photo")
         coEvery { blobs.bytes("alice-photo") } returns ALICE_PHOTO
         coEvery { blobs.bytes("group-photo") } returns GROUP_PHOTO
+        // PeerRepository.faceBytes' rule (PeerRepositoryTest pins it): the user's photo for a peer, else their own blob.
+        coEvery { peers.faceBytes(any(), any()) } coAnswers {
+            val id = firstArg<String>()
+            localPhotos[id] ?: peers.find(id)?.avatarHash?.let { hash -> secondArg<suspend (String) -> ByteArray?>()(hash) }
+        }
     }
 
     private fun group(photoShownHash: String? = null) =
@@ -64,6 +72,20 @@ class ConversationFacesTest {
             assertEquals(labels.labelFor(ALICE).text, face.title)
             assertTrue(face.title!!.startsWith("Alice ("))
             assertArrayEquals(ALICE_PHOTO, face.avatarBytes)
+        }
+
+    // ADR 2026-12.zffz: outside the app too, a peer wears the photo the user gave them, as their label wears the nickname.
+    @Test
+    fun aDmAndAGroupClusterWearTheUsersOwnPhotoForAPeer() =
+        runTest {
+            localPhotos[ALICE] = MY_PHOTO_OF_ALICE
+            localPhotos[BOB] = MY_PHOTO_OF_BOB
+            coEvery { groups.find(GROUP) } returns group()
+
+            assertArrayEquals(MY_PHOTO_OF_ALICE, faces.resolve(ALICE, ME, labels).avatarBytes)
+            val cluster = faces.resolve(GROUP, ME, labels).faces
+            assertArrayEquals(MY_PHOTO_OF_ALICE, cluster.single { it.nodeId == ALICE }.avatarBytes)
+            assertArrayEquals(MY_PHOTO_OF_BOB, cluster.single { it.nodeId == BOB }.avatarBytes)
         }
 
     @Test
@@ -140,5 +162,7 @@ class ConversationFacesTest {
         const val COMMONS = Conversations.COMMONS_PREFIX + "abc"
         val ALICE_PHOTO = byteArrayOf(1, 2, 3)
         val GROUP_PHOTO = byteArrayOf(4, 5, 6)
+        val MY_PHOTO_OF_ALICE = byteArrayOf(7)
+        val MY_PHOTO_OF_BOB = byteArrayOf(8)
     }
 }

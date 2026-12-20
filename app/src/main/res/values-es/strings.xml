@@ -1200,6 +1200,13 @@
     <string name="profile_details_nickname_body">Solo tú ves este nombre, y solo en este teléfono. Los demás siguen viendo %1$s.</string>
     <string name="profile_details_nickname_label">Apodo</string>
     <string name="profile_details_nickname_remove">Quitar apodo</string>
+    <string name="profile_details_photo_add">Añadir foto</string>
+    <string name="profile_details_photo_change">Cambiar foto</string>
+    <string name="profile_details_photo_remove">Quitar foto</string>
+    <string name="profile_details_photo_theirs">Ver su foto</string>
+    <string name="profile_details_photo_set">Solo tú ves esta foto, y solo en este teléfono</string>
+    <string name="profile_details_photo_removed">Foto quitada</string>
+    <string name="profile_details_photo_unreadable">No se pudo abrir esa imagen</string>
     <string name="profile_details_own_name">Se hace llamar %1$s</string>
     <string name="profile_details_remove_contact">Quitar contacto</string>
     <string name="profile_details_remove_title">¿Quitar a %1$s de tus contactos?</string>

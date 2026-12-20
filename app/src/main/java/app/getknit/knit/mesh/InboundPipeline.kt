@@ -7389,7 +7389,8 @@ class InboundPipeline(
             notifier.notifyTransferOffer(
                 peerId = env.senderId,
                 peerName = peers.labelIndex().labelFor(env.senderId, peer?.name).text,
-                peerAvatarBytes = peer?.avatarHash?.let { blobs.bytes(it) },
+                // The face this phone draws for them: the user's own photo first (ADR 2026-12.zffz).
+                peerAvatarBytes = peers.faceBytes(env.senderId, blobs::bytes),
                 fileName = admitted.name,
                 sizeBytes = admitted.size,
             )
@@ -7419,7 +7420,7 @@ class InboundPipeline(
         notifier.notifyUpdateRequest(
             peerId = asked.peerId,
             peerName = peers.labelIndex().labelFor(env.senderId, peer?.name).text,
-            peerAvatarBytes = peer?.avatarHash?.let { blobs.bytes(it) },
+            peerAvatarBytes = peers.faceBytes(env.senderId, blobs::bytes),
         )
     }
 
@@ -7484,7 +7485,8 @@ class InboundPipeline(
         // Collision-aware (ADR 058): "Alice (JoyfulFerret)" when another known peer is also an Alice.
         val labels = peers.labelIndex()
         val senderLabel = labels.labelFor(env.senderId, peer?.name)
-        val peerAvatar = peer?.avatarHash?.let { blobs.bytes(it) }
+        // The face this phone draws for them: the user's own photo first, as the label carries the nickname (ADR 2026-12.zffz).
+        val peerAvatar = peers.faceBytes(env.senderId, blobs::bytes)
         // A heard Meshtastic post is authored by its speaker, not by this phone, whose id sits in the row's
         // sender column by convention. Two things follow, and both are wrong without this. The notification
         // must name the speaker — the contact their board resolved to, else the board's NodeDB name, else the
@@ -7543,7 +7545,7 @@ class InboundPipeline(
             origin.peerId?.let { label(it, contact?.name) }
                 ?: origin.name?.let(shown)?.takeIf(String::isNotBlank)
                 ?: meshNodeLabel(origin.node)
-        return HeardSpeaker(id, name, contact?.avatarHash?.let { blobs.bytes(it) })
+        return HeardSpeaker(id, name, origin.peerId?.let { peers.faceBytes(it, blobs::bytes) })
     }
 
     /**
@@ -7713,7 +7715,7 @@ class InboundPipeline(
         // Collision-aware (ADR 058): "Alice (JoyfulFerret)" when another known peer is also an Alice.
         val labels = peers.labelIndex()
         val senderLabel = labels.labelFor(env.senderId, peer?.name)
-        val peerAvatar = peer?.avatarHash?.let { blobs.bytes(it) }
+        val peerAvatar = peers.faceBytes(env.senderId, blobs::bytes) // the user's own photo first (ADR 2026-12.zffz)
         val body = notificationBody(content, fileName, hidden)
         val speaker = shownOrigin(origin, hidden)?.let { heardSpeaker(it, labels::shown) { id, name -> labels.labelFor(id, name).text } }
         val incoming =

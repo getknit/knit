@@ -52,7 +52,7 @@ fun groupFaces(
     directory: PeerDirectory,
 ): List<GroupFace> =
     groupFaceIds(memberIds, selfId).map { id ->
-        GroupFace(nodeId = id, name = directory.label(id).text, avatarHash = directory.byNode[id]?.avatarHash)
+        GroupFace(nodeId = id, name = directory.label(id).text, avatarHash = directory.faceHash(id))
     }
 
 // Declared after the functions so the file's only type isn't its first declaration — that keeps the

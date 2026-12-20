@@ -1178,6 +1178,13 @@
     <string name="profile_details_nickname_body">Nur du siehst diesen Namen, und nur auf diesem Smartphone. Alle anderen sehen weiterhin %1$s.</string>
     <string name="profile_details_nickname_label">Spitzname</string>
     <string name="profile_details_nickname_remove">Spitzname entfernen</string>
+    <string name="profile_details_photo_add">Foto hinzufügen</string>
+    <string name="profile_details_photo_change">Foto ändern</string>
+    <string name="profile_details_photo_remove">Foto entfernen</string>
+    <string name="profile_details_photo_theirs">Foto der Person ansehen</string>
+    <string name="profile_details_photo_set">Nur du siehst dieses Foto, und nur auf diesem Smartphone</string>
+    <string name="profile_details_photo_removed">Foto entfernt</string>
+    <string name="profile_details_photo_unreadable">Dieses Bild konnte nicht geöffnet werden</string>
     <string name="profile_details_own_name">Nennt sich %1$s</string>
     <string name="profile_details_remove_contact">Kontakt entfernen</string>
     <string name="profile_details_remove_title">%1$s aus deinen Kontakten entfernen?</string>

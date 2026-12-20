@@ -2136,8 +2136,8 @@ class ChatViewModel(
                         // the resolved contact's face where there is one, else the letter avatar.
                         avatarHash =
                             when {
-                                origin != null -> origin.peerId?.let { peersByNode[it]?.avatarHash }
-                                else -> peersByNode[m.senderId]?.avatarHash
+                                origin != null -> origin.peerId?.let { directory.faceHash(it) }
+                                else -> directory.faceHash(m.senderId)
                             },
                         sentAt = m.sentAt,
                         editedAt = m.editedAt,
@@ -2299,7 +2299,7 @@ class ChatViewModel(
                         MentionCandidate(
                             nodeId = id,
                             displayName = resolved.text,
-                            avatarHash = peersByNode[id]?.avatarHash,
+                            avatarHash = directory.faceHash(id),
                             alias = resolved.alias,
                             discriminator = resolved.discriminator,
                             nickname = directory.nickname(id),
@@ -2316,7 +2316,7 @@ class ChatViewModel(
                     .orEmpty()
                     .asSequence()
                     .filter { it != me && it !in blocked }
-                    .map { id -> TypingPeer(id, label(id).text, peersByNode[id]?.avatarHash) }
+                    .map { id -> TypingPeer(id, label(id).text, directory.faceHash(id)) }
                     .sortedBy { it.name.lowercase() }
                     .toList()
             ChatUiState(
@@ -2384,7 +2384,7 @@ class ChatViewModel(
                 avatarHash =
                     when {
                         isRoom || isBridged || isCommons -> null
-                        else -> group?.photoShownHash ?: peersByNode[conversationId]?.avatarHash
+                        else -> group?.photoShownHash ?: directory.faceHash(conversationId)
                     },
                 canSendFile = !isRoom && !isBridged && !(isCommons && conversationId in relay.textOnlyRooms),
                 isBridged = isBridged,

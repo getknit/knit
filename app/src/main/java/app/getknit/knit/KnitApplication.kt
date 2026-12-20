@@ -11,6 +11,7 @@ import app.getknit.knit.data.LinkCardStore
 import app.getknit.knit.data.backup.RestoreApplier
 import app.getknit.knit.data.blob.BlobDao
 import app.getknit.knit.data.commons.CommonsRepository
+import app.getknit.knit.data.peer.PeerLocalPhotoDao
 import app.getknit.knit.data.settings.HomeStore
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.sticker.StickerPackDao
@@ -56,6 +57,7 @@ class KnitApplication :
     private val blobDao: BlobDao by inject()
     private val linkCards: LinkCardStore by inject()
     private val stickerPacks: StickerPackDao by inject()
+    private val localPhotos: PeerLocalPhotoDao by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -202,7 +204,7 @@ class KnitApplication :
         ImageLoader
             .Builder(context)
             .diskCache(null)
-            .components { knitImageComponents(blobDao, linkCards, stickerPacks) }
+            .components { knitImageComponents(blobDao, linkCards, stickerPacks, localPhotos) }
             .build()
 
     private companion object {

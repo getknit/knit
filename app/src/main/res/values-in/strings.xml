@@ -1156,6 +1156,13 @@
     <string name="profile_details_nickname_body">Hanya Anda yang melihat nama ini, dan hanya di ponsel ini. Orang lain tetap melihat %1$s.</string>
     <string name="profile_details_nickname_label">Nama panggilan</string>
     <string name="profile_details_nickname_remove">Hapus nama panggilan</string>
+    <string name="profile_details_photo_add">Tambahkan foto</string>
+    <string name="profile_details_photo_change">Ubah foto</string>
+    <string name="profile_details_photo_remove">Hapus foto</string>
+    <string name="profile_details_photo_theirs">Lihat foto orang ini</string>
+    <string name="profile_details_photo_set">Hanya Anda yang melihat foto ini, dan hanya di ponsel ini</string>
+    <string name="profile_details_photo_removed">Foto dihapus</string>
+    <string name="profile_details_photo_unreadable">Gambar itu tidak dapat dibuka</string>
     <string name="profile_details_own_name">Menyebut dirinya %1$s</string>
     <string name="profile_details_remove_contact">Hapus kontak</string>
     <string name="profile_details_remove_title">Hapus %1$s dari kontak?</string>

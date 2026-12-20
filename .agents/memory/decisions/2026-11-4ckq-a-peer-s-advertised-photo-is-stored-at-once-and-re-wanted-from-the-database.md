@@ -13,6 +13,9 @@ decided/shown split to peers, under ADR 2026-09.ptv8's database re-arm, ADR 2026
 2026-10.g24x's "a linked author's HAVE decides". Leaves ADR 2026-11.nsbf's owed faces as they are. Receiver-local: no
 wire byte, capability, custody rule or vector moves. Schema: DB v30.
 
+**Amended by ADR 2026-12.zffz (2026-12-19):** a renderer reads `PeerDirectory.faceHash`, which puts the user's own
+photo for a peer over `avatarHash`; everything in this record (the want, the adopt, the refusal) still reads the row.
+
 **What was observed.** A contact's new profile photo that failed to arrive the first time was never asked for again.
 Found by reading the code (#258), not reproduced on a device; the lab scenarios below reproduce each way in.
 

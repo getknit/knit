@@ -8,6 +8,7 @@ import app.getknit.knit.data.peer.PeerBadgeEntity
 import app.getknit.knit.data.peer.PeerDao
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.peer.PeerFace
+import app.getknit.knit.data.peer.PeerLocalPhotoDao
 import app.getknit.knit.data.peer.PeerNicknameDao
 import app.getknit.knit.data.settings.InboundSettings
 import app.getknit.knit.identity.IdentitySource
@@ -37,6 +38,8 @@ import java.util.concurrent.ConcurrentHashMap
  * (production), a flagged name is labelled as its alias while Content filtering is on (ADR 2026-11.y4pc), in every
  * index this builds and for every name a caller passes to one. With [nicknames] (production), the user's own names for
  * peers label them on this phone (ADR 2026-12.ak69); [PeerDirectory.publicLabels] keeps the names everyone else knows.
+ * With [localPhotos] (production), the user's own photos for peers are their faces on this phone (ADR 2026-12.zffz);
+ * [PeerDirectory.publicFaceHash] keeps the photo the peer advertised.
  */
 @Suppress("LongParameterList") // the label universe's inputs, each optional outside production
 class PeerRepository(
@@ -49,6 +52,7 @@ class PeerRepository(
     private val changes: DataChangeSink = DataChangeSink.NONE,
     private val shown: ShownNames? = null,
     private val nicknames: PeerNicknameDao? = null,
+    private val localPhotos: PeerLocalPhotoDao? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     // The `lastSeenAt` stamps [noteSeen] collected since the last [flushSeen], the newest per sender.
@@ -76,21 +80,21 @@ class PeerRepository(
         val myName = profile.displayName.distinctUntilChanged()
         val me = flow { emit(identity.nodeId()) }
         val rows =
-            combine(dao.observeAll(), filtering(), observeNicknames()) { peers, on, nicks ->
-                Rows(peers, presenter(on), nicks)
+            combine(dao.observeAll(), filtering(), observeNicknames(), observeLocalPhotos()) { peers, on, nicks, faces ->
+                Rows(peers, presenter(on), nicks, faces)
             }
         val fade =
             fade ?: return combine(rows, myName, me) { r, name, id ->
-                directoryOf(DirectoryInputs(r.peers, id to name, emptySet(), r.presenter, r.nicknames))
+                directoryOf(DirectoryInputs(r.peers, id to name, emptySet(), r.presenter, r.nicknames, r.localFaces))
             }
         return combine(rows, myName, me, fade.anchors.observe(), fade.ticks) { r, name, id, anchors, _ ->
             val now = fade.clock()
-            // A peer the user named is an anchor (ADR 2026-12.ak69): naming someone is a contact signal.
+            // A peer the user named or gave a photo is an anchor (ADR 2026-12.ak69, 2026-12.zffz): a contact signal.
             val stale =
                 r.peers
-                    .filter { it.nodeId !in r.nicknames && fade.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }
+                    .filter { !r.personalised(it.nodeId) && fade.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }
                     .mapTo(HashSet()) { it.nodeId }
-            DirectoryInputs(r.peers, id to name, stale, r.presenter, r.nicknames)
+            DirectoryInputs(r.peers, id to name, stale, r.presenter, r.nicknames, r.localFaces)
         }.distinctUntilChanged()
             .map(::directoryOf)
     }
@@ -127,6 +131,56 @@ class PeerRepository(
         nicknames?.delete(nodeId)
     }
 
+    /**
+     * The hash of the user's photo for each peer that has one, by node id (ADR 2026-12.zffz), as they change; empty
+     * without a local photo table. The bytes stay in the table: [localPhotoBytes] reads them.
+     */
+    fun observeLocalPhotos(): Flow<Map<String, String>> =
+        localPhotos?.observeFaces()?.map { rows -> rows.associate { it.nodeId to it.hash } }?.distinctUntilChanged()
+            ?: flowOf(emptyMap())
+
+    /** The hash of the user's photo for [nodeId], or null. */
+    suspend fun localPhotoHash(nodeId: String): String? = localPhotos?.hashOf(nodeId)
+
+    /** The bytes of the local photo whose hash is [hash], or null when no peer wears it. */
+    suspend fun localPhotoBytes(hash: String): ByteArray? = localPhotos?.bytes(hash)
+
+    /**
+     * Sets the user's photo for [nodeId] (ADR 2026-12.zffz): [bytes], already encoded (`AvatarStore.encodeLocalFace`),
+     * whose SHA-256 is [hash]. Local only: never written to `blobs`, so never served, swept or sent.
+     */
+    suspend fun setLocalPhoto(
+        nodeId: String,
+        hash: String,
+        bytes: ByteArray,
+    ) {
+        localPhotos?.upsert(nodeId, hash, bytes, clock())
+    }
+
+    /** Clears the user's photo for [nodeId]: the peer wears their own photo again. */
+    suspend fun clearLocalPhoto(nodeId: String) {
+        localPhotos?.delete(nodeId)
+    }
+
+    /**
+     * The hash of the face [nodeId] wears on this phone, for a suspend path with no directory in hand: the user's photo
+     * for them, else their own ([PeerDirectory.faceHash]'s rule). Never the source of a hash that leaves the phone.
+     */
+    suspend fun faceHash(nodeId: String): String? = localPhotos?.hashOf(nodeId) ?: dao.findByNodeId(nodeId)?.avatarHash
+
+    /**
+     * The face bytes [nodeId] wears on this phone, for a surface that draws bytes, not a hash (a notification, a
+     * shortcut): the user's photo for them, else their own photo's blob through [blobBytes]. Never the source of a photo
+     * that leaves the phone (ADR 2026-12.zffz).
+     */
+    suspend fun faceBytes(
+        nodeId: String,
+        blobBytes: suspend (String) -> ByteArray?,
+    ): ByteArray? {
+        localPhotos?.hashOf(nodeId)?.let { hash -> localPhotos.bytes(hash)?.let { return it } }
+        return dao.findByNodeId(nodeId)?.avatarHash?.let { blobBytes(it) }
+    }
+
     // Both indexes over one universe: the shown one with the user's nicknames, the public one without. One index when
     // there are none, so a phone with no nicknames pays nothing.
     private fun directoryOf(inputs: DirectoryInputs): PeerDirectory {
@@ -143,7 +197,7 @@ class PeerRepository(
             )
         val public = index(emptyMap())
         val shown = if (inputs.nicknames.isEmpty()) public else index(inputs.nicknames)
-        return PeerDirectory(inputs.peers, shown, public, inputs.nicknames)
+        return PeerDirectory(inputs.peers, shown, public, inputs.nicknames, inputs.localFaces)
     }
 
     // Content filtering, as far as names go: never on without a name screen (tests, and builds that wire none).
@@ -170,13 +224,17 @@ class PeerRepository(
     suspend fun labelIndex(): PeerLabelIndex {
         val rows = dao.namesAll()
         val nicks = nicknames?.all()?.associate { it.nodeId to it.nickname }.orEmpty()
+        val photographed = localPhotos?.faces()?.mapTo(HashSet()) { it.nodeId }.orEmpty()
         val stale =
             fade?.let { f ->
                 val anchors = f.anchors.current()
                 val now = f.clock()
                 rows
-                    .filter { it.nodeId !in nicks && f.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now) }
-                    .mapTo(HashSet()) { it.nodeId }
+                    .filter {
+                        it.nodeId !in nicks &&
+                            it.nodeId !in photographed &&
+                            f.fades(it.nodeId, it.verified, it.lastSeenAt, anchors, now)
+                    }.mapTo(HashSet()) { it.nodeId }
             }
         val presenter = presenter(filtering().first())
         return PeerLabels.index(
@@ -398,7 +456,11 @@ class PeerRepository(
         val peers: List<PeerEntity>,
         val presenter: NamePresenter,
         val nicknames: Map<String, String>,
-    )
+        val localFaces: Map<String, String>,
+    ) {
+        /** Whether the user named [nodeId] or gave them a photo: an anchor against the fade. */
+        fun personalised(nodeId: String): Boolean = nodeId in nicknames || nodeId in localFaces
+    }
 
     private data class DirectoryInputs(
         val peers: List<PeerEntity>,
@@ -406,6 +468,7 @@ class PeerRepository(
         val stale: Set<String>,
         val presenter: NamePresenter,
         val nicknames: Map<String, String>,
+        val localFaces: Map<String, String>,
     )
 
     private companion object {

@@ -1015,6 +1015,20 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v46 → v47 (ADR 2026-12.zffz): one `peer_local_photos` table, the user's own photos for peers. Empty on arrival. The
+     * SQL must stay byte-equivalent to what Room generates for `app/schemas/**/47.json`.
+     */
+    val MIGRATION_46_47 =
+        object : Migration(46, 47) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `peer_local_photos` (`nodeId` TEXT NOT NULL, `hash` TEXT NOT NULL, " +
+                        "`bytes` BLOB NOT NULL, `setAt` INTEGER NOT NULL, PRIMARY KEY(`nodeId`))",
+                )
+            }
+        }
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -1063,5 +1077,6 @@ object KnitMigrations {
             MIGRATION_43_44,
             MIGRATION_44_45,
             MIGRATION_45_46,
+            MIGRATION_46_47,
         )
 }

@@ -1156,6 +1156,13 @@
     <string name="profile_details_nickname_body">只有你能看到这个名字，且仅在这部手机上显示。其他人看到的仍是 %1$s。</string>
     <string name="profile_details_nickname_label">备注名</string>
     <string name="profile_details_nickname_remove">移除备注名</string>
+    <string name="profile_details_photo_add">添加照片</string>
+    <string name="profile_details_photo_change">更换照片</string>
+    <string name="profile_details_photo_remove">移除照片</string>
+    <string name="profile_details_photo_theirs">查看对方的照片</string>
+    <string name="profile_details_photo_set">只有你能看到这张照片，且仅在这部手机上显示</string>
+    <string name="profile_details_photo_removed">照片已移除</string>
+    <string name="profile_details_photo_unreadable">无法打开该图片</string>
     <string name="profile_details_own_name">自称：%1$s</string>
     <string name="profile_details_remove_contact">移除联系人</string>
     <string name="profile_details_remove_title">要移除联系人「%1$s」吗？</string>

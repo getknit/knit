@@ -2,6 +2,9 @@ package app.getknit.knit.ui.profile
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.getknit.knit.R
@@ -9,6 +12,7 @@ import app.getknit.knit.call.CallKind
 import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallRefusal
 import app.getknit.knit.contacts.ContactRemover
+import app.getknit.knit.data.AvatarStore
 import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.MessageRepository
 import app.getknit.knit.data.PeerDirectory
@@ -42,6 +46,7 @@ import app.getknit.knit.ui.contacts.ContactStanding
 import app.getknit.knit.ui.contacts.contactStanding
 import app.getknit.knit.ui.contacts.observeContactSignals
 import app.getknit.knit.ui.reachOf
+import app.getknit.knit.ui.util.computeAvatarCrop
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -152,10 +157,15 @@ data class ProfileDetailsUiState(
     // nickname dialog names. [ownName] is [displayName] while no nickname is set.
     val nickname: String? = null,
     val ownName: String = displayName,
-    // Whether the overflow offers a nickname: anyone but ourselves.
-    val canNickname: Boolean = true,
+    // Whether the overflow offers a nickname and a photo of the user's own: anyone but ourselves.
+    val canPersonalise: Boolean = true,
     val status: String,
+    // The face this phone draws for them: the user's own photo for them when [localPhoto] (ADR 2026-12.zffz), else theirs.
     val avatarHash: String?,
+    // Whether the user gave this person a photo of their own, and the photo the person advertised, held and screened
+    // ([theirPhotoHash], null when none), which the overflow can still open while the user's covers it.
+    val localPhoto: Boolean = false,
+    val theirPhotoHash: String? = null,
     // Live presence, by the best evidence we have — the same four tiers Diagnostics sorts its sections
     // by, so a peer it lists under "Reachable indirectly" or "Reachable long-range" never reads as offline here.
     val reach: Reach,
@@ -224,6 +234,8 @@ class ProfileDetailsViewModel(
     private val pins: PinRepository? = null,
     // The chats the user muted (ADR 2026-11.sp7k): null in a rig that wires none, which offers no Mute.
     mutes: ChatMutes? = null,
+    // Decodes and encodes the photo the user gives this peer (ADR 2026-12.zffz): null in a rig that wires none.
+    private val avatars: AvatarStore? = null,
 ) : ViewModel() {
     private val me = MutableStateFlow<MyIdentity?>(null)
 
@@ -368,9 +380,11 @@ class ProfileDetailsViewModel(
                 nickname = directory.nickname(nodeId),
                 ownName = directory.publicLabel(nodeId).text,
                 // Fails closed until our own id is known, as the removal does: never offered on our own profile.
-                canNickname = myId != null && nodeId != myId.nodeId,
+                canPersonalise = myId != null && nodeId != myId.nodeId,
                 status = directory.shown(peer?.status.orEmpty()),
-                avatarHash = peer?.avatarHash,
+                avatarHash = directory.faceHash(nodeId),
+                localPhoto = directory.hasLocalFace(nodeId),
+                theirPhotoHash = directory.publicFaceHash(nodeId),
                 reach = reach,
                 isBlocked = nodeId in blocked,
                 hasKey = peer?.pubKey != null,
@@ -409,6 +423,57 @@ class ProfileDetailsViewModel(
     /** Clears the user's nickname for this peer: they read under their own name again. */
     fun clearNickname() {
         appScope.launch { peers.clearNickname(nodeId) }
+    }
+
+    // The picked picture awaiting its crop, held here as `ProfileViewModel` holds the own photo's: a Bitmap is large and
+    // not parcel-friendly, and the crop survives a configuration change without decoding it again.
+    private val _cropTarget = MutableStateFlow<Bitmap?>(null)
+    val cropTarget: StateFlow<Bitmap?> = _cropTarget.asStateFlow()
+
+    /** Opens [uri] for the crop of the photo the user gives this peer (ADR 2026-12.zffz); says so when it can't. */
+    fun pickLocalPhoto(uri: Uri) {
+        val avatars = avatars ?: return
+        viewModelScope.launch {
+            val bitmap = avatars.loadForCrop(uri)
+            if (bitmap == null) _events.tryEmit(R.string.profile_details_photo_unreadable)
+            _cropTarget.value = bitmap
+        }
+    }
+
+    /**
+     * Stores the cropped photo as this peer's face on this phone (ADR 2026-12.zffz), on the application scope as
+     * [setNickname] does. [scale]/[offset]/[diameter] are the crop dialog's transform. Never in `blobs`, never sent.
+     */
+    fun confirmLocalCrop(
+        scale: Float,
+        offset: Offset,
+        diameter: Float,
+    ) {
+        val source = _cropTarget.value ?: return
+        val avatars = avatars ?: return
+        _cropTarget.value = null
+        appScope.launch {
+            val crop = computeAvatarCrop(source.width, source.height, diameter, scale, offset.x, offset.y)
+            val face = avatars.encodeLocalFace(source, crop)
+            peers.setLocalPhoto(nodeId, face.hash, face.bytes)
+            _events.tryEmit(R.string.profile_details_photo_set)
+        }
+    }
+
+    fun cancelCrop() {
+        _cropTarget.value = null
+    }
+
+    /** Clears the user's photo for this peer: they wear their own photo again. */
+    fun clearLocalPhoto() {
+        appScope.launch {
+            peers.clearLocalPhoto(nodeId)
+            _events.tryEmit(R.string.profile_details_photo_removed)
+        }
+    }
+
+    override fun onCleared() {
+        _cropTarget.value = null
     }
 
     /**

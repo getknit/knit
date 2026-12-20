@@ -23,6 +23,9 @@ import app.getknit.knit.identity.PeerLabelIndex
  * defaults — deliberately not a heard speaker's name or face for the Meshtastic room: a bridged author has neither
  * an avatar nor an authenticated name, and a notification title is the one place an unverified one would read as a
  * person Knit vouches for. A commons wears its relay's advertised name ([commonsTitle]) and the room glyph.
+ *
+ * A peer's face is the one this phone draws for them ([PeerRepository.faceBytes]): the user's own photo for them when
+ * there is one (ADR 2026-12.zffz), as their label carries the user's nickname. Both are this phone's surfaces.
  */
 class ConversationFaces(
     private val groups: GroupRepository,
@@ -55,7 +58,7 @@ class ConversationFaces(
 
             // A DM thread is keyed by its peer's node id, so the peer is the conversation.
             ConversationKind.DM -> {
-                val avatar = peers.find(conversationId)?.avatarHash?.let { blobs.bytes(it) }
+                val avatar = peers.faceBytes(conversationId, blobs::bytes)
                 NotifConversation(conversationId, labels.labelFor(conversationId).text, avatar, ConversationKind.DM)
             }
 
@@ -86,7 +89,7 @@ class ConversationFaces(
                 emptyList()
             } else {
                 groupFaceIds(memberIds, me).map { id ->
-                    NotifFace(id, namesByNode[id] ?: id, peers.find(id)?.avatarHash?.let { blobs.bytes(it) })
+                    NotifFace(id, namesByNode[id] ?: id, peers.faceBytes(id, blobs::bytes))
                 }
             }
         return NotifConversation(groupId, title, photo, ConversationKind.GROUP, faces)

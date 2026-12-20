@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.res.Configuration
 import android.os.Build
 import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,9 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -63,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -103,6 +111,7 @@ import app.getknit.knit.ui.components.PeerNameText
 import app.getknit.knit.ui.components.SectionHeader
 import app.getknit.knit.ui.components.peerBadge
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.launchOrSay
 import app.getknit.knit.ui.openUrl
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.scan.QrScanner
@@ -129,7 +138,8 @@ private const val NAMED_GROUPS_MAX = 3
  * verification (safety number + QR scan). Offers a Message action (accepts any pending request from this
  * peer, then opens/starts a DM via [onMessage]), a Call and a Mesh call beside it for a peer that can take each
  * (experimental),
- * and Remove contact and Block/Unblock in the overflow menu.
+ * and a nickname and a photo of the user's own (ADR 2026-12.ak69, 2026-12.zffz), Remove contact and Block/Unblock in the
+ * overflow menu.
  * Reached by tapping a peer's avatar in a chat, or a sender's avatar in the Message Requests inbox.
  * A confirmed removal is left to the app root, which closes this profile and the DM it deleted (`ContactRemovals`).
  */
@@ -148,6 +158,18 @@ fun ProfileDetailsScreen(
 
     val resources = LocalResources.current
     LaunchedEffect(Unit) { viewModel.events.collect { snackbarHostState.showSnackbar(resources.getString(it)) } }
+
+    // The photo the user gives this person (ADR 2026-12.zffz): picked, then cropped as the user's own photo is.
+    val context = LocalContext.current
+    val cropTarget by viewModel.cropTarget.collectAsStateWithLifecycle()
+    val photoPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            uri?.let(viewModel::pickLocalPhoto)
+        }
+    cropTarget?.let { bitmap ->
+        val image = remember(bitmap) { bitmap.asImageBitmap() }
+        AvatarCropDialog(bitmap = image, onCancel = viewModel::cancelCrop, onConfirm = viewModel::confirmLocalCrop)
+    }
 
     val matchMessage = stringResource(R.string.verify_match)
     val mismatchMessage = stringResource(R.string.verify_mismatch)
@@ -190,6 +212,10 @@ fun ProfileDetailsScreen(
             onRemoveContact = viewModel::removeContact,
             onSetNickname = viewModel::setNickname,
             onClearNickname = viewModel::clearNickname,
+            onPickPhoto = {
+                photoPicker.launchOrSay(context, PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onClearPhoto = viewModel::clearLocalPhoto,
             onMarkVerified = viewModel::markVerified,
             onClearVerification = viewModel::clearVerification,
             mutedUntil = mutedUntil,
@@ -230,9 +256,13 @@ internal fun ProfileDetailsScreenContent(
     // The user's own name for this person (ADR 2026-12.ak69); a blank one clears it.
     onSetNickname: (String) -> Unit = {},
     onClearNickname: () -> Unit = {},
+    // The user's own photo for this person (ADR 2026-12.zffz): pick one (then crop), or remove it.
+    onPickPhoto: () -> Unit = {},
+    onClearPhoto: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var showAvatarFullscreen by remember { mutableStateOf(false) }
+    var showTheirPhoto by remember { mutableStateOf(false) }
     var showRemove by remember { mutableStateOf(false) }
     var showNickname by rememberSaveable { mutableStateOf(false) }
     // A standing that drops out from under an open dialog (they were blocked, or removed from elsewhere)
@@ -270,7 +300,7 @@ internal fun ProfileDetailsScreenContent(
                             )
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            if (state.canNickname) {
+                            if (state.canPersonalise) {
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -289,6 +319,21 @@ internal fun ProfileDetailsScreenContent(
                                         showNickname = true
                                     },
                                     modifier = Modifier.testTag("profile_details_nickname"),
+                                )
+                                PhotoMenuItems(
+                                    state = state,
+                                    onPick = {
+                                        menuOpen = false
+                                        onPickPhoto()
+                                    },
+                                    onClear = {
+                                        menuOpen = false
+                                        onClearPhoto()
+                                    },
+                                    onSeeTheirs = {
+                                        menuOpen = false
+                                        showTheirPhoto = true
+                                    },
                                 )
                             }
                             if (state.removal != ContactRemoval.NotOffered) {
@@ -406,6 +451,16 @@ internal fun ProfileDetailsScreenContent(
             contentDescription = stringResource(R.string.chat_image_viewer_desc),
             title = state.displayName,
             onDismiss = { showAvatarFullscreen = false },
+        )
+    }
+
+    // Theirs, while the user's own photo covers it: the overflow's way back to what everyone else sees.
+    if (showTheirPhoto && state.theirPhotoHash != null) {
+        FullscreenImageViewer(
+            model = BlobImage(state.theirPhotoHash),
+            contentDescription = stringResource(R.string.chat_image_viewer_desc),
+            title = state.ownName,
+            onDismiss = { showTheirPhoto = false },
         )
     }
 
@@ -1160,6 +1215,34 @@ fun ProfileDetailsScreenNicknamePreview() =
         )
     }
 
+// The overflow's photo items (ADR 2026-12.zffz) while the user's own photo covers one the person advertised: Change,
+// Remove and See their photo. Drawn in a plain surface, since a screenshot leaves a menu's popup window out.
+@Preview(showBackground = true)
+@Composable
+fun ProfileDetailsPhotoMenuPreview() =
+    KnitPreview {
+        Surface {
+            Column(Modifier.width(IntrinsicSize.Max)) {
+                PhotoMenuItems(
+                    state =
+                        ProfileDetailsUiState(
+                            nodeId = "c3d4e5f6a1b2",
+                            displayName = "Mom",
+                            status = "",
+                            avatarHash = "mine",
+                            localPhoto = true,
+                            theirPhotoHash = "theirs",
+                            reach = Reach.Direct,
+                            isBlocked = false,
+                        ),
+                    onPick = {},
+                    onClear = {},
+                    onSeeTheirs = {},
+                )
+            }
+        }
+    }
+
 // A blocked contact — a state the screen used to show only as a flipped overflow label — with nothing in
 // common, so the "In common" section is absent entirely.
 @Preview(showBackground = true)
@@ -1252,3 +1335,40 @@ internal fun BadgeSheetContent(
 @Preview(showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 fun BadgeSheetContentPreview() = KnitPreview { BadgeSheetContent(Badges.SUPPORTER, "Dani Cho") }
+
+/**
+ * The overflow's items for the photo the user gives this person (ADR 2026-12.zffz): Add or Change, Remove while one is
+ * set, and See their photo while the user's covers one they advertised.
+ */
+@Composable
+private fun PhotoMenuItems(
+    state: ProfileDetailsUiState,
+    onPick: () -> Unit,
+    onClear: () -> Unit,
+    onSeeTheirs: () -> Unit,
+) {
+    DropdownMenuItem(
+        text = {
+            Text(stringResource(if (state.localPhoto) R.string.profile_details_photo_change else R.string.profile_details_photo_add))
+        },
+        leadingIcon = { Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null) },
+        onClick = onPick,
+        modifier = Modifier.testTag("profile_details_photo"),
+    )
+    if (state.localPhoto) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.profile_details_photo_remove)) },
+            leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+            onClick = onClear,
+            modifier = Modifier.testTag("profile_details_photo_remove"),
+        )
+        if (state.theirPhotoHash != null) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.profile_details_photo_theirs)) },
+                leadingIcon = { Icon(Icons.Filled.Image, contentDescription = null) },
+                onClick = onSeeTheirs,
+                modifier = Modifier.testTag("profile_details_photo_theirs"),
+            )
+        }
+    }
+}

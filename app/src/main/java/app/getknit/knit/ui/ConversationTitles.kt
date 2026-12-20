@@ -135,7 +135,7 @@ internal fun conversationTitle(
 
         ConversationKind.DM -> {
             val label = directory.label(conversationId)
-            ConversationTitle(conversationId, kind, label.text, label.discriminator, directory.byNode[conversationId]?.avatarHash)
+            ConversationTitle(conversationId, kind, label.text, label.discriminator, directory.faceHash(conversationId))
         }
     }
 

@@ -1200,6 +1200,13 @@
     <string name="profile_details_nickname_body">Só você vê esse nome, e só neste celular. As outras pessoas continuam vendo %1$s.</string>
     <string name="profile_details_nickname_label">Nome personalizado</string>
     <string name="profile_details_nickname_remove">Remover nome personalizado</string>
+    <string name="profile_details_photo_add">Adicionar foto</string>
+    <string name="profile_details_photo_change">Trocar foto</string>
+    <string name="profile_details_photo_remove">Remover foto</string>
+    <string name="profile_details_photo_theirs">Ver a foto da pessoa</string>
+    <string name="profile_details_photo_set">Só você vê essa foto, e só neste celular</string>
+    <string name="profile_details_photo_removed">Foto removida</string>
+    <string name="profile_details_photo_unreadable">Não foi possível abrir essa imagem</string>
     <string name="profile_details_own_name">Se apresenta como %1$s</string>
     <string name="profile_details_remove_contact">Remover contato</string>
     <string name="profile_details_remove_title">Remover %1$s dos contatos?</string>

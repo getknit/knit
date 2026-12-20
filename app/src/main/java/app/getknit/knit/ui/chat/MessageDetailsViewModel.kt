@@ -250,7 +250,6 @@ class MessageDetailsViewModel(
         ) { sighting, reacts, directory, (me, link), hideSensitive ->
             val message = sighting.row
             val everSeen = sighting.everSeen
-            val peersByNode = directory.byNode
             if (message == null) {
                 Base(MessageDetailsUiState(messageId = messageId, vanished = everSeen), null, me, directory)
             } else {
@@ -274,7 +273,7 @@ class MessageDetailsViewModel(
                         ReactorRow(
                             nodeId = reaction.reactorNodeId,
                             displayName = label.text,
-                            avatarHash = peersByNode[reaction.reactorNodeId]?.avatarHash,
+                            avatarHash = directory.faceHash(reaction.reactorNodeId),
                             emoji = emoji,
                             reactedAt = reaction.updatedAt,
                             isSelf = reaction.reactorNodeId == me,
@@ -448,7 +447,7 @@ class MessageDetailsViewModel(
         RecipientRow(
             nodeId = nodeId,
             displayName = base.directory.label(nodeId).text,
-            avatarHash = base.directory.byNode[nodeId]?.avatarHash,
+            avatarHash = base.directory.faceHash(nodeId),
             deliveredAt = deliveredAt,
             discriminator = base.directory.label(nodeId).discriminator,
             plane = plane,

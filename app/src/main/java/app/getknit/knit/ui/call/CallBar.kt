@@ -110,7 +110,7 @@ private fun LiveCallBar(
             avatarHash = groups.find(id)?.photoShownHash
         } else {
             name = callerName(peers, state.peerId)
-            avatarHash = peers.find(state.peerId)?.avatarHash
+            avatarHash = peers.faceHash(state.peerId)
         }
     }
     CallBar(

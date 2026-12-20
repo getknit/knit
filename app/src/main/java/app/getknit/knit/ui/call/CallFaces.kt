@@ -57,7 +57,8 @@ internal class CallFaces(
         val repository = peers()
         val peer = repository.find(peerId)
         val name = repository.labelIndex().labelFor(peerId, peer?.name).text
-        val bytes = peer?.avatarHash?.let { blobs().bytes(it) }
+        // The user's photo for them first, as every surface here draws it (ADR 2026-12.zffz).
+        val bytes = repository.faceBytes(peerId) { blobs().bytes(it) }
         // A peer's photo is decoded bounded, but still decoded: never on the service's main-thread collector.
         val bitmap = withContext(Dispatchers.Default) { avatars.bitmapFor(bytes) ?: avatars.letterAvatar(name, key = peerId) }
         return CallFace(name, bitmap)

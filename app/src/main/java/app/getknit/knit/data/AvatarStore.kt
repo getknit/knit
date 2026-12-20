@@ -61,23 +61,41 @@ class AvatarStore(
      */
     suspend fun saveOwnAvatar(bitmap: Bitmap): String? =
         withContext(Dispatchers.IO) {
-            val side = min(bitmap.width, bitmap.height)
-            val square =
-                if (bitmap.width == side && bitmap.height == side) {
-                    bitmap
-                } else {
-                    Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
-                }
-            val scaled = square.scale(AVATAR_SIZE, AVATAR_SIZE)
-            val bytes =
-                ByteArrayOutputStream()
-                    .also { scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
-                    .toByteArray()
+            val bytes = encode(bitmap)
             if (screening.isImageExplicit(bytes)) return@withContext null
             val hash = sha256(bytes)
             blobs.insert(hash, "image/jpeg", bytes)
             hash
         }
+
+    /**
+     * Encodes the [crop] region of [source] as the photo the user gives a peer on this phone (ADR 2026-12.zffz): the same
+     * 256² JPEG as the own avatar, returned and never stored here — the caller writes it to `peer_local_photos`, never to
+     * `blobs`, whose bytes the mesh serves. Not screened: it comes from the user's own gallery and nobody else sees it.
+     */
+    suspend fun encodeLocalFace(
+        source: Bitmap,
+        crop: CropRect,
+    ): LocalFace =
+        withContext(Dispatchers.IO) {
+            val bytes = encode(Bitmap.createBitmap(source, crop.left, crop.top, crop.width, crop.height))
+            LocalFace(sha256(bytes), bytes)
+        }
+
+    // Center-crops [bitmap] to a square, scales it to 256² and encodes it as JPEG: one face format for every door.
+    private fun encode(bitmap: Bitmap): ByteArray {
+        val side = min(bitmap.width, bitmap.height)
+        val square =
+            if (bitmap.width == side && bitmap.height == side) {
+                bitmap
+            } else {
+                Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+            }
+        val scaled = square.scale(AVATAR_SIZE, AVATAR_SIZE)
+        return ByteArrayOutputStream()
+            .also { scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
+            .toByteArray()
+    }
 
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
@@ -90,3 +108,9 @@ class AvatarStore(
         const val MAX_CROP_DIMENSION = 1280
     }
 }
+
+/** An encoded local photo: [bytes] and their SHA-256 [hash] (ADR 2026-12.zffz). */
+class LocalFace(
+    val hash: String,
+    val bytes: ByteArray,
+)

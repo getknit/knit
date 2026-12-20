@@ -195,7 +195,7 @@ class MessageRequestsViewModel(
         return RequestRow(
             conversationId = conversationId,
             title = title,
-            avatarHash = if (isGroup) group?.photoShownHash else directory.byNode[conversationId]?.avatarHash,
+            avatarHash = if (isGroup) group?.photoShownHash else directory.faceHash(conversationId),
             isGroup = isGroup,
             lastPreview = last?.let { previewFor(it, directory, isGroup, hideFlagged) },
             // An empty group sorts by its creation time, as its chat-list row does.

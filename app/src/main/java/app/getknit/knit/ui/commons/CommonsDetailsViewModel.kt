@@ -101,7 +101,7 @@ class CommonsDetailsViewModel(
                     GroupMemberRow(
                         nodeId = id,
                         displayName = label.text,
-                        avatarHash = directory.byNode[id]?.avatarHash,
+                        avatarHash = directory.faceHash(id),
                         online = id in onlineIds,
                         isSelf = id == myId,
                         discriminator = label.discriminator,

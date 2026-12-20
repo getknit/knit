@@ -1222,6 +1222,13 @@
     <string name="profile_details_nickname_body">Це ім’я бачите лише ви і лише на цьому телефоні. Усі інші й далі бачать %1$s.</string>
     <string name="profile_details_nickname_label">Прізвисько</string>
     <string name="profile_details_nickname_remove">Видалити прізвисько</string>
+    <string name="profile_details_photo_add">Додати фото</string>
+    <string name="profile_details_photo_change">Змінити фото</string>
+    <string name="profile_details_photo_remove">Видалити фото</string>
+    <string name="profile_details_photo_theirs">Фото цієї людини</string>
+    <string name="profile_details_photo_set">Це фото бачите лише ви і лише на цьому телефоні</string>
+    <string name="profile_details_photo_removed">Фото видалено</string>
+    <string name="profile_details_photo_unreadable">Не вдалося відкрити це зображення</string>
     <string name="profile_details_own_name">Власне ім’я: %1$s</string>
     <string name="profile_details_remove_contact">Видалити контакт</string>
     <string name="profile_details_remove_title">Видалити контакт %1$s?</string>

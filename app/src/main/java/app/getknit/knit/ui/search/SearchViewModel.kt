@@ -279,7 +279,7 @@ class SearchViewModel(
             .toList()
     }
 
-    private fun PeerLabel.toHit(directory: PeerDirectory) = PersonHit(nodeId, name, alias, directory.byNode[nodeId]?.avatarHash)
+    private fun PeerLabel.toHit(directory: PeerDirectory) = PersonHit(nodeId, name, alias, directory.faceHash(nodeId))
 
     /** Message hits, only once the query is worth asking the index ([SearchQuery.isSearchable]). */
     private suspend fun messagesFor(

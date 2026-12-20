@@ -660,8 +660,17 @@ class InboundPipelineTest {
         /** `(name, body)` for every post the pipeline handed to the foreign public channel. */
         val pipeline: InboundPipeline
 
+        /** The user's own photos for peers, by node id (ADR 2026-12.zffz): the bytes `faceBytes` answers first. */
+        val localPhotos = mutableMapOf<String, ByteArray>()
+
         init {
             coEvery { peers.find(any()) } answers { peerMap[firstArg()] }
+            // A notification's face (ADR 2026-12.zffz): PeerRepository.faceBytes' rule, the user's photo for a peer
+            // ([localPhotos]) first, else the peer's own blob.
+            coEvery { peers.faceBytes(any(), any()) } coAnswers {
+                localPhotos[firstArg()]
+                    ?: peerMap[firstArg()]?.avatarHash?.let { hash -> secondArg<suspend (String) -> ByteArray?>()(hash) }
+            }
             coEvery { peers.upsert(any()) } answers { peerMap[firstArg<PeerEntity>().nodeId] = firstArg() }
             coEvery { peers.recordProfileFrame(any(), any(), any()) } answers {
                 proofs[firstArg()] = secondArg<WireEnvelope>().signed to thirdArg<Long>()
@@ -6193,6 +6202,27 @@ class InboundPipelineTest {
             rig.deliver(alice, rig.dmChat(alice, rig.self, id = "dm-ok", body = "thanks"))
 
             coVerify { rig.notifier.notify(any(), any(), any(), any(), any()) }
+        }
+
+    // ADR 2026-12.zffz: the sender's icon and the conversation's face are the photo the user gave them, not theirs.
+    @Test
+    fun aDmNotificationWearsTheUsersOwnPhotoForTheSender() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            rig.peerMap[alice.nodeId] = rig.peerMap.getValue(alice.nodeId).copy(avatarHash = "alice-own")
+            coEvery { rig.blobs.bytes("alice-own") } returns byteArrayOf(1)
+            rig.localPhotos[alice.nodeId] = byteArrayOf(7)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "dm-face", body = "hi"))
+
+            val message = slot<NotifMessage>()
+            val conv = slot<NotifConversation>()
+            coVerify { rig.notifier.notify(capture(message), capture(conv), any(), any(), any()) }
+            assertArrayEquals(byteArrayOf(7), message.captured.avatarBytes)
+            assertArrayEquals(byteArrayOf(7), conv.captured.avatarBytes)
         }
 
     @Test

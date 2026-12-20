@@ -1675,12 +1675,37 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 46 to 47 adds an empty local photo table`() =
+        runTest {
+            helper.createDatabase(46).use { }
+            helper.runMigrationsAndValidate(47, listOf(KnitMigrations.MIGRATION_46_47)).use { c ->
+                c.prepare("SELECT COUNT(*) FROM peer_local_photos").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("no build before this kept one", 0L, s.getLong(0))
+                }
+                // The writer's shape (ADR 2026-12.zffz): set, then set again in place.
+                c.execSQL("INSERT INTO peer_local_photos (nodeId, hash, bytes, setAt) VALUES ('peer-1', 'h1', x'ffd8', 5)")
+                c.execSQL(
+                    "INSERT INTO peer_local_photos (nodeId, hash, bytes, setAt) VALUES ('peer-1', 'h2', x'ffd9', 6) " +
+                        "ON CONFLICT(nodeId) DO UPDATE SET hash = excluded.hash, bytes = excluded.bytes, setAt = excluded.setAt",
+                )
+                c.prepare("SELECT hash, length(bytes), setAt FROM peer_local_photos WHERE nodeId = 'peer-1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("h2", s.getText(0))
+                    assertEquals(2L, s.getLong(1))
+                    assertEquals(6L, s.getLong(2))
+                    assertFalse(s.step())
+                }
+            }
+        }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 46
+        const val CURRENT_VERSION = 47
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

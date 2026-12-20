@@ -33,13 +33,12 @@ class BlockedUsersViewModel(
             settings.blockedNodeIds,
             peers.observeDirectory(),
         ) { blockedIds, directory ->
-            val byNode = directory.byNode
             blockedIds
                 .map { id ->
                     BlockedUser(
                         nodeId = id,
                         displayName = directory.label(id).text,
-                        avatarHash = byNode[id]?.avatarHash,
+                        avatarHash = directory.faceHash(id),
                     )
                 }.sortedBy { it.displayName.lowercase() }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())

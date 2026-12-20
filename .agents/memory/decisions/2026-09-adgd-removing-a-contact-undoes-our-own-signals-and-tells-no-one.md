@@ -14,6 +14,9 @@ commons member is accepted on first sighting only).
 **Amended by ADR 2026-12.ak69 (2026-12-17):** the user's nickname for the person is one of our own signals, so a removal
 clears it too (`PeerRepository.clearNickname`, before the accept). A block keeps it.
 
+**Amended by ADR 2026-12.zffz (2026-12-19):** so is the user's own photo for the person (`PeerRepository.clearLocalPhoto`,
+beside the nickname). A block keeps it.
+
 **What was observed.** Issue #23: a user cannot remove anyone from their contacts. The only subtraction
 the app had was Block, and blocking is a different promise. A contact is not stored anywhere. It is derived
 (`ui/contacts/ContactUniverse.kt` `contactIds`, the rule the picker and search share, ADR 2026-09.wnh6) from
