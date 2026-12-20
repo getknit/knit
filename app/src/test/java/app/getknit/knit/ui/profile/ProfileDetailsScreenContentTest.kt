@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
@@ -447,5 +448,43 @@ class ProfileDetailsScreenContentTest {
         compose.onNodeWithTag("profile_details_nickname_save").performClick()
         assertEquals(1, cleared)
         assertEquals(emptyList<String>(), saved)
+    }
+
+    @Test
+    fun theKeyboardsDoneKeySavesWhatWasTyped() {
+        val saved = mutableListOf<String>()
+        setContent(onSetNickname = { saved += it })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_field").performTextInput("Mom")
+        compose.onNodeWithTag("profile_details_nickname_field").performImeAction()
+        assertEquals(listOf("Mom"), saved)
+        compose.onNodeWithTag("profile_details_nickname_field").assertDoesNotExist()
+    }
+
+    @Test
+    fun theKeyboardsDoneKeyOnAnEmptiedFieldRemovesTheNickname() {
+        var cleared = 0
+        val saved = mutableListOf<String>()
+        setContent(nickname = "Mom", onSetNickname = { saved += it }, onClearNickname = { cleared++ })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_field").performTextClearance()
+        compose.onNodeWithTag("profile_details_nickname_field").performImeAction()
+        assertEquals(1, cleared)
+        assertEquals(emptyList<String>(), saved)
+    }
+
+    @Test
+    fun theKeyboardsDoneKeyWithNothingToSaveKeepsTheDialogOpen() {
+        var cleared = 0
+        val saved = mutableListOf<String>()
+        setContent(nickname = "Mom", onSetNickname = { saved += it }, onClearNickname = { cleared++ })
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_field").performImeAction()
+        assertEquals(0, cleared)
+        assertEquals(emptyList<String>(), saved)
+        compose.onNodeWithTag("profile_details_nickname_field").assertIsDisplayed()
     }
 }

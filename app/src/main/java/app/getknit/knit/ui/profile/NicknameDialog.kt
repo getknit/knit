@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -24,6 +25,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.tooling.preview.Preview
@@ -40,8 +42,10 @@ import app.getknit.knit.ui.preview.KnitPreview
 /**
  * Sets, changes or removes the user's nickname for a person (ADR 2026-12.ak69). [current] prefills the field; [ownName] is
  * the person's own label, named in the explanation (only this phone sees the nickname) and as the placeholder. Save with
- * the field emptied clears it, as Remove does; Remove is offered only while a nickname is set. The field's text is held
- * here, never bound to the database (`rules/coding.md`).
+ * the field emptied clears it, as Remove does; Remove is offered only while a nickname is set. The keyboard's Done key
+ * saves as Save does: on a small phone at a large font the keyboard covers the dialog's buttons. With nothing to save it
+ * only closes the keyboard, which uncovers them. The field's text is held here, never bound to the database
+ * (`rules/coding.md`).
  */
 @Composable
 internal fun NicknameDialog(
@@ -61,6 +65,7 @@ internal fun NicknameDialog(
     val cleared = NameKey.isBlankName(text)
     // Nothing to save: the same nickname, or an empty field with none set.
     val unchanged = normalizeSingleLine(text) == current.orEmpty() || (cleared && current == null)
+    val save = { if (cleared) onRemove() else onSave(text) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.profile_details_nickname_title)) },
@@ -92,7 +97,10 @@ internal fun NicknameDialog(
                             .testTag("profile_details_nickname_field"),
                     label = { Text(stringResource(R.string.profile_details_nickname_label)) },
                     placeholder = { Text(ownName, maxLines = 1) },
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+                    keyboardOptions =
+                        KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
+                    keyboardActions =
+                        KeyboardActions(onDone = { if (unchanged) defaultKeyboardAction(ImeAction.Done) else save() }),
                     supportingText = { CharCounter(text.length, TextLimits.DISPLAY_NAME) },
                 )
                 if (current != null) {
@@ -110,7 +118,7 @@ internal fun NicknameDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { if (cleared) onRemove() else onSave(text) },
+                onClick = save,
                 enabled = !unchanged,
                 modifier = Modifier.testTag("profile_details_nickname_save"),
             ) {
