@@ -677,6 +677,7 @@
     <string name="sticker_packs_empty">Noch keine Sticker-Pakete. Eine App, die Sticker anbietet, kann Knit ein Paket hinzufügen – seine Sticker erscheinen dann bei deinen Stickern.</string>
     <string name="sticker_packs_summary">Von %1$s · %2$s</string>
     <string name="sticker_packs_remove">Entfernen</string>
+    <string name="sticker_packs_remove_named">%1$s entfernen</string>
     <string name="sticker_packs_remove_title">%1$s entfernen?</string>
     <string name="sticker_packs_remove_body">Seine Sticker verschwinden aus deinen Stickern. Bereits gesendete Sticker bleiben in deinen Chats.</string>
     <string name="chat_voice_saved_recordings">In Recordings/Knit gespeichert</string>

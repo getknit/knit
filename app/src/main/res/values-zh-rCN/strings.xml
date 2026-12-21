@@ -662,6 +662,7 @@
     <string name="sticker_packs_empty">还没有贴纸包。提供贴纸的应用可以向 Knit 添加贴纸包，其中的贴纸会显示在你的贴纸中。</string>
     <string name="sticker_packs_summary">来自 %1$s · %2$s</string>
     <string name="sticker_packs_remove">移除</string>
+    <string name="sticker_packs_remove_named">移除“%1$s”</string>
     <string name="sticker_packs_remove_title">要移除“%1$s”吗？</string>
     <string name="sticker_packs_remove_body">其中的贴纸将从你的贴纸中移除。已发送的贴纸仍会保留在聊天中。</string>
     <string name="chat_voice_saved_recordings">已保存到 Recordings/Knit</string>

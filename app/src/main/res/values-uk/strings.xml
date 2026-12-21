@@ -707,6 +707,7 @@
     <string name="sticker_packs_empty">Наборів стікерів ще немає. Застосунок, що пропонує стікери, може додати набір у Knit, і його стікери з’являться серед ваших.</string>
     <string name="sticker_packs_summary">Від %1$s · %2$s</string>
     <string name="sticker_packs_remove">Видалити</string>
+    <string name="sticker_packs_remove_named">Видалити набір %1$s</string>
     <string name="sticker_packs_remove_title">Видалити набір %1$s?</string>
     <string name="sticker_packs_remove_body">Його стікери зникнуть із ваших стікерів. Уже надіслані стікери залишаться в чатах.</string>
     <string name="chat_voice_saved_recordings">Збережено в Recordings/Knit</string>

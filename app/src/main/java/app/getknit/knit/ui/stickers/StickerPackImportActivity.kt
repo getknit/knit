@@ -107,7 +107,7 @@ class StickerPackImportActivity : ComponentActivity() {
             val appearance by themePrefs.appearance.collectAsStateWithLifecycle()
             val state by viewModel.state.collectAsStateWithLifecycle()
             KnitTheme(appearance = appearance) {
-                StickerPackImportScreen(ask = ask, state = state, onAdd = viewModel::add, onDecline = viewModel::decline)
+                StickerPackImportScreenContent(ask = ask, state = state, onAdd = viewModel::add, onDecline = viewModel::decline)
             }
         }
     }
@@ -198,16 +198,21 @@ class StickerPackImportActivity : ComponentActivity() {
 
         /**
          * Whether a URI is on a content provider that [packageName] owns, as `PackageManager` resolves its authority. An
-         * authority Android does not resolve, or one naming another user (`10@…`), is not.
+         * authority Android does not resolve, or one naming another user (`10@…`), is not. Each authority is asked once:
+         * a pack's stickers are usually all on one provider, and this runs on the main thread for every one of them.
          */
         fun ownedBy(
             context: Context,
             packageName: String,
         ): (Uri) -> Boolean {
             val pm = context.packageManager
+            val answered = HashMap<String, Boolean>()
             return { uri ->
                 val authority = uri.authority
-                authority != null && runCatching { providerOf(pm, authority)?.packageName == packageName }.getOrDefault(false)
+                authority != null &&
+                    answered.getOrPut(authority) {
+                        runCatching { providerOf(pm, authority)?.packageName == packageName }.getOrDefault(false)
+                    }
             }
         }
 

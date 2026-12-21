@@ -848,6 +848,8 @@
     <!-- Under a pack's name: %1$s is the app that added it, %2$s its sticker count (“24 stickers”). -->
     <string name="sticker_packs_summary">From %1$s · %2$s</string>
     <string name="sticker_packs_remove">Remove</string>
+    <!-- What TalkBack reads for a pack's Remove button: %1$s is the pack's title. -->
+    <string name="sticker_packs_remove_named">Remove %1$s</string>
     <!-- %1$s is the pack's title. -->
     <string name="sticker_packs_remove_title">Remove %1$s?</string>
     <string name="sticker_packs_remove_body">Its stickers leave your sticker tray. Stickers you already sent stay in your chats.</string>

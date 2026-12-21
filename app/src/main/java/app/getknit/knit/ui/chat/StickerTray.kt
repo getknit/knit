@@ -154,10 +154,11 @@ internal fun StickerTraySheet(
 
 /**
  * The tray's body, stateless apart from the tab and an open cell menu: [saved], [recent] and [packs] are null until
- * their first read. It opens on Saved, or on Recent when nothing is saved and something was sent, or on the first pack
- * when both are read and empty; [initialTab] (a [StickerTab.key]) exists for the previews. A long-press on a saved or
- * recent cell offers Remove from stickers on a saved one, else Save sticker. Each pack held is a tab named by the pack's
- * own title, and its cells only send: a pack sticker is always there, so there is nothing to keep.
+ * their first read, and until all three are read the tray draws nothing in its height and picks no tab. It opens on
+ * Saved, or on Recent when nothing is saved and something was sent, or on the first pack when both are empty;
+ * [initialTab] (a [StickerTab.key]) exists for the previews. A long-press on a saved or recent cell offers Remove from
+ * stickers on a saved one, else Save sticker. Each pack held is a tab named by the pack's own title, and its cells only
+ * send: a pack sticker is always there, so there is nothing to keep.
  */
 @Composable
 internal fun StickerTraySheetContent(
@@ -173,31 +174,30 @@ internal fun StickerTraySheetContent(
     onSendPack: (PackStickerItem) -> Unit = {},
 ) {
     var chosen by rememberSaveable { mutableStateOf(initialTab) }
-    val tabs = listOf(StickerTab.Saved, StickerTab.Recent) + packs.orEmpty().map(StickerTab::Pack)
-    val tab =
-        tabs.firstOrNull { it.key == chosen } ?: when {
-            !saved.isNullOrEmpty() -> StickerTab.Saved
-
-            !recent.isNullOrEmpty() -> StickerTab.Recent
-
-            // Only once both are read: a pack tab that flashed before the saved list landed would be a jump.
-            saved != null && recent != null && !packs.isNullOrEmpty() -> StickerTab.Pack(packs.first())
-
-            else -> StickerTab.Saved
-        }
     Column(
         modifier =
             modifier
                 .fillMaxWidth()
                 .fillMaxHeight(TRAY_HEIGHT_FRACTION),
     ) {
+        // Nothing, tab row included, until all three lists are read. Drawn early, an empty Saved said "no saved
+        // stickers" and then jumped to the first pack once the packs landed, and the two-tab row became a scrolling
+        // one under the finger. The tray keeps its height meanwhile, so nothing below it moves.
+        if (saved == null || recent == null || packs == null) return@Column
+        val tabs = listOf(StickerTab.Saved, StickerTab.Recent) + packs.map(StickerTab::Pack)
+        val tab =
+            tabs.firstOrNull { it.key == chosen } ?: when {
+                saved.isNotEmpty() -> StickerTab.Saved
+                recent.isNotEmpty() -> StickerTab.Recent
+                packs.isNotEmpty() -> StickerTab.Pack(packs.first())
+                else -> StickerTab.Saved
+            }
         StickerTabs(tabs = tabs, selected = tab, onSelect = { chosen = it.key })
         if (tab is StickerTab.Pack) {
             PackGrid(tab.pack.stickers, onSendPack)
             return@Column
         }
-        // Nothing until the first read lands: an empty state that flashed before the list would be a lie.
-        val shown = (if (tab == StickerTab.Saved) saved else recent) ?: return@Column
+        val shown = if (tab == StickerTab.Saved) saved else recent
         when {
             shown.isEmpty() -> {
                 Text(

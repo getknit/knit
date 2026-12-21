@@ -328,7 +328,7 @@ lines.
   (`isStickerSource`) say so (the ADR's 640 px amendment). In a dark theme a sticker
   gets a light outline (`stickerOutline`, the ADR's 2026-11-23 amendment): two layers, never one tint toggled. Tests: `StickerShapeTest`,
   `StickerRepositoryTest`, `AttachmentStoreIngestTest`'s sticker cases, `InboundPipelineTest`'s, `ChatViewModelTest`'s
-  tray cases, `ChatScreenContentTest`'s sticker cases.
+  tray cases, `ChatScreenContentTest`'s sticker cases, `StickerTrayTest` (nothing drawn until all three lists land).
 - **When touching how media sits in a bubble — `ui/chat/BubbleMedia.kt` (`MEDIA_WIDTH`, `mediaSlot`, `pictureSlot`, `BubbleArm` /
   `bubbleArmOf`, `bubbleMediaLayout`, `Modifier.bleedHorizontal`, `onMediaReadTint`, `BubbleMetaStyle`),
   `ui/chat/BubbleMeta.kt`, `MessageBubble`'s padding and attachment `when`, `AttachmentImage`'s slot, `VideoBubble`'s
@@ -379,8 +379,8 @@ lines.
   sticker refuses the pack. Pack bytes live in their own rows, never in `blobs` (a blob is served to any asker). Knit's
   code names no sticker app: that keeps the universal APK free of F-Droid's `NonFreeAdd`. Sent as bytes, no wire field.
   Tests: `StickerPackContractTest`, `StickerPackImporterTest`, `StickerPackRepositoryTest`, `ContentStickerReaderTest`,
-  `StickerPackImportTest`, `StickerPackImportViewModelTest`, `AttachmentStoreIngestTest`'s door cases,
-  `ChatViewModelTest`'s and `ChatScreenContentTest`'s pack cases.
+  `StickerPackImportTest`, `StickerPackImportViewModelTest`, `StickerPacksViewModelTest`, `AttachmentStoreIngestTest`'s
+  door cases, `ChatViewModelTest`'s and `ChatScreenContentTest`'s pack cases.
 - **When touching picture previews — `data/image/ThumbHash.kt` / `ThumbFrom.kt` / `PreviewThumbs.kt`,
   `mesh/protocol/Thumb.kt` (`Thumb`, `ThumbSerializer`), `Ingested.thumb`, `MessageContent.thumb` / `ChatContent.thumb`
   (`th`, `MessageContentV2` label 21), `MessageEntity.sealedContent(thumb)`, `compactCopyOf`'s thumb shed,

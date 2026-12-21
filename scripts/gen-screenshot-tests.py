@@ -92,6 +92,13 @@ CUSTOM = {
         '@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=810dp", locale = LONG_TEXT)',
         '@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=810dp", locale = RIGHT_TO_LEFT)',
     ],
+    # The sticker-pack consent at its longest on a phone on its side: about 250 dp of card, where the words scroll
+    # above Add and Not now (they were pushed out of the card before).
+    "StickerPackImportLandscapePreview": [
+        '@Preview(name = "Light", showBackground = true, device = "spec:width=640dp,height=360dp", locale = ENGLISH)',
+        '@Preview(name = "LongText", showBackground = true, device = "spec:width=640dp,height=360dp", locale = LONG_TEXT)',
+        '@Preview(name = "Rtl", showBackground = true, device = "spec:width=640dp,height=360dp", locale = RIGHT_TO_LEFT)',
+    ],
 }
 
 # Every screen is in exactly one of the three tables below; a screen in none stops the script. A screen whose controls
@@ -125,6 +132,9 @@ WORST_CASE = {
     # The composer at its tallest over a keyboard's room: mention suggestions, a reply and a link preview loading over
     # the field and Send, which keep their height while the rows above scroll, short of the top bar.
     "ChatScreenContent": ["ChatScreenComposerCrowdedPreview"],
+    # The consent card over its scrim: an icon beside the request line, and a caller, title and publisher at their 48
+    # characters, in the one weighted, scrolling child above Add and Not now.
+    "StickerPackImportScreenContent": ["StickerPackImportLongestPreview"],
 }
 
 SAFE = {
@@ -272,11 +282,9 @@ def render(pkg, previews):
     imports = {"androidx.compose.runtime.Composable", "com.android.tools.screenshot.PreviewTest"}
     worst = {n for ns in WORST_CASE.values() for n in ns}
     if any(n in CUSTOM or n in EXTRA or n in worst for n, *_ in previews):
-        imports |= {"android.content.res.Configuration", "androidx.compose.ui.tooling.preview.Preview"}
+        imports.add("androidx.compose.ui.tooling.preview.Preview")
     imports |= {f"{pkg}.{n}" for n, *_ in previews}
-    out = ["package app.getknit.knit.screenshot", ""]
-    out += [f"import {i}" for i in sorted(imports)]
-    out += ["", f"// Screenshot tests over the previews in `{pkg.removeprefix('app.getknit.knit.')}`.", ""]
+    out = []
     for n, screen, _ in previews:
         w = n.removesuffix("Preview")
         out.append("@PreviewTest")
@@ -296,7 +304,13 @@ def render(pkg, previews):
                 f"fun {w}{suffix}() = {n}()",
                 "",
             ]
-    return "\n".join(out).rstrip() + "\n"
+    # Only where a wrapper renders dark: a worst case or a custom size without one leaves it unused, which detekt fails.
+    if any("Configuration." in line for line in out):
+        imports.add("android.content.res.Configuration")
+    head = ["package app.getknit.knit.screenshot", ""]
+    head += [f"import {i}" for i in sorted(imports)]
+    head += ["", f"// Screenshot tests over the previews in `{pkg.removeprefix('app.getknit.knit.')}`.", ""]
+    return "\n".join(head + out).rstrip() + "\n"
 
 
 def file_stem(pkg):

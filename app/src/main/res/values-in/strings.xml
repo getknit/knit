@@ -662,6 +662,7 @@
     <string name="sticker_packs_empty">Belum ada paket stiker. Aplikasi yang menawarkan stiker dapat menambahkan paket ke Knit, dan stikernya akan muncul di stiker Anda.</string>
     <string name="sticker_packs_summary">Dari %1$s · %2$s</string>
     <string name="sticker_packs_remove">Hapus</string>
+    <string name="sticker_packs_remove_named">Hapus %1$s</string>
     <string name="sticker_packs_remove_title">Hapus %1$s?</string>
     <string name="sticker_packs_remove_body">Stikernya tidak lagi muncul di stiker Anda. Stiker yang sudah Anda kirim tetap ada di chat.</string>
     <string name="chat_voice_saved_recordings">Disimpan ke Recordings/Knit</string>

@@ -8,6 +8,7 @@ import app.getknit.knit.data.sticker.StickerPackRepository
 import app.getknit.knit.data.sticker.StickerPackSource
 import app.getknit.knit.ui.stickers.StickerPackImportViewModel
 import app.getknit.knit.ui.stickers.StickerPacksViewModel
+import kotlinx.coroutines.CoroutineScope
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
@@ -46,5 +47,5 @@ private fun stickerPackGraph(): Module =
                 importer = { get<StickerPackImporter>() },
             )
         }
-        viewModel { StickerPacksViewModel(get()) }
+        viewModel { StickerPacksViewModel(get(), get<CoroutineScope>()) }
     }

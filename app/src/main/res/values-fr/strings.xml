@@ -692,6 +692,7 @@
     <string name="sticker_packs_empty">Aucun pack d’autocollants pour l’instant. Une application qui propose des autocollants peut ajouter un pack à Knit, et ses autocollants s’affichent avec les vôtres.</string>
     <string name="sticker_packs_summary">De %1$s · %2$s</string>
     <string name="sticker_packs_remove">Retirer</string>
+    <string name="sticker_packs_remove_named">Retirer %1$s</string>
     <string name="sticker_packs_remove_title">Retirer %1$s ?</string>
     <string name="sticker_packs_remove_body">Ses autocollants ne s’affichent plus avec les vôtres. Ceux que vous avez déjà envoyés restent dans vos discussions.</string>
     <string name="chat_voice_saved_recordings">Enregistré dans Recordings/Knit</string>

@@ -35,6 +35,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -165,7 +167,12 @@ private fun PackRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        TextButton(onClick = onRemove, modifier = Modifier.testTag("sticker_pack_remove")) {
+        // Every row's button says Remove: TalkBack names the pack it removes.
+        val removeLabel = stringResource(R.string.sticker_packs_remove_named, pack.title)
+        TextButton(
+            onClick = onRemove,
+            modifier = Modifier.testTag("sticker_pack_remove").semantics { contentDescription = removeLabel },
+        ) {
             Text(stringResource(R.string.sticker_packs_remove))
         }
     }

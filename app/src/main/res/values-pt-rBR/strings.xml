@@ -692,6 +692,7 @@
     <string name="sticker_packs_empty">Nenhum pacote de figurinhas ainda. Um app que oferece figurinhas pode adicionar um pacote ao Knit, e as figurinhas dele aparecem junto com as suas.</string>
     <string name="sticker_packs_summary">De %1$s · %2$s</string>
     <string name="sticker_packs_remove">Remover</string>
+    <string name="sticker_packs_remove_named">Remover %1$s</string>
     <string name="sticker_packs_remove_title">Remover %1$s?</string>
     <string name="sticker_packs_remove_body">As figurinhas dele saem das suas figurinhas. As que você já enviou continuam nas conversas.</string>
     <string name="chat_voice_saved_recordings">Salva em Recordings/Knit</string>

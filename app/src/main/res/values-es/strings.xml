@@ -692,6 +692,7 @@
     <string name="sticker_packs_empty">Todavía no hay paquetes de stickers. Una app que ofrece stickers puede agregar un paquete a Knit, y sus stickers aparecen junto a los tuyos.</string>
     <string name="sticker_packs_summary">De %1$s · %2$s</string>
     <string name="sticker_packs_remove">Quitar</string>
+    <string name="sticker_packs_remove_named">Quitar %1$s</string>
     <string name="sticker_packs_remove_title">¿Quitar %1$s?</string>
     <string name="sticker_packs_remove_body">Sus stickers dejan de aparecer entre tus stickers. Los que ya enviaste se quedan en tus chats.</string>
     <string name="chat_voice_saved_recordings">Se guardó en Recordings/Knit</string>

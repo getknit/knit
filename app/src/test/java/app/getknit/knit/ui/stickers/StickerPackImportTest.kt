@@ -14,14 +14,28 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.data.AttachmentStore
@@ -62,6 +76,7 @@ import org.koin.core.module.dsl.viewModel
 import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.security.MessageDigest
 
@@ -166,6 +181,14 @@ class StickerPackImportTest {
         )
         assertFalse("an authority Android does not resolve", owns(Uri.parse("content://com.example.unknown/s/0")))
         assertFalse("another user's", owns(Uri.parse("content://10@com.example.packs/s/0")))
+        // Asked once per authority: with the provider gone from Android, only the kept answer still says yes. A lookup
+        // per sticker would say no here.
+        shadowOf(context.packageManager).removePackage("com.example")
+        assertTrue("the authority's answer is kept for the next sticker", owns(Uri.parse("content://com.example.packs/s/1")))
+        assertFalse(
+            "a fresh lookup sees the provider gone",
+            StickerPackImportActivity.ownedBy(context, "com.example")(Uri.parse("content://com.example.packs/s/0")),
+        )
     }
 
     @Test
@@ -329,7 +352,7 @@ class StickerPackImportTest {
         var added = 0
         var declined = 0
         compose.setContent {
-            KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = { declined++ }) }
+            KnitTheme { StickerPackImportScreenContent(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = { declined++ }) }
         }
 
         compose.onNodeWithText("Example Stickers wants to add a sticker pack to Knit").assertExists()
@@ -348,7 +371,16 @@ class StickerPackImportTest {
         // A caller in the foreground can start the import just before a tap it has the person making anyway.
         var added = 0
         compose.mainClock.autoAdvance = false
-        compose.setContent { KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = {}) } }
+        compose.setContent {
+            KnitTheme {
+                StickerPackImportScreenContent(
+                    ask,
+                    State.Asking(update = false),
+                    onAdd = { added++ },
+                    onDecline = {},
+                )
+            }
+        }
 
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled().performClick()
@@ -371,7 +403,7 @@ class StickerPackImportTest {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             CompositionLocalProvider(LocalWindowInfo provides window) {
-                KnitTheme { StickerPackImportScreen(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = {}) }
+                KnitTheme { StickerPackImportScreenContent(ask, State.Asking(update = false), onAdd = { added++ }, onDecline = {}) }
             }
         }
         compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
@@ -394,6 +426,50 @@ class StickerPackImportTest {
         assertEquals(1, added)
     }
 
+    private val longest =
+        StickerPackAsk(
+            callerLabel = "Wonderfully Expressive Sticker Collections Maker",
+            callerIcon = ImageBitmap(128, 128),
+            title = "Garden Friends and Their Very Long Summer Holiday",
+            publisher = "Example Illustration Studio and Partners Limited",
+            count = StickerPackContract.MAX_STICKERS,
+        )
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-land")
+    fun onAPhoneOnItsSideTheWordsScrollAndBothButtonsStayWhole() {
+        // The card had about 250 dp of height here, and the button row, measured last, lost its height to the words.
+        var added = 0
+        compose.setContent {
+            KnitTheme { StickerPackImportScreenContent(longest, State.Asking(update = true), onAdd = { added++ }, onDecline = {}) }
+        }
+        compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
+
+        compose.onNodeWithTag("sticker_import_decline").assertIsDisplayed().assertHeightIsAtLeast(40.dp)
+        compose
+            .onNodeWithTag("sticker_import_add")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(40.dp)
+            .performClick()
+        assertEquals(1, added)
+        compose.onNodeWithTag("sticker_import_body").performScrollToNode(hasText("Example Illustration Studio", substring = true))
+        compose.onNodeWithText("Its name and pictures come from", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp")
+    fun atALargeFontOnASmallPhoneBothButtonsStayWhole() {
+        compose.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 2f)) {
+                KnitTheme { StickerPackImportScreenContent(longest, State.Asking(update = true), onAdd = {}, onDecline = {}) }
+            }
+        }
+
+        compose.onNodeWithTag("sticker_import_decline").assertIsDisplayed().assertHeightIsAtLeast(40.dp)
+        compose.onNodeWithTag("sticker_import_add").assertIsDisplayed().assertHeightIsAtLeast(40.dp)
+    }
+
     @Test
     fun aBuildWithoutStickerPacksShowsNoSettingsRow() {
         var show by mutableStateOf(true)
@@ -407,15 +483,37 @@ class StickerPackImportTest {
     }
 
     @Test
-    fun anUpdateSaysSoAndNothingCanBeAddedWhileStillChecking() {
+    fun anUpdateSaysSoAndNoCardIsDrawnWhileStillChecking() {
+        // A request that ends while checking (unchanged, or refused) closes with no card flashing up and away.
         val state = mutableStateOf<State>(State.Checking)
-        compose.setContent { KnitTheme { StickerPackImportScreen(ask, state.value, onAdd = {}, onDecline = {}) } }
+        compose.setContent { KnitTheme { StickerPackImportScreenContent(ask, state.value, onAdd = {}, onDecline = {}) } }
 
-        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled()
+        compose.onNodeWithTag("sticker_import").assertDoesNotExist()
+        compose.onNodeWithTag("sticker_import_add").assertDoesNotExist()
         state.value = State.Asking(update = true)
         compose.onNodeWithText("Example Stickers wants to update a sticker pack in Knit").assertExists()
         compose.mainClock.advanceTimeBy(ARM_DELAY_MS + 100)
         compose.onNodeWithText("Update").assertIsEnabled()
+    }
+
+    @Test
+    fun aCheckThatRunsPastTheGraceShowsTheCardWithProgressAndNotNowDeclines() {
+        // A cold start or a slow Keystore: past the grace the person sees what is asked, a progress bar and a way out,
+        // never a dimmed screen with nothing on it.
+        var declined = 0
+        compose.setContent { KnitTheme { StickerPackImportScreenContent(ask, State.Checking, onAdd = {}, onDecline = { declined++ }) } }
+
+        compose.onNodeWithTag("sticker_import").assertDoesNotExist()
+        // A tap inside the grace lands on a scrim with no card yet: it declines nothing.
+        compose.onRoot().performTouchInput { click(Offset(5f, 5f)) }
+        compose.waitForIdle()
+        assertEquals(0, declined)
+        compose.mainClock.advanceTimeBy(CHECKING_GRACE_MS + 100)
+        compose.onNodeWithTag("sticker_import").assertExists()
+        compose.onNodeWithTag("sticker_import_checking").assertExists()
+        compose.onNodeWithTag("sticker_import_add").assertIsNotEnabled()
+        compose.onNodeWithTag("sticker_import_decline").performClick()
+        assertEquals(1, declined)
     }
 
     @Test
@@ -435,6 +533,8 @@ class StickerPackImportTest {
         compose.setContent { KnitTheme { StickerPacksScreenContent(packs = listOf(pack), onBack = {}, onRemove = { removed += it }) } }
 
         compose.onNodeWithText("From Example Stickers · 1 sticker").assertExists()
+        // TalkBack hears which pack each row's Remove removes.
+        compose.onNodeWithContentDescription("Remove Garden friends").assertExists()
         compose.onNodeWithTag("sticker_pack_remove").performClick()
         assertTrue("nothing goes before the person confirms", removed.isEmpty())
         compose.onNodeWithTag("sticker_packs_remove_confirm").performClick()
