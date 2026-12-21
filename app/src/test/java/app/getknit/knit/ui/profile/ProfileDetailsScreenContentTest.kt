@@ -3,6 +3,7 @@ package app.getknit.knit.ui.profile
 import android.content.Context
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -468,6 +469,14 @@ class ProfileDetailsScreenContentTest {
         compose.onNodeWithTag("profile_details_own_name").assertDoesNotExist()
         openMenu()
         compose.onNodeWithText(context.getString(R.string.profile_details_nickname_add)).assertIsDisplayed()
+    }
+
+    @Test
+    fun theNicknameFieldTakesTheKeyboardWhenTheDialogOpens() {
+        setContent()
+        openMenu()
+        compose.onNodeWithTag("profile_details_nickname").performClick()
+        compose.onNodeWithTag("profile_details_nickname_field").assertIsFocused()
     }
 
     @Test

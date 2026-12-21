@@ -61,7 +61,6 @@ internal fun NicknameDialog(
     }
     val text = field.text
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
     val cleared = NameKey.isBlankName(text)
     // Nothing to save: the same nickname, or an empty field with none set.
     val unchanged = normalizeSingleLine(text) == current.orEmpty() || (cleared && current == null)
@@ -70,6 +69,9 @@ internal fun NicknameDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.profile_details_nickname_title)) },
         text = {
+            // Asked in the dialog's own composition, once the field is in it: asked outside, it came before the field
+            // and the dialog opened without the keyboard.
+            LaunchedEffect(Unit) { focus.requestFocus() }
             // Scrolls: with the keyboard up on a small phone at a large font, the slot is shorter than its content,
             // and the field the user is typing in must stay reachable (a focused field scrolls itself into view).
             Column(
