@@ -213,7 +213,11 @@
         <item quantity="other">相册，共 %d 张照片</item>
     </plurals>
     <string name="chat_album_photo_waiting">照片仍在传送中</string>
-    <string name="chat_album_remove_photo">移除照片</string>
+    <string name="chat_album_photo_position">第 %1$d 张照片，共 %2$d 张</string>
+    <plurals name="chat_album_download_rest">
+        <item quantity="other">下载 %d 张照片</item>
+    </plurals>
+    <string name="chat_album_remove_photo_at">移除第 %1$d 张照片（共 %2$d 张）</string>
     <string name="chat_album_add_photos">添加照片</string>
     <string name="chat_album_videos_left_out">视频只能逐个发送，你选的视频没有加入</string>
     <string name="chat_album_full">一次最多可发送 10 张照片</string>

@@ -237,7 +237,14 @@
         <item quantity="other">Альбом із %d фото</item>
     </plurals>
     <string name="chat_album_photo_waiting">Фото ще надходить</string>
-    <string name="chat_album_remove_photo">Вилучити фото</string>
+    <string name="chat_album_photo_position">Фото %1$d з %2$d</string>
+    <plurals name="chat_album_download_rest">
+        <item quantity="one">Завантажити %d фото</item>
+        <item quantity="few">Завантажити %d фото</item>
+        <item quantity="many">Завантажити %d фото</item>
+        <item quantity="other">Завантажити %d фото</item>
+    </plurals>
+    <string name="chat_album_remove_photo_at">Вилучити фото %1$d з %2$d</string>
     <string name="chat_album_add_photos">Додати фото</string>
     <string name="chat_album_videos_left_out">Відео надсилаються по одному, тож вибрані відео пропущено</string>
     <string name="chat_album_full">За раз можна надіслати до 10 фото</string>

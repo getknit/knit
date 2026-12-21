@@ -179,6 +179,8 @@ val uiModule =
                 stickers = get<StickerRepository>(),
                 stickerPacks = if (STICKER_PACKS_WIRED) get<StickerPackSource>() else null,
                 previewThumbs = get<PreviewThumbs>(),
+                // An album's pictures and a delete outlive the chat screen (ADR 2026-12.tpnz).
+                appScope = get<CoroutineScope>(),
             )
         }
         viewModel {

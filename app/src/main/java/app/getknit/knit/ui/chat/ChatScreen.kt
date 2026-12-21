@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -61,6 +62,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1015,6 +1017,7 @@ fun ChatScreen(
         onReact = viewModel::react,
         quickReactions = recentReactions,
         onDeleteMessage = viewModel::deleteMessage,
+        onDeleteMessages = viewModel::deleteMessages,
         pinned = pinned,
         onSetPinned = viewModel::setPinned,
         onBlock = viewModel::block,
@@ -1367,6 +1370,9 @@ internal fun ChatScreenContent(
     // The quick-reaction row's emoji (most recent picks). Defaulted so previews and the content tests keep working.
     quickReactions: List<String> = RecentReactions.DEFAULTS,
     onDeleteMessage: (messageId: String) -> Unit,
+    // Deletes several messages as one: an album's pictures (ADR 2026-12.tpnz), with one word for them all. Defaulted for
+    // previews to one delete each.
+    onDeleteMessages: (messageIds: List<String>) -> Unit = { ids -> ids.forEach(onDeleteMessage) },
     onBlock: (nodeId: String) -> Unit,
     onUnblock: (nodeId: String) -> Unit,
     // The chat's mute (ADR 2026-11.sp7k): when it ends, null while unmuted. Defaulted (no Mute offered) for previews and
@@ -2301,9 +2307,10 @@ internal fun ChatScreenContent(
                                             }
                                         }
                                     val notice = statusNoticeText(row, state.memberTitle)
-                                    // Deleting an album deletes every picture in it, here as on the sender's side (ADR 2026-12.tpnz).
+                                    // Deleting an album deletes every picture in it, here as on the sender's side (ADR 2026-12.tpnz),
+                                    // as one delete with one word.
                                     val deleteRow: (String) -> Unit =
-                                        album?.let { a -> { _: String -> a.rows.forEach { onDeleteMessage(it.id) } } } ?: onDeleteMessage
+                                        album?.let { a -> { _: String -> onDeleteMessages(a.rows.map { it.id }) } } ?: onDeleteMessage
                                     val albumArrivals =
                                         album
                                             ?.rows
@@ -6719,42 +6726,85 @@ private fun ReplyPreview(
 }
 
 /**
- * A staged picture's thumbnail, opening the photo editor when tapped (GitHub #25), its action spoken as [label]; as it was
- * when [onEdit] is null.
- */
-private fun Modifier.editable(
-    onEdit: (() -> Unit)?,
-    label: String,
-): Modifier = onEdit?.let { clickable(onClickLabel = label, role = Role.Button, onClick = it).testTag("chat_staged_edit") } ?: this
-
-/**
- * The pencil on a staged picture the editor takes, in the corner across from the ✕: a 48 dp touch target of its own,
- * composed after the ✕'s so it takes the middle where the two overlap on a 72 dp thumbnail. The ✕'s target alone
- * covered most of the thumbnail, so a tap meant for the picture removed it (found on the Pixel 9, 2026-12-12).
+ * One staged picture: its thumbnail, named [description] (which picture of an album it is), a ✕ that removes it, and,
+ * where the photo editor takes it, a tap on the thumbnail that opens it there (GitHub #25), marked by a pencil.
+ *
+ * The ✕'s 48 dp target reaches [STAGED_REMOVE_REACH] past the thumbnail's top and end, so it covers only that corner of
+ * the picture. Laid wholly over a 72 dp thumbnail it took about two thirds of it, and with the editor off (release) a tap
+ * meant for the picture removed it. The pencil is a mark, not a button: the thumbnail is the edit target, so a screen
+ * reader hears one Edit per picture, on the node that says which picture it is. It used to be a second target of its
+ * own, both saying only "Edit" (found on the Pixel 9, 2026-12-12).
  */
 @Composable
-private fun EditBadge(
-    onEdit: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun StagedPicture(
+    picture: AttachmentStore.Ingested,
+    description: String,
+    removeLabel: String,
+    onRemove: () -> Unit,
+    onEdit: (() -> Unit)?,
+    removeTag: String,
 ) {
-    Box(
-        modifier =
-            modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onEdit, role = Role.Button)
-                .testTag("chat_staged_edit_badge"),
-        contentAlignment = Alignment.BottomStart,
-    ) {
-        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.padding(4.dp)) {
-            Icon(
-                Icons.Filled.Edit,
-                contentDescription = stringResource(R.string.edit_action),
-                modifier = Modifier.padding(4.dp).size(14.dp),
+    Box(Modifier.size(STAGED_THUMB + STAGED_REMOVE_REACH)) {
+        val editLabel = stringResource(R.string.edit_action)
+        Box(
+            modifier =
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .size(STAGED_THUMB)
+                    .clip(RoundedCornerShape(12.dp))
+                    .then(
+                        onEdit?.let {
+                            Modifier.clickable(onClickLabel = editLabel, role = Role.Button, onClick = it).testTag("chat_staged_edit")
+                        } ?: Modifier,
+                    ),
+        ) {
+            AsyncImage(
+                model = BlobImage(picture.hash, picture.mime),
+                contentDescription = description,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
             )
+            if (onEdit != null) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(4.dp).testTag("chat_staged_edit_badge"),
+                ) {
+                    Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.padding(4.dp).size(14.dp))
+                }
+            }
+        }
+        // Its badge sits in the thumbnail's corner, as it always has; the target around it reaches past the corner.
+        Box(
+            modifier =
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = -STAGED_BADGE_INSET, y = STAGED_BADGE_INSET)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRemove, role = Role.Button)
+                    .testTag(removeTag),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = removeLabel,
+                    modifier = Modifier.padding(4.dp).size(16.dp),
+                )
+            }
         }
     }
 }
+
+/** A staged picture's thumbnail. */
+private val STAGED_THUMB = 72.dp
+
+/** How far a staged picture's ✕ target reaches past the thumbnail's top and end ([StagedPicture]). */
+private val STAGED_REMOVE_REACH = 12.dp
+
+/** How far the ✕'s badge sits inside the thumbnail's corner. */
+private val STAGED_BADGE_INSET = 2.dp
 
 /**
  * Thumbnail of the staged attachment with a button to remove it before sending, plus — when the photo
@@ -6790,48 +6840,51 @@ private fun AttachmentPreview(
             else -> null
         }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box {
-            // A named attachment is a file, and there is nothing to thumbnail: handing its bytes to the
-            // image loader drew a blank 72dp square with only the ✕ on it, which read as a broken attachment
-            // rather than a staged one. It gets the same icon/name/size tile the sent bubble will draw.
-            if (attachment.video != null) {
-                StagedVideoTile(video = attachment.video)
-            } else if (attachment.name != null) {
-                StagedFileTile(attachment)
-            } else if (attachment.link != null) {
-                // A link-preview card: the title and host the bubble will draw, beside the same ✕.
-                StagedLinkTile(card = attachment.link, hash = attachment.hash)
-            } else {
-                AsyncImage(
-                    model = BlobImage(attachment.hash, attachment.mime),
-                    contentDescription = stringResource(R.string.chat_attachment_preview_desc),
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)).editable(onEdit, stringResource(R.string.edit_action)),
-                )
-            }
-            // 48dp touch target (a11y) with the small visible badge kept flush in the corner.
-            Box(
-                modifier =
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClear, role = Role.Button),
-                contentAlignment = Alignment.TopEnd,
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.padding(2.dp),
+        if (attachment.video == null && attachment.name == null && attachment.link == null) {
+            StagedPicture(
+                picture = attachment,
+                description = stringResource(R.string.chat_attachment_preview_desc),
+                removeLabel = stringResource(R.string.chat_remove_attachment),
+                onRemove = onClear,
+                onEdit = onEdit,
+                removeTag = "chat_staged_remove",
+            )
+        } else {
+            Box {
+                // A named attachment is a file, and there is nothing to thumbnail: handing its bytes to the
+                // image loader drew a blank 72dp square with only the ✕ on it, which read as a broken attachment
+                // rather than a staged one. It gets the same icon/name/size tile the sent bubble will draw.
+                if (attachment.video != null) {
+                    StagedVideoTile(video = attachment.video)
+                } else if (attachment.name != null) {
+                    StagedFileTile(attachment)
+                } else {
+                    // A link-preview card: the title and host the bubble will draw, beside the same ✕.
+                    StagedLinkTile(card = checkNotNull(attachment.link), hash = attachment.hash)
+                }
+                // 48dp touch target (a11y) with the small visible badge kept flush in the corner.
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClear, role = Role.Button),
+                    contentAlignment = Alignment.TopEnd,
                 ) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = stringResource(R.string.chat_remove_attachment),
-                        modifier = Modifier.padding(4.dp).size(16.dp),
-                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.padding(2.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.chat_remove_attachment),
+                            modifier = Modifier.padding(4.dp).size(16.dp),
+                        )
+                    }
                 }
             }
-            if (onEdit != null) EditBadge(onEdit, Modifier.align(Alignment.BottomStart))
         }
         if (caption != null) {
             Text(
@@ -6856,47 +6909,27 @@ private fun StagedAlbumStrip(
     canEdit: (AttachmentStore.Ingested) -> Boolean = { false },
     onEdit: (hash: String) -> Unit = {},
 ) {
-    LazyRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.testTag("chat_staged_album"),
-    ) {
-        items(album, key = { it.hash }) { picture ->
-            Box {
-                val edit = picture.takeIf(canEdit)?.let { { onEdit(it.hash) } }
-                AsyncImage(
-                    model = BlobImage(picture.hash, picture.mime),
-                    contentDescription = stringResource(R.string.chat_attachment_preview_desc),
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(12.dp)).editable(edit, stringResource(R.string.edit_action)),
-                )
-                // 48dp touch target (a11y) with the small visible badge kept flush in the corner, as a single photo's.
-                Box(
-                    modifier =
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = { onRemove(picture.hash) }, role = Role.Button)
-                            .testTag("chat_staged_album_remove"),
-                    contentAlignment = Alignment.TopEnd,
-                ) {
-                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface, modifier = Modifier.padding(2.dp)) {
-                        Icon(
-                            Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.chat_album_remove_photo),
-                            modifier = Modifier.padding(4.dp).size(16.dp),
-                        )
-                    }
-                }
-                if (edit != null) EditBadge(edit, Modifier.align(Alignment.BottomStart))
-            }
+    // No gap between the cells: each ✕'s reach past its thumbnail is the gap.
+    LazyRow(modifier = Modifier.testTag("chat_staged_album")) {
+        itemsIndexed(album, key = { _, picture -> picture.hash }) { index, picture ->
+            // Which picture of the album each is, so the ✕ and the edit say which one they act on.
+            StagedPicture(
+                picture = picture,
+                description = stringResource(R.string.chat_album_photo_position, index + 1, album.size),
+                removeLabel = stringResource(R.string.chat_album_remove_photo_at, index + 1, album.size),
+                onRemove = { onRemove(picture.hash) },
+                onEdit = picture.takeIf(canEdit)?.let { { onEdit(it.hash) } },
+                removeTag = "chat_staged_album_remove",
+            )
         }
         if (album.size < Album.MAX_PICK) {
             item(key = "add") {
                 Box(
                     modifier =
                         Modifier
-                            .size(72.dp)
+                            // Level with the thumbnails, under their ✕s' reach.
+                            .padding(top = STAGED_REMOVE_REACH)
+                            .size(STAGED_THUMB)
                             .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .clickable(onClick = onAdd, role = Role.Button)
@@ -7811,6 +7844,70 @@ fun MessageInputStagedLockedPreview() =
             pendingAttachment =
                 AttachmentStore.Ingested(hash = "h-map", mime = "application/pdf", name = "trail-map.pdf", sizeBytes = 2_400_000),
             stagedAttachmentRelay = AttachmentRelay.Locked,
+            candidates = emptyList(),
+            onMentionAdded = {},
+            onAttachClick = {},
+            onClearAttachment = {},
+            onReceiveImage = {},
+            onSend = {},
+        )
+    }
+
+/**
+ * One photo staged on its own, too large for the relays: its ✕ reaching past the thumbnail's corner, and the line under it
+ * saying the photo still goes by radio.
+ */
+@Preview(showBackground = true)
+@Composable
+fun MessageInputStagedPhotoPreview() =
+    PreviewMedia {
+        MessageInput(
+            settled = true,
+            state = rememberTextFieldState("From the summit"),
+            pendingAttachment = AttachmentStore.Ingested(hash = "preview-staged-photo", mime = "image/jpeg"),
+            stagedAttachmentRelay = AttachmentRelay.TooLarge,
+            candidates = emptyList(),
+            onMentionAdded = {},
+            onAttachClick = {},
+            onClearAttachment = {},
+            onReceiveImage = {},
+            onSend = {},
+        )
+    }
+
+/**
+ * Ten photos staged as one album (ADR 2026-12.tpnz), the most one send takes, so no "+": the strip scrolls sideways, each
+ * ✕ reaching past its thumbnail's corner.
+ */
+@Preview(showBackground = true)
+@Composable
+fun MessageInputAlbumPreview() =
+    PreviewMedia {
+        MessageInput(
+            settled = true,
+            state = rememberTextFieldState("The ridge, the hut and the long way down"),
+            pendingAttachment = null,
+            pendingAlbum = List(Album.MAX_PICK) { AttachmentStore.Ingested(hash = "preview-staged-$it", mime = "image/jpeg") },
+            candidates = emptyList(),
+            onMentionAdded = {},
+            onAttachClick = {},
+            onClearAttachment = {},
+            onReceiveImage = {},
+            onSend = {},
+        )
+    }
+
+/** Three photos staged as one album with the photo editor on (GitHub #25): each marked with its pencil, and "+" for more. */
+@Preview(showBackground = true)
+@Composable
+fun MessageInputAlbumEditablePreview() =
+    PreviewMedia {
+        MessageInput(
+            settled = true,
+            state = rememberTextFieldState(""),
+            pendingAttachment = null,
+            pendingAlbum = List(3) { AttachmentStore.Ingested(hash = "preview-staged-$it", mime = "image/jpeg") },
+            canEditStaged = { true },
             candidates = emptyList(),
             onMentionAdded = {},
             onAttachClick = {},

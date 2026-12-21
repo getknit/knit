@@ -366,9 +366,15 @@ lines.
   time are that row's, and Delete removes every picture. Tiles are cropped, the one exception to ADR 2026-12.k5bq's whole
   picture; the viewer swipes the held pictures whole. A jump, a highlight and read receipts treat the grid as every row in
   it. One notification per album (its first picture to land says how many; a later one only for its caption), and the
-  chat list names a body-less album row "📷 N photos". Sending sits behind `-PphotoAlbums` (on in debug, off in release);
+  chat list names a body-less album row "📷 N photos". Past four, the last tile's "+N" stands for the pictures without a
+  tile (`albumMoreTap`): it downloads those waiting for a tap, then opens the viewer on the first it may show. The viewer
+  draws only `FullscreenImage.pages`, never a start outside them, and closes on none: "+N" over a hidden picture once
+  showed it past the filter. The pictures go on the application scope (`ChatViewModel`'s `appScope`), so Back after Send
+  cannot cut an album short, and the room's filter reads the caption before the first goes
+  (`MeshController.refusesRoomText`). Sending sits behind `-PphotoAlbums` (on in debug, off in release);
   receiving and drawing are never gated. Tests: `ThreadItemsTest`'s album block, `AlbumLayoutTest`, `BubbleMediaTest`,
-  `ChatViewModelTest`'s album block, `InboundPipelineTest.anAlbumNotifiesOnceAndItsCaptionOnce`.
+  `AlbumGridTest`, `AlbumMoreTapTest`, `FullscreenImageViewerTest`, `ChatViewModelTest`'s album block,
+  `InboundPipelineTest.anAlbumNotifiesOnceAndItsCaptionOnce`.
 - **When touching the sticker-pack import — `data/sticker/StickerPackContract`, `StickerPackImporter`
   (`StickerPackCaller.lineage`), `StickerPackRepository` (`StickerPackSource`, `StickerPackStore`, `Replaced`,
   `HeldStickerPack`, `PackStickerItem`), `StickerPackEntities.kt` (`sticker_packs`, `sticker_pack_items`),

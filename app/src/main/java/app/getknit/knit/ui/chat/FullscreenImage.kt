@@ -28,6 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,7 +53,8 @@ import coil3.compose.AsyncImage
 /**
  * A tapped attachment plus the bubble metadata the fullscreen viewer shows in its top bar. [pages] are the pictures a
  * swipe moves between — an album's held pictures in order (ADR 2026-12.tpnz), or [image] alone — and the viewer opens on
- * [image].
+ * [image]. The viewer draws [pages] and nothing else: [image] is only where it starts, so a start that is not among the
+ * pages (a picture the content filter hides) is never drawn, and no pages at all draws nothing.
  */
 internal data class FullscreenImage(
     val image: BlobImage,
@@ -77,7 +79,12 @@ internal fun FullscreenImageViewer(
     onSave: (BlobImage) -> Unit,
     onShowInChat: (() -> Unit)? = null,
 ) {
-    val pages = fullscreen.pages.ifEmpty { listOf(fullscreen.image) }
+    // Only the pages: an album opened with none (every picture hidden or on its way) shows nothing, never its start.
+    val pages = fullscreen.pages
+    if (pages.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         var menuOpen by remember { mutableStateOf(false) }
         val pager = rememberPagerState(initialPage = pages.indexOf(fullscreen.image).coerceAtLeast(0)) { pages.size }

@@ -177,6 +177,7 @@ import app.getknit.knit.ui.translate.LanguageNames
 import app.getknit.knit.ui.voice.VoicePhase
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.ui.voice.VoiceRecorder
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -185,6 +186,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -212,6 +214,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1020,7 +1023,30 @@ class ChatViewModel(
     newRecorder: () -> VoiceRecorder = { VoiceRecorder(context) },
     // The thumbs messages carried, in memory (ADR 2026-11.sv25); null shows every arriving picture as before.
     previewThumbs: PreviewThumbs? = null,
+    // The application's scope, for work the user has been told is done and that Back must not cut short: an album's
+    // pictures on their way (ADR 2026-12.tpnz), a delete (#415's shape). Null in a rig that hands none, which runs it on
+    // this screen's scope.
+    private val appScope: CoroutineScope? = null,
 ) : ViewModel() {
+    /** Where work that must outlive this screen runs: [appScope], else this screen's own scope in a rig. */
+    private val outliving: CoroutineScope get() = appScope ?: viewModelScope
+
+    /**
+     * Set by every draft report, and cleared as an album's send begins ([routeAlbum]): whether the field was touched
+     * since, so a refusal never puts the caption back over what the user typed or cleared. Main-thread-confined.
+     */
+    private var draftTouched = false
+
+    /**
+     * The draft an album's send took from the field, while its pictures go ([routeAlbum]), else null. The field still
+     * holds it until the send ends, so a report of it then is the field re-reporting itself, never the user's edit.
+     * Main-thread-confined.
+     */
+    private var inFlightCaption: Draft? = null
+
+    /** Set once this screen's ViewModel is cleared, on the main thread: work still running for it has no screen to tell. */
+    private var screenGone = false
+
     // Null by a constant in a build without translation (TRANSLATE_WIRED), so R8 drops every path that reads it.
     private val translation: ChatTranslation? = if (TRANSLATE_WIRED) translation else null
 
@@ -2900,6 +2926,11 @@ class ChatViewModel(
 
     /** The screen reports every edit of the draft here, text and formatting; a blank draft resets the per-draft memory. */
     fun onDraftChanged(report: Draft) {
+        // The album's own caption reported back while it goes, by a field nobody has edited since (it re-reports itself
+        // after a rotation), is the app's doing, not an edit: it neither touches the field nor saves the draft the album
+        // just took. Once the user has edited, the same words are theirs, and save as any edit does.
+        val echo = !draftTouched && inFlightCaption != null && report == inFlightCaption
+        if (!echo) draftTouched = true
         val text = report.text
         draft.value = text
         // A failure says nothing about the next edit.
@@ -2912,7 +2943,7 @@ class ChatViewModel(
         // the field is how a draft is thrown away deliberately. Text the row already holds is not an edit —
         // see [persisted] for the two ways it comes back. Formatting alone changing is an edit (ADR 2026-09.qtg9).
         val held = persisted ?: return
-        if (report == held) return
+        if (report == held || echo) return
         persisted = report
         drafts.save(conversationId, report)
     }
@@ -3695,8 +3726,17 @@ class ChatViewModel(
      * Sends [pictures] as one album (ADR 2026-12.tpnz): each its own message, in order, under one fresh album id, so the
      * mesh carries, screens, fetches and acknowledges each picture as it does one sent alone. The caption, its mentions,
      * formatting and languages and the reply ride on the last picture, where every receiver's grid reads them. True once
-     * every picture is away. A refusal part way (the Nearby room's filter on the caption, a commons left) keeps the
-     * pictures not yet sent staged, as a refused send keeps its draft.
+     * every picture is away.
+     *
+     * The Nearby room's filter reads the caption before the first picture goes, so a caption it refuses keeps the whole
+     * album staged and sends nothing. The draft then goes as the pictures start, as a single send's goes once it is
+     * accepted: a chat reopened while they go starts empty, and nothing that finishes later can clear a draft typed since.
+     * The pictures go on the application scope, awaited here: Back while they go cancels only this wait, so the receiver
+     * still gets every picture and the caption on the last. A refusal part way (a commons left) keeps the pictures not
+     * yet sent staged and the caption the draft again, as a refused send keeps its draft, and so does a throw. The caption
+     * comes back only into a field nobody touched since the send began ([draftTouched]). With the screen gone by then, a
+     * refusal lets the unsent pictures' staged copies go, and drops the caption with them: there is no field to give it
+     * back to.
      */
     private suspend fun routeAlbum(
         pictures: List<AttachmentStore.Ingested>,
@@ -3707,10 +3747,54 @@ class ChatViewModel(
         declared: DeclaredLangs,
         draftTranslatedFrom: String?,
     ): Boolean {
-        val id = albumIds.nextInt()
+        if (isRoom && meshManager.refusesRoomText(body)) return false
+        val draft = persisted
+        drafts.clear(conversationId)
+        if (draft != null) persisted = Draft.EMPTY
+        draftTouched = false
+        inFlightCaption = draft
+        var sent = false
+        try {
+            // On the main thread, as on this screen's scope: [screenGone] is written there.
+            sent =
+                outliving
+                    .async(Dispatchers.Main.immediate) {
+                        sendAlbumPictures(pictures, albumIds.nextInt(), body, mentions, replyTo, styles, declared, draftTranslatedFrom)
+                    }.await()
+            return sent
+        } finally {
+            // Refused or thrown part way with the screen still here (Back cancels this wait, and gives nothing back): the
+            // caption is still in the field, so it is the draft again, unless the field was touched since.
+            inFlightCaption = null
+            if (!sent && currentCoroutineContext().isActive) giveCaptionBack(draft)
+        }
+    }
+
+    /** Makes [draft] the stored draft again after an album that did not all go, unless the field was touched since. */
+    private fun giveCaptionBack(draft: Draft?) {
+        if (draft == null || draftTouched) return
+        persisted = draft
+        drafts.save(conversationId, draft)
+    }
+
+    /**
+     * [routeAlbum]'s sends: [pictures] in order under the album [id], the caption and what rides with it on the last.
+     * False at the first refusal, with the pictures not yet sent staged again, or let go when the screen is gone.
+     */
+    @Suppress("LongParameterList") // the caption's parts, as [route] takes them
+    private suspend fun sendAlbumPictures(
+        pictures: List<AttachmentStore.Ingested>,
+        id: Int,
+        body: String,
+        mentions: List<Mention>,
+        replyTo: ReplyRef?,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): Boolean {
         for ((index, picture) in pictures.withIndex()) {
             val last = index == pictures.lastIndex
-            val sent =
+            val away =
                 route(
                     body = if (last) body else "",
                     attachment = picture,
@@ -3721,8 +3805,9 @@ class ChatViewModel(
                     draftTranslatedFrom = if (last) draftTranslatedFrom else null,
                     album = Album.of(id, index, pictures.size),
                 )
-            if (!sent) {
-                settleAlbum(pictures.drop(index))
+            if (!away) {
+                val unsent = pictures.drop(index)
+                if (screenGone) unsent.forEach { blobs.deleteIfUnreferenced(it.hash) } else settleAlbum(unsent)
                 return false
             }
         }
@@ -4009,13 +4094,19 @@ class ChatViewModel(
      * per-recipient delivery rows, and (if no other message still references it) its content-addressed attachment
      * blob. Sends nothing over the mesh.
      */
-    fun deleteMessage(messageId: String) {
-        val hash =
-            state.value.rows
-                .firstOrNull { it.id == messageId }
-                ?.attachmentHash
-        viewModelScope.launch {
-            localDelete.delete(messageId, hash)
+    fun deleteMessage(messageId: String) = deleteMessages(listOf(messageId))
+
+    /**
+     * Removes [messageIds] from this device only, as [deleteMessage] removes one, and says so once: an album's Delete
+     * removes every picture in it (ADR 2026-12.tpnz). On the application scope, so leaving the chat at once cannot leave
+     * some of them behind.
+     */
+    fun deleteMessages(messageIds: List<String>) {
+        if (messageIds.isEmpty()) return
+        val rows = state.value.rows
+        val doomed = messageIds.distinct().map { id -> id to rows.firstOrNull { it.id == id }?.attachmentHash }
+        outliving.launch(Dispatchers.Main.immediate) {
+            for ((id, hash) in doomed) localDelete.delete(id, hash)
             _events.tryEmit(R.string.chat_message_deleted)
         }
     }
@@ -5473,6 +5564,7 @@ class ChatViewModel(
      * navigated away from reads as a bug, not a feature.
      */
     override fun onCleared() {
+        screenGone = true
         recordingJob?.cancel()
         recorder.cancel()
         voicePlayer.stop()

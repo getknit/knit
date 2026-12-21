@@ -295,8 +295,15 @@
     </plurals>
     <!-- An album's photo that has not arrived yet, read aloud by a screen reader. -->
     <string name="chat_album_photo_waiting">Photo still arriving</string>
-    <!-- The composer's staged album: remove one photo from it, and add more photos to it. -->
-    <string name="chat_album_remove_photo">Remove photo</string>
+    <!-- Which photo of an album, read aloud by a screen reader: a staged photo in the composer. -->
+    <string name="chat_album_photo_position">Photo %1$d of %2$d</string>
+    <!-- What a tap on an album's "+N" tile does while photos it stands for wait for a tap to download, read aloud by a screen reader. -->
+    <plurals name="chat_album_download_rest">
+        <item quantity="one">Download %d photo</item>
+        <item quantity="other">Download %d photos</item>
+    </plurals>
+    <!-- The composer's staged album: remove one photo from it (which one, of how many), and add more photos to it. -->
+    <string name="chat_album_remove_photo_at">Remove photo %1$d of %2$d</string>
     <string name="chat_album_add_photos">Add photos</string>
     <!-- Shown when several photos and videos were picked at once: the photos are staged together, the videos are not. -->
     <string name="chat_album_videos_left_out">Videos are sent one at a time, so the ones you picked were left out</string>

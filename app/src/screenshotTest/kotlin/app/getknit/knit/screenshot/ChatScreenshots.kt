@@ -29,6 +29,11 @@ import app.getknit.knit.ui.chat.LinkPreviewCardPreview
 import app.getknit.knit.ui.chat.LinkPreviewLoadingRowPreview
 import app.getknit.knit.ui.chat.LocationCardPreview
 import app.getknit.knit.ui.chat.LoraNoticePreview
+import app.getknit.knit.ui.chat.MessageBubbleAlbumArrivingPreview
+import app.getknit.knit.ui.chat.MessageBubbleAlbumFourStatesPreview
+import app.getknit.knit.ui.chat.MessageBubbleAlbumMorePreview
+import app.getknit.knit.ui.chat.MessageBubbleAlbumThreeCaptionPreview
+import app.getknit.knit.ui.chat.MessageBubbleAlbumTwoPreview
 import app.getknit.knit.ui.chat.MessageBubbleEmojiPreview
 import app.getknit.knit.ui.chat.MessageBubbleFormattingPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkCardPreview
@@ -61,8 +66,11 @@ import app.getknit.knit.ui.chat.MessageDetailsScreenEmptyPreview
 import app.getknit.knit.ui.chat.MessageDetailsScreenLoraReachedPreview
 import app.getknit.knit.ui.chat.MessageDetailsScreenPreview
 import app.getknit.knit.ui.chat.MessageDetailsScreenReadByPreview
+import app.getknit.knit.ui.chat.MessageInputAlbumEditablePreview
+import app.getknit.knit.ui.chat.MessageInputAlbumPreview
 import app.getknit.knit.ui.chat.MessageInputPreview
 import app.getknit.knit.ui.chat.MessageInputStagedLockedPreview
+import app.getknit.knit.ui.chat.MessageInputStagedPhotoPreview
 import app.getknit.knit.ui.chat.ReactionRowPreview
 import app.getknit.knit.ui.chat.StagedLinkTilePreview
 import app.getknit.knit.ui.chat.StagedLocationTileFailedPreview
@@ -82,6 +90,31 @@ import app.getknit.knit.ui.chat.VideoEncodingTilePreview
 import com.android.tools.screenshot.PreviewTest
 
 // Screenshot tests over the previews in `ui.chat`.
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleAlbumTwo() = MessageBubbleAlbumTwoPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleAlbumThreeCaption() = MessageBubbleAlbumThreeCaptionPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleAlbumFourStates() = MessageBubbleAlbumFourStatesPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleAlbumMore() = MessageBubbleAlbumMorePreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleAlbumArriving() = MessageBubbleAlbumArrivingPreview()
 
 @PreviewTest
 @ComponentShots
@@ -229,6 +262,21 @@ fun MessageInput() = MessageInputPreview()
 @ComponentShots
 @Composable
 fun MessageInputStagedLocked() = MessageInputStagedLockedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageInputStagedPhoto() = MessageInputStagedPhotoPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageInputAlbum() = MessageInputAlbumPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageInputAlbumEditable() = MessageInputAlbumEditablePreview()
 
 @PreviewTest
 @ComponentShots

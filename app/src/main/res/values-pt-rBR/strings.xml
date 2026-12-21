@@ -229,7 +229,13 @@
         <item quantity="other">Álbum com %d fotos</item>
     </plurals>
     <string name="chat_album_photo_waiting">A foto ainda está chegando</string>
-    <string name="chat_album_remove_photo">Remover foto</string>
+    <string name="chat_album_photo_position">Foto %1$d de %2$d</string>
+    <plurals name="chat_album_download_rest">
+        <item quantity="one">Baixar %d foto</item>
+        <item quantity="many">Baixar %d fotos</item>
+        <item quantity="other">Baixar %d fotos</item>
+    </plurals>
+    <string name="chat_album_remove_photo_at">Remover a foto %1$d de %2$d</string>
     <string name="chat_album_add_photos">Adicionar fotos</string>
     <string name="chat_album_videos_left_out">Vídeos são enviados um de cada vez, então os que você escolheu ficaram de fora</string>
     <string name="chat_album_full">Você pode enviar até 10 fotos de uma vez</string>

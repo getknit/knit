@@ -152,6 +152,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -405,6 +406,7 @@ class ChatViewModelTest {
         recorder: VoiceRecorder? = null,
         translation: ChatTranslation? = null,
         previewThumbs: PreviewThumbs? = null,
+        appScope: CoroutineScope? = null,
     ) = ChatViewModel(
         conversationId,
         messages,
@@ -450,6 +452,7 @@ class ChatViewModelTest {
         newRecorder = { recorder ?: VoiceRecorder(context) },
         translation = translation,
         previewThumbs = previewThumbs,
+        appScope = appScope,
     )
 
     // --- Picture previews (ADR 2026-11.sv25) --------------------------------------------------------------------------
@@ -5124,6 +5127,275 @@ class ChatViewModelTest {
             assertEquals(3, mesh.sentChats.size)
             assertEquals("a2", vm.pendingAttachment.value?.hash)
             assertTrue(vm.pendingAlbum.value.isEmpty())
+        }
+
+    /**
+     * The room's filter refusing an album's caption refuses the album before any picture goes: the whole album stays staged
+     * with the caption, never the first pictures sent without it and the last left behind (ADR 2026-12.tpnz).
+     */
+    @Test
+    fun aCaptionTheRoomRefusesSendsNoPictureAndKeepsTheAlbumStaged() =
+        runTest {
+            mesh.refusedRoomTexts += "a refused caption"
+            val vm = vm() // Nearby room
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+            val said = async(UnconfinedTestDispatcher(testScheduler)) { vm.events.first() }
+
+            vm.send("a refused caption")
+            advanceUntilIdle()
+
+            assertTrue("no picture went without its caption", mesh.sentChats.isEmpty())
+            assertEquals(listOf("a0", "a1", "a2"), vm.pendingAlbum.value.map { it.hash })
+            assertNull(vm.pendingAttachment.value)
+            assertEquals(R.string.moderation_text_blocked, said.await())
+        }
+
+    /**
+     * Back right after Send clears the screen's scope while the album's pictures are still going. They go on the
+     * application's scope, so the receiver still gets every picture and the caption on the last, and the draft the screen
+     * left behind is dropped (the #415 shape). On this screen's scope the album stopped at the picture in flight.
+     */
+    @Test
+    fun anAlbumFinishesWhenTheChatIsLeftPartWay() =
+        runTest {
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            val store = ViewModelStore()
+            val vm = held(store, vm("bob", appScope = this))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("the beach")
+            runCurrent()
+            assertEquals("the first picture is away, the second in flight", 1, mesh.sentChats.size)
+            store.clear() // Back: the chat is gone while the album still goes
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(listOf("a0", "a1", "a2"), mesh.sentChats.map { it.attachment?.hash })
+            assertEquals("the beach", mesh.sentChats.last().text)
+            verify { drafts.clear("bob") }
+        }
+
+    /**
+     * The album's draft goes as its pictures start, never when they finish: a chat reopened while a slow album still goes
+     * starts empty, and a draft typed there survives the album's end. Cleared at the end, it wiped the new draft, and
+     * the reopened chat restored the caption, which a second send sent twice.
+     */
+    @Test
+    fun aDraftTypedWhileAnAlbumGoesSurvivesItsEnd() =
+        runTest {
+            val rowWrites = mutableListOf<String>()
+            every { drafts.clear("bob") } answers { rowWrites += "clear" }
+            every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+            // The row as the album left it: the reopened chat reads what was last written, not a stub's constant.
+            coEvery { drafts.load("bob") } answers {
+                val last = rowWrites.lastOrNull().orEmpty()
+                if (last.startsWith("save:")) Draft(last.removePrefix("save:")) else Draft.EMPTY
+            }
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            val store = ViewModelStore()
+            val first = held(store, vm("bob", appScope = this))
+            first.consumeRestoredDraft()
+            first.onDraftChanged(Draft("the beach"))
+            first.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            first.send("the beach")
+            runCurrent()
+            store.clear() // Back while the second picture is still sealing
+            val reopened = vm("bob", appScope = this)
+            assertEquals("the reopened chat starts empty", Draft.EMPTY, reopened.consumeRestoredDraft())
+            reopened.onDraftChanged(Draft("new words"))
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(listOf("a0", "a1", "a2"), mesh.sentChats.map { it.attachment?.hash })
+            assertEquals("the new draft is the last word on its row: $rowWrites", "save:new words", rowWrites.last())
+        }
+
+    /**
+     * A rotation while an album goes re-reports the caption still in the field; then Back. That report is the app's own,
+     * not an edit: the draft row the album emptied stays empty, so the reopened chat cannot offer the caption again.
+     */
+    @Test
+    fun aRotationMidSendThenBackLeavesTheDraftEmpty() =
+        runTest {
+            val rowWrites = mutableListOf<String>()
+            every { drafts.clear("bob") } answers { rowWrites += "clear" }
+            every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            val store = ViewModelStore()
+            val vm = held(store, vm("bob", appScope = this))
+            vm.consumeRestoredDraft()
+            vm.onDraftChanged(Draft("the beach"))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("the beach")
+            runCurrent()
+            vm.onDraftChanged(Draft("the beach")) // the field re-reports itself after a rotation
+            store.clear() // then Back, which cancels the wait
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(listOf("a0", "a1", "a2"), mesh.sentChats.map { it.attachment?.hash })
+            assertEquals(listOf("save:the beach", "clear"), rowWrites)
+        }
+
+    /**
+     * The caption typed back after an edit during the send is the user's own, not the field's echo: emptied and then
+     * written out again while the album goes, it is saved, so a refusal leaves it as the draft rather than the emptied field.
+     */
+    @Test
+    fun theCaptionTypedBackDuringTheSendIsSavedAsAnEdit() =
+        runTest {
+            val rowWrites = mutableListOf<String>()
+            every { drafts.clear("bob") } answers { rowWrites += "clear" }
+            every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            mesh.sendChatResults.addAll(listOf(true, false))
+            val vm = vm("bob")
+            vm.consumeRestoredDraft()
+            vm.onDraftChanged(Draft("caption"))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("caption")
+            runCurrent()
+            vm.onDraftChanged(Draft("")) // the user empties the field
+            vm.onDraftChanged(Draft("caption")) // and types the caption back
+            second.complete(Unit) // the second picture is refused
+            advanceUntilIdle()
+
+            assertEquals(listOf("save:caption", "clear", "save:caption"), rowWrites)
+        }
+
+    /** A refusal part way with the chat still open keeps the caption the draft, as a refused single send keeps it. */
+    @Test
+    fun aRefusalPartWayKeepsTheCaptionTheDraft() =
+        runTest {
+            val rowWrites = mutableListOf<String>()
+            every { drafts.clear("bob") } answers { rowWrites += "clear" }
+            every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+            mesh.sendChatResults.addAll(listOf(true, false))
+            val vm = vm("bob")
+            vm.consumeRestoredDraft()
+            vm.onDraftChanged(Draft("caption"))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("caption")
+            advanceUntilIdle()
+
+            assertEquals(listOf("save:caption", "clear", "save:caption"), rowWrites)
+            assertEquals(listOf("a1", "a2"), vm.pendingAlbum.value.map { it.hash })
+        }
+
+    /**
+     * A throw part way gives the caption back as a refusal does: the row was emptied as the pictures started, and the
+     * words are still in the field. The throw itself still reaches the app, as it did before.
+     */
+    @Test
+    fun aThrowPartWayGivesTheCaptionBack() {
+        val rowWrites = mutableListOf<String>()
+        val thrown =
+            runCatching {
+                runTest {
+                    every { drafts.clear("bob") } answers { rowWrites += "clear" }
+                    every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+                    mesh.beforeSendChat = { if (it.album?.index == 1) error("sealing failed") }
+                    val vm = vm("bob")
+                    vm.consumeRestoredDraft()
+                    vm.onDraftChanged(Draft("caption"))
+                    vm.attachMany(pickedPictures(3))
+                    advanceUntilIdle()
+
+                    vm.send("caption")
+                    advanceUntilIdle()
+                }
+            }.exceptionOrNull()
+
+        assertEquals("sealing failed", thrown?.message)
+        assertEquals(listOf("save:caption", "clear", "save:caption"), rowWrites)
+    }
+
+    /**
+     * A field the user cleared while the album went is not given the caption back by a refusal: clearing it reports the
+     * empty draft the row already holds, which is no save, but it is a touch.
+     */
+    @Test
+    fun aFieldClearedDuringTheSendIsNotGivenTheCaptionBack() =
+        runTest {
+            val rowWrites = mutableListOf<String>()
+            every { drafts.clear("bob") } answers { rowWrites += "clear" }
+            every { drafts.save("bob", any()) } answers { rowWrites += "save:" + secondArg<Draft>().text }
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            mesh.sendChatResults.addAll(listOf(true, false))
+            val vm = vm("bob")
+            vm.consumeRestoredDraft()
+            vm.onDraftChanged(Draft("caption"))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("caption")
+            runCurrent()
+            vm.onDraftChanged(Draft("")) // the user empties the field while the second picture seals
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(listOf("save:caption", "clear"), rowWrites)
+        }
+
+    /** A refusal part way after Back has no composer to stage the rest in: their staged copies are let go. */
+    @Test
+    fun aRefusalPartWayAfterBackLetsTheUnsentPicturesGo() =
+        runTest {
+            val second = CompletableDeferred<Unit>()
+            mesh.beforeSendChat = { if (it.album?.index == 1) second.await() }
+            mesh.sendChatResults.addAll(listOf(true, false))
+            val store = ViewModelStore()
+            val vm = held(store, vm("bob", appScope = this))
+            vm.attachMany(pickedPictures(3))
+            advanceUntilIdle()
+
+            vm.send("caption")
+            runCurrent()
+            store.clear()
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { blobs.deleteIfUnreferenced("a1") }
+            coVerify(exactly = 1) { blobs.deleteIfUnreferenced("a2") }
+            coVerify(exactly = 0) { blobs.deleteIfUnreferenced("a0") }
+        }
+
+    /** An album's Delete removes every picture in it as one delete, with one word for them all, past the screen's end. */
+    @Test
+    fun deletingAnAlbumDeletesEveryPictureWithOneWord() =
+        runTest {
+            val second = CompletableDeferred<Unit>()
+            coEvery { messages.delete("p1") } coAnswers { second.await() }
+            val store = ViewModelStore()
+            val vm = held(store, vm("bob", appScope = this))
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+
+            vm.deleteMessages(listOf("p0", "p1", "p2"))
+            runCurrent()
+            store.clear() // Back while the second picture's delete is still writing
+            second.complete(Unit)
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { messages.delete("p0") }
+            coVerify(exactly = 1) { messages.delete("p1") }
+            coVerify(exactly = 1) { messages.delete("p2") }
+            assertEquals(listOf(R.string.chat_message_deleted), events)
         }
 
     @Test

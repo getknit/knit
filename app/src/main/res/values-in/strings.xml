@@ -213,7 +213,11 @@
         <item quantity="other">Album berisi %d foto</item>
     </plurals>
     <string name="chat_album_photo_waiting">Foto masih dalam perjalanan</string>
-    <string name="chat_album_remove_photo">Hapus foto</string>
+    <string name="chat_album_photo_position">Foto %1$d dari %2$d</string>
+    <plurals name="chat_album_download_rest">
+        <item quantity="other">Unduh %d foto</item>
+    </plurals>
+    <string name="chat_album_remove_photo_at">Hapus foto %1$d dari %2$d</string>
     <string name="chat_album_add_photos">Tambah foto</string>
     <string name="chat_album_videos_left_out">Video dikirim satu per satu, jadi video yang Anda pilih tidak disertakan</string>
     <string name="chat_album_full">Anda dapat mengirim hingga 10 foto sekaligus</string>

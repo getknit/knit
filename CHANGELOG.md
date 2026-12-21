@@ -59,6 +59,9 @@ document:
   showing at the bottom of the screen. It now opens at once, and so does a new contact's profile.
 - Turning the phone or opening another screen while a message was sending could leave its words in the message
   box, and Send stopped working until you reopened the chat. The box now empties once it sends.
+- In an album of more than four photos, tapping "+N" could show a photo your content filter had hidden, and
+  photos waiting for a tap to download over Bluetooth could not be downloaded. "+N" now downloads them and
+  shows only photos the filter allows.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

@@ -219,6 +219,13 @@ interface MeshController {
     ): EditOutcome = EditOutcome.Refused
 
     /**
+     * Whether the Nearby room's filter refuses [text] as a post, as [sendChat] refuses it there (ADR 2026-10.9rh6). Asked
+     * before an album's first picture goes (ADR 2026-12.tpnz): its caption rides on the last picture, and a refusal found
+     * only there left the others sent without it. Sends nothing. The default refuses nothing.
+     */
+    suspend fun refusesRoomText(text: String): Boolean = false
+
+    /**
      * Composes a chat message (optionally with an ingested image [attachment]), stores it locally, and
      * floods it. [recipientId] null + null [group] is the broadcast room; a node id is a 1:1 DM; a non-null
      * [group] is a group message. Returns false without sending if on-device filtering flags [text].

@@ -124,6 +124,14 @@ class FakeMeshController : MeshController {
     /** Answers for the next [sendChat] calls, one each, ahead of [sendChatResult]: a refusal part way through an album. */
     val sendChatResults = ArrayDeque<Boolean>()
 
+    /** The words the Nearby room's filter refuses: [refusesRoomText] answers by them, and a room [sendChat] refuses them. */
+    val refusedRoomTexts = mutableSetOf<String>()
+
+    /** Runs as each [sendChat] begins, before it is recorded: a case holds a send here to leave the screen part way. */
+    var beforeSendChat: suspend (SentChat) -> Unit = {}
+
+    override suspend fun refusesRoomText(text: String): Boolean = text in refusedRoomTexts
+
     /** The same, for [sendPublicPost]: the room moderator screens a public-channel post too. */
     var publicPostOutcome: PublicPostOutcome = PublicPostOutcome.Queued
 
@@ -171,9 +179,11 @@ class FakeMeshController : MeshController {
         frameId: String?,
         album: Album?,
     ): Boolean {
-        sentChats +=
-            SentChat(text, attachment, mentions, recipientId, group, replyTo, styles, declared, draftTranslatedFrom, frameId, album)
-        return sendChatResults.removeFirstOrNull() ?: sendChatResult
+        val chat = SentChat(text, attachment, mentions, recipientId, group, replyTo, styles, declared, draftTranslatedFrom, frameId, album)
+        beforeSendChat(chat)
+        sentChats += chat
+        val refused = recipientId == null && group == null && text in refusedRoomTexts
+        return !refused && (sendChatResults.removeFirstOrNull() ?: sendChatResult)
     }
 
     override suspend fun sendPublicPost(

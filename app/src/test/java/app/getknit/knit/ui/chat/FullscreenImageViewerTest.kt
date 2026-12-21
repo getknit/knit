@@ -8,6 +8,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.ui.image.BlobImage
 import app.getknit.knit.ui.theme.KnitTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -50,5 +51,29 @@ class FullscreenImageViewerTest {
         compose.waitForIdle()
         compose.onNodeWithText("2 of 2").assertExists()
         compose.onNodeWithText("1 of 2").assertDoesNotExist()
+    }
+
+    /**
+     * An album opened with no pages it may show draws nothing and closes. It used to fall back to the picture it was
+     * opened on, which for "+N" over a hidden picture drew that picture past the content filter.
+     */
+    @Test
+    fun noPagesDrawsNothingAndCloses() {
+        val hidden = BlobImage(hash = "bb".repeat(32), mime = "image/jpeg")
+        var dismissed = 0
+        compose.setContent {
+            KnitTheme {
+                FullscreenImageViewer(
+                    fullscreen = FullscreenImage(hidden, mine = false, senderName = "Eve", sentAt = 0L, pages = emptyList()),
+                    now = 0L,
+                    onDismiss = { dismissed++ },
+                    onSave = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("viewer_pager").assertDoesNotExist()
+        assertEquals(1, dismissed)
     }
 }
