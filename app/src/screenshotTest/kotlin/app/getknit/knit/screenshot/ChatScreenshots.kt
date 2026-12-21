@@ -148,8 +148,8 @@ fun MessageBubbleMineEdited() = MessageBubbleMineEditedPreview()
 
 /** An edited message's footer at 1.5x: Edited, the time and the unconfirmed tick on one line. */
 @PreviewTest
-@Preview(name = "Light-1.5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH)
-@Preview(name = "Dark-1.5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Preview(name = "Light-1_5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH)
+@Preview(name = "Dark-1_5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 fun MessageBubbleMineEditedLargeText() = MessageBubbleMineEditedPreview()
 

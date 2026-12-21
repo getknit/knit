@@ -298,18 +298,24 @@ def render(pkg, previews):
         out += ["@Composable", f"fun {w}() = {n}()", ""]
         if n in EXTRA:
             suffix, doc, scale = EXTRA[n]
+            # 1.5 is named 1_5: the plugin cuts a reference's file name at its last dot, so "Light-1.5x" was stored as
+            # 5x_<hash>_0.png, the same name as any other package's 1.5x preview of the same parameters.
+            label = f"{scale}x".replace(".", "_")
             out += [
                 f"/** {doc} */",
                 "@PreviewTest",
-                f'@Preview(name = "Light-{scale}x", showBackground = true, fontScale = {scale}f, locale = ENGLISH)',
+                f'@Preview(name = "Light-{label}", showBackground = true, fontScale = {scale}f, locale = ENGLISH)',
                 (
-                    f'@Preview(name = "Dark-{scale}x", showBackground = true, fontScale = {scale}f, locale = ENGLISH, '
+                    f'@Preview(name = "Dark-{label}", showBackground = true, fontScale = {scale}f, locale = ENGLISH, '
                     "uiMode = Configuration.UI_MODE_NIGHT_YES)"
                 ),
                 "@Composable",
                 f"fun {w}{suffix}() = {n}()",
                 "",
             ]
+    dotted = sorted({m for line in out for m in re.findall(r'@Preview\(name = "([^"]*\.[^"]*)"', line)})
+    if dotted:
+        sys.exit(f"a preview name with a dot loses all before its last dot in the reference's file name: {', '.join(dotted)}")
     # Only where a wrapper renders dark: a worst case or a custom size without one leaves it unused, which detekt fails.
     if any("Configuration." in line for line in out):
         imports.add("android.content.res.Configuration")

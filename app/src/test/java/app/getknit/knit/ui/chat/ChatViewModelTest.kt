@@ -152,6 +152,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -168,6 +169,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -407,6 +409,7 @@ class ChatViewModelTest {
         translation: ChatTranslation? = null,
         previewThumbs: PreviewThumbs? = null,
         appScope: CoroutineScope? = null,
+        editorWork: CoroutineDispatcher = Dispatchers.Default,
     ) = ChatViewModel(
         conversationId,
         messages,
@@ -453,6 +456,7 @@ class ChatViewModelTest {
         translation = translation,
         previewThumbs = previewThumbs,
         appScope = appScope,
+        editorWork = editorWork,
     )
 
     // --- Picture previews (ADR 2026-11.sv25) --------------------------------------------------------------------------
@@ -4942,12 +4946,16 @@ class ChatViewModelTest {
             coVerify { blobs.deleteIfUnreferenced("s1") }
         }
 
-    /** A second tap on Save a copy while the first copy is written makes no second copy in the gallery. */
+    /**
+     * A second tap on Save a copy while the first copy is written makes no second copy in the gallery. The encode runs on
+     * the test's clock: on its own thread, a second copy's encode could still be running when the count is read, and the
+     * test would pass without the one-at-a-time guard.
+     */
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun saveACopyTappedTwiceWritesOneCopy() =
         runTest {
-            val vm = vm("bob")
+            val vm = vm("bob", editorWork = UnconfinedTestDispatcher(testScheduler))
             stagePhoto(vm, "h1")
             val writing = CompletableDeferred<Boolean>()
             coEvery { gallerySaver.saveToPictures(any(), any(), any()) } coAnswers { writing.await() }
@@ -4957,13 +4965,42 @@ class ChatViewModelTest {
 
             vm.saveEditCopy()
             vm.saveEditCopy()
-            coVerify(timeout = AWAIT_MS) { gallerySaver.saveToPictures(any(), any(), any()) }
+            runCurrent()
+            // Each tap has encoded and reached the gallery, or been turned away, by now: the first is held writing.
+            coVerify(exactly = 1) { gallerySaver.saveToPictures(any(), any(), any()) }
             assertTrue("the editor shows the copy being written", vm.savingEditCopy.value)
             vm.saveEditCopy()
+            runCurrent()
             writing.complete(true)
             vm.savingEditCopy.first { !it }
+            runCurrent()
 
             coVerify(exactly = 1) { gallerySaver.saveToPictures(any(), any(), any()) }
+        }
+
+    /**
+     * A copy started just before the chat is left still reaches the gallery. Its encode is held on the test's clock past
+     * Back, which on the screen's own scope cut the copy short: no copy, and no word.
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun aCopyStartedJustBeforeLeavingTheChatStillReachesTheGallery() =
+        runTest {
+            val store = ViewModelStore()
+            val vm = held(store, vm("bob", appScope = this, editorWork = StandardTestDispatcher(testScheduler)))
+            stagePhoto(vm, "h1")
+            coEvery { gallerySaver.saveToPictures(any(), any(), any()) } returns true
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+
+            vm.saveEditCopy()
+            coVerify(exactly = 0) { gallerySaver.saveToPictures(any(), any(), any()) } // the encode is held
+            store.clear() // Back while the copy is still being encoded
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { gallerySaver.saveToPictures(any(), any(), any()) }
+            assertFalse("the spinner came down", vm.savingEditCopy.value)
         }
 
     @Test

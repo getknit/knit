@@ -439,7 +439,8 @@ lines.
   so with Cover faces on it only ever draws over, crops or turns what the review covered. The screen and the export both
   draw through `EditRender.draw`: never preview an edit any other way. Done ingests the edit like any photo (screening
   and the relay fit included) into the old photo's slot or album index, the editor held open and busy until the swap so the
-  unedited photo is never sendable meanwhile (`send` refuses while an edit is open); an unchanged edit stages nothing. Sending is
+  unedited photo is never sendable meanwhile (`send` refuses while an edit is open); an unchanged edit stages nothing. Save a
+  copy runs on `appScope`, so leaving the chat while it is encoded still writes it. Sending is
   behind `-PimageEditor` (on in debug, off in release); each entry point asks the flag so R8 drops `edit/` and
   `ui/edit/`. Tests: `ImageEditTest`, `EditGeometryTest`, `EditRenderTest`, `PhotoEditorTest`,
   `PhotoEditorScreenContentTest`, `ChatViewModelTest`'s photo editor block.

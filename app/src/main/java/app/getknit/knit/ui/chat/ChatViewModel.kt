@@ -177,6 +177,7 @@ import app.getknit.knit.ui.translate.LanguageNames
 import app.getknit.knit.ui.voice.VoicePhase
 import app.getknit.knit.ui.voice.VoicePlayer
 import app.getknit.knit.ui.voice.VoiceRecorder
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -1024,9 +1025,12 @@ class ChatViewModel(
     // The thumbs messages carried, in memory (ADR 2026-11.sv25); null shows every arriving picture as before.
     previewThumbs: PreviewThumbs? = null,
     // The application's scope, for work the user has been told is done and that Back must not cut short: an album's
-    // pictures on their way (ADR 2026-12.tpnz), a delete (#415's shape). Null in a rig that hands none, which runs it on
-    // this screen's scope.
+    // pictures on their way (ADR 2026-12.tpnz), a delete (#415's shape), an edited photo's copy on its way to the gallery.
+    // Null in a rig that hands none, which runs it on this screen's scope.
     private val appScope: CoroutineScope? = null,
+    // Where the photo editor renders and encodes an edit (`PhotoEditor.work`); a test hands in its scheduler's, so an
+    // encode cannot still be running, off its clock, when it reads what the encode led to.
+    editorWork: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
     /** Where work that must outlive this screen runs: [appScope], else this screen's own scope in a rig. */
     private val outliving: CoroutineScope get() = appScope ?: viewModelScope
@@ -4490,7 +4494,7 @@ class ChatViewModel(
 
     // Null by a constant in a build without the photo editor (BuildConfig.IMAGE_EDITOR), so R8 drops the editor and its
     // renderer.
-    private val photoEditor: PhotoEditor? = if (BuildConfig.IMAGE_EDITOR) PhotoEditor() else null
+    private val photoEditor: PhotoEditor? = if (BuildConfig.IMAGE_EDITOR) PhotoEditor(editorWork) else null
 
     /** The staged photo in the editor (GitHub #25), or null. Nothing staged changes until [finishEdit]. */
     val pendingEdit: StateFlow<PhotoEditor.Pending?> = photoEditor?.pending ?: MutableStateFlow(null)
@@ -4582,19 +4586,19 @@ class ChatViewModel(
 
     /**
      * Writes the edit on screen to the gallery, leaving the editor open. One copy at a time: a second tap while the first
-     * is encoded and written makes no second copy.
+     * is encoded and written makes no second copy. On the application scope, so leaving the chat while the copy is
+     * encoded and written still writes it; only its word is lost with the screen.
      */
     fun saveEditCopy() {
         if (!BuildConfig.IMAGE_EDITOR) return
         if (!_savingEditCopy.compareAndSet(expect = false, update = true)) return
-        viewModelScope.launch {
-            try {
+        // On the completion of the job, not in a finally inside it: a job on a scope already cancelled (this screen's,
+        // in a rig without the application's) never runs its body, and the spinner would stay up.
+        outliving
+            .launch(Dispatchers.Main.immediate) {
                 val (mime, bytes) = photoEditor?.copy() ?: return@launch
                 _events.tryEmit(export.saveEditedPicture(bytes, mime))
-            } finally {
-                _savingEditCopy.value = false
-            }
-        }
+            }.invokeOnCompletion { _savingEditCopy.value = false }
     }
 
     /**

@@ -1597,7 +1597,9 @@ and compares it, pixel for pixel, with a PNG committed under `app/src/screenshot
 - **A reference PNG is keyed by the wrapper's function name, the preview's `name` and a hash of its
   parameters.** Renaming either, or changing a `@Preview` parameter, orphans the old file: delete
   `app/src/screenshotTestDebug/reference/` and run `update` (it rewrites every image; git shows only the real
-  changes). Keep spaces out of preview names (they land in the file name).
+  changes). Keep spaces out of preview names (they land in the file name), and dots: the plugin keeps only what
+  follows the file name's last dot, so a "Light-1.5x" preview's reference was `5x_<hash>_0.png`, wrapper name and all
+  gone, and two packages' 1.5x previews shared the same names. The script stops on a dotted name.
 - **The render is one frame.** Anything a preview's content gets on a later frame is missing from the image: a
   `LaunchedEffect` fade-in, a `produceState` result, a size from `onSizeChanged`. `EmptyState` and
   `EncryptionSection`'s QR start settled under `LocalInspectionMode` for this (as `Motion.kt` already reads
