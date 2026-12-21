@@ -218,6 +218,16 @@ device from a known signal and checks what comes out against it:
 - `ui.call.WalkieOpusInstrumentedTest`: the walkie's Opus encoder and decoder, a known tone through `TalkRecorder.nextFrom`
   back out of `TalkPlayer`'s tap at its pitch and length, every packet a 20 ms frame and one size under CBR; then a
   burst from the microphone.
+- `ui.call.WebRtcLoopbackInstrumentedTest`: a live call's media on the packaged libwebrtc, two `WebRtcCallMedia` on one
+  device joined by handing their SDP across (no mesh): ICE, DTLS-SRTP, Opus and the playout. Each side's microphone is a
+  `MicFeed` melody on notes of its own, and `WebRtcCallMedia`'s `ear` (a tap per session on the peer's decoded audio,
+  null in the app) must hear the other side's notes, not its own: both ways, one way only under a mute, and on after an
+  ICE restart the caller moved to a pair of (the old pair carries audio until then, so hearing alone proves no
+  restart; on one device the controlled side stays on its old pair, so a real network change needs two devices); the stats must name a DTLS and an SRTP cipher and Opus; and the microphone closes once both sessions do.
+  Two media, never two sessions on one: on the fallback profile each side's playout would be its own microphone's echo,
+  and WebRTC's canceller would take it out. It is what a WebRTC bump owes before a phone trial. Which key exchange DTLS
+  chose is not in libwebrtc's stats, so post-quantum against classical still needs a capture, and a peer on another
+  WebRTC version still needs two devices.
 - `ui.camera.PhotoCaptureInstrumentedTest` and `ui.scan.QrScanInstrumentedTest`: CameraX capture through the photo
   screen's `jpegBytes`, and analysis frames through the scanner's `scan`, both `internal` for this, with a code drawn
   into a frame laid out as the camera's are. The emulator's analysis frames carry no row padding, so that case means

@@ -17,6 +17,7 @@ import app.getknit.knit.call.MediaEvent
 import app.getknit.knit.call.ProbeResult
 import app.getknit.knit.call.ProbeVerdict
 import app.getknit.knit.call.SdpGuard
+import app.getknit.knit.call.TalkPcmTap
 import app.getknit.knit.call.TurnServer
 import app.getknit.knit.call.iceSummary
 import app.getknit.knit.fieldlog.FieldEvent
@@ -95,6 +96,9 @@ internal class WebRtcCallMedia(
     // The live call's captions (C-3.7-5), fed the peer's decoded audio; null where calls carry none.
     private val captions: CallCaptioner? = null,
     private val field: FieldRecorder = FieldRecorder.NONE,
+    // A test's ear on the peer's decoded audio (`WebRtcLoopbackInstrumentedTest`): a tap of its own for each session,
+    // beside the captions' source. Null in the app.
+    private val ear: (() -> TalkPcmTap)? = null,
 ) : CallMedia,
     IceProbe {
     /** One audio module and the factory over it, for one capture profile. */
@@ -159,6 +163,7 @@ internal class WebRtcCallMedia(
                     log,
                     path,
                     captions,
+                    ear,
                     field,
                     onClosed = ::closed,
                     onDisposed = ::disposed,
@@ -475,6 +480,7 @@ private class WebRtcSession(
     private val log: (String) -> Unit,
     private val path: DefaultPath,
     private val captions: CallCaptioner?,
+    private val ear: (() -> TalkPcmTap)?,
     field: FieldRecorder,
     // Told first, before the connection goes: the call is over and the microphone's buffers belong to no call.
     private val onClosed: (WebRtcSession) -> Unit,
@@ -667,16 +673,24 @@ private class WebRtcSession(
             }
     }
 
-    // The peer's audio track has arrived: its decoded audio, as it plays, to a captions source of this session's own.
-    // Called on the signaling thread; the sink is called on the audio thread, every 10 ms, and must not wait.
+    // The peer's audio track has arrived: its decoded audio, as it plays, to a captions source of this session's own (and
+    // a test's ear). Called on the signaling thread; the sink is called on the audio thread, every 10 ms, and must not
+    // wait.
     private fun listen(receiver: RtpReceiver) {
-        val captions = captions ?: return
+        if (captions == null && ear == null) return
         val remote = receiver.track() as? AudioTrack ?: return
-        val tap = captions.source()
+        val taps = listOfNotNull(captions?.source(), ear?.invoke())
         val sink =
             AudioTrackSink { data, bits, rate, channels, _, _ ->
-                // 16-bit PCM is all the tap reads; anything else is skipped rather than misread.
-                if (bits == PCM_BITS) tap.pcm(data, rate, channels)
+                // 16-bit PCM is all a tap reads; anything else is skipped rather than misread. Each tap gets a position
+                // of its own when there are two, so neither can read the buffer away from the other.
+                if (bits == PCM_BITS) {
+                    if (taps.size == 1) {
+                        taps[0].pcm(data, rate, channels)
+                    } else {
+                        taps.forEach { it.pcm(data.duplicate(), rate, channels) }
+                    }
+                }
             }
         // Added under the sink's lock, so a close either finds it to take off or has already closed and it is never
         // added.
