@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlin.random.Random
 
 /**
  * One staged photo in the editor at a time, from the moment it is opened to the moment its edited bytes are handed back.
@@ -24,12 +25,17 @@ import kotlinx.coroutines.withContext
 class PhotoEditor(
     private val work: CoroutineDispatcher = Dispatchers.Default,
 ) {
-    /** The photo in the editor, the staged attachment it came from ([hash]), its edits, and whether bytes are being made. */
+    /**
+     * The photo in the editor, the staged attachment it came from ([hash]), its edits, and whether bytes are being made.
+     * [session] names this one opening of the editor: the screen's saved state is keyed by it, never by [hash], since the
+     * same photo picked again after the process died has the same hash but none of the edit that state belonged to.
+     */
     data class Pending(
         val photo: Bitmap,
         val hash: String,
         val history: EditHistory,
         val busy: Boolean = false,
+        val session: Long,
     ) {
         val edit: ImageEdit get() = history.current
     }
@@ -56,12 +62,13 @@ class PhotoEditor(
     /** The edit on screen, or null when there is none. */
     val pending: StateFlow<Pending?> = _pending.asStateFlow()
 
-    /** Puts [photo], the staged attachment [hash] decoded, in the editor, replacing any edit open. */
+    /** Puts [photo], the staged attachment [hash] decoded, in the editor as a new [Pending.session], replacing any edit open. */
     fun open(
         photo: Bitmap,
         hash: String,
     ) {
-        _pending.value = Pending(photo, hash, EditHistory.of(photo.width, photo.height))
+        // Random, not counted: a counter starts again when the process does, and would name an earlier session.
+        _pending.value = Pending(photo, hash, EditHistory.of(photo.width, photo.height), session = Random.nextLong())
     }
 
     /** Applies [change] to the edit shown, as one step undo takes back. Nothing while bytes are being made. */

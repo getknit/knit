@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -76,6 +77,27 @@ class PhotoEditorTest {
             val sent = checkNotNull(decodeBoundedFromBytes(finished.bytes, 4096))
             assertEquals(100 to 150, sent.width to sent.height)
             assertTrue("the box is not black", Color.red(sent.getPixel(40, 60)) < 16)
+        }
+
+    /**
+     * The screen keys its saved state by the session: the same photo opened again is a new one, while a change, an undo
+     * or a redo inside one edit keeps it.
+     */
+    @Test
+    fun eachOpeningIsItsOwnSessionAndEditingKeepsIt() =
+        runTest {
+            val editor = editor()
+            editor.open(photo(), "staged")
+            val first = checkNotNull(editor.pending.value).session
+
+            editor.change { it.withMark(BOX) }
+            editor.undo()
+            editor.redo()
+            assertEquals(first, checkNotNull(editor.pending.value).session)
+
+            editor.cancel()
+            editor.open(photo(), "staged")
+            assertNotEquals("the same photo opened again", first, checkNotNull(editor.pending.value).session)
         }
 
     @Test

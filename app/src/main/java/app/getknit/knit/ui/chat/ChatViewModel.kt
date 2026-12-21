@@ -4439,12 +4439,25 @@ class ChatViewModel(
         }
     }
 
-    /** Writes the edit on screen to the gallery, leaving the editor open. */
+    private val _savingEditCopy = MutableStateFlow(false)
+
+    /** Whether [saveEditCopy] is writing a copy, for the editor's spinner. */
+    val savingEditCopy: StateFlow<Boolean> = _savingEditCopy.asStateFlow()
+
+    /**
+     * Writes the edit on screen to the gallery, leaving the editor open. One copy at a time: a second tap while the first
+     * is encoded and written makes no second copy.
+     */
     fun saveEditCopy() {
         if (!BuildConfig.IMAGE_EDITOR) return
+        if (!_savingEditCopy.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
-            val (mime, bytes) = photoEditor?.copy() ?: return@launch
-            _events.tryEmit(export.saveEditedPicture(bytes, mime))
+            try {
+                val (mime, bytes) = photoEditor?.copy() ?: return@launch
+                _events.tryEmit(export.saveEditedPicture(bytes, mime))
+            } finally {
+                _savingEditCopy.value = false
+            }
         }
     }
 

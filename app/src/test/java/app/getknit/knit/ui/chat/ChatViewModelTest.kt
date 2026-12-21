@@ -4747,6 +4747,30 @@ class ChatViewModelTest {
             coVerify { blobs.deleteIfUnreferenced("s1") }
         }
 
+    /** A second tap on Save a copy while the first copy is written makes no second copy in the gallery. */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun saveACopyTappedTwiceWritesOneCopy() =
+        runTest {
+            val vm = vm("bob")
+            stagePhoto(vm, "h1")
+            val writing = CompletableDeferred<Boolean>()
+            coEvery { gallerySaver.saveToPictures(any(), any(), any()) } coAnswers { writing.await() }
+            vm.editStaged("h1")
+            vm.pendingEdit.first { it != null }
+            vm.changeEdit { it.rotated() }
+
+            vm.saveEditCopy()
+            vm.saveEditCopy()
+            coVerify(timeout = AWAIT_MS) { gallerySaver.saveToPictures(any(), any(), any()) }
+            assertTrue("the editor shows the copy being written", vm.savingEditCopy.value)
+            vm.saveEditCopy()
+            writing.complete(true)
+            vm.savingEditCopy.first { !it }
+
+            coVerify(exactly = 1) { gallerySaver.saveToPictures(any(), any(), any()) }
+        }
+
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun aStagedPhotoThatWillNotDecodeIsNotOpenedForEditing() =

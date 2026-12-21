@@ -163,7 +163,7 @@ SAFE = {
     "NamePage": "a scrolling column; the onboarding footer is fixed",
     "OnboardingScreenContent": "the pager's pages scroll; its footer is a dot row and one button",
     "PermissionsPage": "a scrolling column; the onboarding footer is fixed",
-    "PhotoEditorScreenContent": "the photo is the weighted child; the bars above and below are rows of icons that scroll sideways",
+    "PhotoEditorScreenContent": "the photo is the weighted child; the bars above and below are one-line rows of 48 dp icons, no text, the colour and tool rows scrolling sideways; the crop's two buttons sit over the photo",
     "PresetPage": "a scrolling column; the onboarding footer is fixed",
     "ProfileDetailsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ProfileScreenContent": "Scaffold body: one scrolling column, its controls inside; Save is in the top bar",

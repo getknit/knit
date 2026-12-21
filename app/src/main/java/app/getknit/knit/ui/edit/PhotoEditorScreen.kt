@@ -1,5 +1,8 @@
 package app.getknit.knit.ui.edit
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -20,17 +23,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
@@ -57,15 +64,22 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -79,6 +93,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -89,12 +104,14 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withTranslation
+import androidx.core.view.WindowCompat
 import app.getknit.knit.R
 import app.getknit.knit.edit.EditGeometry
 import app.getknit.knit.edit.EditPoint
@@ -137,23 +154,31 @@ fun PhotoEditorScreenContent(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
     busy: Boolean = false,
+    savingCopy: Boolean = false,
     initialTool: EditTool = EditTool.Move,
+    initialLabel: Int? = null,
 ) {
-    var tool by remember { mutableStateOf(initialTool) }
-    var color by remember { mutableIntStateOf(PALETTE.first().argb) }
-    var width by remember { mutableStateOf(StrokeWidth.Medium) }
-    var selected by remember { mutableStateOf<Int?>(null) }
-    var picking by remember { mutableStateOf(false) }
-    var typing by remember { mutableStateOf(false) }
-    var discarding by remember { mutableStateOf(false) }
+    // Saved, as the open dialogs and the text typed in them are: the activity is recreated on a turn of the phone.
+    var tool by rememberSaveable { mutableStateOf(initialTool) }
+    var color by rememberSaveable { mutableIntStateOf(PALETTE.first().argb) }
+    var width by rememberSaveable { mutableStateOf(StrokeWidth.Medium) }
+    var selected by rememberSaveable { mutableStateOf(initialLabel) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var typing by rememberSaveable { mutableStateOf(false) }
+    var discarding by rememberSaveable { mutableStateOf(false) }
     // Where the next label goes and how big, in the photo's pixels: the middle of what the screen shows, kept by the
     // canvas after each composition and read only when a label is placed.
-    val placement = remember { PlacementHolder(Placement(edit.width / 2f, edit.height / 2f, min(edit.width, edit.height) / 5f, 0f)) }
+    val placement = remember { PlacementHolder(Placement.middleOf(edit)) }
+    // A label goes where the canvas last said, or the photo's middle should that ever not be a place.
+    val placeLabel = { placement.value.takeIf { it.isFinite() } ?: Placement.middleOf(edit) }
 
     val leave = {
         if (edit.changed) discarding = true else onCancel()
     }
-    if (LocalOnBackPressedDispatcherOwner.current != null) BackHandler(enabled = !busy, onBack = leave)
+    // Always on: while Done makes the edit, Back is taken and ignored. Off, it fell through to the chat, which left and
+    // cancelled the edit with the staged photo.
+    if (LocalOnBackPressedDispatcherOwner.current != null) BackHandler { if (!busy) leave() }
+    PhotoEditorBarIcons()
     // A label undone or removed is no longer the one chosen.
     val chosen = selected?.takeIf { (edit.marks.getOrNull(it) as? Mark.Label) != null }
 
@@ -162,12 +187,13 @@ fun PhotoEditorScreenContent(
             canUndo = canUndo && !busy,
             canRedo = canRedo && !busy,
             busy = busy,
+            savingCopy = savingCopy,
             onCancel = leave,
             onUndo = onUndo,
             onRedo = onRedo,
             onSaveCopy = onSaveCopy,
             onDone = onDone,
-            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+            modifier = Modifier.windowInsetsPadding(BAR_INSETS.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             EditCanvas(
@@ -210,7 +236,7 @@ fun PhotoEditorScreenContent(
                 chosen?.let { index -> onChange { it.removingMark(index) } }
                 selected = null
             },
-            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
+            modifier = Modifier.windowInsetsPadding(BAR_INSETS.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
         )
     }
 
@@ -220,7 +246,7 @@ fun PhotoEditorScreenContent(
             onPick = { emoji ->
                 picking = false
                 val next = edit.marks.size
-                onChange { it.withMark(newLabel(emoji, Mark.Label.Kind.Emoji, placement.value, android.graphics.Color.BLACK)) }
+                onChange { it.withMark(newLabel(emoji, Mark.Label.Kind.Emoji, placeLabel(), android.graphics.Color.BLACK)) }
                 selected = next
                 tool = EditTool.Move
             },
@@ -237,7 +263,7 @@ fun PhotoEditorScreenContent(
                         newLabel(
                             text,
                             Mark.Label.Kind.Text,
-                            placement.value.let { at ->
+                            placeLabel().let { at ->
                                 at.copy(size = at.size / 2)
                             },
                             color,
@@ -250,25 +276,57 @@ fun PhotoEditorScreenContent(
             onDismiss = { typing = false },
         )
     }
-    if (discarding) {
-        AlertDialog(
-            onDismissRequest = { discarding = false },
-            title = { Text(stringResource(R.string.edit_discard_title)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        discarding = false
-                        onCancel()
-                    },
-                    modifier = Modifier.testTag("edit_discard"),
-                ) { Text(stringResource(R.string.edit_discard)) }
+    // Asked only while there is something to lose: a saved answer the edit no longer needs is not drawn.
+    if (discarding && edit.changed) {
+        DiscardDialog(
+            onDiscard = {
+                discarding = false
+                onCancel()
             },
-            dismissButton = {
-                TextButton(onClick = { discarding = false }) { Text(stringResource(R.string.edit_keep_editing)) }
-            },
+            onKeep = { discarding = false },
         )
     }
 }
+
+/**
+ * The editor's bars are black whatever the theme, so the system bars' icons are drawn light while it shows, and put back
+ * as they were when it goes. The navigation bar's contrast scrim is off meanwhile: on 3-button navigation it is light in
+ * a light theme, and light buttons on it could not be seen. Nothing outside an activity (a preview).
+ */
+@Composable
+private fun PhotoEditorBarIcons() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = view.context.activity()?.window ?: return@DisposableEffect onDispose {}
+        val bars = WindowCompat.getInsetsController(window, view)
+        val status = bars.isAppearanceLightStatusBars
+        val navigation = bars.isAppearanceLightNavigationBars
+        val contrast = window.isNavigationBarContrastEnforced
+        bars.isAppearanceLightStatusBars = false
+        bars.isAppearanceLightNavigationBars = false
+        window.isNavigationBarContrastEnforced = false
+        onDispose {
+            bars.isAppearanceLightStatusBars = status
+            bars.isAppearanceLightNavigationBars = navigation
+            window.isNavigationBarContrastEnforced = contrast
+        }
+    }
+}
+
+private tailrec fun Context.activity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.activity()
+        else -> null
+    }
+
+/**
+ * What the bars keep clear of: the system bars and a cutout, never the keyboard. A dialog's keyboard (the Text dialog's,
+ * the emoji search's) is a window over the editor: padded for it, the bars took the photo's room, down to 0 px in
+ * landscape, and the view's fit and zoom were thrown away.
+ */
+private val BAR_INSETS: WindowInsets
+    @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
 
 /** Where a new label goes, in the photo's pixels, how big as a font size, and turned so it stands upright on screen. */
 data class Placement(
@@ -276,7 +334,32 @@ data class Placement(
     val y: Float,
     val size: Float,
     val rotation: Float,
-)
+) {
+    fun isFinite(): Boolean = x.isFinite() && y.isFinite() && size.isFinite() && size > 0f && rotation.isFinite()
+
+    companion object {
+        /** The middle of [edit]'s photo, a fifth of its short side tall: where a label goes before the canvas says. */
+        fun middleOf(edit: ImageEdit): Placement =
+            Placement(edit.width / 2f, edit.height / 2f, min(edit.width, edit.height) / LABEL_SHARE, 0f)
+
+        /**
+         * The middle of a view [viewWidth] × [viewHeight] showing the picture through [t], [frame] turned [turns] times,
+         * a fifth of its short side tall, upright on screen. Null for a view with no room: a canvas squeezed to 0 px
+         * fits the picture at a scale of 0, and every point it maps is NaN.
+         */
+        fun inView(
+            viewWidth: Float,
+            viewHeight: Float,
+            t: ViewTransform,
+            frame: EditRect,
+            turns: Int,
+        ): Placement? {
+            if (!(viewWidth > 0f && viewHeight > 0f && t.scale > 0f)) return null
+            val at = EditGeometry.toSource(t.toPhotoX(viewWidth / 2), t.toPhotoY(viewHeight / 2), frame, turns)
+            return Placement(at.x, at.y, min(viewWidth, viewHeight) / LABEL_SHARE / t.scale, -QUARTER * turns).takeIf { it.isFinite() }
+        }
+    }
+}
 
 /** The latest [Placement], written by the canvas once a composition lands and read when a label is placed. */
 class PlacementHolder(
@@ -352,7 +435,14 @@ private fun EditCanvas(
         var transform by remember(fit) { mutableStateOf(fit) }
         // What a gesture is making, drawn live and handed to onChange as one step when the finger lifts.
         var live by remember { mutableStateOf<ImageEdit?>(null) }
-        var cropDraft by remember(cropping, edit.crop, turns) { mutableStateOf(EditGeometry.rectToOutput(edit.crop, edit.whole, turns)) }
+        // The crop not yet applied, kept through a turn of the phone. An undo or a redo makes a new one, and the gesture
+        // loop below outlives it: the loop reads and writes whichever is current through [draft].
+        val cropDraftState =
+            rememberSaveable(cropping, edit.crop, turns, stateSaver = EditRectSaver) {
+                mutableStateOf(EditGeometry.rectToOutput(edit.crop, edit.whole, turns))
+            }
+        var cropDraft by cropDraftState
+        val draft by rememberUpdatedState(cropDraftState)
         val current by rememberUpdatedState(edit)
         val chosen by rememberUpdatedState(chosenLabel)
         val change by rememberUpdatedState(onChange)
@@ -361,13 +451,10 @@ private fun EditCanvas(
         val photoLabel = stringResource(R.string.edit_photo)
 
         val t = transform
-        val viewToSource = { vx: Float, vy: Float -> EditGeometry.toSource(t.toPhotoX(vx), t.toPhotoY(vy), frame, turns) }
-        // Where the next label goes: the middle of the view, a fifth of its short side tall, upright on screen.
+        // Where the next label goes: the middle of the view, a fifth of its short side tall, upright on screen. A view
+        // with no room leaves the last place as it was.
         SideEffect {
-            placement.value =
-                viewToSource(viewWidth / 2, viewHeight / 2).let {
-                    Placement(it.x, it.y, min(viewWidth, viewHeight) / 5 / t.scale, -QUARTER * turns)
-                }
+            Placement.inView(viewWidth, viewHeight, t, frame, turns)?.let { placement.value = it }
         }
 
         Canvas(
@@ -391,8 +478,8 @@ private fun EditCanvas(
                             val grabbed =
                                 if (tool == EditTool.Move) base.labelAt(startSource.x, startSource.y, slop / transform.scale) else null
                             if (grabbed != null) onSelect(grabbed)
-                            val cropHandle = if (cropping) cropHandleAt(cropDraft, start, transform, slop) else null
-                            val cropStart = cropDraft
+                            val cropHandle = if (cropping) cropHandleAt(draft.value, start, transform, slop) else null
+                            val cropStart = draft.value
                             val points = mutableListOf(startSource)
                             var pinched = false
                             var dragging = false
@@ -472,7 +559,7 @@ private fun EditCanvas(
                                         EditTool.Crop -> {
                                             if (dragging && cropHandle != null) {
                                                 val tr = transform
-                                                cropDraft =
+                                                draft.value =
                                                     dragCrop(
                                                         cropStart,
                                                         cropHandle,
@@ -569,8 +656,12 @@ private fun EditCanvas(
             val size = max(2 * max(mark.halfWidth, mark.halfHeight) * t.scale, minTarget)
             Box(
                 Modifier
-                    .offset { IntOffset((t.toViewX(centre.x) - size / 2).roundToInt(), (t.toViewY(centre.y) - size / 2).roundToInt()) }
-                    .size(with(density) { size.toDp() })
+                    // Absolute: the canvas draws from the left whatever the layout direction, and its labels with it.
+                    // From the left in either direction: BoxWithConstraints puts a child at its start, the right in RTL.
+                    .align(AbsoluteAlignment.TopLeft)
+                    .absoluteOffset {
+                        IntOffset((t.toViewX(centre.x) - size / 2).roundToInt(), (t.toViewY(centre.y) - size / 2).roundToInt())
+                    }.size(with(density) { size.toDp() })
                     .testTag("edit_label_$index")
                     .semantics {
                         contentDescription = description
@@ -700,6 +791,7 @@ private fun TopBar(
     canUndo: Boolean,
     canRedo: Boolean,
     busy: Boolean,
+    savingCopy: Boolean,
     onCancel: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -715,25 +807,47 @@ private fun TopBar(
         Box(Modifier.weight(1f))
         BarButton(Icons.AutoMirrored.Filled.Undo, R.string.action_undo, "edit_undo", enabled = canUndo, onClick = onUndo)
         BarButton(Icons.AutoMirrored.Filled.Redo, R.string.edit_redo, "edit_redo", enabled = canRedo, onClick = onRedo)
-        BarButton(Icons.Filled.SaveAlt, R.string.edit_save_copy, "edit_save_copy", enabled = !busy, onClick = onSaveCopy)
-        FilledIconButton(onClick = onDone, enabled = !busy, modifier = Modifier.padding(start = 8.dp).size(48.dp).testTag("edit_done")) {
+        // Spins while the copy is written, and takes no second tap meanwhile.
+        BarButton(
+            Icons.Filled.SaveAlt,
+            R.string.edit_save_copy,
+            "edit_save_copy",
+            enabled = !busy && !savingCopy,
+            working = savingCopy,
+            onClick = onSaveCopy,
+        )
+        val doneLabel = stringResource(R.string.action_done)
+        FilledIconButton(
+            onClick = onDone,
+            enabled = !busy,
+            modifier =
+                Modifier
+                    .padding(start = 8.dp)
+                    .size(48.dp)
+                    .testTag("edit_done")
+                    .then(if (busy) Modifier.semantics { contentDescription = doneLabel } else Modifier),
+        ) {
             if (busy) {
                 CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 3.dp, color = LocalContentColor.current)
             } else {
-                Icon(Icons.Filled.Check, contentDescription = stringResource(R.string.action_done))
+                Icon(Icons.Filled.Check, contentDescription = doneLabel)
             }
         }
     }
 }
 
+/** An icon button on the black bars; while [working], a spinner in the icon's place, the button keeping its name. */
 @Composable
+@Suppress("LongParameterList")
 private fun BarButton(
     icon: ImageVector,
     label: Int,
     tag: String,
     enabled: Boolean,
+    working: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val name = stringResource(label)
     IconButton(
         onClick = onClick,
         enabled = enabled,
@@ -742,9 +856,17 @@ private fun BarButton(
                 contentColor = Color.White,
                 disabledContentColor = Color.White.copy(alpha = DISABLED_ALPHA),
             ),
-        modifier = Modifier.size(48.dp).testTag(tag),
+        modifier =
+            Modifier
+                .size(48.dp)
+                .testTag(tag)
+                .then(if (working) Modifier.semantics { contentDescription = name } else Modifier),
     ) {
-        Icon(icon, contentDescription = stringResource(label))
+        if (working) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 3.dp, color = Color.White)
+        } else {
+            Icon(icon, contentDescription = name)
+        }
     }
 }
 
@@ -772,27 +894,29 @@ private fun Tools(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                for (swatch in PALETTE) {
-                    val name = stringResource(swatch.name)
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier =
-                            Modifier
-                                .size(48.dp)
-                                .selectable(
-                                    selected = swatch.argb == color,
-                                    enabled = enabled,
-                                    role = Role.RadioButton,
-                                ) { onColor(swatch.argb) }
-                                .semantics { contentDescription = name }
-                                .testTag("edit_color_${PALETTE.indexOf(swatch)}"),
-                    ) {
+                Row(Modifier.selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                    for (swatch in PALETTE) {
+                        val name = stringResource(swatch.name)
                         Box(
-                            Modifier
-                                .size(if (swatch.argb == color) 32.dp else 26.dp)
-                                .background(Color(swatch.argb), CircleShape)
-                                .border(2.dp, if (swatch.argb == color) Color.White else Color.Gray, CircleShape),
-                        )
+                            contentAlignment = Alignment.Center,
+                            modifier =
+                                Modifier
+                                    .size(48.dp)
+                                    .selectable(
+                                        selected = swatch.argb == color,
+                                        enabled = enabled,
+                                        role = Role.RadioButton,
+                                    ) { onColor(swatch.argb) }
+                                    .semantics { contentDescription = name }
+                                    .testTag("edit_color_${PALETTE.indexOf(swatch)}"),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(if (swatch.argb == color) 32.dp else 26.dp)
+                                    .background(Color(swatch.argb), CircleShape)
+                                    .border(2.dp, if (swatch.argb == color) Color.White else Color.Gray, CircleShape),
+                            )
+                        }
                     }
                 }
                 if (labelChosen) {
@@ -807,27 +931,30 @@ private fun Tools(
             }
         }
         if (tool == EditTool.Draw) {
-            // The marker's widths on a row of their own: beside the six colours they ran off a phone's width.
+            // The marker's widths on a row of their own: beside the six colours they ran off a phone's width. The one
+            // chosen is ringed, not only lighter.
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (w in StrokeWidth.entries) {
                     val name = stringResource(w.label)
+                    val chosen = w == width
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier =
                             Modifier
                                 .size(48.dp)
-                                .selectable(selected = w == width, enabled = enabled, role = Role.RadioButton) { onWidth(w) }
+                                .selectable(selected = chosen, enabled = enabled, role = Role.RadioButton) { onWidth(w) }
                                 .semantics { contentDescription = name }
                                 .testTag("edit_width_${w.name}"),
                     ) {
+                        if (chosen) Box(Modifier.size(WIDTH_RING).border(2.dp, Color.White, CircleShape))
                         Box(
                             Modifier
                                 .size((w.widthDp + 4).dp)
-                                .background(if (w == width) Color.White else Color.Gray, CircleShape),
+                                .background(if (chosen) Color.White else Color.Gray, CircleShape),
                         )
                     }
                 }
@@ -905,24 +1032,33 @@ private fun CropControls(
     }
 }
 
+/**
+ * One line of text to place. It takes the keyboard at once, and the keyboard's Done adds the line as Add does: at a large
+ * font on a small phone the keyboard covers the buttons. With nothing typed, Done only closes the keyboard.
+ */
 @Composable
 private fun TextDialog(
     onDone: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable { mutableStateOf("") }
     val line = text.replace('\n', ' ').trim()
+    val focus = remember { FocusRequester() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.edit_text_title)) },
         text = {
+            // Asked in the dialog's own composition, once the field is in it: asked outside, it came before the field.
+            LaunchedEffect(Unit) { focus.requestFocus() }
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it.take(MAX_TEXT) },
                 singleLine = true,
                 label = { Text(stringResource(R.string.edit_text_field)) },
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                modifier = Modifier.testTag("edit_text_field"),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                keyboardActions =
+                    KeyboardActions(onDone = { if (line.isEmpty()) defaultKeyboardAction(ImeAction.Done) else onDone(line) }),
+                modifier = Modifier.focusRequester(focus).testTag("edit_text_field"),
             )
         },
         confirmButton = {
@@ -936,6 +1072,24 @@ private fun TextDialog(
     )
 }
 
+/** Asked before leaving an edit with changes. */
+@Composable
+private fun DiscardDialog(
+    onDiscard: () -> Unit,
+    onKeep: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onKeep,
+        title = { Text(stringResource(R.string.edit_discard_title)) },
+        confirmButton = {
+            TextButton(onClick = onDiscard, modifier = Modifier.testTag("edit_discard")) { Text(stringResource(R.string.edit_discard)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onKeep) { Text(stringResource(R.string.edit_keep_editing)) }
+        },
+    )
+}
+
 /** How far outside a label or a crop corner a touch still lands on it: a finger's width. */
 private val TOUCH_SLOP = 16.dp
 
@@ -943,10 +1097,23 @@ private val TOUCH_SLOP = 16.dp
 private val MIN_TARGET = 48.dp
 
 private const val QUARTER = 90f
+
+/** A new label is this share of the short side shown: a fifth. */
+private const val LABEL_SHARE = 5f
 private const val MIN_LABEL_PX = 8f
 private const val OUTLINE_PAD = 6f
 private const val CROP_SHADE_ALPHA = 0.6f
 private const val DISABLED_ALPHA = 0.38f
+
+/** The ring round the marker width chosen. */
+private val WIDTH_RING = 34.dp
+
+/** An [EditRect] as its four sides, for a crop not yet applied to outlive a turn of the phone. */
+private val EditRectSaver =
+    listSaver<EditRect, Float>(
+        save = { listOf(it.left, it.top, it.right, it.bottom) },
+        restore = { EditRect(it[0], it[1], it[2], it[3]) },
+    )
 
 /** The longest line of text a label takes. */
 private const val MAX_TEXT = 80
@@ -963,6 +1130,32 @@ fun PhotoEditorPreview() =
                 .withMark(Mark.Box(EditRect(620f, 120f, 820f, 220f), 0xFF000000.toInt()))
                 .withMark(Mark.Label("Meet here", Mark.Label.Kind.Text, 300f, 560f, 64f, -6f, 0xFFFDD835.toInt(), w, h))
         PhotoEditorScreenContent(photo, edit, canUndo = true, canRedo = false, {}, {}, {}, {}, {}, {}, initialTool = EditTool.Draw)
+    }
+
+@Preview(name = "Label chosen", widthDp = 411, heightDp = 891)
+@Composable
+fun PhotoEditorLabelChosenPreview() =
+    KnitPreview {
+        val photo = previewPhoto()
+        val (w, h) = EditRender.measure("Meet here", Mark.Label.Kind.Text)
+        val edit =
+            ImageEdit(photo.width, photo.height)
+                .withMark(Mark.Label("Meet here", Mark.Label.Kind.Text, 480f, 360f, 64f, -6f, 0xFFFDD835.toInt(), w, h))
+        PhotoEditorScreenContent(photo, edit, canUndo = true, canRedo = false, {}, {}, {}, {}, {}, {}, initialLabel = 0)
+    }
+
+@Preview(name = "Text", showBackground = true)
+@Composable
+fun PhotoEditorTextDialogPreview() =
+    KnitPreview {
+        TextDialog(onDone = {}, onDismiss = {})
+    }
+
+@Preview(name = "Discard", showBackground = true)
+@Composable
+fun PhotoEditorDiscardDialogPreview() =
+    KnitPreview {
+        DiscardDialog(onDiscard = {}, onKeep = {})
     }
 
 @Preview(name = "Cropping", widthDp = 411, heightDp = 891)

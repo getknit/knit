@@ -146,6 +146,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -770,19 +771,26 @@ fun ChatScreen(
     // Never in a build without the editor.
     val pendingEdit = if (BuildConfig.IMAGE_EDITOR) viewModel.pendingEdit.collectAsStateWithLifecycle().value else null
     pendingEdit?.let { edit ->
-        PhotoEditorScreenContent(
-            photo = edit.photo,
-            edit = edit.edit,
-            canUndo = edit.history.canUndo,
-            canRedo = edit.history.canRedo,
-            onChange = viewModel::changeEdit,
-            onUndo = viewModel::undoEdit,
-            onRedo = viewModel::redoEdit,
-            onSaveCopy = viewModel::saveEditCopy,
-            onDone = viewModel::finishEdit,
-            onCancel = viewModel::cancelEdit,
-            busy = edit.busy,
-        )
+        val savingCopy by viewModel.savingEditCopy.collectAsStateWithLifecycle()
+        // Keyed by this opening of the editor, not the photo: the editor's saved state (an open dialog, typed text, a
+        // crop) belongs to this edit, and an edit is not restored after the process dies, so what was saved for the last
+        // one never reaches the next, the same photo picked again included.
+        key(edit.session) {
+            PhotoEditorScreenContent(
+                photo = edit.photo,
+                edit = edit.edit,
+                canUndo = edit.history.canUndo,
+                canRedo = edit.history.canRedo,
+                onChange = viewModel::changeEdit,
+                onUndo = viewModel::undoEdit,
+                onRedo = viewModel::redoEdit,
+                onSaveCopy = viewModel::saveEditCopy,
+                onDone = viewModel::finishEdit,
+                onCancel = viewModel::cancelEdit,
+                busy = edit.busy,
+                savingCopy = savingCopy,
+            )
+        }
         return
     }
 

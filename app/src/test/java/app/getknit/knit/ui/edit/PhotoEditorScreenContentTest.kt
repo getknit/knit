@@ -1,24 +1,43 @@
 package app.getknit.knit.ui.edit
 
 import android.graphics.Bitmap
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionContains
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.edit.EditGeometry
 import app.getknit.knit.edit.EditRect
 import app.getknit.knit.edit.EditRender
 import app.getknit.knit.edit.ImageEdit
 import app.getknit.knit.edit.Mark
+import app.getknit.knit.ui.preview.RequestedWindowSize
 import app.getknit.knit.ui.redact.ViewTransform
 import app.getknit.knit.ui.theme.KnitTheme
 import org.junit.Assert.assertEquals
@@ -42,38 +61,70 @@ class PhotoEditorScreenContentTest {
     @get:Rule
     val compose = createComposeRule()
 
+    /** The Text dialog holds a field: sized as a phone sizes it, or it is measured anew on every pass and never idles. */
+    @get:Rule
+    val windows = RequestedWindowSize()
+
     private val photo = Bitmap.createBitmap(PHOTO_WIDTH, PHOTO_HEIGHT, Bitmap.Config.ARGB_8888)
     private var edit by mutableStateOf(ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT))
     private var steps = 0
     private var cancelled = 0
 
+    private var savesAsked = 0
+
+    /** Backs the editor let through to what is under it: the chat, which leaves on Back. */
+    private var backsToTheChat = 0
+    private var back: OnBackPressedDispatcher? = null
+
     private fun render(
         start: ImageEdit = ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT),
         busy: Boolean = false,
         tool: EditTool = EditTool.Move,
+        savingCopy: Boolean = false,
+        modifier: Modifier = Modifier,
+        direction: LayoutDirection = LayoutDirection.Ltr,
+        setContent: (@Composable () -> Unit) -> Unit = compose::setContent,
     ) {
         edit = start
-        compose.setContent {
+        setContent {
             KnitTheme {
-                PhotoEditorScreenContent(
-                    photo = photo,
-                    edit = edit,
-                    canUndo = false,
-                    canRedo = false,
-                    onChange = { change ->
-                        steps++
-                        edit = change(edit)
-                    },
-                    onUndo = {},
-                    onRedo = {},
-                    onSaveCopy = {},
-                    onDone = {},
-                    onCancel = { cancelled++ },
-                    busy = busy,
-                    initialTool = tool,
-                )
+                CompositionLocalProvider(LocalLayoutDirection provides direction) {
+                    back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+                    // Registered before the editor's, as the chat's own handlers are, so it hears only a Back the editor
+                    // lets through.
+                    BackHandler { backsToTheChat++ }
+                    PhotoEditorScreenContent(
+                        photo = photo,
+                        edit = edit,
+                        canUndo = false,
+                        canRedo = false,
+                        onChange = { change ->
+                            steps++
+                            edit = change(edit)
+                        },
+                        onUndo = {},
+                        onRedo = {},
+                        onSaveCopy = { savesAsked++ },
+                        onDone = {},
+                        onCancel = { cancelled++ },
+                        modifier = modifier,
+                        busy = busy,
+                        savingCopy = savingCopy,
+                        initialTool = tool,
+                    )
+                }
             }
         }
+    }
+
+    private fun pressBack() {
+        compose.runOnUiThread { checkNotNull(back).onBackPressed() }
+        compose.waitForIdle()
+    }
+
+    private fun typeLabel(text: String) {
+        compose.onNodeWithTag("edit_tool_text").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithTag("edit_text_field").performTextInput(text)
     }
 
     /** The edited picture fitted to the node it is drawn in, as the screen fits it; the whole photo while cropping. */
@@ -159,6 +210,36 @@ class PhotoEditorScreenContentTest {
         assertEquals(PHOTO_HEIGHT.toFloat(), edit.crop.bottom)
     }
 
+    /** The canvas draws from the left in either direction; a label's node sits where the label is drawn, RTL included. */
+    @Test
+    fun aLabelsNodeSitsOverTheLabelRightToLeft() {
+        val (w, h) = EditRender.measure("Hi", Mark.Label.Kind.Text)
+        render(
+            ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT).withMark(Mark.Label("Hi", Mark.Label.Kind.Text, 150f, 120f, 60f, 0f, 0, w, h)),
+            direction = LayoutDirection.Rtl,
+        )
+
+        val canvas = compose.onNodeWithTag("edit_photo").fetchSemanticsNode().boundsInRoot
+        val node = compose.onNodeWithTag("edit_label_0").fetchSemanticsNode().boundsInRoot
+        val drawn = viewOf(150f, 120f)
+
+        assertEquals(drawn.x, node.center.x - canvas.left, NEAR)
+        assertEquals(drawn.y, node.center.y - canvas.top, NEAR)
+    }
+
+    /** A Discard question with nothing left to lose (all undone, or saved state from an earlier edit) is not drawn. */
+    @Test
+    fun theDiscardQuestionIsOnlyAskedWhileThereAreChanges() {
+        render(ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT).rotated())
+        compose.onNodeWithTag("edit_cancel").performClick()
+        compose.onNodeWithTag("edit_discard").assertExists()
+
+        edit = ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT)
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("edit_discard").assertDoesNotExist()
+    }
+
     @Test
     fun aLabelIsAnnouncedAndItsRemoveActionTakesItAway() {
         val (w, h) = EditRender.measure("Hi", Mark.Label.Kind.Text)
@@ -207,6 +288,124 @@ class PhotoEditorScreenContentTest {
         assertEquals(EditRect(0f, 0f, PHOTO_WIDTH.toFloat(), PHOTO_HEIGHT.toFloat()), edit.crop)
     }
 
+    @Test
+    fun backWhileTheEditIsBeingMadeStaysInTheEditor() {
+        // Done pressed: the edit is encoded and put in the staged photo's place, on the chat's scope.
+        render(ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT).rotated(), busy = true)
+
+        pressBack()
+
+        assertEquals("Back left the chat, and the edit with it", 0, backsToTheChat)
+        assertEquals(0, cancelled)
+    }
+
+    @Test
+    fun backWithNoChangesLeavesTheEditorAndNotTheChat() {
+        render()
+
+        pressBack()
+
+        assertEquals(1, cancelled)
+        assertEquals(0, backsToTheChat)
+    }
+
+    /**
+     * In landscape, the bars and a keyboard can leave the photo no room at all. A label placed then goes to the middle of
+     * the photo: placed where a 0 px view's middle maps to, it was NaN everywhere, and its node threw.
+     */
+    @Test
+    fun aLabelAddedWhileThePhotoHasNoRoomGoesToThePhotosMiddle() {
+        render(modifier = Modifier.height(SQUEEZED))
+        assertEquals(
+            "the photo still had room",
+            0,
+            compose
+                .onNodeWithTag("edit_photo")
+                .fetchSemanticsNode()
+                .size.height,
+        )
+
+        typeLabel("Meet here")
+        compose.onNodeWithTag("edit_text_add").performClick()
+        compose.waitForIdle()
+
+        val label = edit.marks.single() as Mark.Label
+        assertEquals(PHOTO_WIDTH / 2f, label.x)
+        assertEquals(PHOTO_HEIGHT / 2f, label.y)
+        assertTrue("size ${label.size}", label.size.isFinite() && label.size > 0f)
+        compose.onNodeWithTag("edit_label_0").assertExists()
+    }
+
+    @Test
+    fun theTextBeingTypedOutlivesATurnOfThePhone() {
+        val restoration = StateRestorationTester(compose)
+        render(setContent = restoration::setContent)
+        typeLabel("Meet here")
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        compose.onNodeWithTag("edit_text_field").assertTextContains("Meet here")
+        compose.onNodeWithTag("edit_text_add").performClick()
+        compose.waitForIdle()
+        assertEquals("Meet here", (edit.marks.single() as Mark.Label).text)
+    }
+
+    @Test
+    fun theKeyboardsDoneKeyAddsTheText() {
+        render()
+        typeLabel("Meet here")
+
+        compose.onNodeWithTag("edit_text_field").performImeAction()
+        compose.waitForIdle()
+
+        assertEquals("Meet here", (edit.marks.single() as Mark.Label).text)
+        compose.onNodeWithTag("edit_text_field").assertDoesNotExist()
+    }
+
+    @Test
+    fun theTextFieldTakesTheKeyboardWhenTheDialogOpens() {
+        render()
+
+        compose.onNodeWithTag("edit_tool_text").performClick()
+
+        compose.onNodeWithTag("edit_text_field").assertIsFocused()
+    }
+
+    /**
+     * An undo with the crop tool open makes a new draft; a drag after it moves the crop drawn, not one gone. The gesture
+     * loop starts at the first touch, so the photo is touched before the undo, as a person would have.
+     */
+    @Test
+    fun aCropDraggedAfterAnUndoIsTheCropApplied() {
+        render(ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT).croppedTo(EditRect(200f, 100f, 600f, 400f)), tool = EditTool.Crop)
+        compose.onNodeWithTag("edit_photo").performTouchInput { click(viewOf(400f, 250f, cropping = true)) }
+        compose.waitForIdle()
+        // The crop undone, as EditHistory would hand it back.
+        edit = ImageEdit(PHOTO_WIDTH, PHOTO_HEIGHT)
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("edit_photo").performTouchInput {
+            swipe(viewOf(0f, 0f, cropping = true), viewOf(160f, 120f, cropping = true), durationMillis = 300)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("edit_crop_apply").performClick()
+
+        assertNear(160f, edit.crop.left)
+        assertNear(120f, edit.crop.top)
+        assertEquals(PHOTO_WIDTH.toFloat(), edit.crop.right)
+        assertEquals(PHOTO_HEIGHT.toFloat(), edit.crop.bottom)
+    }
+
+    @Test
+    fun saveACopyTakesNoSecondTapWhileACopyIsWritten() {
+        render(savingCopy = true)
+
+        compose.onNodeWithTag("edit_save_copy").assertIsNotEnabled().assertContentDescriptionContains("Save a copy")
+        compose.onNodeWithTag("edit_save_copy").performClick()
+
+        assertEquals(0, savesAsked)
+    }
+
     private fun assertNear(
         expected: Float,
         actual: Float,
@@ -218,5 +417,8 @@ class PhotoEditorScreenContentTest {
 
         /** A view pixel is about two photo pixels here, and a swipe's ends land within a pixel of where they were asked. */
         const val NEAR = 4f
+
+        /** Shorter than the two bars together: the photo between them gets no height at all. */
+        val SQUEEZED = 100.dp
     }
 }
