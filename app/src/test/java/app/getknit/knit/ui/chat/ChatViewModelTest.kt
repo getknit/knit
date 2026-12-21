@@ -44,6 +44,7 @@ import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.GroupFace
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
@@ -80,6 +81,7 @@ import app.getknit.knit.location.LocationFix
 import app.getknit.knit.location.LocationFixPolicy
 import app.getknit.knit.location.LocationPrecision
 import app.getknit.knit.mesh.ArrivingFile
+import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.FakeMeshController
 import app.getknit.knit.mesh.LoraRadioReached
 import app.getknit.knit.mesh.MeshPostOrigin
@@ -127,7 +129,10 @@ import app.getknit.knit.transfer.TransferManager
 import app.getknit.knit.transfer.TransferRefusal
 import app.getknit.knit.transfer.TransferState
 import app.getknit.knit.translate.ChatTranslation
+import app.getknit.knit.translate.LanguagePick
+import app.getknit.knit.translate.Resolution
 import app.getknit.knit.translate.TranslateLang
+import app.getknit.knit.translate.TranslateOutcome
 import app.getknit.knit.ui.directoryOf
 import app.getknit.knit.ui.msg
 import app.getknit.knit.ui.peer
@@ -150,6 +155,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -169,6 +175,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1024,6 +1032,140 @@ class ChatViewModelTest {
             val sent = mesh.sentChats.single()
             assertEquals(DeclaredLangs.NONE, sent.declared)
             assertNull(sent.draftTranslatedFrom)
+        }
+
+    /**
+     * A draft's translation still running when an edit begins or ends is about words the field no longer holds (ADR
+     * 2026-12.awwd). Abandoned, it never lands, even where the model finishes anyway on a thread of its own, and the
+     * next translation is free to start and does land.
+     */
+    @Test
+    fun anAbandonedDraftTranslationNeverLandsAndTheNextOneDoes() =
+        runTest {
+            every { settings.translationEnabled } returns flowOf(true)
+            val t = translation(reads = null)
+            val model = CompletableDeferred<Unit>()
+            coEvery { t.translateDraft("hasta luego", any(), any(), any()) } coAnswers {
+                // The model's own thread, which does not stop for a caller that has gone.
+                withContext(NonCancellable) { model.await() }
+                TranslateOutcome.Text("see you later", TranslateLang("es"), TranslateLang.EN)
+            }
+            coEvery { t.translateDraft("buenas noches", any(), any(), any()) } returns
+                TranslateOutcome.Text("good night", TranslateLang("es"), TranslateLang.EN)
+            val vm = dmWithBob(t)
+            advanceUntilIdle()
+
+            vm.translateDraft("hasta luego", emptyList(), from = TranslateLang("es"), to = TranslateLang.EN)
+            advanceUntilIdle()
+            assertEquals(ChatViewModel.DraftTranslation.Running, vm.draftTranslation.value)
+
+            vm.abandonDraftTranslation()
+            model.complete(Unit)
+            advanceUntilIdle()
+            assertNull("an abandoned translation landed", vm.draftTranslation.value)
+
+            vm.translateDraft("buenas noches", emptyList(), from = TranslateLang("es"), to = TranslateLang.EN)
+            advanceUntilIdle()
+            assertEquals("good night", (vm.draftTranslation.value as ChatViewModel.DraftTranslation.Done).text)
+        }
+
+    // --- Editing a sent message (ADR 2026-12.awwd) ----------------------------------------------------------------------
+
+    /**
+     * A save whose answer lands while no screen is collecting (a rotation during the write) waits for the next one: a
+     * dropped answer left the restored banner over words already saved. It names the message, so the screen ends only
+     * that edit.
+     */
+    @Test
+    fun aSavedEditWaitsForTheScreenThatTakesIt() =
+        runTest {
+            mesh.editOutcome = EditOutcome.Sent
+            val vm = dmWithBob()
+            advanceUntilIdle()
+
+            vm.saveEdit("m1", "see you at six")
+            advanceUntilIdle()
+            assertEquals(listOf("m1"), mesh.editedIds)
+
+            assertEquals("m1", withTimeoutOrNull(1_000) { vm.editDone.first() })
+        }
+
+    /** Its neighbour: a refused edit hands the screen nothing, and the words stay for the person. */
+    @Test
+    fun aRefusedEditEndsNothing() =
+        runTest {
+            val vm = dmWithBob()
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+            advanceUntilIdle()
+
+            vm.saveEdit("m1", "see you at six")
+            advanceUntilIdle()
+
+            assertEquals("the save ran", listOf("m1"), mesh.editedIds)
+            assertEquals("the refusal is said", listOf(R.string.chat_edit_refused), events)
+            assertNull(withTimeoutOrNull(1_000) { vm.editDone.first() })
+        }
+
+    private fun ownRow(sentAt: Long) =
+        MessageEntity(id = "m1", senderId = "me", recipientId = BOB, conversationId = BOB, body = "see you at five", sentAt = sentAt)
+
+    /**
+     * An edit can be saved only while its stored row can still be edited: the screen ends one whose message was deleted
+     * or has aged past the window. Read from the row, not the window of loaded messages, so one merely paged out (this
+     * thread loads none) keeps its edit.
+     */
+    @Test
+    fun anEditStaysOpenWhileItsStoredRowCanBeEditedAndNoLonger() =
+        runTest {
+            val row = MutableStateFlow<MessageEntity?>(ownRow(System.currentTimeMillis()))
+            every { messages.observeMessage("m1") } returns row
+            val vm = dmWithBob()
+            val seen = mutableListOf<Boolean>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.canStillEdit("m1").collect { seen += it } }
+            advanceUntilIdle()
+            assertEquals("a paged-out row still takes its edit", listOf(true), seen)
+
+            row.value = null
+            advanceUntilIdle()
+            assertEquals("a deleted row takes none", listOf(true, false), seen)
+
+            row.value = ownRow(System.currentTimeMillis() - EditRules.EDIT_WINDOW_MS - 60_000L)
+            advanceUntilIdle()
+            assertEquals("a row past the window takes none", listOf(true, false), seen)
+
+            row.value = ownRow(System.currentTimeMillis())
+            advanceUntilIdle()
+            assertEquals(listOf(true, false, true), seen)
+        }
+
+    /**
+     * Its neighbour on the other wait: a draft whose language is still being read when it is abandoned. The read runs
+     * on to its answer, here that the words cannot tell, which must not ask the person which language words the field
+     * no longer holds are in.
+     */
+    @Test
+    fun aDraftTranslationAbandonedWhileItsLanguageIsReadNeverAsks() =
+        runTest {
+            every { settings.translationEnabled } returns flowOf(true)
+            val t = translation(reads = null)
+            val read = CompletableDeferred<Unit>()
+            coEvery { t.resolve("hasta luego", any(), any(), any(), any(), any()) } coAnswers {
+                // The identifier's own thread, which does not stop for a caller that has gone.
+                withContext(NonCancellable) { read.await() }
+                Resolution(LanguagePick.Unsure, source = null)
+            }
+            val vm = dmWithBob(t)
+            advanceUntilIdle()
+
+            vm.translateDraft("hasta luego", emptyList(), from = null, to = TranslateLang.EN)
+            advanceUntilIdle()
+            assertEquals(ChatViewModel.DraftTranslation.Running, vm.draftTranslation.value)
+
+            vm.abandonDraftTranslation()
+            read.complete(Unit)
+            advanceUntilIdle()
+            assertNull("an abandoned translation landed", vm.draftTranslation.value)
         }
 
     /**
@@ -4172,6 +4314,28 @@ class ChatViewModelTest {
             assertEquals(listOf(Conversations.NEARBY), mesh.sentTyping)
         }
 
+    /**
+     * An edit that ends puts the draft it set aside back in the field (ADR 2026-12.awwd), and the screen's typing
+     * collector reports that like a keystroke. As with a restore, the peer must not see "typing…" with nothing to
+     * follow; the first report past those words is the user.
+     */
+    @Test
+    fun theDraftAnEndedEditPutsBackIsNotATypingCue() =
+        runTest {
+            val vm = vm()
+            vm.onChatForeground()
+            assertEquals(Draft.EMPTY, vm.consumeRestoredDraft())
+
+            vm.onDraftPutBack("half a sentence")
+            vm.onUserTyping("half a sentence")
+            advanceUntilIdle()
+            assertTrue(mesh.sentTyping.isEmpty())
+
+            vm.onUserTyping("half a sentence!")
+            advanceUntilIdle()
+            assertEquals(listOf(Conversations.NEARBY), mesh.sentTyping)
+        }
+
     @Test
     fun withNoStoredDraftTheComposersEmptyReportIsNotASaveAndTheFirstKeystrokeIs() =
         runTest {
@@ -4290,6 +4454,34 @@ class ChatViewModelTest {
 
             vm.onInputCleared()
             assertFalse("field cleared → spinner cleared", vm.isSending.value)
+        }
+
+    /**
+     * A send accepted while no screen collects (a rotation, a theme change or a screen opened over the chat during a
+     * slow send) still clears the field once the recreated screen collects. Dropped, the field kept the sent words and
+     * the guard stayed held: Send was dead until the chat was reopened.
+     */
+    @Test
+    fun aSendAcceptedWhileTheScreenIsRecreatedStillClearsTheFieldAndFreesSend() =
+        runTest {
+            val vm = vm()
+
+            vm.send("hi")
+            advanceUntilIdle()
+            assertTrue("send in flight", vm.isSending.value)
+
+            // The recreated screen starts collecting only now, and does what ChatScreen's collector does.
+            var cleared = 0
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.clearInput.collect {
+                    cleared++
+                    vm.onInputCleared()
+                }
+            }
+            advanceUntilIdle()
+
+            assertEquals("the clear reaches the screen that collects after it", 1, cleared)
+            assertFalse("Send is free again", vm.isSending.value)
         }
 
     @Test

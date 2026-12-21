@@ -71,7 +71,6 @@ import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.input.then
@@ -148,7 +147,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -374,20 +372,6 @@ private const val CHAT_SETTLE_MS = 500L
 /** What the composer's trailing button currently is — the three states it crossfades between. */
 private enum class SendAction { Sending, Send, Attach, Save }
 
-/**
- * A message of ours whose words the composer holds for editing (ADR 2026-12.awwd), and what the composer held before
- * the edit began, put back when it ends — saved or cancelled — so an edit never costs the draft.
- */
-internal data class EditingMessage(
-    val messageId: String,
-    // The words being replaced, for the banner.
-    val original: String,
-    val stashText: String,
-    val stashSpans: List<StyleSpan>,
-    val stashMentions: List<Mention>,
-    val stashReply: ReplyRef?,
-)
-
 // Hold-to-talk gesture slop, in pixels. Generous on purpose: these are one-handed thumb gestures, and an
 // accidental cancel loses a recording the user can't get back, so the thresholds sit well past ordinary
 // finger jitter. Up locks hands-free; left cancels.
@@ -470,8 +454,8 @@ fun ChatScreen(
     LaunchedEffect(emojiCatalog) { emojiCatalog.load() }
     // Mentions the user inserted via autocomplete, draft-local alongside inputState (per the AGENTS.md
     // gotcha, draft state stays in the screen, not the ViewModel/DataStore). Filtered against the final
-    // text on send so a mention whose "@name" was deleted doesn't ship.
-    val pendingMentions = remember { mutableStateListOf<Mention>() }
+    // text on send so a mention whose "@name" was deleted doesn't ship. Saved with the field's words.
+    val pendingMentions = rememberComposerMentions()
     // Translating the draft before it is sent (ADR 2026-10.t2h6's amendment). The field holds the translation once it
     // is done; [draftOriginal] is what Undo puts back, and [draftTranslatedFrom] what the line above the field names.
     val draftHint = if (TRANSLATE_WIRED) viewModel.draftHint.collectAsStateWithLifecycle().value else null
@@ -515,23 +499,31 @@ fun ChatScreen(
             }
         }
     }
+    // The reply and the edit the field's words are for, saved with them (ComposerSession): a rotation or a screen opened
+    // over the chat that lost an edit left its words to be saved as the draft and sent as a new message.
+    val composer = rememberComposerSession()
     // The message being replied to (draft-local like inputState/pendingMentions, per the AGENTS.md
     // gotcha), rendered as a quote above the input until the reply is sent or cancelled. Null otherwise.
     // Lives here (not in the content) because the clearInput collector below must reset it atomically
     // with the input text and pending mentions.
-    var replyingTo by remember { mutableStateOf<ReplyRef?>(null) }
+    var replyingTo by composer::replyingTo
     // A sent message of ours whose words the field holds for editing (ADR 2026-12.awwd), with the draft it displaced.
     // Screen-local like [replyingTo]: the draft row never sees the edit's words (onDraftChanged is held while it runs).
-    var editing by remember { mutableStateOf<EditingMessage?>(null) }
-    // Ends an edit, saved or cancelled: the field gets back the draft, mentions and reply it held before.
-    val endEdit = {
-        editing?.let { held ->
-            inputState.setTextAndBodySpans(held.stashText, held.stashSpans)
-            pendingMentions.clear()
-            pendingMentions.addAll(held.stashMentions)
-            replyingTo = held.stashReply
+    val editing by composer::editing
+    // Ends an edit, saved or cancelled: the field gets back the draft, mentions, reply and translation it held before. A
+    // translation still running is the edit's, and goes. The words put back are no keystroke, so they send no cue.
+    val endEdit: () -> Unit = {
+        composer.endEdit(inputState, pendingMentions)?.let { held ->
+            viewModel.abandonDraftTranslation()
+            held.stashTranslation.let { mark ->
+                draftOriginal = mark.original
+                draftOriginalSpans = mark.originalSpans
+                draftTranslatedFrom = mark.from
+                draftTranslatedTo = mark.to
+                draftTranslatedGuessed = mark.guessed
+            }
+            viewModel.onDraftPutBack(held.stashText)
         }
-        editing = null
     }
     // A ticking clock so each bubble's relative timestamp ("2 min ago") recomposes as time passes;
     // System.currentTimeMillis() alone is not a tracked read and would freeze at first composition.
@@ -669,17 +661,26 @@ fun ChatScreen(
             null
         }
 
-    // A saved edit hands the field back to the draft it displaced; Back ends an edit before it leaves the chat.
+    // A saved edit hands the field back to the draft it displaced; Back ends an edit before it leaves the chat. Keyed on
+    // the message, so a save that lands after another edit began never ends that one.
     LaunchedEffect(Unit) {
-        viewModel.editDone.collect { endEdit() }
+        viewModel.editDone.collect { messageId -> if (composer.editing?.messageId == messageId) endEdit() }
+    }
+    // An edit whose message is gone (deleted from its menu, or by a block) or can no longer be edited (restored past the
+    // edit window, out of edits) could only be refused: it ends, and the draft comes back. Read from the stored row, so a
+    // message merely paged out of the window keeps its edit.
+    LaunchedEffect(editing?.messageId) {
+        val messageId = editing?.messageId ?: return@LaunchedEffect
+        viewModel.canStillEdit(messageId).collect { open ->
+            if (!open && composer.editing?.messageId == messageId) endEdit()
+        }
     }
     BackHandler(enabled = editing != null) { endEdit() }
     // Clear the input only once a message is accepted and sent (not when it's blocked for abuse).
     LaunchedEffect(Unit) {
         viewModel.clearInput.collect {
-            inputState.clearText()
-            pendingMentions.clear()
-            replyingTo = null
+            // An edit begun while the send was on its way keeps its words; the sent draft leaves its stash instead.
+            composer.onDraftSent(inputState, pendingMentions)
             // Signal the field is now empty so the ViewModel releases its double-submit guard; releasing
             // only after the text is gone closes the last window where a rapid tap could re-send a draft.
             viewModel.onInputCleared()
@@ -710,7 +711,8 @@ fun ChatScreen(
     LaunchedEffect(Unit) {
         val restored = viewModel.consumeRestoredDraft()
         // Text and styles in one edit, so the restore reports as the row it came from (ADR 2026-09.qtg9).
-        if (restored.text.isNotEmpty() && inputState.text.isEmpty()) inputState.setTextAndBodySpans(restored.text, restored.spans)
+        // Never into an edit restored after process death, whose stash holds this draft and hands it back as it ends.
+        composer.putBackStoredDraft(inputState, restored)
         draftBack = true
     }
     // Debug trailer director: on the Nearby room, drive the REAL composer from scripted DemoComposer
@@ -925,8 +927,8 @@ fun ChatScreen(
         onClearAttachment = viewModel::clearAttachment,
         onReceiveImage = { viewModel.attach(it.uri, fromKeyboard = it.fromKeyboard) },
         // An edit is no message being typed and no draft: neither cue nor draft row sees its words.
-        onTyping = { if (editing == null) viewModel.onUserTyping(it) },
-        onDraftChanged = { if (editing == null) viewModel.onDraftChanged(it) },
+        onTyping = { if (composer.holdsDraft) viewModel.onUserTyping(it) },
+        onDraftChanged = { if (composer.holdsDraft) viewModel.onDraftChanged(it) },
         draftTranslate =
             translateView?.let { view ->
                 DraftTranslateUi(
@@ -988,21 +990,23 @@ fun ChatScreen(
         onStartEdit =
             if (BuildConfig.MESSAGE_EDITS) {
                 { row ->
-                    // A second Edit while one runs starts over from the draft the first displaced.
-                    val held = editing
-                    editing =
-                        EditingMessage(
-                            messageId = row.id,
-                            original = row.body,
-                            stashText = held?.stashText ?: inputState.text.toString(),
-                            stashSpans = held?.stashSpans ?: inputState.bodySpans(),
-                            stashMentions = held?.stashMentions ?: pendingMentions.toList(),
-                            stashReply = held?.stashReply ?: replyingTo,
+                    // The draft's translation goes aside with the draft, and one still running is the draft's: neither
+                    // Undo, the line above the field, a late result nor the edit's declared languages may take it.
+                    val translation =
+                        DraftTranslationMark(
+                            draftOriginal,
+                            draftOriginalSpans,
+                            draftTranslatedFrom,
+                            draftTranslatedTo,
+                            draftTranslatedGuessed,
                         )
-                    replyingTo = null
-                    inputState.setTextAndBodySpans(row.body, row.styles)
-                    pendingMentions.clear()
-                    pendingMentions.addAll(row.mentions)
+                    composer.startEdit(row, inputState, pendingMentions, translation)
+                    viewModel.abandonDraftTranslation()
+                    draftOriginal = null
+                    draftOriginalSpans = emptyList()
+                    draftTranslatedFrom = null
+                    draftTranslatedTo = null
+                    draftTranslatedGuessed = false
                 }
             } else {
                 null
@@ -2382,7 +2386,9 @@ internal fun ChatScreenContent(
                                             canReact =
                                                 (!state.isBridged || (state.isMeshcoreRoom && row.meshcoreReactable)) &&
                                                     !state.commonsStale,
-                                            canReply = !state.commonsStale,
+                                            // Nor during an edit, which carries no reply: its banner stands where the
+                                            // reply's would, and ending it would drop the reply unseen.
+                                            canReply = !state.commonsStale && editing == null,
                                             relayIsCommons = state.isCommons,
                                             quickReactions = quickReactions,
                                             onMoreReactions = { emojiSheetFor = it },
@@ -7073,6 +7079,38 @@ fun MessageBubbleMinePreview() =
         )
     }
 
+/**
+ * Our own message, edited and its edit not yet confirmed (ADR 2026-12.awwd): "Edited", the time and one tick share the
+ * footer, which the large-font render checks for room.
+ */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubbleMineEditedPreview() =
+    KnitPreview {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m2",
+                    body = "On my way, see you at the north gate in ten minutes.",
+                    mine = true,
+                    senderName = "You",
+                    senderNodeId = "node-self",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 2 * 60_000L,
+                    received = false,
+                    editedAt = PREVIEW_NOW - 60_000L,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
 /** A sent file no relay takes from this phone (C-7.6-24): the "Not on relays" marker above the tick. */
 @Preview(showBackground = true)
 @Composable
@@ -8164,6 +8202,66 @@ fun ChatScreenComposerCrowdedPreview() =
                             snippet = "Great, bringing the map 🗺️ and the spare headlamp, see you at the north gate",
                         ),
                     linkPreviewLoading = true,
+                    now = PREVIEW_NOW,
+                    onBack = {},
+                    onOpenProfile = {},
+                    onOpenGroupDetails = {},
+                    onSend = {},
+                    onAttachClick = {},
+                    onClearAttachment = {},
+                    onReceiveImage = {},
+                    onTyping = {},
+                    onMentionAdded = {},
+                    onStartReply = {},
+                    onCancelReply = {},
+                    onReact = { _, _ -> },
+                    onDeleteMessage = {},
+                    onBlock = {},
+                    onUnblock = {},
+                    onCopy = {},
+                    onSaveAttachment = { _, _, _ -> },
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(PREVIEW_KEYBOARD).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+        }
+    }
+
+// An edit of a long message with the keyboard up, for the layout audit (`WORST_CASE`): the edit's banner over the words
+// being edited, which fill the field to its line cap, over the room a keyboard takes; Save keeps its place beside them.
+@Preview(showBackground = true)
+@Composable
+fun ChatScreenComposerEditingPreview() =
+    KnitPreview {
+        val words =
+            "Change of plan: we meet at the north gate at half past seven, not eight, because the ranger closes the " +
+                "car park early on Sundays. Bring the spare headlamp, the map and something warm for the summit."
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) {
+                ChatScreenContent(
+                    chatSettled = true,
+                    conversationId = "g-hiking",
+                    state =
+                        ChatUiState(
+                            rows = previewDmRows().take(2),
+                            myNodeId = "node-self",
+                            isRoom = false,
+                            isGroup = true,
+                            memberCount = 7,
+                            title = "Hiking Crew",
+                            avatarHash = null,
+                        ),
+                    inputState = rememberTextFieldState(words.replace("half past seven", "seven sharp")),
+                    pendingAttachment = null,
+                    replyingTo = null,
+                    editing =
+                        EditingMessage(
+                            messageId = "m3",
+                            original = words,
+                            stashText = "",
+                            stashSpans = emptyList(),
+                            stashMentions = emptyList(),
+                            stashReply = null,
+                        ),
                     now = PREVIEW_NOW,
                     onBack = {},
                     onOpenProfile = {},

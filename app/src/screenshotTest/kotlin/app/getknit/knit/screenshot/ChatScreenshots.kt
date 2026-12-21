@@ -7,6 +7,7 @@ import app.getknit.knit.ui.chat.CallNoticePreview
 import app.getknit.knit.ui.chat.ChatDaySeparatorsPreview
 import app.getknit.knit.ui.chat.ChatFullscreenImageViewerPreview
 import app.getknit.knit.ui.chat.ChatScreenComposerCrowdedPreview
+import app.getknit.knit.ui.chat.ChatScreenComposerEditingPreview
 import app.getknit.knit.ui.chat.ChatScreenDmPreview
 import app.getknit.knit.ui.chat.ChatScreenGroupTypingPreview
 import app.getknit.knit.ui.chat.ChatScreenReplyDraftPreview
@@ -33,6 +34,7 @@ import app.getknit.knit.ui.chat.MessageBubbleFormattingPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkCardPreview
 import app.getknit.knit.ui.chat.MessageBubbleLinkPreview
 import app.getknit.knit.ui.chat.MessageBubbleMeshcoreQuotePreview
+import app.getknit.knit.ui.chat.MessageBubbleMineEditedPreview
 import app.getknit.knit.ui.chat.MessageBubbleMineLoraReachedPreview
 import app.getknit.knit.ui.chat.MessageBubbleMinePreview
 import app.getknit.knit.ui.chat.MessageBubbleMineReadPreview
@@ -105,6 +107,18 @@ fun MessageBubbleTranslationHidden() = MessageBubbleTranslationHiddenPreview()
 @ComponentShots
 @Composable
 fun MessageBubbleMine() = MessageBubbleMinePreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MessageBubbleMineEdited() = MessageBubbleMineEditedPreview()
+
+/** An edited message's footer at 1.5x: Edited, the time and the unconfirmed tick on one line. */
+@PreviewTest
+@Preview(name = "Light-1.5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH)
+@Preview(name = "Dark-1.5x", showBackground = true, fontScale = 1.5f, locale = ENGLISH, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+fun MessageBubbleMineEditedLargeText() = MessageBubbleMineEditedPreview()
 
 @PreviewTest
 @ComponentShots
@@ -282,6 +296,15 @@ fun ChatScreenRoomEmpty() = ChatScreenRoomEmptyPreview()
 @Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
 @Composable
 fun ChatScreenComposerCrowded() = ChatScreenComposerCrowdedPreview()
+
+@PreviewTest
+@Preview(name = "Light", showBackground = true, device = "spec:width=411dp,height=891dp", locale = ENGLISH)
+@Preview(name = "LongText", showBackground = true, device = "spec:width=411dp,height=891dp", locale = LONG_TEXT)
+@Preview(name = "Rtl", showBackground = true, device = "spec:width=411dp,height=891dp", locale = RIGHT_TO_LEFT)
+@Preview(name = "Small", showBackground = true, device = "spec:width=360dp,height=640dp", locale = ENGLISH)
+@Preview(name = "SmallLongText", showBackground = true, device = "spec:width=360dp,height=640dp", locale = LONG_TEXT)
+@Composable
+fun ChatScreenComposerEditing() = ChatScreenComposerEditingPreview()
 
 @PreviewTest
 @ScreenShots

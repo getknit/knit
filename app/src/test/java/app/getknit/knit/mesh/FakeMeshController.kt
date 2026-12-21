@@ -279,4 +279,22 @@ class FakeMeshController : MeshController {
     override suspend fun sendTyping(conversationId: String) {
         sentTyping += conversationId
     }
+
+    /** What [editMessage] answers; refused, as the interface's default, unless a case says otherwise. */
+    var editOutcome = EditOutcome.Refused
+
+    /** The ids [editMessage] was asked to edit, in order. */
+    val editedIds = mutableListOf<String>()
+
+    override suspend fun editMessage(
+        messageId: String,
+        text: String,
+        mentions: List<Mention>,
+        styles: List<StyleSpan>,
+        declared: DeclaredLangs,
+        draftTranslatedFrom: String?,
+    ): EditOutcome {
+        editedIds += messageId
+        return editOutcome
+    }
 }

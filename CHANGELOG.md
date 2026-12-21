@@ -57,6 +57,8 @@ document:
   picker. A chat now ignores taps on its buttons and messages for the first half second after it opens.
 - On Add contact, Share link could take several seconds to open, or not open at all, while a message was
   showing at the bottom of the screen. It now opens at once, and so does a new contact's profile.
+- Turning the phone or opening another screen while a message was sending could leave its words in the message
+  box, and Send stopped working until you reopened the chat. The box now empties once it sends.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

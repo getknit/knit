@@ -184,7 +184,9 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -206,6 +208,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -1091,8 +1094,9 @@ class ChatViewModel(
     private var persisted: Draft? = null
 
     /**
-     * The text [consumeRestoredDraft] handed to the composer, until the user types past it. Read and cleared
-     * only by [onUserTyping], so the draft collector racing the typing one cannot change its answer.
+     * The text [consumeRestoredDraft] handed to the composer, or [onDraftPutBack] put back in it, until the user types
+     * past it. Read and cleared only by [onUserTyping], so the draft collector racing the typing one cannot change its
+     * answer.
      */
     private var restored: String? = null
 
@@ -1459,20 +1463,34 @@ class ChatViewModel(
     /**
      * Emitted after a message is accepted and sent, so the screen clears its input field/mentions. The
      * screen no longer clears optimistically: if [send] blocks the text for abuse, nothing is emitted and
-     * the user keeps their draft to edit.
+     * the user keeps their draft to edit. Buffered until the screen takes it: a send accepted while the screen was being
+     * recreated (a rotation, a screen opened over the chat) found no collector, the field kept the sent words, and the
+     * double-submit guard, released only by [onInputCleared], held Send dead for the rest of the chat.
      */
-    private val _clearInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val clearInput: SharedFlow<Unit> = _clearInput.asSharedFlow()
+    private val _clearInput = Channel<Unit>(Channel.BUFFERED)
+    val clearInput: Flow<Unit> = _clearInput.receiveAsFlow()
 
     // A sticker sent as a reply was accepted ([sendSticker]): the screen drops the reply it was drafting, and keeps the
     // draft's words, which the sticker did not take.
     private val _stickerSent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val stickerSent: SharedFlow<Unit> = _stickerSent.asSharedFlow()
 
-    // An edit the composer held was saved, or turned out to change nothing (ADR 2026-12.awwd): the screen ends the edit
-    // and puts back the draft it held before. A refused edit emits nothing and keeps the words in the field.
-    private val _editDone = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val editDone: SharedFlow<Unit> = _editDone.asSharedFlow()
+    // An edit the composer held was saved, or turned out to change nothing (ADR 2026-12.awwd): the screen ends the edit of
+    // that message and puts back the draft it held before. A refused edit emits nothing and keeps the words in the field.
+    // Buffered until the screen takes it: a rotation during the save's write leaves no collector for a moment, and a
+    // dropped event left the restored banner over words already saved.
+    private val _editDone = Channel<String>(Channel.BUFFERED)
+    val editDone: Flow<String> = _editDone.receiveAsFlow()
+
+    /**
+     * Whether our message [messageId] can still be edited (ADR 2026-12.awwd), read from its stored row, never the loaded
+     * window, so a row merely paged out still counts: false once it is deleted, past the edit window or out of edits.
+     * The screen ends an edit of it then, since its Save could only be refused.
+     */
+    fun canStillEdit(messageId: String): Flow<Boolean> =
+        combine(messages.observeMessage(messageId), myNodeId.filterNotNull()) { row, me ->
+            row != null && row.conversationId == conversationId && EditRules.canEdit(row, me, System.currentTimeMillis())
+        }.distinctUntilChanged()
 
     /** Whether this build wires the sticker tray at all; the screen still hides it where the thread takes no images. */
     val stickersWired: Boolean = stickers != null
@@ -2690,6 +2708,9 @@ class ChatViewModel(
     /** Where translating the draft stands; null when nothing was asked or its result was taken. */
     val draftTranslation: StateFlow<DraftTranslation?> = _draftTranslation.asStateFlow()
 
+    // The draft translation running, so [abandonDraftTranslation] can stop it before it lands. Main-thread-confined.
+    private var draftTranslationJob: Job? = null
+
     /**
      * The chat's own language (ADR 2026-10.t2h6), read by the words alone from other people's newest messages: the
      * composer's hint compares the draft with it, and a short message the words and its author cannot settle takes it.
@@ -2771,30 +2792,46 @@ class ChatViewModel(
         val t = translation ?: return
         if (draft.isBlank() || _draftTranslation.value == DraftTranslation.Running) return
         _draftTranslation.value = DraftTranslation.Running
-        viewModelScope.launch {
-            // A draft is the person's own: when its words cannot tell, what they write in this chat does.
-            val resolution = if (from == null) t.resolve(draft, mentions, conversationId, myNodeId.value, null, null) else null
-            val lang =
-                from ?: when (val pick = resolution?.pick) {
-                    is LanguagePick.Picked -> {
-                        pick.lang
-                    }
+        draftTranslationJob =
+            viewModelScope.launch {
+                // A draft is the person's own: when its words cannot tell, what they write in this chat does.
+                val resolution = if (from == null) t.resolve(draft, mentions, conversationId, myNodeId.value, null, null) else null
+                // Abandoned while it read: the field holds other words now (abandonDraftTranslation).
+                ensureActive()
+                val lang =
+                    from ?: when (val pick = resolution?.pick) {
+                        is LanguagePick.Picked -> {
+                            pick.lang
+                        }
 
-                    else -> {
-                        val choices = draftSources(resolution, exclude = null)
-                        _draftTranslation.value = DraftTranslation.AskFrom(draft, mentions, choices)
-                        return@launch
+                        else -> {
+                            val choices = draftSources(resolution, exclude = null)
+                            _draftTranslation.value = DraftTranslation.AskFrom(draft, mentions, choices)
+                            return@launch
+                        }
                     }
-                }
-            val guessed = resolution?.guessed ?: fromGuessed
-            val target = to ?: TranslateTarget.forDraft(lang, chatReads())
-            _draftTranslation.value =
-                if (target == null) {
-                    askDraftTarget(draft, mentions, lang, guessed)
-                } else {
-                    draftOutcome(draft, guessed, t.translateDraft(draft, lang, target, mentions))
-                }
-        }
+                val guessed = resolution?.guessed ?: fromGuessed
+                val target = to ?: TranslateTarget.forDraft(lang, chatReads())
+                val outcome =
+                    if (target == null) {
+                        askDraftTarget(draft, mentions, lang, guessed)
+                    } else {
+                        draftOutcome(draft, guessed, t.translateDraft(draft, lang, target, mentions))
+                    }
+                // The model runs on a thread of its own and may finish after an abandon: its words are not the field's.
+                ensureActive()
+                _draftTranslation.value = outcome
+            }
+    }
+
+    /**
+     * The field's words changed owner, an edit begun or ended (ADR 2026-12.awwd): what translating the draft stands at,
+     * a question or a result still running included, is about words the field no longer holds. Stops it and clears it.
+     */
+    fun abandonDraftTranslation() {
+        draftTranslationJob?.cancel()
+        draftTranslationJob = null
+        _draftTranslation.value = null
     }
 
     // The draft could go into more than one language and the chat says nothing of which: the person picks.
@@ -2891,6 +2928,14 @@ class ChatViewModel(
         persisted = stored
         restored = stored.text.ifEmpty { null }
         return stored
+    }
+
+    /**
+     * The screen put [text] back in the field itself: the draft an edit had put aside, returned as the edit ended (ADR
+     * 2026-12.awwd). Like a restore, it is not a keystroke, and [onUserTyping] sends no cue for it.
+     */
+    fun onDraftPutBack(text: String) {
+        restored = text.ifEmpty { null }
     }
 
     /**
@@ -3103,7 +3148,7 @@ class ChatViewModel(
                         // The post is away; what is about to be cleared from the field is not a draft any more.
                         drafts.clear(conversationId)
                         if (persisted != null) persisted = Draft.EMPTY
-                        _clearInput.tryEmit(Unit)
+                        _clearInput.trySend(Unit)
                     }
 
                     PublicPostOutcome.Blocked -> {
@@ -3517,7 +3562,7 @@ class ChatViewModel(
                     if (persisted != null) persisted = Draft.EMPTY
                     // Guard stays held until the screen reports the field cleared (onInputCleared), so no
                     // duplicate can slip through the tryEmit -> collect -> clearText hop.
-                    _clearInput.tryEmit(Unit)
+                    _clearInput.trySend(Unit)
                 } else {
                     // Only the Nearby room screens what is sent (ADR 2026-10.9rh6); a commons refuses a post
                     // only when this phone is no longer in it.
@@ -3561,7 +3606,7 @@ class ChatViewModel(
                         draftTranslatedFrom = draftFromFor(translatedInto, translatedFrom),
                     )
                 when (outcome) {
-                    EditOutcome.Sent, EditOutcome.Rewritten, EditOutcome.Unchanged -> _editDone.tryEmit(Unit)
+                    EditOutcome.Sent, EditOutcome.Rewritten, EditOutcome.Unchanged -> _editDone.trySend(messageId)
                     EditOutcome.Refused -> _events.tryEmit(R.string.chat_edit_refused)
                 }
             } finally {

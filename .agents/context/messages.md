@@ -154,9 +154,18 @@ lines.
   re-sent by the sender while unacked; `sealedContent` never sets `ed`. The new words are screened again, the stored
   translation goes, a reveal is keyed on the edit, no quote is rewritten (a quote judged after the edit keeps the words it
   answered under `REPLY_CLAIMED` when the original no longer has them), and a notification line is rewritten or
-  withdrawn, never added. Sending sits behind `-PmessageEdits` (on in debug,
+  withdrawn, never added. The edit in progress, the reply and the mention bindings are saved with the field's words
+  (`ComposerSession` / `rememberComposerSession`, `rememberComposerMentions`), so a rotation, a screen opened over the
+  chat or process death never hands the edit's words to the draft row or to Send; while an edit holds the field
+  (`ComposerSession.holdsDraft`) neither the draft nor a typing cue sees them, the draft's translation is put aside
+  (`DraftTranslationMark`, `ChatViewModel.abandonDraftTranslation`), Reply is not offered, and the draft put back as
+  it ends sends no cue (`ChatViewModel.onDraftPutBack`). An edit ends by itself when its stored row is deleted or can
+  no longer be edited (`ChatViewModel.canStillEdit`, never the loaded window) and when its save lands (`editDone`,
+  buffered for a screen being recreated, keyed on the message). A stored draft is never put into an edit
+  (`ComposerSession.putBackStoredDraft`), and a send that lands during one clears the edit's stash, not its words
+  (`ComposerSession.onDraftSent`). Sending sits behind `-PmessageEdits` (on in debug,
   off in release); receiving is never gated. Tests: `EditRulesTest`, `MessageEditDaoTest`, `PendingEditRepositoryTest`,
-  `MessageNotifierTest`'s edit cases, `MessageBubbleMenuTest`, `ChatScreenContentTest`'s edit cases,
+  `MessageNotifierTest`'s edit cases, `MessageBubbleMenuTest`, `ChatScreenContentTest`'s edit and recreation cases,
   `MessageDetailsScreenContentTest`, `InboundPipelineTest`'s and `MeshManagerTest`'s edit blocks,
   `EditLabTest`.
 - **When touching `data/draft/`, what the composer keeps between visits, or the chat list's `Draft: …`

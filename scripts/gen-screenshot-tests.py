@@ -130,8 +130,9 @@ WORST_CASE = {
         "ChatListScreenBannersPausedPreview",
     ],
     # The composer at its tallest over a keyboard's room: mention suggestions, a reply and a link preview loading over
-    # the field and Send, which keep their height while the rows above scroll, short of the top bar.
-    "ChatScreenContent": ["ChatScreenComposerCrowdedPreview"],
+    # the field and Send, which keep their height while the rows above scroll, short of the top bar; and an edit's banner
+    # over a long message's words, beside Save (ADR 2026-12.awwd).
+    "ChatScreenContent": ["ChatScreenComposerCrowdedPreview", "ChatScreenComposerEditingPreview"],
     # The consent card over its scrim: an icon beside the request line, and a caller, title and publisher at their 48
     # characters, in the one weighted, scrolling child above Add and Not now.
     "StickerPackImportScreenContent": ["StickerPackImportLongestPreview"],
@@ -200,6 +201,11 @@ EXTRA = {
         2,
     ),
     "PermissionsPagePreview": ("LargeText", "The permissions page at 1.5x, the scale main's own preview checks.", 1.5),
+    "MessageBubbleMineEditedPreview": (
+        "LargeText",
+        "An edited message's footer at 1.5x: Edited, the time and the unconfirmed tick on one line.",
+        1.5,
+    ),
 }
 
 # Previews a single-frame render cannot draw.

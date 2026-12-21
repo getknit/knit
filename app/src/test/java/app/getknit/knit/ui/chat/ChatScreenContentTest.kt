@@ -8,10 +8,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
@@ -35,6 +37,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasImeAction
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -80,10 +83,12 @@ import app.getknit.knit.location.LocationPrecision
 import app.getknit.knit.mesh.protocol.BodyStyle
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
+import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.protocol.VideoInfo
 import app.getknit.knit.notifications.MuteFor
+import app.getknit.knit.translate.TranslateLang
 import app.getknit.knit.ui.theme.KnitTheme
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
@@ -1003,6 +1008,145 @@ class ChatScreenContentTest {
 
         compose.onNodeWithTag("edit_cancel").performClick()
         assertEquals(1, cancelledEdits)
+    }
+
+    @Test
+    fun theLongPressMenuOffersNoReplyWhileAnEditIsOpen() {
+        // An edit carries no reply: one picked during it would sit unseen under the edit's banner, and be dropped when
+        // the edit ended.
+        var edit by mutableStateOf<EditingMessage?>(null)
+        compose.setContent {
+            content(input = "see you at six", editing = edit, state = ChatUiState(isRoom = true, myNodeId = "me", rows = rows(1)))()
+        }
+
+        compose.onNodeWithText("message 1").performTouchInput { longClick() }
+        compose.onNodeWithText("Reply").assertExists()
+        compose.onRoot().performTouchInput { click(Offset(1f, 1f)) }
+        compose.onNodeWithTag("chat_message_menu").assertDoesNotExist()
+
+        edit = editing
+        compose.onNodeWithText("message 1").performTouchInput { longClick() }
+        compose.onNodeWithTag("chat_message_menu").assertExists()
+        compose.onNodeWithText("Reply").assertDoesNotExist()
+    }
+
+    // --- What the field's words are for, across the screen's recreation (ComposerSession) ----------------------------
+
+    // A rotation, a dark-mode, language or font-size change, a screen opened over the chat and back, and process death
+    // all recreate the screen with the field's words saved (rememberComposerState). These pin that what the words are
+    // for comes back with them, through the holders ChatScreen itself uses.
+
+    private val sentRow =
+        ChatRow(
+            id = "m1",
+            body = "see you at five, @Ada",
+            mine = true,
+            senderName = "You",
+            senderNodeId = "me",
+            avatarHash = null,
+            sentAt = 1_700_000_000_000L,
+            received = true,
+            editable = true,
+            mentions = listOf(Mention(nodeId = "ada", name = "Ada")),
+        )
+
+    private val draftReply = ReplyRef(messageId = "m0", authorId = "bob", author = "Bob", snippet = "lunch?")
+
+    private class Composer(
+        val session: ComposerSession,
+        val field: TextFieldState,
+        val mentions: SnapshotStateList<Mention>,
+    )
+
+    /**
+     * The chat's composer over [ChatScreenContent], held as ChatScreen holds it; [reports] are the drafts it kept. Its
+     * `onDraftChanged` mirrors ChatScreen.kt's `holdsDraft` gate rather than running it, so these tests prove that the
+     * edit, the reply and the mentions survive the restore, not ChatScreen's wiring of the gate.
+     */
+    private fun StateRestorationTester.composer(reports: MutableList<Draft>): () -> Composer {
+        var held: Composer? = null
+        setContent {
+            val composer = Composer(rememberComposerSession(), rememberComposerState(), rememberComposerMentions())
+            held = composer
+            content(
+                input = "",
+                inputState = composer.field,
+                replyingTo = composer.session.replyingTo,
+                editing = composer.session.editing,
+                onDraftChanged = { if (composer.session.holdsDraft) reports += it },
+            )()
+        }
+        return { checkNotNull(held) }
+    }
+
+    @Test
+    fun anEditComesBackWithItsWordsAndTheyAreNeverKeptAsTheDraft() {
+        // Lost, the edit's words stayed in the field: the field reported them as the draft, which saved them over the
+        // draft the edit had set aside, and the button became Send, which posted them as a new message.
+        val restoration = StateRestorationTester(compose)
+        val reports = mutableListOf<Draft>()
+        val composer = restoration.composer(reports)
+        val bold = listOf(StyleSpan(0, 4, BodyStyle.BOLD))
+        val bob = Mention(nodeId = "bob", name = "Bob")
+        compose.runOnIdle {
+            with(composer()) {
+                field.setTextAndBodySpans("half a draft for @Bob", bold)
+                mentions += bob
+                session.replyingTo = draftReply
+            }
+        }
+        // The draft's translation, which the edit puts aside with it.
+        val translated = DraftTranslationMark("medio borrador", bold, TranslateLang("es"), TranslateLang.EN, guessed = true)
+        compose.runOnIdle { with(composer()) { session.startEdit(sentRow, field, mentions, translated) } }
+        compose.waitForIdle()
+        reports.clear()
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        compose.onNodeWithTag("edit_preview").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Save edit").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals("see you at five, @Ada", composer().field.text.toString())
+            assertEquals("the edit's mentions", sentRow.mentions, composer().mentions.toList())
+            assertEquals("the edit's words were kept as the draft", emptyList<Draft>(), reports)
+        }
+
+        // Ending it, after the recreation, still puts the draft, its formatting, mentions, reply and translation back.
+        var ended: EditingMessage? = null
+        compose.runOnIdle { with(composer()) { ended = session.endEdit(field, mentions) } }
+        compose.runOnIdle {
+            assertEquals(translated, ended?.stashTranslation)
+            with(composer()) {
+                assertEquals("half a draft for @Bob", field.text.toString())
+                assertEquals(bold, field.bodySpans())
+                assertEquals(listOf(bob), mentions.toList())
+                assertEquals(draftReply, session.replyingTo)
+            }
+        }
+        compose.onNodeWithTag("edit_preview").assertDoesNotExist()
+        compose.onNodeWithTag("reply_preview").assertIsDisplayed()
+    }
+
+    @Test
+    fun aReplyBeingWrittenComesBackWithItsWordsAndMentions() {
+        val restoration = StateRestorationTester(compose)
+        val composer = restoration.composer(mutableListOf())
+        val bob = Mention(nodeId = "bob", name = "Bob")
+        compose.runOnIdle {
+            with(composer()) {
+                field.setTextAndPlaceCursorAtEnd("ask @Bob")
+                mentions += bob
+                session.replyingTo = draftReply
+            }
+        }
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        compose.onNodeWithTag("reply_preview").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(draftReply, composer().session.replyingTo)
+            assertEquals(listOf(bob), composer().mentions.toList())
+        }
     }
 
     private val card =
