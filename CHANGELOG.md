@@ -62,6 +62,8 @@ document:
 - In an album of more than four photos, tapping "+N" could show a photo your content filter had hidden, and
   photos waiting for a tap to download over Bluetooth could not be downloaded. "+N" now downloads them and
   shows only photos the filter allows.
+- With Cover faces on and a light theme, the screen where you check a photo's faces showed the clock, battery
+  and navigation buttons in black on black. They are now white.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

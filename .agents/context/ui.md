@@ -38,6 +38,8 @@ Paths are under `ui/`.
   the share sheet and the new contact's profile behind it (#419). A collector of messages alone may call it directly.
 - **A picker, a link or a share sheet:** `launchOrSay` (`Pickers.kt`), `openUrl`, `shareText` (`Links.kt`). Each
   survives a phone with no app for it.
+- **A screen drawn black whatever the theme** (the photo editor, the Cover faces review): `LightBarIcons()`
+  (`components/`) draws the system bars' icons light while it shows. Without it a light theme's dark icons vanish.
 - **A preview:** `KnitPreview`, or `PreviewMedia` where the screen draws pictures (`preview/PreviewSupport.kt`).
 
 ## Entries

@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import app.getknit.knit.R
 import app.getknit.knit.redact.FaceBox
 import app.getknit.knit.redact.Redaction
+import app.getknit.knit.ui.components.LightBarIcons
 import app.getknit.knit.ui.preview.KnitPreview
 import kotlin.math.abs
 import kotlin.math.min
@@ -105,6 +106,8 @@ fun RedactReviewScreenContent(
     sending: Boolean = false,
 ) {
     val editable = search != FaceSearch.Looking && !sending
+    // Black whatever the theme, under the system bars too: their icons are drawn light while it shows.
+    LightBarIcons()
     Box(modifier = modifier.fillMaxSize().background(Color.Black).testTag("screen_redact")) {
         PhotoWithCovers(photo, redaction, editable, onTap, onDraw, onToggle)
         Status(

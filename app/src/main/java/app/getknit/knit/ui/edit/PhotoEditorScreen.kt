@@ -1,8 +1,5 @@
 package app.getknit.knit.ui.edit
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -64,7 +61,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -93,7 +89,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -111,7 +106,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withTranslation
-import androidx.core.view.WindowCompat
 import app.getknit.knit.R
 import app.getknit.knit.edit.EditGeometry
 import app.getknit.knit.edit.EditPoint
@@ -120,6 +114,7 @@ import app.getknit.knit.edit.EditRender
 import app.getknit.knit.edit.ImageEdit
 import app.getknit.knit.edit.Mark
 import app.getknit.knit.ui.chat.EmojiPickerSheet
+import app.getknit.knit.ui.components.LightBarIcons
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.redact.ViewTransform
 import kotlin.math.abs
@@ -178,7 +173,7 @@ fun PhotoEditorScreenContent(
     // Always on: while Done makes the edit, Back is taken and ignored. Off, it fell through to the chat, which left and
     // cancelled the edit with the staged photo.
     if (LocalOnBackPressedDispatcherOwner.current != null) BackHandler { if (!busy) leave() }
-    PhotoEditorBarIcons()
+    LightBarIcons()
     // A label undone or removed is no longer the one chosen.
     val chosen = selected?.takeIf { (edit.marks.getOrNull(it) as? Mark.Label) != null }
 
@@ -287,38 +282,6 @@ fun PhotoEditorScreenContent(
         )
     }
 }
-
-/**
- * The editor's bars are black whatever the theme, so the system bars' icons are drawn light while it shows, and put back
- * as they were when it goes. The navigation bar's contrast scrim is off meanwhile: on 3-button navigation it is light in
- * a light theme, and light buttons on it could not be seen. Nothing outside an activity (a preview).
- */
-@Composable
-private fun PhotoEditorBarIcons() {
-    val view = LocalView.current
-    DisposableEffect(view) {
-        val window = view.context.activity()?.window ?: return@DisposableEffect onDispose {}
-        val bars = WindowCompat.getInsetsController(window, view)
-        val status = bars.isAppearanceLightStatusBars
-        val navigation = bars.isAppearanceLightNavigationBars
-        val contrast = window.isNavigationBarContrastEnforced
-        bars.isAppearanceLightStatusBars = false
-        bars.isAppearanceLightNavigationBars = false
-        window.isNavigationBarContrastEnforced = false
-        onDispose {
-            bars.isAppearanceLightStatusBars = status
-            bars.isAppearanceLightNavigationBars = navigation
-            window.isNavigationBarContrastEnforced = contrast
-        }
-    }
-}
-
-private tailrec fun Context.activity(): Activity? =
-    when (this) {
-        is Activity -> this
-        is ContextWrapper -> baseContext.activity()
-        else -> null
-    }
 
 /**
  * What the bars keep clear of: the system bars and a cutout, never the keyboard. A dialog's keyboard (the Text dialog's,

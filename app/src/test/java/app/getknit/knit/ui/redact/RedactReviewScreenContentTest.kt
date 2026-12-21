@@ -1,7 +1,11 @@
 package app.getknit.knit.ui.redact
 
+import android.app.Activity
+import android.view.View
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -15,11 +19,13 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
+import androidx.core.view.WindowCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.redact.FaceBox
 import app.getknit.knit.redact.Redaction
 import app.getknit.knit.ui.theme.KnitTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -47,11 +53,24 @@ class RedactReviewScreenContentTest {
     private val toggles = mutableListOf<Int>()
     private var done = 0
 
+    private lateinit var view: View
+
     private fun render(
         redaction: Redaction = Redaction(PHOTO_WIDTH, PHOTO_HEIGHT),
         search: FaceSearch = FaceSearch.Done,
+        darkBarIcons: Boolean = false,
     ) {
         compose.setContent {
+            view = LocalView.current
+            // A light theme's dark icons, set before the screen's own effect runs (effects run in composition order).
+            if (darkBarIcons) {
+                DisposableEffect(Unit) {
+                    val window = (view.context as Activity).window
+                    WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = true
+                    WindowCompat.getInsetsController(window, view).isAppearanceLightNavigationBars = true
+                    onDispose {}
+                }
+            }
             KnitTheme {
                 RedactReviewScreenContent(
                     photo = photo,
@@ -71,6 +90,17 @@ class RedactReviewScreenContentTest {
     private fun fitted(): ViewTransform {
         val size = compose.onNodeWithTag("redact_photo").fetchSemanticsNode().size
         return ViewTransform.fit(PHOTO_WIDTH, PHOTO_HEIGHT, size.width.toFloat(), size.height.toFloat())
+    }
+
+    /** The screen is black in a light theme too, so the system bars' dark icons are drawn light over it. */
+    @Test
+    fun theSystemBarsIconsAreLightOverTheBlackScreen() {
+        render(darkBarIcons = true)
+        compose.waitForIdle()
+
+        val window = (view.context as Activity).window
+        assertFalse(WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars)
+        assertFalse(WindowCompat.getInsetsController(window, view).isAppearanceLightNavigationBars)
     }
 
     @Test
