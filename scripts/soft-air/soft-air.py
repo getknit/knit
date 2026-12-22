@@ -100,6 +100,46 @@ def unknown(op: int) -> bytes:
     return command_complete(op, bytes([UNKNOWN_HCI_COMMAND]))
 
 
+class HostPort:
+    """Where the emulator's HAL connects, H4 both ways: the newest connection is the host, and only its own end cuts
+    the host off. Bumble's tcp-server shares one sink among every connection and drops it when any of them ends, so a
+    socket left over from an earlier start of the stack silenced the live one when it closed (CI, 2026-12-22)."""
+
+    def __init__(self, new_parser):
+        self.new_parser = new_parser  # () -> an object with feed_data(bytes), fresh for each connection
+        self.host: asyncio.Transport | None = None
+
+    def protocol(self) -> asyncio.Protocol:
+        return HostConnection(self)
+
+    def on_packet(self, packet: bytes) -> None:
+        if self.host:
+            self.host.write(packet)
+
+
+class HostConnection(asyncio.Protocol):
+    def __init__(self, port: HostPort):
+        self.port = port
+        self.parser = port.new_parser()
+        self.transport: asyncio.Transport | None = None
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+        if self.port.host:
+            log.info("EMU: a new host connection replaces the last")
+            self.port.host.close()
+        self.port.host = transport
+
+    def data_received(self, data: bytes) -> None:
+        if self.port.host is self.transport:
+            self.parser.feed_data(data)
+
+    def connection_lost(self, exc) -> None:
+        if self.port.host is self.transport:
+            log.info("EMU: the host connection ended")
+            self.port.host = None
+
+
 async def run(args, snoop_file) -> None:
     from bumble import hci, rfcomm
     from bumble.controller import Controller
@@ -107,7 +147,7 @@ async def run(args, snoop_file) -> None:
     from bumble.device import Device
     from bumble.link import LocalLink
     from bumble.snoop import BtSnooper, Snooper
-    from bumble.transport import open_transport
+    from bumble.transport.common import PacketParser
 
     m = hci.LmpFeatureMask
     dual_mode = (m.LMP_3_SLOT_PACKETS | m.LMP_5_SLOT_PACKETS | m.ENCRYPTION | m.ROLE_SWITCH | m.SNIFF_MODE
@@ -185,11 +225,12 @@ async def run(args, snoop_file) -> None:
             return super().on_hci_reset_command(command)
 
     link = LocalLink()
-    # Loopback only: the emulator's 10.0.2.2 is the host's loopback, and Bumble's server takes any number of
-    # connections into one stream, so another host on the LAN could otherwise drive the controller mid-run.
-    transport = await open_transport(f"tcp-server:127.0.0.1:{args.port}")
-    emu = as_dual_mode(EmuController("EMU", host_source=transport.source, link=link, public_address=EMU_ADDRESS))
-    emu.host = HostSink(transport.sink)
+    emu = as_dual_mode(EmuController("EMU", link=link, public_address=EMU_ADDRESS))
+    port = HostPort(lambda: PacketParser(emu))
+    emu.host = HostSink(port)
+    # Loopback only: the emulator's 10.0.2.2 is the host's loopback, and the newest connection is the host, so another
+    # machine on the LAN could otherwise take the controller over mid-run.
+    _server = await asyncio.get_running_loop().create_server(port.protocol, "127.0.0.1", args.port)
     log.info(f"EMU controller {EMU_ADDRESS} on 127.0.0.1:{args.port}")
 
     nb = as_dual_mode(Controller("NB", link=link, public_address=NEIGHBOUR_ADDRESS))
@@ -217,6 +258,7 @@ async def run(args, snoop_file) -> None:
     dev.advertising_data = bytes(AdvertisingData([(AdvertisingData.COMPLETE_LOCAL_NAME, b"neighbour")]))
     await dev.start_advertising(auto_restart=True)
     log.info(f"NEIGHBOUR {NEIGHBOUR_ADDRESS}: RFCOMM on channel {RFCOMM_CHANNEL}, LE advertising; ready")
+    # Not serve_forever(): cancelled, it waits for the HAL to hang up (Python 3.12), and the snoop is never flushed.
     await asyncio.get_running_loop().create_future()
 
 
