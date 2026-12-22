@@ -1,9 +1,13 @@
 package app.getknit.knit.transfer
 
 import app.getknit.knit.call.SttFile
+import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.message.TransferPhase
+import app.getknit.knit.data.message.TransferRecord
 import app.getknit.knit.mesh.protocol.TransferPayload
 import app.getknit.knit.translate.ModelArchive
 import app.getknit.knit.translate.ModelBundleSink
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -279,6 +283,30 @@ class LossyLink(
                 runCatching { candidate().also { address -> ServerSocket().use { it.bind(InetSocketAddress(address, 0)) } } }.getOrNull()
             } ?: error("no loopback address beside the host's to listen on: neither 127.0.0.2 nor fe80::1%lo0 binds")
         }
+    }
+}
+
+/**
+ * Holds a side's Offered row inside `MessageRepository.save`, as a slow database would, so a case can land the peer's
+ * answer while that write is still in flight. Every other row passes straight through.
+ */
+class OfferedRowGate {
+    private val reached = CompletableDeferred<Unit>()
+    private val opened = CompletableDeferred<Unit>()
+
+    /** The write is inside `save`: its row is built, and not recorded yet. */
+    val holding: Boolean get() = reached.isCompleted
+
+    /** Lets the held row land. */
+    fun open() {
+        opened.complete(Unit)
+    }
+
+    /** Called by the rig's `save` with each [row] before it records it. */
+    suspend fun pass(row: MessageEntity) {
+        if (TransferRecord.decode(row.body)?.phase != TransferPhase.Offered) return
+        reached.complete(Unit)
+        opened.await()
     }
 }
 

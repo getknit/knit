@@ -242,7 +242,9 @@ class TransferManager(
             }
             return OfferOutcome.Refused(TransferRefusal.NoSession)
         }
-        writeRow(l)
+        // Under the mutex: the answer can be here already (an update its asker has no room for is declined within
+        // milliseconds), and a row read before it must never be written after it (#410).
+        mutex.withLock { writeRow(l) }
         scheduleExpiry(l)
         log("xfer $id offered ${source.size}B '${source.name}' → $peerId")
         return OfferOutcome.Started(id)
@@ -427,6 +429,8 @@ class TransferManager(
                     else -> {
                         live[payload.id] = l
                         publish()
+                        // In the hold that admits it, so a CANCEL is always written after it (#410).
+                        writeRow(l)
                         true
                     }
                 }
@@ -445,7 +449,6 @@ class TransferManager(
             }
 
             true -> {
-                writeRow(l)
                 scheduleExpiry(l)
                 val what = offered.pins?.let { "models=${it.size}" } ?: "'${offered.name}'"
                 log("xfer ${payload.id} offered by $senderId: ${offered.size}B $what")
@@ -802,6 +805,7 @@ class TransferManager(
         ends.unretryableSource(l.state, l.sourceUri)?.let { scope.launch(io) { ends.release(it) } }
     }
 
+    /** Under [mutex], so the last row written is always the last state reached. */
     private suspend fun writeRow(l: LiveTransfer) {
         val s = l.state
         val record =
