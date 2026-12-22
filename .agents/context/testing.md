@@ -216,8 +216,9 @@ device from a known signal and checks what comes out against it:
   back the clip's reads instead leaves a release waiting on some runs and not on others; it serves only for a note
   that never loads.
 - `ui.call.WalkieOpusInstrumentedTest`: the walkie's Opus encoder and decoder, a known tone through `TalkRecorder.nextFrom`
-  back out of `TalkPlayer`'s tap at its pitch and length, every packet a 20 ms frame and one size under CBR; then a
-  burst from the microphone.
+  back out of `TalkPlayer`'s tap at its pitch and length, every packet a 20 ms frame and every chunk one size, also
+  on an encoder that ignores constant bitrate (most Android 10 and 11 phones, #355; the API 29 emulator has no
+  Opus encoder); then a voice's shape, held to the same size; then a burst from the microphone.
 - `ui.call.WebRtcLoopbackInstrumentedTest`: a live call's media on the packaged libwebrtc, two `WebRtcCallMedia` on one
   device joined by handing their SDP across (no mesh): ICE, DTLS-SRTP, Opus and the playout. Each side's microphone is a
   `MicFeed` melody on notes of its own, and `WebRtcCallMedia`'s `ear` (a tap per session on the peer's decoded audio,

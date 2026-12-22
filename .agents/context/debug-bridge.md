@@ -603,7 +603,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
     - Logcat: `call <id>: no live path; a walkie session now`, then `walkie: session …`, and `walkie: Wi-Fi Aware
       link to … asked for` (or `not available now`) each time the call's hold changes its answer. A held link's end
       logs `sync with … done (… call=true)`: its window, not idleness. Each burst sent logs
-      `walkie: burst <b> of <n>ms to … in <q> chunks (<B> B before the seal), <k> sealed, via <path>; cut>sent ms …` (when each chunk was cut and its send
+      `walkie: burst <b> of <n>ms to … in <q> chunks (<B> B before the seal, <o> B over size), <k> sealed, via <path>; cut>sent ms …` (when each chunk was cut and its send
       returned, from the press). Each burst heard logs `walkie: heard burst <b>: <q> chunks, <s> skipped, arrivals +…
       ms, began +<ms>` (arrivals from the first chunk's, and when playback began). Read the pair across both phones to
       place a gap at the sender, the link or the player.

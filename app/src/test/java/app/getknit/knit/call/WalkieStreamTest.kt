@@ -36,7 +36,50 @@ class WalkieStreamTest {
         assertEquals(1, OpusPackets.split(joined.copyOf(19)).size)
     }
 
+    @Test
+    fun aPaddedPacketIsTheSizeAskedForAndHoldsTheSameFrame() {
+        val packet = ByteArray(10) { (it + 1).toByte() }.also { it[0] = (9 shl 3).toByte() }
+        for (size in 10..255) {
+            val padded = OpusPackets.pad(packet, size)
+            assertEquals(size, padded.size)
+            assertEquals("$size B", 20_000L, OpusPackets.durationUs(padded))
+            assertEquals("$size B", packet.toList(), unpadded(padded).toList())
+        }
+    }
+
+    @Test
+    fun aVariableEncodersChunkIsTheSizeOfAConstantOnes() {
+        val constant = List(24) { packet(size = 20) }
+        assertEquals("under constant bitrate nothing is repacked", constant, OpusPackets.level(constant))
+        // The spread Android 11's encoder makes of a tone (#355), and the smallest packets with one near the limit.
+        val spread = List(24) { packet(size = 10 + it % 14, fill = it.toByte()) }
+        val lopsided = List(23) { packet(size = 2, fill = it.toByte()) } + packet(size = 250)
+        for (packets in listOf(spread, lopsided)) {
+            val level = OpusPackets.level(packets)
+            assertEquals(24 * 21, OpusPackets.join(level).size)
+            assertEquals(packets.map { it.toList() }, level.map { unpadded(it).toList() })
+        }
+        assertEquals("a burst's short last chunk", 6 * 21, OpusPackets.join(OpusPackets.level(spread.take(6))).size)
+    }
+
+    @Test
+    fun aChunkOverTheConstantSizeGoesUpToTheNextStep() {
+        assertEquals(24 * 25, OpusPackets.join(OpusPackets.level(List(23) { packet(size = 20) } + packet(size = 21))).size)
+        assertEquals(24 * 25, OpusPackets.join(OpusPackets.level(List(24) { packet(size = 24) })).size)
+        assertEquals(24 * 4, OpusPackets.overrun(OpusPackets.join(OpusPackets.level(List(24) { packet(size = 21) }))))
+        assertEquals(0, OpusPackets.overrun(OpusPackets.join(OpusPackets.level(List(24) { packet(size = 20) }))))
+        assertEquals("a cancelled burst's empty end", 0, OpusPackets.overrun(ByteArray(0)))
+        assertEquals(24 * 29, OpusPackets.join(OpusPackets.level(List(24) { packet(size = 25) })).size)
+    }
+
     // ---- TalkChunker ----
+
+    @Test
+    fun theChunkerSendsEveryChunkAtTheConstantSize() {
+        val chunker = TalkChunker(chunkMs = 480)
+        val out = List(96) { packet(size = 8 + it % 20, fill = it.toByte()) }.mapNotNull(chunker::add)
+        assertEquals(List(4) { 24 * 21 }, out.map { it.size })
+    }
 
     @Test
     fun aChunkGoesOutOnceItHoldsTheChunkLengthAndTheRestGoesLast() {
@@ -438,6 +481,20 @@ class WalkieStreamTest {
         b: Int,
         q: Int,
     ) = OpusPackets.join(listOf(packet(size = 4, fill = (b * 16 + q).toByte())))
+
+    /** The one-frame packet inside [packet], read as RFC 6716 §3.2.5 says: a code 3 count byte, padding length, padding. */
+    private fun unpadded(packet: ByteArray): ByteArray {
+        if (packet[0].toInt() and 3 == 0) return packet
+        assertEquals("code 3", 3, packet[0].toInt() and 3)
+        val count = packet[1].toInt() and 0xFF
+        assertEquals("one frame, constant size", 1, count and 0xBF)
+        val padded = count and 0x40 != 0
+        val padding = if (padded) packet[2].toInt() and 0xFF else 0
+        assertTrue("a one-byte padding length", padding < 255)
+        assertTrue("zeros", packet.takeLast(padding).all { it == 0.toByte() })
+        val frame = packet.copyOfRange(if (padded) 3 else 2, packet.size - padding)
+        return byteArrayOf((packet[0].toInt() and 0xFC).toByte()) + frame
+    }
 
     /** An Opus packet of [size] bytes whose TOC says [config] and frame-count [code]; the rest is [fill]. */
     private fun packet(

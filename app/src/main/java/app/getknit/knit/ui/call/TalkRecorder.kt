@@ -128,6 +128,10 @@ internal class TalkRecorder(
     @Volatile
     private var peak = 0
 
+    // Whether this phone's encoder was seen to keep no constant bitrate; it is opened at the lower rate from then on.
+    @Volatile
+    private var variable = false
+
     // One gain per microphone, kept across bursts and sessions (§3.11, C-3.11-5): the phone's and a headset's differ.
     private val gains = mapOf(false to TalkGain(), true to TalkGain())
 
@@ -860,17 +864,36 @@ internal class TalkRecorder(
         return effect.takeIf { on }
     }
 
-    private fun openEncoder(): MediaCodec? =
+    // Constant bitrate where the encoder takes it, so each chunk is one size and says nothing about what was said, to a
+    // radio carrier or a relay (docs/VOICE_CALLS.md C-3.11-5). One that offers it may still ignore it: Android 10 and
+    // 11's does (#355), and only the format it runs with says so. That one is opened again at a rate whose chunks stay
+    // under the constant size, for `OpusPackets.level` to pad up to it.
+    private fun openEncoder(): MediaCodec? {
+        if (!variable) {
+            val codec = openEncoder(WalkiePolicy.BIT_RATE) ?: return null
+            if (runsConstant(codec)) return codec
+            Log.i(TAG, "walkie Opus encoder keeps no constant bitrate: ${codec.name}")
+            variable = true
+            val _ = runCatching { codec.release() }
+        }
+        return openEncoder(WalkiePolicy.VARIABLE_BIT_RATE)
+    }
+
+    private fun runsConstant(codec: MediaCodec): Boolean =
         runCatching {
+            codec.outputFormat.getInteger(MediaFormat.KEY_BITRATE_MODE) == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        }.getOrDefault(false)
+
+    private fun openEncoder(bitRate: Int): MediaCodec? {
+        var codec: MediaCodec? = null
+        return runCatching {
             val format =
                 MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, WalkiePolicy.SAMPLE_RATE, 1).apply {
-                    setInteger(MediaFormat.KEY_BIT_RATE, WalkiePolicy.BIT_RATE)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, FRAME_BYTES * BUFFER_FRAMES)
                 }
             MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS).apply {
-                // Constant bitrate keeps every packet one size, so a chunk's size says nothing about what was said, to
-                // a radio carrier or a relay (docs/VOICE_CALLS.md §2.7). Asked for only where the encoder says it can:
-                // elsewhere its default stands, and a cast's padding still keeps a relay's view to a size class.
+                codec = this
                 val caps = codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_AUDIO_OPUS).encoderCapabilities
                 if (caps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true) {
                     format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -878,7 +901,11 @@ internal class TalkRecorder(
                 configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 start()
             }
-        }.onFailure { Log.w(TAG, "walkie Opus encoder failed: ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+        }.onFailure {
+            Log.w(TAG, "walkie Opus encoder failed: ${it.javaClass.simpleName}: ${it.message}")
+            val _ = runCatching { codec?.release() }
+        }.getOrNull()
+    }
 
     private fun peakOf(
         pcm: ByteArray,

@@ -711,3 +711,27 @@ OFFER and ANSWER are signed DMs that confirm the session before a burst can star
 to this. The CBOR form remains for a peer that reads only v2. Nothing on the wire changes, and a receiver is unchanged.
 Regression: `MeshManagerTest.aWalkieChunkIsSealedOnlyUnderAConfirmedSession` and
 `aWalkieChunkIsNeverSealedOverOurOwnUnansweredInit`.
+
+## Amendment 2026-12-21 (20): every chunk is padded to the constant size
+
+Amendment (6) relied on the encoder for constant bitrate. On most Android 10 and 11 phones `c2.android.opus.encoder`
+reports support for the mode and ignores it (#355), so a chunk's size followed the speech, in the clear on the radios. `TalkChunker` now
+pads each chunk to the size its length has at 8 kbps constant, 21 bytes a packet with its length
+(`OpusPackets.level`), with RFC 6716 §3.2.5's code 3 padding inside the packets. The wire and a shipped receiver see
+ordinary Opus packets. Under constant bitrate nothing is repacked.
+
+An encoder that keeps no constant bitrate is known by its output format, which then lacks the mode. `TalkRecorder` opens
+it again at 7 kbps (`WalkiePolicy.VARIABLE_BIT_RATE`), because at 8 kbps one 480 ms chunk in three was over the constant
+size. A chunk that is over it still goes up in steps of 4 bytes a packet, and the burst's log line counts the
+bytes over (`OpusPackets.overrun`).
+
+Measured on an API 30 emulator, 25 s each of two passages of read speech, the same speech mixed and driven into a
+limiter, white and pink noise and a tone. At 8 kbps chunks of speech ran from 347 to 538 bytes. At 7 kbps they ran from
+290 to 479, and all 364 went out at 504. On API 34 every chunk was 504 before the padding.
+
+Device Farm, 2026-12-21 (runs `80395850` and `1eb30ec2`): `WalkieOpusInstrumentedTest` passed on eight phones. The
+encoder ignored the mode on the Pixel 3a, Pixel 4 and Galaxy A51 SM-A515U1 (Android 10) and the Pixel 4a and Galaxy A13
+5G (Android 11). It kept it on the Galaxy A51 SM-A515F (Android 10), Xiaomi 12 (12) and Pixel 10 (17).
+
+Rejected: padding each packet to one size. Speech at 8 kbps has packets of up to 30 bytes, and a chunk of 24 at 32 with
+their lengths is 792 bytes, about 2 KB/s with its frame, against Coded PHY's 2.1.

@@ -867,6 +867,10 @@ its media (`REASON_MEDIA`).
 
   - `b` is the sender's burst number in the call, and `q` the chunk number from 0.
   - Each packet sits behind a one-byte length.
+  - A chunk of `n` packets carries `21 n` bytes of them, lengths included, so its size says how long it plays and
+    nothing about what was said. An encoder at constant bitrate makes that by itself. One that ignores the mode (most
+    Android 10 and 11 phones') runs at 7 kbps, and the sender pads its packets up to the size with RFC 6716 §3.2.5's
+    code 3 padding, which any Opus decoder reads. A chunk still over it goes up in steps of `4 n`.
   - The tag is the low 16 bits of the call id's Java `String.hashCode`, so a chunk names its session.
 
   A burst released before its first chunk went out sends nothing. A cancelled one that had sent sends an empty
