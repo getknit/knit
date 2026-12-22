@@ -45,6 +45,9 @@ out=$(realpath "$out")
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
 export ANDROID_HOME=$sdk ANDROID_SDK_ROOT=$sdk ANDROID_ADB_SERVER_PORT=5038
+# Where an AVD's .ini goes. Said out loud because avdmanager 20.0 follows XDG_CONFIG_HOME, which GitHub's runners set,
+# and the emulator does not: it then knows no such AVD (2026-12-21).
+export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-$HOME/.android/avd}
 adb=$sdk/platform-tools/adb
 console=$((5600 + 2 * (api - 28)))  # 5602 / 5604: past adb's 5555–5585 scan
 serial=emulator-$console
@@ -66,10 +69,11 @@ bridge() { A shell "am broadcast -f 0x20 -p $pkg -a $pkg.debug.$1" | sed -n 's/.
 emu_pid="" air_pid=""
 cleanup() {
     set +e
-    if [[ -n $emu_pid ]]; then
-        A logcat -d > "$out/logcat.txt" 2>/dev/null
-        A shell cat /data/bt/hal.log > "$out/hal.log" 2>/dev/null
-        A emu kill >/dev/null 2>&1
+    if [[ -n $emu_pid ]] && kill -0 "$emu_pid" 2>/dev/null; then
+        # Bounded: with no device, adb logcat waits for one forever (47 minutes of a CI job, 2026-12-21).
+        timeout 60 "$adb" -s "$serial" logcat -d > "$out/logcat.txt" 2>/dev/null
+        timeout 20 "$adb" -s "$serial" shell cat /data/bt/hal.log > "$out/hal.log" 2>/dev/null
+        timeout 20 "$adb" -s "$serial" emu kill >/dev/null 2>&1
         for _ in $(seq 20); do kill -0 "$emu_pid" 2>/dev/null || break; sleep 1; done
         kill -9 "$emu_pid" 2>/dev/null
     fi
@@ -108,8 +112,8 @@ if ! "$sdk/emulator/emulator" -list-avds 2>/dev/null | grep -qx "$avd"; then
         say "installing $image"
         yes | "$tools/sdkmanager" "$image" >/dev/null
     fi
-    dir=${KNIT_SOFT_AIR_AVD_DIR:-$HOME/.android/avd}
-    mkdir -p "$dir"
+    dir=${KNIT_SOFT_AIR_AVD_DIR:-$ANDROID_AVD_HOME}
+    mkdir -p "$dir" "$ANDROID_AVD_HOME"
     say "creating AVD $avd in $dir"
     echo no | "$tools/avdmanager" -s create avd -n "$avd" -k "$image" -p "$dir/$avd.avd" >/dev/null
 fi
@@ -133,10 +137,19 @@ nice -n 10 "$sdk/emulator/emulator" -avd "$avd" -port "$console" -memory 3072 -c
     -no-boot-anim -no-snapshot -wipe-data -gpu swiftshader_indirect > "$out/emulator.log" 2>&1 &
 emu_pid=$!
 "$adb" start-server >/dev/null 2>&1
-timeout 300 "$adb" -s "$serial" wait-for-device || rig_fail "emulator never came up ($out/emulator.log)"
+up=""
+for _ in $(seq 60); do
+    kill -0 "$emu_pid" 2>/dev/null || rig_fail "emulator exited: $(tail -3 "$out/emulator.log")"
+    timeout 5 "$adb" -s "$serial" wait-for-device 2>/dev/null && { up=1; break; }
+done
+[[ -n $up ]] || rig_fail "emulator never came up ($out/emulator.log)"
 timeout 300 "$adb" -s "$serial" shell "$wait_booted" ||
     rig_fail "emulator never finished booting"
-A root >/dev/null; sleep 3
+# adbd can drop a request just after boot ("unable to connect for root: closed", API 30, 2026-12-21).
+rooted=""
+for _ in $(seq 10); do timeout 10 "$adb" -s "$serial" root >/dev/null 2>&1 && { rooted=1; break; }; sleep 2; done
+[[ -n $rooted ]] || rig_fail "adb root was refused"
+sleep 3
 timeout 60 "$adb" -s "$serial" wait-for-device
 
 # -- Bluetooth on the air ---------------------------------------------------------------------------------------------

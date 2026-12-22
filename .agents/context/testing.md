@@ -2064,7 +2064,9 @@ when the verdict is the expected one, 1 when not. Logs, logcat, the HAL log and 
   number of connections into one stream, so a LAN host could otherwise drive it mid-run.
 - **Where it runs:** its own adb server (5038) and consoles 5602 / 5604, like the pair above, and
   `Knit_SoftAir_29` / `_30` AVDs it creates on first use (`KNIT_SOFT_AIR_AVD_DIR`; on the workstation,
-  `/media/walter/data/avd`). One run per API level at a time. The emulator gets 3 GB: a wiped Android 10 image
+  `/media/walter/data/avd`). The script exports `ANDROID_AVD_HOME`, because avdmanager 20.0 follows the
+  `XDG_CONFIG_HOME` GitHub's runners set and the emulator does not ("Unknown AVD name", the job's first run there,
+  2026-12-21). One run per API level at a time. The emulator gets 3 GB: a wiped Android 10 image
   compiles everything on its first boot, and in 2 GB lmkd killed Knit in the foreground, which the run reports as
   a rig failure (the mesh not running), never as a verdict. Don't edit `good-neighbour.sh` while a run is
   going: bash reads the script as it goes, and the edit lands mid-run as a syntax error.
