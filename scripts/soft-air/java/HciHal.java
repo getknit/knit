@@ -7,6 +7,7 @@ import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -15,6 +16,10 @@ import java.util.Arrays;
  * android.hardware.bluetooth@1.0 (or @1.1) ::IBluetoothHci/default as a plain app_process: H4 over TCP to soft-air.py
  * on the host. Android 10's emulator image ships Bluetooth.apk and libbluetooth but no HAL at all; Android 11's ships
  * one bound to the emulator's own virtual controller, which this one replaces. args: host port [1.0|1.1].
+ *
+ * It serves one stack at a time. A stack that starts before the guest's network is up aborts and starts again, so
+ * several initialize calls can be waiting for the air at once: each takes over from the one before, whose wait ends
+ * and whose socket is closed here, never left for the garbage collector to close in the middle of a run.
  */
 public class HciHal extends HwBinder {
     static final String IFACE = "android.hardware.bluetooth@1.0::IBluetoothHci";
@@ -26,9 +31,11 @@ public class HciHal extends HwBinder {
     static String host;
     static int port;
     static boolean v11;
+    final Object dialling = new Object();
+    // Guarded by this: the initialize now served, and its connection.
+    int turn;
     Socket sock;
     OutputStream out;
-    volatile IHwBinder cb;
 
     static void log(String s) {
         System.out.println(System.currentTimeMillis() + " " + s);
@@ -45,20 +52,65 @@ public class HciHal extends HwBinder {
         HwBinder.joinRpcThreadpool();
     }
 
-    /** The stack can ask before the guest's network is up (ENETUNREACH to 10.0.2.2): keep trying for 30 s. */
-    static Socket connect() throws IOException {
-        IOException last = null;
-        for (int i = 0; i < 60; i++) {
-            try {
-                Socket s = new Socket(host, port);
-                s.setTcpNoDelay(true);
-                return s;
-            } catch (IOException e) {
-                last = e;
-                try { Thread.sleep(500); } catch (InterruptedException ie) { throw new IOException(ie); }
+    /** Ends whatever was served before and returns the new turn. */
+    synchronized int takeOver() {
+        try { if (sock != null) sock.close(); } catch (IOException ignored) { }
+        sock = null;
+        out = null;
+        return ++turn;
+    }
+
+    synchronized boolean superseded(int mine) {
+        return mine != turn;
+    }
+
+    /**
+     * The stack can ask before the guest's network is up (ENETUNREACH to 10.0.2.2): keep trying for 30 s. Null once a
+     * later initialize took over. One dial at a time, so the air's newest connection is always the newest stack's.
+     */
+    Socket connect(int mine) throws IOException {
+        long deadline = System.nanoTime() + 30_000_000_000L;
+        while (true) {
+            synchronized (dialling) {
+                if (superseded(mine)) return null;
+                Socket s = new Socket();
+                try {
+                    s.connect(new InetSocketAddress(host, port), 2000);
+                    s.setTcpNoDelay(true);
+                    synchronized (this) {
+                        if (mine == turn) {
+                            out = s.getOutputStream();
+                            sock = s;
+                            return s;
+                        }
+                    }
+                    s.close();
+                    return null;
+                } catch (IOException e) {
+                    s.close();
+                    if (System.nanoTime() > deadline) throw e;
+                }
             }
+            try { Thread.sleep(500); } catch (InterruptedException e) { throw new IOException(e); }
         }
-        throw last;
+    }
+
+    /** One stack's connection from its initialize to its end, on its own thread. */
+    void serve(int mine, IHwBinder cb) {
+        Socket s = null;
+        try {
+            s = connect(mine);
+            if (s == null) {
+                log("initialize superseded");
+                return;
+            }
+        } catch (IOException e) {
+            log("connect failed: " + e);
+        }
+        int status = s == null ? 1 : 0;
+        log("initialize status=" + status);
+        try { initialized(cb, status); } catch (Exception e) { log("callback: " + e); }
+        if (s != null) pump(s, cb);
     }
 
     static byte[] vec(HwParcel p) {
@@ -70,7 +122,7 @@ public class HciHal extends HwBinder {
         return r;
     }
 
-    void call(int code, HwParcel q) throws RemoteException {
+    static void call(IHwBinder cb, int code, HwParcel q) throws RemoteException {
         HwParcel r = new HwParcel();
         try {
             cb.transact(code, q, r, 0);
@@ -82,7 +134,7 @@ public class HciHal extends HwBinder {
     }
 
     /** IBluetoothHciCallbacks: 2 hciEventReceived, 3 aclDataReceived, 4 scoDataReceived. */
-    void up(int code, byte[] d) throws RemoteException {
+    static void up(IHwBinder cb, int code, byte[] d) throws RemoteException {
         HwParcel q = new HwParcel();
         q.writeInterfaceToken(CB);
         HwBlob b = new HwBlob(16);
@@ -92,18 +144,18 @@ public class HciHal extends HwBinder {
         c.putInt8Array(0, d);
         b.putBlob(0, c);
         q.writeBuffer(b);
-        call(code, q);
+        call(cb, code, q);
     }
 
-    void initialized(int status) throws RemoteException {
+    static void initialized(IHwBinder cb, int status) throws RemoteException {
         HwParcel q = new HwParcel();
         q.writeInterfaceToken(CB);
         q.writeInt32(status);
-        call(1, q);
+        call(cb, 1, q);
     }
 
-    void pump(Socket s) {
-        try {
+    static void pump(Socket s, IHwBinder cb) {
+        try (s) {
             DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
             while (true) {
                 int t = in.readUnsignedByte(); // H4: 2 ACL, 3 SCO, 4 event
@@ -113,7 +165,7 @@ public class HciHal extends HwBinder {
                 int n = t == 2 ? (h[2] & 255) | (h[3] & 255) << 8 : h[hl - 1] & 255;
                 byte[] d = Arrays.copyOf(h, hl + n);
                 in.readFully(d, hl, n);
-                up(t == 4 ? 2 : t == 2 ? 3 : 4, d);
+                up(cb, t == 4 ? 2 : t == 2 ? 3 : 4, d);
             }
         } catch (Throwable e) {
             log("pump ended: " + e);
@@ -138,22 +190,11 @@ public class HciHal extends HwBinder {
             case 1: // initialize
             case 6: { // 1.1's initialize_1_1, whose callback extends 1.0's
                 req.enforceInterface(code == 1 ? IFACE : IFACE11);
-                cb = req.readStrongBinder();
+                IHwBinder cb = req.readStrongBinder();
+                int mine = takeOver();
                 rep.writeStatus(0);
                 rep.send();
-                new Thread(() -> {
-                    int status = 0;
-                    try {
-                        sock = connect();
-                        out = sock.getOutputStream();
-                    } catch (Exception e) {
-                        log("connect failed: " + e);
-                        status = 1;
-                    }
-                    log("initialize status=" + status);
-                    try { initialized(status); } catch (Exception e) { log("callback: " + e); }
-                    if (status == 0) pump(sock);
-                }).start();
+                new Thread(() -> serve(mine, cb)).start();
                 return;
             }
             case 2: // sendHciCommand
@@ -169,7 +210,7 @@ public class HciHal extends HwBinder {
             case 5: { // close
                 req.enforceInterface(IFACE);
                 log("close");
-                try { if (sock != null) sock.close(); } catch (IOException ignored) { }
+                takeOver();
                 rep.writeStatus(0);
                 rep.send();
                 return;

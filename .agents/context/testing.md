@@ -2060,8 +2060,14 @@ when the verdict is the expected one, 1 when not. Logs, logcat, the HAL log and 
     features and never opens L2CAP, so an RFCOMM connect hangs.
 - **Its Python is hash-pinned and its port is local.** `uv run --locked` installs only `soft-air.py.lock`'s set; CI
   installs `requirements.txt` with `--require-hashes` into a venv and names it in `KNIT_SOFT_AIR_PYTHON`. The
-  controller listens on 127.0.0.1 only (the emulator's 10.0.2.2 is the host's loopback): Bumble's server takes any
-  number of connections into one stream, so a LAN host could otherwise drive it mid-run.
+  controller listens on 127.0.0.1 only (the emulator's 10.0.2.2 is the host's loopback): the newest connection is the
+  host, so a LAN host could otherwise take it over mid-run.
+- **One stack, one connection.** On a slow boot Android 10's stack starts before the guest's network is up, aborts on
+  its start-up timer and starts again, so several `initialize` calls wait for the air at once. `HciHal` serves only the
+  newest and closes what came before, and `HostPort` in `soft-air.py` lets only the newest connection's end cut the host
+  off. Before both, the leftover sockets were closed by a garbage collection seconds later, Bumble's `tcp-server` dropped
+  the live connection with them, and the first neighbour check died mid-transfer (`Connection reset by peer`; GitHub's
+  runner, 2026-12-22). `initialize superseded` in `hal.log` is that slow boot, handled.
 - **Where it runs:** its own adb server (5038) and consoles 5602 / 5604, like the pair above, and
   `Knit_SoftAir_29` / `_30` AVDs it creates on first use (`KNIT_SOFT_AIR_AVD_DIR`; on the workstation,
   `/media/walter/data/avd`). The script exports `ANDROID_AVD_HOME`, because avdmanager 20.0 follows the

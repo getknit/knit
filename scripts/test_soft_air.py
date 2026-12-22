@@ -1,7 +1,8 @@
 """Unit tests for scripts/soft-air/soft-air.py's answers to Android 10's stack. Run: python3 -m unittest scripts/test_soft_air.py
 
-Pure byte work: the answers Bumble's controller lacks are built by module-level functions, so no Bumble is needed.
-Each pins a shape Android 10 checks, which an emulator run would only show as a stack restart loop or a hang.
+Mostly byte work: the answers Bumble's controller lacks are built by module-level functions, so no Bumble is needed.
+Each pins a shape Android 10 checks, which an emulator run would only show as a stack restart loop or a hang. HostPortTest drives the HAL's side of the
+port with fake transports.
 """
 
 from __future__ import annotations
@@ -96,6 +97,68 @@ class FeaturesTest(unittest.TestCase):
     def test_at_most_three_feature_pages(self):
         # Android 10's controller.cc aborts on a maximum page number above 2.
         self.assertLessEqual(air.MAX_FEATURE_PAGE, 2)
+
+
+class FakeTransport:
+    def __init__(self):
+        self.written = b""
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.written += data
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeParser:
+    def __init__(self, into: list):
+        self.into = into
+
+    def feed_data(self, data: bytes) -> None:
+        self.into.append((self, data))
+
+
+class HostPortTest(unittest.TestCase):
+    def setUp(self):
+        self.fed: list = []
+        self.port = air.HostPort(lambda: FakeParser(self.fed))
+
+    def connect(self):
+        connection, transport = self.port.protocol(), FakeTransport()
+        connection.connection_made(transport)
+        return connection, transport
+
+    def test_an_older_connection_ending_leaves_the_newest_one_served(self):
+        # What cut CI's 256 KiB transfer short: the HAL's left-over socket closed 10 s after the live one opened.
+        old, _ = self.connect()
+        _, live = self.connect()
+        old.connection_lost(None)
+        self.port.on_packet(b"event")
+        self.assertEqual(live.written, b"event")
+
+    def test_a_new_connection_closes_the_last_and_takes_its_packets(self):
+        _, old = self.connect()
+        _, live = self.connect()
+        self.port.on_packet(b"event")
+        self.assertTrue(old.closed)
+        self.assertFalse(live.closed)
+        self.assertEqual((old.written, live.written), (b"", b"event"))
+
+    def test_only_the_newest_connection_is_heard_and_each_has_its_own_parser(self):
+        old, _ = self.connect()
+        old.data_received(b"half a pack")
+        live, _ = self.connect()
+        old.data_received(b"et")
+        live.data_received(b"whole")
+        self.assertEqual([data for _, data in self.fed], [b"half a pack", b"whole"])
+        self.assertIsNot(self.fed[0][0], self.fed[1][0])
+
+    def test_nothing_is_written_once_the_host_has_gone(self):
+        live, transport = self.connect()
+        live.connection_lost(None)
+        self.port.on_packet(b"event")
+        self.assertEqual(transport.written, b"")
 
 
 if __name__ == "__main__":
