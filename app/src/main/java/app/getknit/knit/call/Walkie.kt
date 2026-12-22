@@ -94,6 +94,13 @@ object WalkiePolicy {
     /** Opus's rate for a burst: speech at about 1 KB/s, so a burst fits Coded PHY's 2.1 KB/s with its framing. */
     const val BIT_RATE = 8_000
 
+    /**
+     * What an encoder that takes no constant bitrate is asked for instead (#355): Android 10 and 11's ignores the
+     * request, and its 480 ms chunks of speech at [BIT_RATE] run up to 7 % over the constant size. At this rate they stay
+     * under it, so [OpusPackets.level] can pad every one to that size.
+     */
+    const val VARIABLE_BIT_RATE = 7_000
+
     /** What the microphone is captured at: Opus's wideband, enough for speech. */
     const val SAMPLE_RATE = 16_000
 
@@ -294,6 +301,11 @@ object TalkWire {
 object OpusPackets {
     private const val MAX_PACKET = 255
 
+    /** A 20 ms packet's size at [WalkiePolicy.BIT_RATE] under constant bitrate. */
+    const val PACKET_BYTES = WalkiePolicy.BIT_RATE / 8 / 50
+    private const val STEP_BYTES = 4
+    private const val PADDED = 0x40
+
     /** [packets] behind their lengths, those too long for one dropped. */
     fun join(packets: List<ByteArray>): ByteArray {
         val out = ByteArrayOutputStream()
@@ -303,6 +315,54 @@ object OpusPackets {
             out.write(p)
         }
         return out.toByteArray()
+    }
+
+    /**
+     * [packets] padded so that joined they are [PACKET_BYTES] and a length for each, whatever the encoder made of them:
+     * a chunk's size then says how long it plays and nothing about what was said (docs/VOICE_CALLS.md C-3.11-5), on an
+     * encoder that ignores constant bitrate too (#355). Under constant bitrate they are that size already and pass as they
+     * are. A chunk over the size goes up in steps of [STEP_BYTES] a packet, so an overrun shows a size class.
+     */
+    fun level(packets: List<ByteArray>): List<ByteArray> {
+        val sent = packets.filter { it.size in 1..MAX_PACKET }
+        // Only a packet of one frame (code 0) is repacked: what a 20 ms encoder makes. The largest first, so that what one
+        // near the limit cannot take goes to the others.
+        val open = sent.indices.filter { sent[it][0].toInt() and 3 == 0 }.sortedByDescending { sent[it].size }
+        val bytes = sent.sumOf { it.size }
+        var target = sent.size * PACKET_BYTES
+        while (target < bytes) target += sent.size * STEP_BYTES
+        var left = target - bytes
+        val out = sent.toMutableList()
+        open.forEachIndexed { done, i ->
+            val share = minOf(left / (open.size - done), MAX_PACKET - sent[i].size)
+            left -= share
+            out[i] = pad(sent[i], sent[i].size + share)
+        }
+        return out
+    }
+
+    /** How many bytes [joined], a levelled chunk's packets, runs over the constant size: what its size still gives away. */
+    fun overrun(joined: ByteArray): Int = (joined.size - split(joined).size * (PACKET_BYTES + 1)).coerceAtLeast(0)
+
+    /**
+     * [packet], of one frame (code 0), as one of [size] bytes that decodes to the same audio: RFC 6716 §3.2.5's code 3
+     * with a count of one frame, then as much padding as [size] leaves. Any Opus decoder reads it.
+     */
+    fun pad(
+        packet: ByteArray,
+        size: Int,
+    ): ByteArray {
+        require(packet.isNotEmpty() && packet[0].toInt() and 3 == 0) { "one frame" }
+        require(size in packet.size..MAX_PACKET) { "$size B from ${packet.size}" }
+        if (size == packet.size) return packet
+        val out = ByteArray(size)
+        out[0] = (packet[0].toInt() or 3).toByte()
+        // One byte more is the frame count alone; from two on, the padding flag and its length, then zeros at the end.
+        val padded = size - packet.size >= 2
+        out[1] = (if (padded) PADDED or 1 else 1).toByte()
+        if (padded) out[2] = (size - packet.size - 2).toByte()
+        packet.copyInto(out, destinationOffset = if (padded) 3 else 2, startIndex = 1)
+        return out
     }
 
     /** The packets [bytes] holds, up to the first length that runs off its end. */
@@ -339,7 +399,10 @@ object OpusPackets {
     }
 }
 
-/** Gathers one burst's Opus packets into chunks of at least [chunkMs] of audio (§3.11). Not thread-safe. */
+/**
+ * Gathers one burst's Opus packets into chunks of at least [chunkMs] of audio (§3.11), each padded to the size its length
+ * has under constant bitrate ([OpusPackets.level]). Not thread-safe.
+ */
 class TalkChunker(
     private val chunkMs: Long = WalkiePolicy.CHUNK_MS,
 ) {
@@ -361,7 +424,7 @@ class TalkChunker(
 
     /** Whatever is held, possibly nothing: the burst's last chunk. */
     fun flush(): ByteArray =
-        OpusPackets.join(held).also {
+        OpusPackets.join(OpusPackets.level(held)).also {
             held.clear()
             heldUs = 0L
         }

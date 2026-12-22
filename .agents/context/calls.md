@@ -82,6 +82,8 @@ lines.
   A burst stops at `MAX_BURST_MS` (30 s) while a receiver takes `MAX_HEARD_BURST_MS` (60 s, an older sender's), and
   ends with a `TalkCue` on the speaker's phone alone — the call screen's haptic on the step from `Talk.Recording` to
   `Talk.Sending`, and at the limit `CallTone.TALK_CAPPED`, played after the recorder stops (79yb's fourteenth amendment).
+  Every chunk of a length is one size (`OpusPackets.level` in `TalkChunker`): a codec that ignores constant bitrate runs at
+  `WalkiePolicy.VARIABLE_BIT_RATE` and is padded up to it (79yb's amendment 20).
   The platform Opus codec under `TalkRecorder` and `TalkPlayer` is tested on an emulator by `WalkieOpusInstrumentedTest`.
   **Before touching hands-free — `call/Vox.kt` (`VoxGate`, `VoxPolicy`, `VoxSensitivity`, `SpeechFloor`),
   `TalkRecorder.monitor` / `Monitor` / `Burst` / `Take` / `adopt`, `WalkieTalk.setHandsFree` / `handsFree`,

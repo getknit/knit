@@ -705,6 +705,7 @@ internal class WalkieTalk(
         var q = 0
         var delivered = 0
         var bytesOut = 0
+        var over = 0
         // For the burst's log line: when each chunk was cut and when its send returned, from the press.
         val began = clock()
         val timings = mutableListOf<String>()
@@ -717,6 +718,7 @@ internal class WalkieTalk(
             val cut = clock() - began
             val chunk = TalkWire.encode(tag, TalkChunk(b = b, q = q++, a = audio, e = end))
             bytesOut += chunk.size
+            over += OpusPackets.overrun(audio)
             // No link at this instant (a held link coming round again, say) is worth a moment's wait; the chunks
             // behind it queue meanwhile and go in order. A group's chunk waits only while no member took it: one
             // member out of reach must not hold the rest back.
@@ -743,7 +745,7 @@ internal class WalkieTalk(
         recordOut(path, chunks = q, audioMs = chunker.totalMs, sent = delivered)
         log(
             "walkie: ${burstWord(vox)} $b of ${chunker.totalMs}ms to ${call.peers.joinToString(",")} in $q chunks " +
-                "($bytesOut B before the seal), $delivered sealed, " +
+                "($bytesOut B before the seal, $over B over size), $delivered sealed, " +
                 "via ${label(path) ?: "?"}; " +
                 "cut>sent ms ${timings.joinToString(
                     " ",

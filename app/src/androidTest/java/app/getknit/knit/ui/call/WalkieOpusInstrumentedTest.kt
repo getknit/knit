@@ -3,15 +3,13 @@ package app.getknit.knit.ui.call
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioManager
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import app.getknit.knit.call.BurstPcm
 import app.getknit.knit.call.OpusPackets
 import app.getknit.knit.call.SttPolicy
+import app.getknit.knit.call.TalkChunker
 import app.getknit.knit.call.VoxPolicy
 import app.getknit.knit.call.VoxSensitivity
 import app.getknit.knit.call.WalkiePolicy
@@ -37,18 +35,22 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Collections
+import kotlin.math.PI
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.random.Random
 
 /**
  * A walkie burst through the phone's own Opus encoder and decoder (`MediaCodec`, docs/VOICE_CALLS.md §3.11), which the
  * JVM tests never touch. Calls are on in release, and a phone whose Opus codec is missing or misbehaves is the same
  * class of gap as #353's HEVC encoder.
  *
- * The first case speaks a known tone through [TalkRecorder.nextFrom], the debug bridge's stand-in for a voice, so what
- * [TalkPlayer] decodes can be held against what went in: the same pitch, the same length, at the walkie's bit rate,
- * every packet one 20 ms Opus frame and, where the encoder offers constant bitrate, one size (§2.7: a chunk's size must
- * say nothing about what was said). The second records from the microphone itself. The third arms the microphone
- * hands-free (C-3.11-11) on a file of two utterances and a click. One more stalls a press's encoder and reads the
- * platform's list of recordings to see the microphone close.
+ * The first case speaks a known tone through [TalkRecorder.nextFrom], the debug bridge's stand-in for a voice, so
+ * what [TalkPlayer] decodes can be held against what went in: the same pitch, the same length, at the walkie's bit
+ * rate, every packet one 20 ms Opus frame and every chunk one size, whether or not the encoder keeps the constant
+ * bitrate it offers (C-3.11-5: a chunk's size must say nothing about what was said). The second records from the
+ * microphone itself. The third arms the microphone hands-free (C-3.11-11) on a file of two utterances and a click.
+ * One more stalls a press's encoder and reads the platform's list of recordings to see the microphone close.
  *
  *     ./gradlew :app:pixel7api33DebugAndroidTest \
  *         -Pandroid.testInstrumentationRunnerArguments.class=app.getknit.knit.ui.call.WalkieOpusInstrumentedTest
@@ -100,20 +102,23 @@ class WalkieOpusInstrumentedTest {
         Log.i(TAG, "tone: ${burst.size} packets, sizes ${sizes.distinct().sorted()}, mean $meanBytes B")
         // 8 kbps of 20 ms frames is 20 bytes each; an encoder that ignored the rate would write its default, 4 to 8 times that.
         assertTrue("mean packet $meanBytes B at ${WalkiePolicy.BIT_RATE} bps", meanBytes in 10.0..40.0)
-        if (opusOffersCbr()) {
-            // The first and last packet are the encoder's ramp and flush; every one between is one size.
-            assertEquals(
-                "packet sizes under CBR",
-                1,
-                sizes
-                    .drop(1)
-                    .dropLast(1)
-                    .distinct()
-                    .size,
-            )
-        }
+        // An encoder that keeps constant bitrate runs at the full rate: taken for one that does not, it would be opened at the
+        // lower one, and the padding below would hide it. The first and last packets are its ramp and flush.
+        val steady = sizes.drop(1).dropLast(1).distinct()
+        if (steady.size == 1) assertEquals("a constant encoder's packet", OpusPackets.PACKET_BYTES, steady.single())
 
-        val heard = decode(burst)
+        // What goes out, as `WalkieTalk` cuts it. Android 10 and 11's encoder ignores constant bitrate (#355), so its packets
+        // vary, and the chunks must not.
+        val chunker = TalkChunker()
+        val chunks = burst.mapNotNull(chunker::add)
+        assertEquals("whole chunks", burst.size / CHUNK_PACKETS, chunks.size)
+        assertEquals("chunk sizes", setOf(CHUNK_PACKETS * (OpusPackets.PACKET_BYTES + 1)), chunks.map { it.size }.toSet())
+
+        // The decoder hears the packets as the peer gets them, padding and all.
+        val sent = (chunks + chunker.flush()).flatMap(OpusPackets::split)
+        assertOneFrameEach(sent)
+        assertEquals("packets sent", burst.size, sent.size)
+        val heard = decode(sent)
         val heardMs = heard.size * 1_000L / SttPolicy.SAMPLE_RATE
         assertTrue("decoded $heardMs ms of a $BURST_MS ms burst", heardMs in BURST_MS - 100L..BURST_MS + 200L)
         val rms = AudioFixtures.rms(heard, SttPolicy.SAMPLE_RATE, fromMs = 200, toMs = BURST_MS - 200)
@@ -121,6 +126,48 @@ class WalkieOpusInstrumentedTest {
         assertTrue("decoded RMS $rms", rms in 0.1..0.35)
         val pitch = AudioFixtures.crossingsPerSecond(heard, SttPolicy.SAMPLE_RATE, fromMs = 200, toMs = BURST_MS - 200) / 2
         assertTrue("decoded pitch $pitch Hz", pitch in AudioFixtures.TONE_HZ * 0.97..AudioFixtures.TONE_HZ * 1.03)
+    }
+
+    /**
+     * The tone is easy on a variable encoder. This voice is not: at 8 kbps Android 11's encoder takes some of its chunks
+     * past the constant size, so it holds the lower rate such an encoder is opened at (`WalkiePolicy.VARIABLE_BIT_RATE`).
+     */
+    @Test
+    fun aVoicesChunksAreOneSizeWhateverItSays() {
+        val pcm = File(dir, "voice.pcm").apply { writeBytes(littleEndian(voice(VOICE_MS))) }
+        val recorder = TalkRecorder(scope).apply { nextFrom = pcm }
+        val packets = Collections.synchronizedList(mutableListOf<ByteArray>())
+        val take = checkNotNull(runBlocking { recorder.start(headset = false) }) { "the Opus encoder would not open" }
+        val collector = scope.launch { for (packet in take.packets) packets += packet }
+        awaitPackets(packets, VOICE_MS / FRAME_MS)
+        runBlocking {
+            recorder.stop(take)
+            collector.join()
+        }
+
+        val burst = packets.toList()
+        val raw = burst.chunked(CHUNK_PACKETS).map { OpusPackets.join(it).size }
+        Log.i(TAG, "voice: chunks before the padding $raw")
+        val chunker = TalkChunker()
+        val sizes = burst.mapNotNull(chunker::add).map { it.size }
+        assertEquals("whole chunks", burst.size / CHUNK_PACKETS, sizes.size)
+        assertEquals("chunk sizes", setOf(CHUNK_PACKETS * (OpusPackets.PACKET_BYTES + 1)), sizes.toSet())
+    }
+
+    /** A voice's shape without a recording: harmonics gliding fast in short syllables, a hiss between, pauses. */
+    private fun voice(ms: Int): ShortArray {
+        val rate = WalkiePolicy.SAMPLE_RATE
+        val noise = Random(1)
+        var phase = 0.0
+        return ShortArray(rate * ms / 1_000) { i ->
+            val t = i.toDouble() / rate
+            val syllable = sin(PI * ((t * 8) % 1.0))
+            phase += 2 * PI * (300 + 200 * sin(2 * PI * 9 * t)) / rate
+            val voiced = (1..20).sumOf { sin(it * phase) / it.toDouble().pow(0.2) } / 6
+            val hiss = noise.nextDouble(-1.0, 1.0)
+            val sample = if (t % 2.0 > 1.6) 0.0 else voiced * syllable * syllable + hiss * (1 - syllable) * 0.05
+            (sample * LEVEL * Short.MAX_VALUE).toInt().coerceIn(-Short.MAX_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
     }
 
     /**
@@ -279,19 +326,6 @@ class WalkieOpusInstrumentedTest {
         }
     }
 
-    /** Whether the phone's Opus encoder offers constant bitrate, which [TalkRecorder] asks for wherever it does. */
-    private fun opusOffersCbr(): Boolean {
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
-        return try {
-            codec.codecInfo
-                .getCapabilitiesForType(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                .encoderCapabilities
-                ?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) == true
-        } finally {
-            codec.release()
-        }
-    }
-
     private fun littleEndian(samples: ShortArray): ByteArray =
         ByteBuffer
             .allocate(samples.size * 2)
@@ -302,7 +336,9 @@ class WalkieOpusInstrumentedTest {
     private companion object {
         const val TAG = "WalkieOpusTest"
         const val BURST_MS = 2_000
+        const val VOICE_MS = 6_000
         const val FRAME_MS = 20
+        const val CHUNK_PACKETS = (WalkiePolicy.CHUNK_MS / FRAME_MS).toInt()
         const val LEVEL = 0.3
         const val MIC_PACKETS = 75
         const val UTTERANCE_MS = 1_500
