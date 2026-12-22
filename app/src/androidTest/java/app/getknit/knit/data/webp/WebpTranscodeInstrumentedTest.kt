@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
 import android.util.Log
 import androidx.core.graphics.createBitmap
 import app.getknit.knit.data.webp.AnimationFixtures.ApngFrame
@@ -84,9 +85,11 @@ class WebpTranscodeInstrumentedTest {
 
         val drawable = playable(webp!!)
         assertEquals(APNG_SIDE, drawable.intrinsicWidth)
-        // The platform counts repeats after the first play: an animation played three times repeats twice.
-        assertEquals("played $APNG_PLAYS times", APNG_PLAYS - 1, drawable.repeatCount)
-        assertEquals(APNG_PLAYS, AnimatedFrames.of(webp)?.loopCount)
+        assertEquals("the file's play count", APNG_PLAYS, AnimatedFrames.of(webp)?.loopCount)
+        // The platform counts repeats after the first play, so an animation played three times repeats twice. Android 10
+        // takes the file's count as the repeats and plays it once more (#424); one file serves every receiver.
+        val repeats = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) APNG_PLAYS - 1 else APNG_PLAYS
+        assertEquals("repeats of an animation played $APNG_PLAYS times", repeats, drawable.repeatCount)
         val first = firstFrame(drawable)
         assertTrue(
             "ImageDecoder's first frame, centre: ${AnimationFixtures.describe(first.pixel(0.5f, 0.5f))}",
