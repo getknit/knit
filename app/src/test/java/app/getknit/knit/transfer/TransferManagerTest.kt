@@ -11,6 +11,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -18,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -97,6 +99,7 @@ class TransferManagerTest {
         name: String,
         timings: TransferTimings = fast,
         models: FakeTransferModels? = null,
+        offeredRow: OfferedRowGate? = null,
     ): Side {
         val log = SideLog(name)
         val trace = Collections.synchronizedList(mutableListOf<String>())
@@ -105,7 +108,11 @@ class TransferManagerTest {
         val signals = FakeTransferSignals(log, scope, clock)
         val rows = Collections.synchronizedList(mutableListOf<MessageEntity>())
         val messages = mockk<MessageRepository>()
-        coEvery { messages.save(any()) } answers { rows += firstArg<MessageEntity>() }
+        coEvery { messages.save(any()) } coAnswers {
+            val row = firstArg<MessageEntity>()
+            offeredRow?.pass(row)
+            rows += row
+        }
         every { messages.observeMessage(any()) } answers {
             val rowId = firstArg<String>()
             flowOf(synchronized(rows) { rows.lastOrNull { it.id == rowId } })
@@ -349,6 +356,26 @@ class TransferManagerTest {
             assertTrue(a.wifi.released.isEmpty())
             // Declined by its receiver, the offer is never retried, so its source is let go.
             await("alice lets the source go") { a.files.released == listOf("uri:clip") }
+        }
+
+    @Test
+    fun aCancelThatLandsWhileTheReceiversOwnOfferedRowIsStillBeingWrittenEndsItsCard() =
+        runBlocking {
+            // #410, the receiver's half: the offer is live before its row is recorded, so a cancel can reach it in between.
+            val row = OfferedRowGate()
+            val b = side("bob", offeredRow = row)
+            val id = FrameId.new()
+            val offer = TransferPayload(id = id, phase = TransferPayload.PHASE_OFFER, name = "clip.mp4", size = 4_096L)
+            val offering = launch { b.manager.onSignal("alice", offer, clock()) }
+            await("bob's offered row is held") { row.holding }
+            val cancel = TransferPayload(id = id, phase = TransferPayload.PHASE_CANCEL, reason = TransferPayload.REASON_USER)
+            // Undispatched: when launch returns, the cancel has run as far as it can with the row still held. It is either
+            // recorded already (the bug) or waiting its turn behind that row.
+            val ending = launch(start = CoroutineStart.UNDISPATCHED) { b.manager.onSignal("alice", cancel, clock()) }
+            row.open()
+            await("the offer and its cancel are through") { offering.isCompleted && ending.isCompleted }
+            assertEquals(TransferPhase.Cancelled, b.record(id)!!.phase)
+            assertEquals(listOf(TransferPhase.Offered, TransferPhase.Cancelled), b.phases(id))
         }
 
     @Test

@@ -79,6 +79,9 @@ document:
 - On most Android 10 and 11 phones, the size of what a walkie-talkie call sent changed with your voice, so
   someone listening in on the radio, or a relay carrying it, could tell speech from silence. The size now
   stays the same.
+- When the other phone turned down a file or a Knit update at once, because it was full or busy with another
+  transfer, your chat could say the transfer was interrupted. It now says they declined, or that they're
+  already transferring a file.
 
 ## [2.14.0](https://github.com/getknit/knit/releases/tag/v2.14.0) — 2026-12-10T06:16:34Z
 

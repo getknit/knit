@@ -11,11 +11,14 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -156,11 +159,16 @@ class TransferAppUpdateTest {
     private fun side(
         name: String,
         app: FakeAppUpdate?,
+        offeredRow: OfferedRowGate? = null,
     ): Side {
         val log = SideLog(name)
         val rows = Collections.synchronizedList(mutableListOf<MessageEntity>())
         val messages = mockk<MessageRepository>()
-        coEvery { messages.save(any()) } answers { rows += firstArg<MessageEntity>() }
+        coEvery { messages.save(any()) } coAnswers {
+            val row = firstArg<MessageEntity>()
+            offeredRow?.pass(row)
+            rows += row
+        }
         every { messages.observeMessage(any()) } answers {
             val rowId = firstArg<String>()
             flowOf(synchronized(rows) { rows.lastOrNull { it.id == rowId } })
@@ -189,8 +197,9 @@ class TransferAppUpdateTest {
     private fun pair(
         alice: FakeAppUpdate = FakeAppUpdate(apk, VERSION),
         bob: FakeAppUpdate? = FakeAppUpdate(apk, VERSION),
+        aliceOfferedRow: OfferedRowGate? = null,
     ): Pair<Side, Side> {
-        val a = side("alice", alice)
+        val a = side("alice", alice, aliceOfferedRow)
         val b = side("bob", bob)
         a.signals.peer = b.manager
         b.signals.peer = a.manager
@@ -328,6 +337,33 @@ class TransferAppUpdateTest {
             assertEquals(TransferPayload.REASON_NO_SPACE, a.record(id)!!.reason)
             assertEquals(TransferPhase.Declined, b.record(id)!!.phase)
             assertTrue(b.app.sinks.isEmpty())
+        }
+
+    @Test
+    fun aDeclineThatLandsWhileTheSendersOwnOfferedRowIsStillBeingWrittenEndsItsCard() =
+        runBlocking {
+            // #410: Bob's own accept answers within milliseconds, so his decline can beat Alice's write of her Offered row.
+            // Written after it, that row left her card on an offer nobody holds any more: "interrupted", for good.
+            val row = OfferedRowGate()
+            val (a, b) = pair(aliceOfferedRow = row)
+            b.app!!.asks += Triple("alice", requestId, VERSION)
+            b.files.free = 0L
+            // Bob's decline is kept back here and handed to Alice by the test, once her row is held.
+            b.signals.peer = null
+            val offering = async { offer(a) }
+            await("alice's offered row is held") { row.holding }
+            await("bob declines") { b.signals.sent.any { it.phase == TransferPayload.PHASE_DECLINE } }
+            val decline = b.signals.sent.single { it.phase == TransferPayload.PHASE_DECLINE }
+            // Undispatched: when launch returns, the decline has run as far as it can with the row still held. It is either
+            // recorded already (the bug) or waiting its turn behind that row.
+            val answer = launch(start = CoroutineStart.UNDISPATCHED) { a.manager.onSignal("bob", decline, clock()) }
+            row.open()
+            await("the offer and its answer are through") { offering.isCompleted && answer.isCompleted }
+            val record = a.record(offering.await())!!
+            assertEquals(TransferPhase.Declined, record.phase)
+            assertEquals(TransferPayload.REASON_NO_SPACE, record.reason)
+            val phases = synchronized(a.rows) { a.rows.mapNotNull { TransferRecord.decode(it.body)?.phase } }
+            assertEquals(listOf(TransferPhase.Offered, TransferPhase.Declined), phases)
         }
 
     @Test
