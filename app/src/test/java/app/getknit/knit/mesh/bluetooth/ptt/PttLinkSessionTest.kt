@@ -1,14 +1,18 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
 import app.getknit.knit.mesh.bluetooth.BleSlotReserve
+import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.ptt.PttButtonEvent
 import app.getknit.knit.ptt.PttDeviceRef
 import app.getknit.knit.ptt.PttLinkState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -110,9 +114,25 @@ class PttLinkSessionTest {
         var closes = 0
         var lowPowers = 0
 
+        /** What [lowPower] answers: false is the stack refusing the ask. */
+        var accepts = true
+
+        /** The times each low-power ask was made at. */
+        val asksAt = mutableListOf<Long>()
+        var now: () -> Long = { 0L }
+        private val settled = Channel<LinkParams>(Channel.CONFLATED)
+
+        override val linkParams: Flow<LinkParams> = settled.receiveAsFlow()
+
+        /** The stack reports the link settled on [params] (the binder thread's `onConnectionUpdated`). */
+        fun settle(params: LinkParams) {
+            settled.trySend(params)
+        }
+
         override fun lowPower(): Boolean {
             lowPowers++
-            return true
+            asksAt += now()
+            return accepts
         }
 
         override fun close() {
@@ -155,10 +175,16 @@ class PttLinkSessionTest {
     private fun onlyRequest(): PttDialRequest = dialer.dials.single().request
 
     /** Answers the newest dial as a subscribed link, the puck's own items first. */
-    private fun TestScope.open(vararg items: PttLinkItem): FakeLink {
+    private fun TestScope.open(vararg items: PttLinkItem): FakeLink = open(FakeLink(), *items)
+
+    /** As [open], over a [link] the test made first (to settle parameters on it before the session reads them). */
+    private fun TestScope.open(
+        link: FakeLink,
+        vararg items: PttLinkItem,
+    ): FakeLink {
         val d = dialer.dials.last()
         d.onConnected()
-        val link = FakeLink()
+        link.now = { testScheduler.currentTime }
         items.forEach { d.inbox.trySend(it) }
         d.answer.complete(PttDialEnd.Opened(link, "hm10", battery = 53))
         runCurrent()
@@ -210,6 +236,143 @@ class PttLinkSessionTest {
             advanceTimeBy(PttLinkPolicy.PRIORITY_REASK_MS + 1)
             runCurrent()
             assertEquals(1, link.lowPowers)
+        }
+
+    // The BS-PTT's own request on the P9, and LOW_POWER as the P9 (Android 17) reads it (2026-12-22).
+    private val puckParams = LinkParams(intervalUs = 90_000, latency = 19, timeoutMs = 6_000)
+    private val lowPowerParams = LinkParams(intervalUs = 120_000, latency = 7, timeoutMs = 5_000)
+
+    /** Opens a link and runs it past the timed re-ask, so every later ask is the sparse-parameter one. */
+    private fun TestScope.openPastTimedReask(link: FakeLink = FakeLink()): FakeLink {
+        open(link, PttLinkItem.Subscribed(1L))
+        link.settle(lowPowerParams)
+        advanceTimeBy(PttLinkPolicy.PRIORITY_REASK_MS + 1)
+        runCurrent()
+        assertEquals("the timed re-ask", 1, link.lowPowers)
+        return link
+    }
+
+    @Test
+    fun theLinkSettlingOnThePucksSparseParametersAsksForLowPowerAgainOnceTheyStand() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = openPastTimedReask()
+            // The puck's request lands after ours (link A, 2026-12-22 02:30:36): today nothing asks again.
+            link.settle(puckParams)
+            val landedAt = testScheduler.currentTime
+            advanceTimeBy(PttLinkPolicy.PARAMS_SETTLE_MS - 100)
+            runCurrent()
+            assertEquals("not before the parameters have stood", 1, link.lowPowers)
+            advanceTimeBy(PttLinkPolicy.PARAMS_SETTLE_MS)
+            runCurrent()
+            assertEquals(2, link.lowPowers)
+            assertTrue(link.asksAt.last() >= landedAt + PttLinkPolicy.PARAMS_SETTLE_MS)
+            // Ours lands: nothing more, however long the link lives.
+            link.settle(lowPowerParams)
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(2, link.lowPowers)
+        }
+
+    @Test
+    fun aFitUpdateInsideTheSettleCancelsTheAsk() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = openPastTimedReask()
+            // Link B: the puck's landed first, and the ask queued behind it landed 5 s later.
+            link.settle(puckParams)
+            advanceTimeBy(5_000L)
+            link.settle(lowPowerParams)
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(1, link.lowPowers)
+        }
+
+    @Test
+    fun aPuckThatRequestsItsOwnAfterEveryAskIsAskedABoundedNumberOfTimes() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = openPastTimedReask()
+            link.settle(puckParams)
+            repeat(10) {
+                advanceTimeBy(PttLinkPolicy.PARAMS_SETTLE_MS + 1)
+                runCurrent()
+                // Each ask lands, and the puck's own request follows it at once.
+                link.settle(lowPowerParams)
+                runCurrent()
+                link.settle(puckParams)
+                runCurrent()
+            }
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(1 + PttLinkPolicy.PARAMS_MAX_ASKS, link.lowPowers)
+            assertEquals(PttLinkState.CONNECTED, s.state.value)
+        }
+
+    @Test
+    fun anAskTheStackRefusesOrNeverAnswersIsMadeAgainWithinTheBound() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = openPastTimedReask()
+            link.accepts = false
+            link.settle(puckParams)
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(1 + PttLinkPolicy.PARAMS_MAX_ASKS, link.lowPowers)
+            val gaps = link.asksAt.drop(1).zipWithNext { a, b -> b - a }
+            assertTrue("each a settle apart: $gaps", gaps.all { it >= PttLinkPolicy.PARAMS_SETTLE_MS })
+        }
+
+    @Test
+    fun parametersSettledBeforeTheLinkWasUpAreActedOn() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = FakeLink()
+            link.settle(puckParams) // during the setup, before the session reads the link
+            open(link, PttLinkItem.Subscribed(1L))
+            advanceTimeBy(PttLinkPolicy.PARAMS_SETTLE_MS + 1)
+            runCurrent()
+            assertEquals("the timed re-ask, and one against the sparse parameters", 2, link.lowPowers)
+        }
+
+    @Test
+    fun aStackThatNeverReportsParametersKeepsTheTimedReaskAlone() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = open(PttLinkItem.Subscribed(1L))
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(1, link.lowPowers)
+        }
+
+    @Test
+    fun noAskOnALinkThatEnded() =
+        runTest {
+            val (s, _) = session()
+            s.arm(puck)
+            runCurrent()
+            val link = openPastTimedReask()
+            link.settle(puckParams)
+            advanceTimeBy(1_000L)
+            answerDisconnect()
+            runCurrent()
+            link.settle(puckParams) // a late callback from the client the session let go
+            advanceTimeBy(30 * 60_000L)
+            runCurrent()
+            assertEquals(1, link.lowPowers)
+            assertEquals(1, link.closes)
         }
 
     @Test

@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -51,8 +52,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * the wait for the next registration short. The slot goes back on a disarm, a re-arm and every terminal end.
  *
  * **Clocks.** [clock] is `elapsedRealtime`, which every event carries; the session's own waits (a failure's backoff, the
- * second low-power ask, the background registration's re-assert, the scan's pacing) run on [ElapsedWait] over it. A
- * direct connect's wait is `BoardGatt`'s, which stretches, bounded by the stack's own 30 s connect timeout.
+ * second low-power ask, the settle before a low-power ask against sparse parameters, the background registration's
+ * re-assert, the scan's pacing) run on [ElapsedWait] over it. A direct connect's wait is `BoardGatt`'s, which stretches,
+ * bounded by the stack's own 30 s connect timeout.
  */
 internal class PttLinkSession(
     private val dialer: PttDialer,
@@ -632,6 +634,7 @@ internal class PttLinkSession(
                         elapsedWait.sleep(PttLinkPolicy.PRIORITY_REASK_MS)
                         log("ptt $who low-power re-ask requested=${opened.link.lowPower()}")
                     }
+                val params = launch { holdParams(opened.link) }
                 try {
                     val bounced =
                         select {
@@ -644,9 +647,36 @@ internal class PttLinkSession(
                     if (bounced) Outcome.Bounced else Outcome.LinkEnded
                 } finally {
                     reask.cancel()
+                    params.cancel()
                     opened.link.close()
                 }
             }
+
+        /**
+         * Asks for LOW_POWER again when the link settles on parameters too sparse to survive idle
+         * ([PttLinkPolicy.paramsTooSparse]). The puck's own land about 5–10 s after the link is up, which races the timed
+         * re-ask above, and the host applies whichever came last: on the P9 the puck's won three links of five, and two of
+         * those dropped (`0x08`) about 3 min later with nobody touching the puck (the third's log ended first). Each ask
+         * waits for sparse parameters to have stood [PttLinkPolicy.PARAMS_SETTLE_MS]: a newer update restarts the wait and
+         * a fit one ends it. An ask refused, or taken with no update after it, is followed by another after the same wait.
+         * One link makes at most [PttLinkPolicy.PARAMS_MAX_ASKS], whatever became of them, then lives with what it has. A
+         * stack that never reports an update leaves this silent, and the timed re-ask the only one.
+         */
+        private suspend fun holdParams(link: PttOpenLink) {
+            var asks = 0
+            var gaveUp = false
+            link.linkParams.collectLatest { p ->
+                if (!PttLinkPolicy.paramsTooSparse(p)) return@collectLatest
+                while (asks < PttLinkPolicy.PARAMS_MAX_ASKS) {
+                    elapsedWait.sleep(PttLinkPolicy.PARAMS_SETTLE_MS)
+                    asks++
+                    log("ptt $who conn params sparse: low-power ask $asks/${PttLinkPolicy.PARAMS_MAX_ASKS} requested=${link.lowPower()}")
+                }
+                elapsedWait.sleep(PttLinkPolicy.PARAMS_SETTLE_MS)
+                if (!gaveUp) log("ptt $who conn params still sparse after $asks asks: kept")
+                gaveUp = true
+            }
+        }
 
         /** Completes when the adapter goes off, or a `STATE_ON` edge passes [edge]: every handle is stale either way. */
         private fun CoroutineScope.adapterChange(edge: Long): Deferred<Unit> =

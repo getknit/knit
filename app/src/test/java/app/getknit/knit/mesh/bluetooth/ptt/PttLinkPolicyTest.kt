@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.ptt.PttLinkPolicy.Step
 import app.getknit.knit.ptt.PttButtonEvent
 import app.getknit.knit.ptt.PttLinkState
@@ -24,6 +25,32 @@ class PttLinkPolicyTest {
         fast: Int = 0,
         drops: Int = 0,
     ) = PttLinkPolicy.after(end, mode, elapsedMs, failures, absent, fast, drops)
+
+    @Test
+    fun sparseParametersAreJudgedOnListensPerTimeoutNotOneLatency() {
+        fun sparse(
+            intervalUs: Int,
+            latency: Int,
+            timeoutMs: Int,
+        ) = PttLinkPolicy.paramsTooSparse(LinkParams(intervalUs, latency, timeoutMs))
+        // The BS-PTT's own requests on the P9, which dropped idle links (2026-12-15 17:06, 2026-12-22 02:30).
+        assertTrue(sparse(90_000, 19, 6_000))
+        assertTrue(sparse(97_500, 19, 6_000))
+        // LOW_POWER as the P9 (Android 17) reads it, across its 100–125 ms range, and with an older stack's latency 2.
+        assertFalse(sparse(120_000, 7, 5_000))
+        assertFalse(sparse(123_750, 7, 5_000))
+        assertFalse(sparse(125_000, 7, 5_000))
+        assertFalse(sparse(125_000, 2, 5_000))
+        // The same latency 19 with room under its timeout is kept; latency 0 with too little is not.
+        assertFalse(sparse(30_000, 19, 6_000))
+        assertTrue(sparse(1_000_000, 0, 3_000))
+        // The edge: exactly PARAMS_MIN_LISTENS listens in a timeout is enough.
+        assertFalse(sparse(125_000, 9, 5_000))
+        assertTrue(sparse(125_000, 9, 4_990))
+        // Numbers a stack should never report are not a reason to ask.
+        assertFalse(sparse(0, 0, 5_000))
+        assertFalse(sparse(120_000, 7, 0))
+    }
 
     @Test
     fun aDropMovesNoOtherStreakAndWaitsLongerPerDropInItsRun() {

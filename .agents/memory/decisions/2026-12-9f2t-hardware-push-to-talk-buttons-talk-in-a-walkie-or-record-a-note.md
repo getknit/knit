@@ -182,3 +182,36 @@ press brings the button back. The aim is that this next one connects.
 *Rejected:* giving a link up at arming, which costs the mesh a link on every phone with room to spare. *Rejected:* returning
 the slot once the button has linked: a puck drops its link whenever it sleeps, and would meet a full table at the next
 press. *Left for later:* the LoRa boards meet the same fault, and their dials do not watch for it yet.
+
+## Amendment (2026-12-22): the puck's own connection parameters
+
+**The fault.** On the P9 (Android 17) an armed BS-PTT lost its idle link with `0x08` (supervision timeout) about 3 min after
+linking, nobody touching it, at -59 to -69 dBm. The controller's quality reports said "approaching LSTO" for that link four
+times first, but a link that held got one too, so the oracle is the loss itself. Afterwards the puck slept, and only a long
+press woke it. The link had settled on 90 ms, latency 19, 6 s: the puck's own request, which landed 5.6–10.4 s after the
+link came up. The host keeps one set of wanted parameters per link and sends a second update only once the first completes,
+so whichever ask came last is applied. Our second LOW_POWER ask, 4 s after the link came up, races the puck's, which lands
+last when it arrives while ours is in flight. In five links on 2026-12-15 and 2026-12-22 the puck's came last three times.
+Two of those links dropped about 3 min later, and the third's log ended first. Ours came last twice, and both links held for
+14 and 25 min.
+
+**The decision.** The link's settled parameters go to the session. A successful `onConnectionUpdated` only, since a failed
+update's numbers are not the link's (2026-09.dqvb). When they give the puck fewer than 4 listens in one supervision timeout,
+the session asks for LOW_POWER again. A listen comes every interval × (latency + 1). The puck's request gives 3.1–3.3,
+LOW_POWER gives 5.0–5.2 on the P9, and an older stack's latency 2 gives more. The test is that margin, never one latency
+or interval, so it holds for another puck or another Android version. An ask waits until sparse parameters have stood 8 s
+on the elapsed clock. A newer update restarts the wait, and a fit one ends it, because an ask queued behind the puck's lands
+on its own 5–5.6 s later. An ask the stack refuses, or one that brings no update, is followed by another after the same
+wait. One link makes at most 3 asks, whatever became of them, then logs `still sparse … kept` and keeps those parameters.
+A stack that never reports an update leaves only the timed ask, as before.
+
+- **What it costs.** A puck that keeps LOW_POWER listens about once a second instead of about every 1.8 s, so its idle radio
+  costs about twice what its own request would. The links that held already paid this. Each ask is one link-layer
+  procedure, and a link makes at most 3.
+- **A press is not slower.** Latency lets the peripheral skip events with nothing to send, not hold back a notify.
+
+*Rejected:* moving the timed ask later, to land after the puck's. That would rest on one puck's timing. *Rejected:* fighting
+until ours sticks. A puck that asks again after every update would keep both radios busy for the link's life. *Unproven:*
+that the 8 s settle ends on time on a phone with nothing else to wake its CPU (`ElapsedWait` never wakes one). A late ask is
+no worse than none. *Unproven:* that the 3 min drops come from the margin and not from the puck's firmware. Two drops in
+three sparse links, and none in two at LOW_POWER, is a small sample. The device trial decides.

@@ -1,7 +1,9 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.ptt.PttDeviceRef
 import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /*
@@ -62,6 +64,13 @@ internal sealed interface PttLinkItem {
 internal interface PttOpenLink {
     /** Asks for the low-power connection priority; false when the stack refused the ask. */
     fun lowPower(): Boolean
+
+    /**
+     * The parameters the link settled on: each successful update the stack reported since the connect,
+     * conflated to the latest, so one that came before the session looked is still there. A failed update (`0x2A`) is
+     * not one: its numbers are not the link's. Silent where the hidden `onConnectionUpdated` never fires.
+     */
+    val linkParams: Flow<LinkParams>
 
     /** Disconnects and unregisters the client. Idempotent. */
     fun close()

@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
 import app.getknit.knit.mesh.bluetooth.AclDropWatch
+import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.meshcore.NusLinkPolicy
 import app.getknit.knit.ptt.PttButtonEvent
 import app.getknit.knit.ptt.PttLinkState
@@ -93,6 +94,29 @@ internal object PttLinkPolicy {
      */
     const val PRIORITY_REASK_MS = 4_000L
 
+    /**
+     * The fewest times a puck must listen within one supervision timeout for its idle link to be kept as it is
+     * ([paramsTooSparse]). The spec's floor is 2 and Apple's accessory guidelines ask for 3. On the P9 (Android 17) with the
+     * BS-PTT, idle links on the puck's own request (90–97 ms, latency 19, 6 s: 3.1–3.3 listens) dropped with `0x08` about
+     * 3 min in, both of the two whose logs ran that long, and two on LOW_POWER (100–125 ms, latency 7, 5 s: 5.0–5.2) held
+     * for 14 and 25 min (2026-12-15, 2026-12-22). Sized between the two, not on one latency value.
+     */
+    const val PARAMS_MIN_LISTENS = 4
+
+    /**
+     * How long sparse parameters must stand before the low-power ask is made again. The host keeps one set of wanted
+     * parameters per link and holds a second update until the first completes, so the last ask wins: an ask of ours that
+     * was queued behind the puck's request lands on its own 5–5.6 s after it (2026-12-15 14:11, 2026-12-22 02:36). Waiting
+     * past that spares an ask, and a link that dropped did so minutes later.
+     */
+    const val PARAMS_SETTLE_MS = 8_000L
+
+    /**
+     * The most low-power asks one link makes against sparse parameters. A puck that requests its own again after every ask
+     * is left with them after this many: the two never fight for the link's life.
+     */
+    const val PARAMS_MAX_ASKS = 3
+
     /** Insufficient authentication (5), insufficient encryption (15), `GATT_AUTH_FAIL` (137), as MeshCore reads them. */
     val AUTH_STATUSES: Set<Int> = NusLinkPolicy.AUTH_STATUSES
 
@@ -122,6 +146,7 @@ internal object PttLinkPolicy {
     private const val HEX = 16
     private const val RANDOM_KIND_SHIFT = 6
     private const val STATIC_RANDOM = 0b11
+    private const val US_PER_MS = 1_000L
 
     /** What the session does after a dial that did not open. */
     sealed interface Step {
@@ -258,6 +283,18 @@ internal object PttLinkPolicy {
         end: PttDialEnd,
         elapsedMs: Long,
     ): Boolean = end == PttDialEnd.TimedOut || (end is PttDialEnd.Refused && elapsedMs >= INSTANT_REFUSAL_MS)
+
+    /**
+     * Whether an idle link on [params] gives the puck too few chances to be heard before the supervision timeout: fewer
+     * than [PARAMS_MIN_LISTENS] listens (one every interval × (latency + 1)) in one timeout. Judged on that margin, not on
+     * a latency or an interval alone, so it holds for a puck or an Android version that reads other numbers. A press is
+     * not slowed by latency (a peripheral with data may send at any event), so only the link's survival is at stake.
+     */
+    fun paramsTooSparse(params: LinkParams): Boolean {
+        val listenUs = params.intervalUs.toLong() * (params.latency.toLong() + 1)
+        if (listenUs <= 0 || params.timeoutMs <= 0) return false
+        return params.timeoutMs.toLong() * US_PER_MS < listenUs * PARAMS_MIN_LISTENS
+    }
 
     /** The subscribe's failure [status] means the puck wants pairing. */
     fun needsPairing(status: Int): Boolean = status in AUTH_STATUSES

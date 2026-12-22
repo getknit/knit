@@ -25,8 +25,11 @@ import app.getknit.knit.mesh.power.ElapsedWait
 import app.getknit.knit.ptt.PttDeviceRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -68,7 +71,9 @@ private const val TAG = "PttButton"
  * - **The binder thread only decodes and `trySend`s** into the session's unlimited inbox: every notify, the state read's
  *   value (through [BoardGatt.Route.onRead], so it is ordered against the notifies) and the disconnect.
  * - **Low power.** `CONNECTION_PRIORITY_LOW_POWER` (100–125 ms interval) is asked after setup and again by the session
- *   a few seconds later: a press waits at most about one interval, and the coin cell is spared.
+ *   a few seconds later: a press waits at most about one interval, and the coin cell is spared. Every settled update is
+ *   handed to the session ([PttOpenLink.linkParams]), which asks again, a few times at most, when the puck's own request
+ *   left the link too sparse to survive idle (ADR 2026-12.9f2t, the 2026-12-22 amendment).
  * - **The address type.** On API 33+ a known public or random type is dialled with `getRemoteLeDevice`, so the stack
  *   never guesses public for a puck it has not scanned this adapter session.
  * - **Bonds.** Nothing here bonds. A puck armed bonded must still be bonded at every connect, else it is
@@ -370,6 +375,11 @@ internal class PttButtonGatt(
         @Volatile
         var profile: PttProfile? = null
 
+        // Conflated: only the latest settled parameters matter, and one that lands before the session reads is kept.
+        private val settled = Channel<LinkParams>(Channel.CONFLATED)
+
+        override val linkParams: Flow<LinkParams> = settled.receiveAsFlow()
+
         fun subscribed() {
             inbox.trySend(PttLinkItem.Subscribed(clock()))
         }
@@ -397,7 +407,10 @@ internal class PttButtonGatt(
             if (characteristic == p.button) inbox.trySend(PttLinkItem.StateRead(p.decode(value), clock()))
         }
 
-        // The settled interval, for the trial: LOW_POWER should read 100–125 ms with latency 2.
+        // The settled parameters, logged for the trial and handed to the session, which asks for LOW_POWER again when the
+        // puck's own request left them too sparse (PttLinkPolicy.paramsTooSparse). LOW_POWER reads 100–125 ms and a 5 s
+        // timeout on the P9 (Android 17) with latency 7; older stacks ask a lower latency. A failed update's numbers are
+        // not the link's (dqvb), so only a successful one is handed on.
         override fun onLinkParams(
             params: LinkParams,
             ok: Boolean,
@@ -406,6 +419,7 @@ internal class PttButtonGatt(
             val interval = params.intervalUs / US_PER_MS
             val line = "ptt conn params interval=${interval}ms latency=${params.latency} timeout=${params.timeoutMs}ms"
             Log.i(TAG, "$line ok=$ok status=$status")
+            if (ok) settled.trySend(params)
         }
 
         override fun onDisconnected(status: Int) {

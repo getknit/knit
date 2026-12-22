@@ -531,6 +531,12 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   into one unlimited channel per dial (the state read through `Route.onRead`, the disconnect too); `PttEventOrder` holds
   what came before the subscribe until `LinkUp`, and adds a read's `Down` only when nothing said down. No MTU exchange;
   every setup op bounded; `ptt-dial` held for connect and setup only; LOW_POWER asked after setup and again 4 s later.
+  The puck's own parameters land about 5–10 s after the link comes up, and last when its request arrives while our timed
+  re-ask is in flight (the host applies the last ask), so the settled
+  ones (`PttOpenLink.linkParams`, a successful `onConnectionUpdated` only) that give the puck fewer than 4 listens per
+  supervision timeout (`PttLinkPolicy.paramsTooSparse`: interval × (latency + 1) against the timeout, never one latency)
+  get LOW_POWER asked again once they have stood 8 s on the elapsed clock, at most 3 times a link, refused or silent asks
+  included, then `ptt … conn params still sparse after 3 asks: kept` (ADR 2026-12.9f2t, the 2026-12-22 amendment).
   `disarm` closes every client synchronously and drops what an earlier arm queued (generations). An armed puck holds one
   of the host's 8 LE connections while it is linked, beside the mesh's links. Nothing reserves it until the stack drops
   the puck for want of one; the mesh then gives up a link and keeps that slot until the disarm (the next entry). Logcat tag `PttButton`,
