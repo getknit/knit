@@ -1,0 +1,19 @@
+Edit what you sent, share photo albums, draw on photos and pick your colors
+
+You can now edit a message you sent in a chat or group, up to ten times within a day. The new words
+replace the old ones on both phones, marked Edited, and someone on an older Knit gets the edit as a reply
+quoting the original. Pick up to ten photos at once and they go as one album, shown as a grid. Before a
+photo goes, tap its pencil to draw on it, add emoji or text, hide part of it with a box, crop it or turn
+it.
+
+Settings has a new Theme and colors screen: four accent colors besides Coral, pure black in dark mode, a
+message text size and a faint pattern behind your chats. You can give a contact a nickname and a photo
+that stay on your phone. An app that offers stickers can add a pack to Knit once you agree. MeshCore
+replies that quote another post show the quote in a card. When a relay carries group calls only for
+supporters, the call screen says so if nobody in the call has Knit Anywhere. Post-quantum encryption for
+private messages is built in, and a future release turns it on. Photos in a chat now always show whole.
+
+Fixed: a crash on some Android 14 phones when swiping back, Knit stopping other Bluetooth apps from
+connecting on Android 10, freezes when closing a video or a voice note, a chat opening twice after a
+double tap, a sent message's words left in the message box, walkie-talkie data whose size followed your
+voice on Android 10 and 11, and a declined file transfer shown as interrupted.
