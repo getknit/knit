@@ -31,7 +31,7 @@ import app.getknit.knit.ui.followSecureScreens
 import app.getknit.knit.ui.relay.RelayInviteInbox
 import app.getknit.knit.ui.relay.relayInviteFrom
 import app.getknit.knit.ui.share.ShareInbox
-import app.getknit.knit.ui.share.SharedContent
+import app.getknit.knit.ui.share.sharedContentFrom
 import app.getknit.knit.ui.signout.SignOut
 import app.getknit.knit.ui.theme.KnitTheme
 import app.getknit.knit.ui.theme.ThemePreferences
@@ -258,32 +258,9 @@ class MainActivity : ComponentActivity() {
         request.route?.let { routeInbox.offer(it) }
     }
 
-    /** Parse an ACTION_SEND intent into the [ShareInbox]. Other intents (incl. the launcher) are ignored. */
+    /** Stage what a SEND shares ([sharedContentFrom]) into the [ShareInbox]. Other intents (incl. the launcher) are ignored. */
     private fun handleShareIntent(request: LaunchRequest) {
-        if (request.action != Intent.ACTION_SEND) return
-        val text = request.text
-        // A shared text that IS a contact link or a relay invite is an import, not a message draft — the
-        // Android-idiomatic route for a link on 12+, where an unverified https link opens in the browser
-        // rather than here.
-        if (contactLinkFrom(request.action, null, text) != null || relayInviteFrom(request.action, null, text) != null) return
-        // EXTRA_STREAM is read-granted for any stream our filters accept, which since ADR 2026-09.qq2r is
-        // any type at all. It is also whatever the sender wrote: a file:// path or a URI on our own provider
-        // would be read with Knit's permissions, so it is carried here unread and the chat refuses one through
-        // OutsideUris before anything opens it (#284, ADR 2026-11.vdx4).
-        // The split is by *destination*, not by grant: an image can be attached in any
-        // thread, while a file is offered only in DMs and groups, so the two ride separate fields and the
-        // chat screen says so when it cannot take one. A video rides the image field: like a picture it is re-encoded
-        // and can go to any thread, the Nearby room included (ADR 2026-10.hmfe).
-        val stream = request.stream
-        val isImage = request.type?.let { it.startsWith("image/") || it.startsWith("video/") } == true
-        shareInbox.offer(
-            SharedContent(
-                text = text,
-                imageUri = stream?.takeIf { isImage },
-                fileUri = stream?.takeIf { !isImage },
-                imageType = request.type?.takeIf { isImage && stream != null },
-            ),
-        )
+        sharedContentFrom(request)?.let(shareInbox::offer)
     }
 
     companion object {

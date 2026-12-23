@@ -291,7 +291,9 @@ lines.
   deserializes it, such as the stream's `Uri`) in the process the mesh runs in. `LaunchRequest.read` is the one read, at the top of `onCreate` and of
   `onNewIntent`. It reads only the keys Knit uses, never the whole bundle. A throw is a plain launch, with the extras
   dropped from the intent, because `Activity.finish()` and Navigation read the intent later outside any catch. A new
-  extra goes into `LaunchRequest`, never a `get*Extra` in the activity. Tests: `LaunchRequestTest`,
+  extra goes into `LaunchRequest`, never a `get*Extra` in the activity. What a share becomes (which field its stream
+  rides, and that a contact link or relay invite is no draft) is `sharedContentFrom`'s, beside `ShareInbox`; it never
+  judges or opens the stream's URI. Tests: `LaunchRequestTest`, `SharedContentFromTest`,
   `UnreadableExtrasInstrumentedTest` (a real unreadable bundle through `system_server`).
 - **When touching `data/ImageStrip` or `AttachmentStore.passThrough`:** READ ADR 2026-10.unqn — a picture already
   bounded, upright and no sharper than the q85 re-encode goes out as its own bytes with the metadata stripped, so the

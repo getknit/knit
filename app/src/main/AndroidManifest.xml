@@ -127,7 +127,7 @@
                  when running. */* was added with arbitrary-file attachments (ADR 2026-09.qq2r) — it is the
                  same inbound-READ exposure the image filter already carried, not the inbound-WRITABLE
                  FileProvider path ADR 029 declined; a shared file is only sendable in a DM or group, which
-                 MainActivity.handleShareIntent and ChatScreen enforce between them. -->
+                 sharedContentFrom (ui/share/ShareInbox.kt) and ChatScreen enforce between them. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
 
