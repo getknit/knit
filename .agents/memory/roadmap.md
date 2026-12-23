@@ -6,10 +6,10 @@ doc). **Don't start a deferred item without explicit direction.**
 
 ## Already shipped (was deferred)
 
-- **Photo editor BUILT** (2026-12-12, ADR 2026-12.aubq, GitHub #25; behind `BuildConfig.IMAGE_EDITOR`, on in debug and
-  off in release until its device trial). A staged photo, single or album tile, opens in an editor from its staged
+- **Photo editor SHIPPED** in 2.15.0 (2026-12-12, ADR 2026-12.aubq, GitHub #25; `BuildConfig.IMAGE_EDITOR`, on in every
+  build since the ADR's 2026-12-23 amendment). A staged photo, single or album tile, opens in an editor from its staged
   bytes: marker, emoji, text, opaque box, crop, quarter turn, undo and redo, Done to replace it and "Save a copy" to the
-  gallery. **Still owed:** the device trial, then the release flip and its changelog line. **Deferred from it:**
+  gallery. **Still owed:** a recorded device trial of the editor. **Deferred from it:**
   editing GIFs, animated WebP, stickers and videos; editing a photo offered over Wi-Fi Direct; multi-line text; the
   knit-ios parity (no wire change, so not a paired change).
 
@@ -193,10 +193,10 @@ doc). **Don't start a deferred item without explicit direction.**
   on Android behind a build flag, off in release.
 
 - **Sticker packs from other apps, and what comes after the import** (2026-12-02, ADR 2026-12.xhy9). The import
-  is built, behind `-PstickerPacks` (on in debug, off in a shipped artifact); the Knit Kins ship from a separate,
+  shipped in 2.15.0, behind `-PstickerPacks` (on in every build); the Knit Kins ship from a separate,
   private gallery app.
-  - **On in a shipped artifact:** the emulator trials passed on 2026-12-03 (the ADR lists them); still owed are a
-    send between two lab phones over the radios, an ADR amendment and a `CHANGELOG.md` entry.
+  - **On in a shipped artifact since 2.15.0:** the emulator trials passed on 2026-12-03 (the ADR lists them); a send
+    between two lab phones over the radios is still not recorded.
   - **A "Find sticker packs" link in the Play bundle only** (`bundleRequested`), once the gallery is on Play. Never in
     the universal APK: F-Droid's `NonFreeAdd`.
   - **Paid packs** as Play in-app products in the gallery; ADR 2026-10.fm8z needs a line that sold packs are not

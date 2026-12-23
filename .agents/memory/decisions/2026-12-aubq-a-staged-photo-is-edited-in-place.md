@@ -8,7 +8,8 @@ topics: [attachments, ui, privacy]
 
 # ADR 2026-12.aubq — A staged photo is edited in place, from its staged bytes
 
-Status: Accepted (2026-12-12; behind `BuildConfig.IMAGE_EDITOR`, on in debug, off in release until its device trial)
+Status: Accepted (2026-12-12; behind `BuildConfig.IMAGE_EDITOR`, on in every build from 2.15.0, the 2026-12-23
+amendment)
 
 **What was observed.** GitHub #25 asked for a simple image editor when sending a photo: emoji, a marker, a crop, undo and
 redo, and a way to keep the edit. People edited in another app first and shared the result in. The maintainer chose the
@@ -52,3 +53,10 @@ would let the sent photo differ from the one approved. Every entry point asks `B
 drops `edit/` and `ui/edit/` from a release with the flag off (checked against the release mapping, 2026-12-12). The
 guards: `ImageEditTest`, `EditGeometryTest`, `EditRenderTest` (a box leaves nothing of what it covers, through the
 encode), `PhotoEditorTest`, `PhotoEditorScreenContentTest`, and `ChatViewModelTest`'s photo editor block (`theUneditedPhotoCannotBeSentWhileItsEditIsPutInPlace` holds the ingest open).
+
+## Amendment 2026-12-23: the editor ships in 2.15.0
+
+2.15.0-alpha.1 and 2.15.0 carried the editor through `gradle.properties`, at the maintainer's call; no separate device
+trial of the editor is recorded here. The maintainer asked for it on for good, so `imageEditor` now defaults to true in
+every build type in `app/build.gradle.kts`, where F-Droid's -P-free rebuild reads it, and R8 keeps `edit/` and
+`ui/edit/` in a release. The slim APK keeps it, as 2.15.0's did. `-PimageEditor=false` still turns it off.

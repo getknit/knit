@@ -8,7 +8,7 @@ topics: [attachments, ui, distribution]
 
 # ADR 2026-12.xhy9 — Sticker packs come from other apps through a consented import
 
-Status: Accepted (2026-12-02)
+Status: Accepted (2026-12-02; on in every build from 2.15.0, the 2026-12-23 amendment)
 
 **What was observed.** Knit has stickers (ADR 2026-11.rk6d), but the tray only holds stickers that already came
 through a chat, so a new install has an empty tray. The maintainer wanted the Knit Kins, Knit's mascots, as a pack.
@@ -131,3 +131,11 @@ The device trials ran on emulators on 2026-12-03, with a test caller beside Knit
   hash, and resent under the first send's identity.
 
 Owed before the flag is on in a shipped artifact: the same send between two lab phones over the radios.
+
+## Amendment 2026-12-23: the import ships in 2.15.0
+
+2.15.0-alpha.1 and 2.15.0 carried the import through `gradle.properties`, at the maintainer's call; the send between two
+lab phones owed above is not recorded here. The maintainer asked for it on for good, so `stickerPacks` now defaults to
+true in every build type in `app/build.gradle.kts`, where F-Droid's -P-free rebuild reads it. A release's manifest
+therefore carries the exported import activity (`src/stickerPacks/AndroidManifest.xml`), as 2.15.0's did; the slim
+APK keeps it too. `-PstickerPacks=false` still leaves the activity out.

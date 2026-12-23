@@ -299,25 +299,26 @@ val groupMeshCallsInRelease = (groupMeshCalls ?: true) && meshCallsInRelease
 val groupLane = (project.findProperty("groupLane") as? String)?.toBoolean()
 val groupLaneInDebug = (groupLane ?: true) && groupMeshCallsInDebug
 val groupLaneInRelease = (groupLane ?: true) && groupMeshCallsInRelease
-// Editing a sent message (ADR 2026-12.awwd): the Edit action in a DM or group. ON in debug, OFF in release until its
-// device trial passes, overridable with `-PmessageEdits=true|false`. Receiving an edit is never gated: a release build
-// applies edits before it can send them. No library; the defaults live in source for F-Droid's -P-free rebuild.
+// Editing a sent message (ADR 2026-12.awwd): the Edit action in a DM or group. Introduced at 2.15.0, so ON in every
+// build, the slim APK included, overridable with `-PmessageEdits=true|false`. Receiving an edit is never gated. No
+// library; the defaults live in source for F-Droid's -P-free rebuild.
 val messageEdits = (project.findProperty("messageEdits") as? String)?.toBoolean()
 val messageEditsInDebug = messageEdits ?: true
-val messageEditsInRelease = messageEdits ?: false
+val messageEditsInRelease = messageEdits ?: true
 // Sending several photos at once as one album (ADR 2026-12.tpnz): the picker's multiple selection and the staged album.
-// ON in debug, OFF in release until its device trial passes, overridable with `-PphotoAlbums=true|false`. Receiving an
-// album, and drawing it as a grid, is never gated. No library; the defaults live in source for F-Droid's -P-free rebuild.
+// Introduced at 2.15.0, so ON in every build, the slim APK included, overridable with `-PphotoAlbums=true|false`.
+// Receiving an album, and drawing it as a grid, is never gated. No library; the defaults live in source for F-Droid's
+// -P-free rebuild.
 val photoAlbums = (project.findProperty("photoAlbums") as? String)?.toBoolean()
 val photoAlbumsInDebug = photoAlbums ?: true
-val photoAlbumsInRelease = photoAlbums ?: false
+val photoAlbumsInRelease = photoAlbums ?: true
 // Editing a staged photo before it is sent (GitHub #25): marker, emoji, text, opaque boxes, crop and turn, with undo,
-// over the staged photo's own bytes. ON in debug, OFF in release until its device trial passes, overridable with
-// `-PimageEditor=true|false`. Nothing is received differently: an edit is sent as any photo is. No library; the defaults
+// over the staged photo's own bytes. Introduced at 2.15.0, so ON in every build, the slim APK included, overridable
+// with `-PimageEditor=true|false`. Nothing is received differently: an edit is sent as any photo is. No library; the defaults
 // live in source for F-Droid's -P-free rebuild.
 val imageEditor = (project.findProperty("imageEditor") as? String)?.toBoolean()
 val imageEditorInDebug = imageEditor ?: true
-val imageEditorInRelease = imageEditor ?: false
+val imageEditorInRelease = imageEditor ?: true
 // A group mesh call's frames cast through a spool into the group's own scope, for the members no radio reaches (ADR
 // 2026-12.f92p). ON in every build since 2.14.0-alpha.1 (the ADR's 2026-12-04 amendment; debug-only before),
 // overridable with `-PgroupCasts=true|false`, and never on without group mesh calls. No library of its own; the defaults
@@ -344,7 +345,7 @@ val faceRedactionInDebug = faceRedaction
 val faceRedactionInRelease = faceRedaction
 
 // Sticker packs from other apps (ADR 2026-12.xhy9, docs/STICKER_PACKS.md): another app offers Knit a pack through
-// `ADD_STICKER_PACK`, and the person adds it or not. ON in debug, OFF in a shipped artifact until the contract settles,
+// `ADD_STICKER_PACK`, and the person adds it or not. Introduced at 2.15.0, so ON in every build, the slim APK included,
 // overridable with `-PstickerPacks=true|false`. On, it adds the exported import activity
 // (`src/stickerPacks/AndroidManifest.xml`), so off the action resolves to nothing and no app can reach the door; and it
 // is read once, as `STICKER_PACKS_WIRED` in `di/`, which wires the import, the tray's pack tabs and Settings › Chats ›
@@ -352,7 +353,7 @@ val faceRedactionInRelease = faceRedaction
 // lock state moves; not a code strip, and the defaults live in source so F-Droid's -P-free rebuild stays identical.
 val stickerPacks = (project.findProperty("stickerPacks") as? String)?.toBoolean()
 val stickerPacksInDebug = stickerPacks ?: true
-val stickerPacksInRelease = stickerPacks ?: false
+val stickerPacksInRelease = stickerPacks ?: true
 
 // ABIs packaged into the **debug** APK. Debug is unminified and carries both tflite models, so it is
 // ~150 MB before native libs; the four-ABI default adds ~28 MB more, of which the two 32-bit slices are
@@ -715,7 +716,7 @@ android {
             buildConfigField("boolean", "KNIT_ANYWHERE", (knitAnywhere ?: true).toString())
             // Face redaction is introduced at 2.13.0: on in a shipped artifact, off in the slim APK; see `faceRedaction` above.
             buildConfigField("boolean", "FACE_REDACTION", faceRedactionInRelease.toString())
-            // Sticker packs from other apps are not shipped yet: `-PstickerPacks=true` lights them; see `stickerPacks`.
+            // Sticker packs from other apps are introduced at 2.15.0: on in a shipped artifact; see `stickerPacks`.
             buildConfigField("boolean", "STICKER_PACKS", stickerPacksInRelease.toString())
             // Never ship a fault injector, whatever `-PmodelFaultOnLoad` said.
             buildConfigField("String", "MODEL_FAULT_ON_LOAD", "\"\"")

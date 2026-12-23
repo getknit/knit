@@ -8,7 +8,7 @@ topics: [messages, wire, crypto, convergence]
 
 # ADR 2026-12.awwd — an edit is a numbered reply that replaces the message it quotes
 
-Status: Accepted (2026-12-08; sending behind `BuildConfig.MESSAGE_EDITS`, receiving always on)
+Status: Accepted (2026-12-08; sending on in every build from 2.15.0, the 2026-12-23 amendment; receiving always on)
 
 **What was observed.** A sent message could not be changed. A typo took a second message, and a local delete
 changed only the sender's phone. The maintainer asked for Signal's edit:
@@ -130,3 +130,9 @@ Guards:
 - `InboundPipelineTest`'s edit block;
 - `mesh/lab/EditLabTest`, which covers edit before original, reversed edits, an author clock an hour ahead, a reset
   before delivery, the LoRa compact copy, and fork cases; each ends in `assertConverged`.
+
+## Amendment 2026-12-23: sending ships in 2.15.0
+
+2.15.0-alpha.1 and 2.15.0 carried sending through `gradle.properties`. The maintainer asked for it on for good, so
+`messageEdits` now defaults to true in every build type in `app/build.gradle.kts`, where F-Droid's -P-free rebuild
+reads it. The slim APK keeps it, as 2.15.0's did: it packages nothing. `-PmessageEdits=false` still turns it off.

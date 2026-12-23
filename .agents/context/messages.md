@@ -163,8 +163,8 @@ lines.
   no longer be edited (`ChatViewModel.canStillEdit`, never the loaded window) and when its save lands (`editDone`,
   buffered for a screen being recreated, keyed on the message). A stored draft is never put into an edit
   (`ComposerSession.putBackStoredDraft`), and a send that lands during one clears the edit's stash, not its words
-  (`ComposerSession.onDraftSent`). Sending sits behind `-PmessageEdits` (on in debug,
-  off in release); receiving is never gated. Tests: `EditRulesTest`, `MessageEditDaoTest`, `PendingEditRepositoryTest`,
+  (`ComposerSession.onDraftSent`). Sending sits behind `-PmessageEdits` (on in every
+  build from 2.15.0); receiving is never gated. Tests: `EditRulesTest`, `MessageEditDaoTest`, `PendingEditRepositoryTest`,
   `MessageNotifierTest`'s edit cases, `MessageBubbleMenuTest`, `ChatScreenContentTest`'s edit and recreation cases,
   `MessageDetailsScreenContentTest`, `InboundPipelineTest`'s and `MeshManagerTest`'s edit blocks,
   `EditLabTest`.
@@ -371,7 +371,7 @@ lines.
   draws only `FullscreenImage.pages`, never a start outside them, and closes on none: "+N" over a hidden picture once
   showed it past the filter. The pictures go on the application scope (`ChatViewModel`'s `appScope`), so Back after Send
   cannot cut an album short, and the room's filter reads the caption before the first goes
-  (`MeshController.refusesRoomText`). Sending sits behind `-PphotoAlbums` (on in debug, off in release);
+  (`MeshController.refusesRoomText`). Sending sits behind `-PphotoAlbums` (on in every build from 2.15.0);
   receiving and drawing are never gated. Tests: `ThreadItemsTest`'s album block, `AlbumLayoutTest`, `BubbleMediaTest`,
   `AlbumGridTest`, `AlbumMoreTapTest`, `FullscreenImageViewerTest`, `ChatViewModelTest`'s album block,
   `InboundPipelineTest.anAlbumNotifiesOnceAndItsCaptionOnce`.
@@ -384,8 +384,8 @@ lines.
   `stickerPackTabs`, `STICKER_PACKS_WIRED` / `stickerPackModule` / `-PstickerPacks` / `src/stickerPacks/`, or
   `docs/STICKER_PACKS.md`:** READ ADR 2026-12.xhy9 and the public contract in `docs/STICKER_PACKS.md`. The whole
   feature is behind `-PstickerPacks` (`BuildConfig.STICKER_PACKS`, read once as `STICKER_PACKS_WIRED` in
-  `di/StickerPackWiring`): on in debug, off in a shipped artifact, where the import activity is not in the manifest and
-  no tab, row or route shows; the tables are in every build. Any app may offer a pack (`ADD_STICKER_PACK`); the person's
+  `di/StickerPackWiring`): on in every build from 2.15.0; off (`-PstickerPacks=false`), the import activity is not in
+  the manifest and no tab, row or route shows; the tables are in every build. Any app may offer a pack (`ADD_STICKER_PACK`); the person's
   consent is the gate, the caller is the package Android names (never the request's word), every sticker URI must be on
   a provider that package owns, a stored pack is pinned to the certificate the caller signs with now, and an update
   must come from a caller whose rotation history holds that pin. Nothing is read from the provider before Add, and the
@@ -441,8 +441,8 @@ lines.
   and the relay fit included) into the old photo's slot or album index, the editor held open and busy until the swap so the
   unedited photo is never sendable meanwhile (`send` refuses while an edit is open); an unchanged edit stages nothing. Save a
   copy runs on `appScope`, so leaving the chat while it is encoded still writes it. Sending is
-  behind `-PimageEditor` (on in debug, off in release); each entry point asks the flag so R8 drops `edit/` and
-  `ui/edit/`. Tests: `ImageEditTest`, `EditGeometryTest`, `EditRenderTest`, `PhotoEditorTest`,
+  behind `-PimageEditor` (on in every build from 2.15.0); each entry point asks the flag so R8 drops `edit/` and
+  `ui/edit/` from a build made with it off. Tests: `ImageEditTest`, `EditGeometryTest`, `EditRenderTest`, `PhotoEditorTest`,
   `PhotoEditorScreenContentTest`, `ChatViewModelTest`'s photo editor block.
 - **When touching `data/video/` (`VideoEncodePolicy`, `VideoEncoderChoice`, `VideoTranscoder`, `MemoryMp4Muxer`,
   `MemoryMuxerOutput`, `VideoFrames`), `AttachmentStore.ingestVideo`, `VideoInfo` / `ChatContent.attachmentSize`, the

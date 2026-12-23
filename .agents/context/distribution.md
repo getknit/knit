@@ -201,10 +201,10 @@ drawn by `scripts/gen-sticker-fixture.py`, GPLv3). Packs reach Knit through the 
 `docs/STICKER_PACKS.md`): a generic, documented action any app may call, which names no app. The Knit Kins art (©
 Knit Kins, all rights reserved) ships in a separate, private gallery app instead, outside this repository.
 
-The import is behind `-PstickerPacks` (on in debug, off in a shipped artifact). The default lives in source, so
-F-Droid's `-P`-free rebuild resolves it off as the release does; on, the build adds `src/stickerPacks/AndroidManifest.xml`
-(the exported activity) and nothing else that packages. Turning it on in a release changes the manifest, so it is a
-release decision, recorded as an amendment to the ADR.
+The import is behind `-PstickerPacks`, on in every build from 2.15.0 (the ADR's 2026-12-23 amendment). The default
+lives in source, so F-Droid's `-P`-free rebuild resolves it on as the release does; on, the build adds
+`src/stickerPacks/AndroidManifest.xml` (the exported activity) and nothing else that packages. Turning it off in a
+release changes the manifest, so it is a release decision, recorded as an amendment to the ADR.
 
 - **Why not in Knit's APK:** one distribution-key APK serves GitHub, F-Droid, sideload and app-share, and F-Droid
   accepts non-free art only under a licence that allows redistribution (`NonFreeAssets`); all rights reserved is not

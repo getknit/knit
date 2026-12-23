@@ -8,7 +8,8 @@ topics: [messages, wire]
 
 # ADR 2026-12.tpnz — Photo albums: one message per picture, tagged
 
-Status: Accepted (2026-12-11; sending behind `BuildConfig.PHOTO_ALBUMS`, receiving and drawing always on)
+Status: Accepted (2026-12-11; sending on in every build from 2.15.0, the 2026-12-23 amendment; receiving and drawing
+always on)
 
 **What was observed.** The photo button took one picture, and a message carried exactly one attachment. Five holiday
 photos meant five picks and five full-width bubbles, where other messengers pick several at once and draw them as one
@@ -56,3 +57,9 @@ and ids are compared only within one sender's rows, so a forged tag can only rea
 key a grid, a delete or a notification on the id alone. The guards: `AlbumTest`, `MessageContentTest`'s album block and
 mapping guard, `GoldenVectorTest`, `InboundPipelineTest`'s album block, `ThreadItemsTest`'s album block (another sender
 under the same id draws its own grid), and `AlbumLabTest`, whose oracle reads each row's place beside its words.
+
+## Amendment 2026-12-23: sending ships in 2.15.0
+
+2.15.0-alpha.1 and 2.15.0 carried sending through `gradle.properties`. The maintainer asked for it on for good, so
+`photoAlbums` now defaults to true in every build type in `app/build.gradle.kts`, where F-Droid's -P-free rebuild reads
+it. The slim APK keeps it, as 2.15.0's did: it packages nothing. `-PphotoAlbums=false` still turns it off.
