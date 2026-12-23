@@ -178,6 +178,15 @@ class FramedLinkTest {
         return cond()
     }
 
+    /** Waits for [link]'s file streaming in to read [want], and says what it read instead when it never does. */
+    private fun awaitRxFile(
+        link: FramedLink,
+        want: ArrivingFile,
+    ) {
+        awaitUntil { link.rxFile == want }
+        assertEquals(want, link.rxFile)
+    }
+
     private fun writeRecord(
         out: OutputStream,
         type: LinkFraming.Type,
@@ -342,6 +351,65 @@ class FramedLinkTest {
         writeRecord(h.toLink, LinkFraming.Type.FILE_END)
         assertNotNull(h.callbacks.files.poll(2, TimeUnit.SECONDS))
         assertNull("gone at the end", h.link.rxFile)
+    }
+
+    @Test
+    fun theTimeAFileHasLeftIsReadAtTheRateItHasComeInSinceItsHeader() {
+        // ADR 2026-10.nsr7: what an asker weighs before waiting out a peer's other stream.
+        val t = AtomicLong(1_000)
+        val h = harness(now = { t.get() })
+        val key = "a".repeat(64)
+        assertNull("no file", h.link.rxEtaMs())
+        writeRecord(h.toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(hdr("ATTACHMENT", key, size = 4_000)))
+        awaitRxFile(h.link, ArrivingFile(key, 0, 4_000))
+        t.addAndGet(250)
+        assertNull("no byte of it yet", h.link.rxEtaMs())
+        writeRecord(h.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(1_000))
+        awaitRxFile(h.link, ArrivingFile(key, 1_000, 4_000))
+        assertEquals("a quarter in 250 ms", 750L, h.link.rxEtaMs())
+        t.addAndGet(250)
+        assertEquals("a stall lengthens it", 1_500L, h.link.rxEtaMs())
+        writeRecord(h.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(3_000))
+        awaitRxFile(h.link, ArrivingFile(key, 4_000, 4_000))
+        assertEquals("only its end is to come", 0L, h.link.rxEtaMs())
+    }
+
+    @Test
+    fun aFileWithNoSizeOrNoTimeBehindItHasNoEstimate() {
+        val t = AtomicLong(1_000)
+        val unsized = harness(nodeId = "unsized1", now = { t.get() })
+        val key = "b".repeat(64)
+        writeRecord(unsized.toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(hdr("ATTACHMENT", key)))
+        writeRecord(unsized.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(10))
+        awaitRxFile(unsized.link, ArrivingFile(key, 10, null))
+        val sized = harness(nodeId = "sized001", now = { t.get() })
+        writeRecord(sized.toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(hdr("ATTACHMENT", key, size = 20)))
+        writeRecord(sized.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(10))
+        awaitRxFile(sized.link, ArrivingFile(key, 10, 20))
+        assertNull("all of it inside one millisecond", sized.link.rxEtaMs())
+        t.addAndGet(100)
+        assertEquals(100L, sized.link.rxEtaMs())
+        assertNull("no size declared", unsized.link.rxEtaMs())
+    }
+
+    @Test
+    fun aResumedFilesEstimateDoesNotCountTheBytesAlreadyHeld() {
+        val t = AtomicLong(1_000)
+        val key = "d".repeat(64)
+        val first = harness(nodeId = "holder01", now = { t.get() })
+        writeRecord(first.toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(hdr("ATTACHMENT", key, size = 1_000)))
+        writeRecord(first.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(400))
+        awaitRxFile(first.link, ArrivingFile(key, 400, 1_000))
+        first.link.close()
+
+        val second = harness(nodeId = "holder02", now = { t.get() })
+        val tail = hdr("ATTACHMENT", key, size = 600, offset = 400)
+        writeRecord(second.toLink, LinkFraming.Type.FILE_HEADER, LinkFraming.encodeFileHeader(tail))
+        // The chunk, not the header, is the sign that the reader is past recording what was already held.
+        writeRecord(second.toLink, LinkFraming.Type.FILE_CHUNK, ByteArray(100))
+        awaitRxFile(second.link, ArrivingFile(key, 500, 1_000))
+        t.addAndGet(100)
+        assertEquals("100 bytes in 100 ms, 500 to go", 500L, second.link.rxEtaMs())
     }
 
     @Test
