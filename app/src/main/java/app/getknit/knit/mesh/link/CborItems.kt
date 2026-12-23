@@ -74,11 +74,12 @@ internal object CborItems {
         depth: Int = 0,
     ): Int? {
         val h = header(bytes, pos) ?: return null
+        // A map's count is bounded before it is doubled: one of 2^63 or more reads negative, and 2^63 doubles to 0.
         return when (h.major) {
             MAJOR_UINT, MAJOR_NEGINT, MAJOR_SIMPLE -> h.contentStart
             MAJOR_BSTR, MAJOR_TSTR -> spanEnd(bytes, h.contentStart, h.arg)
             MAJOR_ARRAY -> itemsEnd(bytes, h.contentStart, h.arg, depth)
-            MAJOR_MAP -> if (h.arg > bytes.size) null else itemsEnd(bytes, h.contentStart, h.arg * 2, depth)
+            MAJOR_MAP -> if (h.arg < 0 || h.arg > bytes.size) null else itemsEnd(bytes, h.contentStart, h.arg * 2, depth)
             else -> itemsEnd(bytes, h.contentStart, 1, depth) // MAJOR_TAG: exactly one tagged item follows
         }
     }

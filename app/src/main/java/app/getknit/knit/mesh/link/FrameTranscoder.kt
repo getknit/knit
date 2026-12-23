@@ -586,7 +586,8 @@ internal object FrameTranscoder {
             out: ByteArrayOutputStream,
             depth: Int,
         ): Int {
-            if (key.arg > MAX_LABEL) throw Refuse()
+            // A key of 2^63 or more reads negative, and `toInt()` would keep only its low half: 2^63 + 1 as label 1.
+            if (key.arg !in 1..MAX_LABEL) throw Refuse()
             val f = scope.byLabel[key.arg.toInt()] ?: throw Refuse()
             var written = 0
             while (pending.isNotEmpty() && scope.indexOf(pending.first()) < scope.indexOf(f)) {

@@ -548,6 +548,17 @@ class FrameTranscoderTest {
         assertTrue("allocated $allocated bytes refusing an 11-byte frame", allocated < ONE_MIB)
     }
 
+    /** A key of 2^63 or more reads as a negative `Long`, which passed the bound check, and its low 32 bits named a label. */
+    @Test
+    fun aLabelPastLongMaxIsNotReadAsItsLowHalf() {
+        val compact = checkNotNull(FrameTranscoder.transcode(fixtures().getValue("receipt")))
+        assertEquals("the frame opens with label 1", 1, compact[1].toInt())
+        listOf("1b8000000000000001", "1bffffffff00000001").forEach { key ->
+            val aliased = compact.copyOf(1) + key.hexToByteArray() + compact.copyOfRange(2, compact.size)
+            assertNull("key $key", FrameTranscoder.rebuild(aliased))
+        }
+    }
+
     private fun contains(
         haystack: ByteArray,
         needle: ByteArray,
