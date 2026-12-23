@@ -14,12 +14,12 @@ The public Nearby room is the one exception. It has no fixed set of recipients, 
 RELAYS YOU CHOOSE, OR RUN YOURSELF
 To reach a contact who is never in radio range, turn on Internet relays. Knit leaves a sealed copy on a relay, which hands it over when their phone next connects. Before anything is sent, a one-time consent sheet sets out the trade: a relay sees your IP address, when you send and roughly how much. It never sees your messages or photos, who you're talking to, or who else is in a group. Turn relays off and uploads stop at once, and sealed copies already on a relay expire within 48 hours.
 
-Use any relay, or run knit-spool (AGPL-3.0-or-later), the software behind Knit's own relay, and hand it out as an invite link. Calls can go through a TURN server so the person you call never sees your IP address; the server itself sees both.
+Use any relay, or run knit-spool (AGPL-3.0-or-later), the software behind Knit's own, and share it by invite link. Calls can go through a TURN server so the person you call never sees your IP address; the server itself sees both.
 
 OFF THE GRID
 • Messages wait on the phones carrying them until the person is back in range
 • Voice calls phone to phone, and one-to-one or group walkie-talkie calls that hop across the mesh
-• Big files go phone to phone over Wi-Fi, with no network around
+• Big files go phone to phone over Wi-Fi
 • Install offline hands Knit to a nearby phone, no store or internet needed
 • Pair an optional Meshtastic or MeshCore LoRa radio and direct messages and the Nearby room reach kilometres instead of metres
 
@@ -32,12 +32,12 @@ FREE SOFTWARE, BUILT REPRODUCIBLY
 Knit is GPL-3.0-or-later. F-Droid builds it from source and compares the result byte for byte with the developer's signed APK before it ships that APK, so the app you install is the code at github.com/getknit/knit.
 
 ALSO IN KNIT
-• Quoted replies, emoji reactions, @-mentions and text formatting
-• Photos, GIFs, short videos, voice notes and files of any type
+• Quoted replies, emoji reactions, @-mentions, text formatting and edits
+• Photo albums, a photo editor, GIFs, stickers, videos, voice notes and any file
 • On-device translation, and English speech to text, after a one-time model download
 • Search, and an encrypted backup for a new phone
 • On-device content filtering, blurred sensitive images and one-tap blocking
-• Material You dynamic colors and dark mode
+• Accent colors, Material You and pure black dark mode
 
 ABOUT THE PERMISSIONS
 Nearby devices (location before Android 13) lets Android find peers over Wi-Fi Aware and Bluetooth LE and reach a paired radio. Location itself is read only when you tap Send location. INTERNET is declared because Android counts the local Wi-Fi Aware socket as network access, and because relays, link previews and model downloads use it once you turn them on.

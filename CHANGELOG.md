@@ -9,7 +9,7 @@ product:
   platforms: [android]
   category: Communication
 document:
-  updated: 2026-12-10T06:16:34Z
+  updated: 2026-12-23T05:08:38Z
   coverage: partial
   canonical: https://whatsnew.fyi/product/knit
   locale: en
@@ -18,15 +18,24 @@ document:
 
 # Knit changelog
 
-## Unreleased
+## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
+
+> Edit what you sent, share photo albums, draw on photos and pick your colors
 
 ### Added
 
 - Settings has a new Theme and colors screen: four accent colors besides Coral, pure black backgrounds in
   dark mode, a message text size and a faint pattern behind your chats. Your own bubbles take the accent
   color, and the Material You switch moved there as the Wallpaper color.
-- When someone edits a message they sent you, the new words now replace the old ones, marked Edited, and
-  Message info shows when it was last edited. Editing your own messages comes in a later release.
+- You can now edit a message you sent in a chat or group, up to ten times within a day. The new words replace
+  the old ones on both phones, marked Edited, and someone on an older Knit gets the edit as a reply quoting
+  the original.
+- You can pick up to ten photos at once and send them as one album, shown as a grid in the chat. Someone on an
+  older Knit gets each photo as its own message.
+- Before you send a photo, tap its pencil to draw on it, add emoji or text, hide part of it with a box, crop
+  it or turn it. Save a copy puts the edited photo in your gallery.
+- An app that offers stickers can now add a pack to Knit once you agree, and its stickers show in your sticker
+  tray. Settings › Chats › Sticker packs lists the packs you added and removes them.
 - Post-quantum encryption for private messages is built in, and a future release turns it on. Messages
   sent from then on can't be read later with a quantum computer, even by someone who records them. It will
   need both phones on that release and an iPhone on iOS 26 or later, and won't cover LoRa.
@@ -37,6 +46,11 @@ document:
 - You can give someone a nickname and a photo from their profile. Knit shows them in place of the person's
   own name and photo on your phone and never sends either, so your mentions and replies still use the name
   they chose.
+
+### Changed
+
+- A photo in a chat now always shows whole. Very tall or wide ones used to lose their edges until you tapped
+  them; now a tall one, such as a phone screenshot, gets a narrower bubble.
 
 ### Fixed
 
