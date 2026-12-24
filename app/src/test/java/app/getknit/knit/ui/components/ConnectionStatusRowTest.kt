@@ -117,6 +117,22 @@ class ConnectionStatusRowTest {
             .assertIsDisplayed()
     }
 
+    // LocationOff (GitHub #72): the search finds nobody, but a peer that dialed this phone is linked and counts.
+    @Test
+    fun locationOffKeepsTheCountItHolds() {
+        show(2, TransportHealth.LocationOff, RelayPlane.Off)
+        val mesh = context.resources.getQuantityString(R.plurals.chat_connection_count, 2, 2)
+        compose.onNodeWithContentDescription(described(mesh, plane = null)).assertIsDisplayed()
+    }
+
+    @Test
+    fun locationOffWithNobodyHeldNamesTheSwitch() {
+        show(0, TransportHealth.LocationOff, RelayPlane.Off)
+        compose
+            .onNodeWithContentDescription(described(context.getString(R.string.chat_connection_location_off), plane = null))
+            .assertIsDisplayed()
+    }
+
     @Test
     fun aSeizedRadioWithRelaysUpReadsTheSameWayAsRadiosOff() {
         // Degraded and Unavailable differ in cause but not in consequence once the Internet is carrying.

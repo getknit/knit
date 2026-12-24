@@ -64,6 +64,8 @@ lines.
   it). The manifest's `FOREGROUND_SERVICE_LOCATION` lint is suppressed on purpose (Play's declaration form). A
   location refusal off screen is held as `ForegroundOnly` and retried on `heal()`, never torn down through
   `onSessionDead`.
+  On API 29-30 the Bluetooth scan has the same gate plus the phone's Location switch, and refuses in silence:
+  `TransportHealth.LocationOff` / `ForegroundOnly` from `ScanAccess`, ADR 2026-12.d33r (`bluetooth.md`).
 - **When touching `mesh/OffMainMeshController`, the `MeshController` binding in `di/MeshModule.kt`,
   `MeshManager.start` / `stop` / `restart`, `MeshTransport.start` / `stop`, or a caller of them (`MeshService.applyPause`
   / `onDestroy`, `DiagnosticsViewModel.restartMesh`):** READ ADR 2026-11.tmkt. The app's `MeshController` hands

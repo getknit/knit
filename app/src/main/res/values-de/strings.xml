@@ -9,7 +9,7 @@
     <string name="channel_status_desc">Hält das Mesh-Netzwerk in Betrieb, während die App im Hintergrund läuft</string>
     <string name="mesh_notification_title">Knit-Mesh ist aktiv</string>
     <string name="mesh_notification_searching">Mesh ist aktiv und sucht</string>
-    <string name="mesh_notification_foreground_only">Öffne Knit, damit die Suche nach Smartphones über WLAN weiterläuft</string>
+    <string name="mesh_notification_foreground_only">Öffne Knit, damit die Suche nach Smartphones weiterläuft</string>
     <plurals name="mesh_notification_connected">
         <item quantity="one">Mit %d Gerät in der Nähe verbunden</item>
         <item quantity="other">Mit %d Geräten in der Nähe verbunden</item>
@@ -163,7 +163,8 @@
     <string name="chat_connection_radio_off">Schalte WLAN oder Bluetooth ein, um dich zu verbinden</string>
     <string name="chat_connection_airplane">Der Flugmodus ist an – schalte WLAN oder Bluetooth ein</string>
     <string name="chat_connection_degraded">Funkmodul belegt – evtl. durch eine andere App</string>
-    <string name="chat_connection_foreground_only">Über WLAN wird nur nach Smartphones gesucht, solange Knit geöffnet ist</string>
+    <string name="chat_connection_foreground_only">Knit sucht nur nach Smartphones, solange es geöffnet ist</string>
+    <string name="chat_connection_location_off">Schalte den Standort ein, um Smartphones in der Nähe zu finden</string>
     <string name="chat_connection_relay_only">Über Internet-Relays</string>
     <string name="chat_connection_relay_no_radios">Funkmodule nicht verfügbar – über Internet-Relays</string>
     <string name="chat_connection_relay_live_desc">Internet-Relays verbunden</string>
@@ -173,6 +174,7 @@
     <string name="chat_connection_desc">%1$s. %2$s</string>
     <string name="chatlist_radio_banner_bluetooth_off">Bluetooth ist aus – tippe, um es für mehr Reichweite und Zuverlässigkeit einzuschalten</string>
     <string name="chatlist_radio_banner_wifi_off">WLAN ist aus – tippe, um es für ein schnelleres Mesh mit mehr Reichweite einzuschalten</string>
+    <string name="chatlist_radio_banner_location_off">Standort ist aus – tippe, um ihn einzuschalten, damit Knit Smartphones in der Nähe findet</string>
     <string name="chatlist_radio_banner_all_off">Knit kann sich nicht verbinden – schalte WLAN oder Bluetooth ein, um Menschen in der Nähe zu erreichen</string>
     <string name="chatlist_radio_banner_all_off_airplane">Der Flugmodus ist an – schalte ihn aus oder WLAN/Bluetooth ein, um dich zu verbinden</string>
     <string name="chatlist_radio_banner_dismiss">Schließen</string>
@@ -1433,8 +1435,10 @@
     <string name="diagnostics_status_healthy">Mesh-Status: In Ordnung</string>
     <string name="diagnostics_status_degraded">Mesh-Status: Eingeschränkt</string>
     <string name="diagnostics_status_degraded_hint">Das Funkmodul wird vielleicht gerade von einer anderen App wie Quick Share genutzt. Tippe auf „Mesh neu starten“, wenn sich das Mesh nicht von selbst erholt.</string>
-    <string name="diagnostics_status_foreground_only">Mesh-Status: WLAN-Suche nur bei geöffneter App</string>
-    <string name="diagnostics_status_foreground_only_hint">Unter dieser Android-Version sucht Knit über WLAN nur dann nach Smartphones, wenn es geöffnet ist; Bluetooth ist nicht betroffen. Wenn du Knit einmal öffnest, läuft die WLAN-Suche im Hintergrund weiter.</string>
+    <string name="diagnostics_status_foreground_only">Mesh-Status: Suche nur bei geöffneter App</string>
+    <string name="diagnostics_status_foreground_only_hint">Unter dieser Android-Version sucht Knit nur dann nach Smartphones, wenn es geöffnet ist. Wenn du Knit einmal öffnest, läuft die Suche im Hintergrund weiter.</string>
+    <string name="diagnostics_status_location_off">Mesh-Status: Standort aus</string>
+    <string name="diagnostics_status_location_off_hint">Unter dieser Android-Version findet Bluetooth Smartphones nur, solange der Standort eingeschaltet ist. Die Suche liest deine Position nicht aus.</string>
     <string name="diagnostics_status_unavailable">Mesh-Status: Funkmodule aus</string>
     <string name="diagnostics_status_unavailable_hint">WLAN und Bluetooth sind beide aus (oder der Flugmodus ist an). Schalte eins davon ein, um dem Mesh-Netzwerk beizutreten.</string>
     <string name="diagnostics_status_unavailable_hint_ble_only">Bluetooth ist aus (oder der Flugmodus ist an). Dieses Smartphone hat kein Wi-Fi Aware, deshalb ist Bluetooth sein einziger Weg ins Mesh-Netzwerk. Schalte Bluetooth ein, um beizutreten.</string>
@@ -1532,7 +1536,8 @@
     <string name="your_mesh_status_alone">Gerade ist niemand in Reichweite. Knit bleibt empfangsbereit.</string>
     <string name="your_mesh_status_radios_off">Schalte WLAN oder Bluetooth ein, um Personen in der Nähe zu erreichen.</string>
     <string name="your_mesh_status_degraded">Eine andere App nutzt gerade das Funkmodul. Knit macht weiter, sobald sie es freigibt.</string>
-    <string name="your_mesh_status_foreground_only">Die WLAN-Suche nach Smartphones läuft nur, solange Knit geöffnet ist. Bluetooth läuft weiter.</string>
+    <string name="your_mesh_status_foreground_only">Knit sucht nur nach Smartphones, solange es geöffnet ist. Bereits verbundene Smartphones bleiben verbunden.</string>
+    <string name="your_mesh_status_location_off">Schalte den Standort ein, um Personen in der Nähe zu finden. Diese Android-Version braucht ihn für die Bluetooth-Suche.</string>
     <string name="your_mesh_carrying_heading">Gerade mitgenommen</string>
     <plurals name="your_mesh_carrying">
         <item quantity="one">%d Nachricht für andere</item>

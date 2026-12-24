@@ -89,11 +89,18 @@ class YourMeshScreenContentTest {
     }
 
     @Test
-    fun aSearchRefusedOffScreenNamesTheRuleAndKeepsBluetooth() {
-        // ADR 2026-09.535d: the OS's rule on Android 10-12, not a fault — so the line says what still works.
+    fun locationOffNamesTheSwitch() {
+        render(YourMeshUiState(health = TransportHealth.LocationOff))
+        compose.onNodeWithTag("your_mesh_hero").assertTextContains("Turn on Location", substring = true)
+    }
+
+    @Test
+    fun aSearchRefusedOffScreenNamesTheRuleAndWhatItKeeps() {
+        // ADR 2026-09.535d: the OS's rule on Android 10-12, not a fault, so the line says what still works. It names no
+        // radio: the merged health reads this only when neither searches (Bluetooth too on Android 11, GitHub #72).
         render(YourMeshUiState(health = TransportHealth.ForegroundOnly))
-        compose.onNodeWithTag("your_mesh_hero").assertTextContains("only while Knit is open", substring = true)
-        compose.onNodeWithTag("your_mesh_hero").assertTextContains("Bluetooth keeps going", substring = true)
+        compose.onNodeWithTag("your_mesh_hero").assertTextContains("only while it is open", substring = true)
+        compose.onNodeWithTag("your_mesh_hero").assertTextContains("already connected stay connected", substring = true)
     }
 
     @Test

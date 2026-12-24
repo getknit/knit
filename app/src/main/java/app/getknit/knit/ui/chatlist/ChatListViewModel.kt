@@ -535,7 +535,7 @@ class ChatListViewModel(
     }
 
     /**
-     * Hides the currently-shown radio-off banner. Only the dismissible warnings (Bluetooth/Wi-Fi off) are
+     * Hides the currently-shown radio-off banner. Only the dismissible warnings (Bluetooth/Wi-Fi/Location off) are
      * recorded — the critical [RadioWarning.AllRadiosOff] is intentionally not dismissible, so a request to
      * dismiss it is ignored. A recorded dismissal is forgotten once the radios recover (see the re-arm
      * collector), so a later off-episode shows the banner again.

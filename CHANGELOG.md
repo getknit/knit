@@ -18,6 +18,14 @@ document:
 
 # Knit changelog
 
+## Unreleased
+
+### Fixed
+
+- On Android 10 and 11, Knit can't find people over Bluetooth while the phone's Location switch is off. It now
+  says so and takes you to the switch. After a restart or a Knit update on Android 11, its notification asks
+  you to open Knit so it can search again.
+
 ## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
 
 > Edit what you sent, share photo albums, draw on photos and pick your colors

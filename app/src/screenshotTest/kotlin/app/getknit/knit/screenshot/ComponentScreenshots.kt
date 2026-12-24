@@ -13,6 +13,7 @@ import app.getknit.knit.ui.components.ConnectionStatusRowBothPlanesPreview
 import app.getknit.knit.ui.components.ConnectionStatusRowConnectedPreview
 import app.getknit.knit.ui.components.ConnectionStatusRowDegradedPreview
 import app.getknit.knit.ui.components.ConnectionStatusRowDisconnectedPreview
+import app.getknit.knit.ui.components.ConnectionStatusRowLocationOffPreview
 import app.getknit.knit.ui.components.ConnectionStatusRowLoraDownPreview
 import app.getknit.knit.ui.components.ConnectionStatusRowLoraLivePreview
 import app.getknit.knit.ui.components.ConnectionStatusRowRadioOffPreview
@@ -92,6 +93,11 @@ fun ConnectionStatusRowSingle() = ConnectionStatusRowSinglePreview()
 @ComponentShots
 @Composable
 fun ConnectionStatusRowDisconnected() = ConnectionStatusRowDisconnectedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun ConnectionStatusRowLocationOff() = ConnectionStatusRowLocationOffPreview()
 
 @PreviewTest
 @ComponentShots

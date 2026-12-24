@@ -44,6 +44,37 @@ class BleEndOfWindowTest {
     }
 
     @Test
+    fun aWindowAndroidGaveNoResultIsJudgedBlockedFromBothReads() {
+        // GitHub #72: the read before the window, and one at its end, both reach the verdict; ScanAccessTest pins the table.
+        val loop = body("private suspend fun scanLoop(")
+        val read = loop.indexOf("scanAccess.read(\"window\")")
+        assertTrue("the start read comes before the hunt and the window", read >= 0 && read < loop.indexOf("scanWindow("))
+        val window = body("private suspend fun scanWindow(")
+        val end = window.indexOf("scanAccess.read(\"window end\")")
+        val verdict = window.indexOf("ScanAccessPolicy.verdict(ranClean, block, full, phys)")
+        assertTrue("the end read comes after the wait and feeds the verdict", end > window.indexOf("elapsedWait.") && verdict > end)
+        assertTrue("the verdict ends the window", window.indexOf("endWindow(windowStart, verdict, window)") > verdict)
+        assertTrue("quiet time is the verdict's", "noteQuietScan(elapsed() - windowStart, verdict.quietTime)" in window)
+        assertTrue(
+            "the Aware miss is the verdict's",
+            "awareCandidates.onWindow(startedAt, countsAsMiss = verdict.countsAsMiss)" in body("private fun endWindow("),
+        )
+    }
+
+    @Test
+    fun aBlockedWindowStillScansButHuntsNothingAndTakesTheBlockedGap() {
+        // GitHub #72: withholding the scan on our own reading would cost a phone whose stack hears anyway its discovery.
+        val loop = body("private suspend fun scanLoop(")
+        assertTrue("a blocked window hunts nothing", "if (startBlock != null) noHunt() else huntNow(power)" in loop)
+        assertTrue("the gap is the block's", "val blocked = ScanAccessPolicy.gap(block," in loop)
+        assertTrue("the gap reaches the plan", "aloneFor, held, blocked)" in loop.substringAfter("ScanPlan.gapAfterWindow("))
+        val window = body("private suspend fun scanWindow(")
+        val lines = window.lines().map { it.substringBefore("//").trim() }.filter(String::isNotEmpty)
+        assertTrue("a blocked window never runs Coded alone", lines[1] == "val phys = nextScanPhys(hunt, blocked = startBlock != null)")
+        assertTrue("the scan starts whatever the block", lines[2] == "scanner.phys = phys" && lines[3].startsWith("scanner.start("))
+    }
+
+    @Test
     fun seesNewcomersFallsAtOnceOnTheOffEdges() {
         val stop = body("override fun stop()")
         // Only the start fence's close (#292), which waits at most for a start body's raise in progress, and the scanner's
@@ -66,7 +97,7 @@ class BleEndOfWindowTest {
         val begin = window.indexOf("newcomers.begin()")
         assertTrue("a window takes its token as it starts, before it waits", begin >= 0 && begin < window.indexOf("elapsedWait."))
         val endWindow = body("private fun endWindow(")
-        assertTrue("a window's end hands its own token back", "newcomers.end(window, ranClean)" in endWindow)
+        assertTrue("a window's end hands its own token back", "newcomers.end(window, verdict.clean, verdict.why)" in endWindow)
         assertTrue("an adapter found off before a window says so", "newcomersOff(" in body("private suspend fun waitedBeforeWindow("))
     }
 }

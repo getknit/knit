@@ -6,7 +6,8 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Whether the Bluetooth plane watches for newcomers (`MeshTransport.seesNewcomers`, GitHub #44, ADR 2026-10.2t49): true
- * only while the last presence window's scan ran its length registered, with the adapter on. A dormant Aware plane
+ * only while the last presence window's scan ran its length registered, with the adapter on, and was not one Android
+ * 10/11 gives no result ([ScanBlock], GitHub #72: a scan registered to the end there hears nobody). A dormant Aware plane
  * counts on it to wake for a newcomer, so a blind plane must say so at once.
  *
  * - **An off edge** ([off]: adapter off, `stop()`) writes false now, not at the window's end, and bumps the
@@ -20,7 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * newer one. Pure; JVM-tested ([app.getknit.knit.NewcomerWatchTest]).
  */
 internal class NewcomerWatch(
-    /** Called under the lock on each change, with the off edge's reason (or [NOT_REGISTERED], or "" for true). */
+    /** Called under the lock on each change, with the off edge's or the window's reason (or "" for true). */
     private val onChange: (sees: Boolean, why: String) -> Unit = { _, _ -> },
 ) {
     /** A window's claim to write at its end, taken when it began ([begin]); stale once an off edge has passed. */
@@ -41,15 +42,17 @@ internal class NewcomerWatch(
     fun begin(): Window = synchronized(lock) { Window(gen) }
 
     /**
-     * The presence [window] ended, its scan registered throughout or not ([ranClean]). Writes [ranClean] unless an off
-     * edge came after the window began, which has the last word. Returns whether the value changed.
+     * The presence [window] ended, its scan registered and unblocked throughout or not ([ranClean]; [why] it was not, for
+     * the log). Writes [ranClean] unless an off edge came after the window began, which has the last word. Returns whether
+     * the value changed.
      */
     fun end(
         window: Window,
         ranClean: Boolean,
+        why: String = NOT_REGISTERED,
     ): Boolean =
         synchronized(lock) {
-            window.gen == gen && set(ranClean, if (ranClean) "" else NOT_REGISTERED)
+            window.gen == gen && set(ranClean, if (ranClean) "" else why)
         }
 
     /** An off edge ([why]): false now, and no window that began before it may write true. Returns whether it changed. */

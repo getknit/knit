@@ -14,6 +14,7 @@ import app.getknit.knit.mesh.TransportHealth
 import app.getknit.knit.mesh.TransportKind
 import app.getknit.knit.mesh.bluetooth.CodedPhyMode
 import app.getknit.knit.mesh.bluetooth.LinkPhy
+import app.getknit.knit.mesh.bluetooth.ScanBlock
 import app.getknit.knit.mesh.inet.LinkNet
 import app.getknit.knit.mesh.inet.LinkOutcome
 import app.getknit.knit.mesh.inet.LinkPath
@@ -111,6 +112,15 @@ class FieldEventSchemaTest {
             line(FieldEvent.NanDormant(on = false, why = NanDormancyPolicy.Why.SIGHTING)),
         )
         assertEquals("""{"t":42,"e":"aware_switch","on":false}""", line(FieldEvent.AwareSwitch(on = false)))
+    }
+
+    @Test
+    fun aBlockedScanSaysWhyOnItsSample() {
+        // GitHub #72: `blocked` is written only while Android 10/11 gives the scan no result.
+        assertEquals(
+            """{"t":42,"e":"bt_scan","links":0,"le":0,"sighted":0,"hunting":false,"coded":"OFF","blocked":"LOCATION_OFF"}""",
+            line(FieldEvent.BtScan(0, 0, 0, hunting = false, codedMode = CodedPhyMode.OFF, blocked = ScanBlock.LOCATION_OFF)),
+        )
     }
 
     @Test

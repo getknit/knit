@@ -45,6 +45,18 @@ class RadioWarningTest {
     }
 
     @Test
+    fun locationOff_namesTheSwitchAndNotTheWifiItTakesDown() {
+        // GitHub #72: Wi-Fi Aware reads off while the Location switch is, so the Wi-Fi banner would send the user to the
+        // wrong switch. A phone with Bluetooth alone gets the same banner.
+        val bluetooth = status(TransportKind.Bluetooth, TransportHealth.LocationOff)
+        assertEquals(
+            RadioWarning.LocationOff,
+            radioWarningFor(listOf(bluetooth, status(TransportKind.WifiAware, TransportHealth.Unavailable))),
+        )
+        assertEquals(RadioWarning.LocationOff, radioWarningFor(listOf(bluetooth)))
+    }
+
+    @Test
     fun aDormantAwarePlane_raisesNothingWhileItsRadioIsOnAndWarnsOnceItIsOff() {
         // GitHub #44: a plane resting while no phone nearby can use it reads Healthy; only evidence the radio is off
         // (Wi-Fi off, deep Doze, a held unavailable) makes it Unavailable, and then the banner is right.

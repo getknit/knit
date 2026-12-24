@@ -1214,8 +1214,8 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   ends it. No extras reads. Only the gap moves: the window's length and scan mode (`balanced` on a lit screen or a
   charger, else `low_power` 8 s windows: keep the screen on or the phone charging for the densest scan), its PHYs,
   dials, promotion, the lonely dial and the advert stay the policy's. The reply: `held`, `expiresInMs` (null when not
-  held), `minutes` (granted by this call, else null), `posture` (the last gap's: `held`, `hunt`, `floor`, `boost`,
-  `lonely`, `relaxed`; null before the first window, and the old one until the window after a hold starts ends),
+  held), `minutes` (granted by this call, else null), `posture` (the last gap's: `held`, `blocked` (GitHub #72), `hunt`, `floor`,
+  `boost`, `lonely`, `relaxed`; null before the first window, and the old one until the window after a hold starts ends),
   `gapMs`, `wallTime`, `windowMs` and `mode` (the next window's), `heldGaps` (gaps taken since the hold started),
   `links`, `hunting`; `error` while the transport is not running. Oracle: `bt scan hold on (debug, N min)`, then no
   `bt scan → floor` or `bt scan lonely: relaxed` line while it stands, `posture: held` with `heldGaps` climbing about

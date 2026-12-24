@@ -127,3 +127,6 @@ Two things the trial turned up that are not this ADR's (work items #76 and #77):
 and by the same arithmetic — `PROCESS_STATE_RECEIVER` maps to `IMPORTANCE_SERVICE` — it must refuse
 `BootReceiver`'s start on an unexempted phone, which ADR 043 says is exempt; and the responder's
 `onUnavailable` re-file ran 174 times in 130 ms with no backoff before a re-attach ended it.
+
+**Amended by ADR 2026-12.d33r (2026-12-23).** On API 30 the same residual silences the Bluetooth scan, so "Bluetooth
+carries in the meantime" holds on 31 and 32 only, and the transport now reads the app-op for that scan.

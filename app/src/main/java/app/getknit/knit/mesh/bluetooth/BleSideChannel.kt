@@ -180,6 +180,16 @@ class BleSideChannel internal constructor(
     private var lastScanStartAt = -SideScanPolicy.MIN_RESTART_GAP_MS
     private var scanStartedAt = 0L
 
+    // Android 10/11's location gate on scans (GitHub #72), under [blockLock]: [scanBlocked] is the transport's last word
+    // ([setScanBlocked]); [scanDeaf] says the running scan may have been started while it held, and `GattService` fixes a
+    // scan's location verdict at its start, so such a scan stays deaf until it is started again — a restart owed until
+    // one is made ([SideScanPolicy.restartsDeaf]), never an edge that a refused start could lose. A lock of its own, taken
+    // inside [lock] and never across a binder call, so [setScanBlocked] (the transport calls it under its own lock, from
+    // the main thread on an adapter off) never waits on a scan start or a slot push that [lock] holds.
+    private val blockLock = Any()
+    private var scanBlocked = false
+    private var scanDeaf = false
+
     private val seen = SeenSet(maxSize = HEARD_MAX, ttlMillis = HEARD_TTL_MS, clock = now)
     private val reassembler =
         FragReassembler<Int>(now, capacity = FRAG_CAPACITY, timeoutMs = FRAG_TIMEOUT_MS) { drop ->
@@ -253,6 +263,18 @@ class BleSideChannel internal constructor(
         }
     }
 
+    /**
+     * Whether Android 10/11 gives a scan started now any result (GitHub #72), as the transport's `ScanAccess` last read it.
+     * A scan running when it [blocked] is marked deaf; the next [applyScanTier] after it clears restarts that scan.
+     */
+    fun setScanBlocked(blocked: Boolean) {
+        synchronized(blockLock) {
+            scanBlocked = blocked
+            // [tier] is volatile and written only under [lock]; a start in progress reads the block itself, after its start.
+            if (blocked && tier != SideScanPolicy.Tier.Off) scanDeaf = true
+        }
+    }
+
     /** Radio down (adapter off, transport stop): every set and the scan go down; the seen window is kept. */
     fun tearDown() {
         synchronized(lock) {
@@ -262,6 +284,7 @@ class BleSideChannel internal constructor(
             slots.forEach { it.stop() }
             scanner.stop()
             tier = SideScanPolicy.Tier.Off
+            synchronized(blockLock) { scanDeaf = false }
             carousel.clear()
             pushed.fill(null)
             live = false
@@ -307,8 +330,9 @@ class BleSideChannel internal constructor(
     }
 
     /**
-     * Applies the scan tier the policy wants. Off is immediate; a start (a tier change, or the periodic
-     * restart of a long-running scan) waits out the shared start budget — the caller's loop re-asks.
+     * Applies the scan tier the policy wants. Off is immediate; a start (a tier change, the periodic restart of a
+     * long-running scan, or the restart of one started while Android 10/11 blocked it, GitHub #72) waits out the shared
+     * start budget — the caller's loop re-asks.
      */
     internal fun applyScanTier(wanted: SideScanPolicy.Tier) {
         synchronized(lock) {
@@ -325,28 +349,47 @@ class BleSideChannel internal constructor(
         if (tier == SideScanPolicy.Tier.Off) return
         scanner.stop()
         tier = SideScanPolicy.Tier.Off
+        synchronized(blockLock) { scanDeaf = false }
         log("ble-side rx → Off")
     }
 
-    /** Holds [lock]: a tier change or the periodic restart, if the shared start budget allows one now. */
+    /**
+     * Holds [lock]: a tier change, the periodic restart or a deaf scan's restart, if the shared start budget allows one
+     * now. A refused restart leaves [scanDeaf] set, so the loop's next re-ask makes it.
+     */
     private fun startScanLocked(wanted: SideScanPolicy.Tier) {
         val t = now()
         val periodic = tier == wanted && SideScanPolicy.dueRestart(scanStartedAt, t)
-        if ((tier == wanted && !periodic) || !SideScanPolicy.mayRestart(lastScanStartAt, t)) return
+        val (owed, blockedBefore) = synchronized(blockLock) { SideScanPolicy.restartsDeaf(scanDeaf, scanBlocked) to scanBlocked }
+        val deaf = tier == wanted && owed
+        val due = tier != wanted || periodic || deaf
+        if (!due || !SideScanPolicy.mayRestart(lastScanStartAt, t)) return
         scanner.stop()
         scanner.start(if (wanted == SideScanPolicy.Tier.Balanced) ScanSettings.SCAN_MODE_BALANCED else ScanSettings.SCAN_MODE_LOW_POWER)
         lastScanStartAt = t
         if (scanner.isScanning) {
             scanStartedAt = t
             tier = wanted
-            log("ble-side rx → $wanted${if (periodic) " (periodic restart)" else ""}")
+            // Deaf if a block stood before the start or came during it: a lift during the start does not cure a scan the
+            // stack judged while it stood.
+            synchronized(blockLock) { scanDeaf = blockedBefore || scanBlocked }
+            val why =
+                when {
+                    deaf -> " (unblocked restart)"
+                    periodic -> " (periodic restart)"
+                    else -> ""
+                }
+            log("ble-side rx → $wanted$why")
         } else {
             tier = SideScanPolicy.Tier.Off
+            synchronized(blockLock) { scanDeaf = false }
         }
     }
 
     /** One grep-stable fragment for the transport's periodic state line. */
-    fun diag(): String = "side=${if (live) "live" else "dark"} rx=$tier page=$pageMax onAir=${carousel.onAir()} queued=${carousel.queued()}"
+    fun diag(): String =
+        "side=${if (live) "live" else "dark"} rx=$tier page=$pageMax onAir=${carousel.onAir()} queued=${carousel.queued()}" +
+            if (synchronized(blockLock) { scanDeaf }) " rxDeaf=true" else ""
 
     // --- Transmit ---
 

@@ -500,6 +500,28 @@ class CompositeMeshTransportTest {
         }
 
     @Test
+    fun healthLocationOffSitsBetweenHealthyAndEveryOtherState() =
+        runTest(UnconfinedTestDispatcher()) {
+            val bt = FakeChild()
+            val nan = FakeChild()
+            val composite = CompositeMeshTransport(listOf(bt, nan), backgroundScope)
+
+            // GitHub #72: on Android 10-11 the Location switch blocks the Bluetooth search and takes Wi-Fi Aware down
+            // with it, so "turn on Location" must win over "turn on Wi-Fi", "open Knit" and "radio busy".
+            bt.setHealth(TransportHealth.LocationOff)
+            for (other in listOf(TransportHealth.Unavailable, TransportHealth.ForegroundOnly, TransportHealth.Degraded)) {
+                nan.setHealth(other)
+                advanceUntilIdle()
+                assertEquals("over $other", TransportHealth.LocationOff, composite.health.value)
+            }
+
+            // ...but never over a plane that works.
+            nan.setHealth(TransportHealth.Healthy)
+            advanceUntilIdle()
+            assertEquals(TransportHealth.Healthy, composite.health.value)
+        }
+
+    @Test
     fun healthForegroundOnlySitsBetweenHealthyAndDegraded() =
         runTest(UnconfinedTestDispatcher()) {
             val bt = FakeChild()

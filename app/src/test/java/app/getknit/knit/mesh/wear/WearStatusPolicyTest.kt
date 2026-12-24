@@ -79,6 +79,9 @@ class WearStatusPolicyTest {
                     ),
             )
         assertEquals(MeshState.Degraded, WearStatusPolicy.of(impaired, now).state)
+        val locationOff = running.copy(statuses = listOf(status(TransportKind.Bluetooth, TransportHealth.LocationOff)))
+        assertEquals(MeshState.Degraded, WearStatusPolicy.of(locationOff, now).state)
+        assertEquals(Plane.Degraded, WearStatusPolicy.of(locationOff, now).ble)
         val dark =
             running.copy(
                 statuses =

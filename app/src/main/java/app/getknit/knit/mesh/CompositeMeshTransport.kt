@@ -32,6 +32,7 @@ import kotlin.time.TimeSource
  *   richer advertised protoVersion/capabilities wins). Collapsing by nodeId is what makes
  *   `MeshManager.watchNeighbors` fire its newcomer hooks exactly once even when a peer appears on both planes.
  * - [health]: Healthy if **any** child is Healthy (the node can still mesh if one radio works); otherwise
+ *   LocationOff if a plane finds nobody because the phone's Location switch is off (API 29-30, GitHub #72), else
  *   ForegroundOnly if a plane is up but discovers only on screen (the API 29-32 location app-op, ADR
  *   2026-09.535d), else Degraded if any plane is on-but-failing (seized), else Unavailable when every plane
  *   is switched off/absent. A plane that rides the Internet ([MeshTransport.viaInternet]) has no say: a contact's
@@ -157,6 +158,10 @@ class CompositeMeshTransport(
                 when {
                     // The node can still mesh if any radio is up.
                     hs.any { it == TransportHealth.Healthy } -> TransportHealth.Healthy
+
+                    // The Location switch is off: a cure the user holds, and the first one, as opening Knit does not
+                    // help a scan the switch blocks. Wi-Fi Aware goes Unavailable with it, so it outranks that too.
+                    hs.any { it == TransportHealth.LocationOff } -> TransportHealth.LocationOff
 
                     // A radio that works whenever Knit is on screen outranks one that is failing: "open Knit"
                     // is a cure the user holds, "radio busy" is a wait.

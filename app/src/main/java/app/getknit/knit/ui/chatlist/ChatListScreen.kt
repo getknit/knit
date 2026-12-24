@@ -565,8 +565,8 @@ private fun ConversationSkeletonRow(pulseAlpha: Float) {
 
 /**
  * Deep-links to the system panel that fixes [warning]: Bluetooth settings for a Bluetooth-off warning, Wi-Fi
- * settings for Wi-Fi-off, and (for all-radios-off) the airplane-mode panel when airplane mode is on else the
- * top-level wireless panel. Wrapped in [runCatching] since a device may lack the settings activity.
+ * settings for Wi-Fi-off, the Location switch for Location-off, and (for all-radios-off) the airplane-mode panel when
+ * airplane mode is on else the top-level wireless panel. Wrapped in [runCatching] since a device may lack the settings activity.
  */
 private fun openRadioSettings(
     context: Context,
@@ -580,6 +580,10 @@ private fun openRadioSettings(
 
             RadioWarning.WifiOff -> {
                 Settings.ACTION_WIFI_SETTINGS
+            }
+
+            RadioWarning.LocationOff -> {
+                Settings.ACTION_LOCATION_SOURCE_SETTINGS
             }
 
             RadioWarning.AllRadiosOff -> {

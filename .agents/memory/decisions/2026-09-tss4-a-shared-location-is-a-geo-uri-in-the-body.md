@@ -82,3 +82,6 @@ sendable, a layout rule of the field, not a product one); once a tile stands the
 the tile's own Refresh is the way to ask again. Everything downstream of the tap — the disclosure, the
 gate, `startLocation` as the one collector, the tile — is unchanged. `ChatScreenContentTest` pins the
 placement.
+
+**Amended by ADR 2026-12.d33r (2026-12-23).** A second file in `location/` imports `android.location`: it reads
+whether the Location switch is on, for the Bluetooth scan on API 29-30, and never a position.

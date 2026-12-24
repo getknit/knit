@@ -26,6 +26,7 @@ import app.getknit.knit.ui.chatlist.MeshOffBannerPausedPreview
 import app.getknit.knit.ui.chatlist.MeshOffBannerStoppedPreview
 import app.getknit.knit.ui.chatlist.RadioWarningBannerAllOffPreview
 import app.getknit.knit.ui.chatlist.RadioWarningBannerBluetoothPreview
+import app.getknit.knit.ui.chatlist.RadioWarningBannerLocationPreview
 import app.getknit.knit.ui.chatlist.RadioWarningBannerWifiPreview
 import com.android.tools.screenshot.PreviewTest
 
@@ -160,6 +161,11 @@ fun RadioWarningBannerBluetooth() = RadioWarningBannerBluetoothPreview()
 @ComponentShots
 @Composable
 fun RadioWarningBannerWifi() = RadioWarningBannerWifiPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun RadioWarningBannerLocation() = RadioWarningBannerLocationPreview()
 
 @PreviewTest
 @ComponentShots
