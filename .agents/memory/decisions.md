@@ -363,6 +363,7 @@ carries; never renumber an old one.
 | [2026-12.aubq](decisions/2026-12-aubq-a-staged-photo-is-edited-in-place.md) | A staged photo is edited in place, from its staged bytes | attachments, ui, privacy |
 | [2026-12.awwd](decisions/2026-12-awwd-an-edit-is-a-numbered-reply-that-replaces-the-message-it-quotes.md) | an edit is a numbered reply that replaces the message it quotes | messages, wire, crypto, convergence |
 | [2026-12.cpjy](decisions/2026-12-cpjy-a-receiver-resolves-a-pack-sticker-from-its-own-pack.md) | A receiver resolves a pack sticker from its own pack | attachments, wire, crypto, lora, privacy |
+| [2026-12.d33r](decisions/2026-12-d33r-a-bluetooth-scan-the-location-rules-silence-is-not-healthy.md) | a Bluetooth scan the location rules silence is not healthy | bluetooth, reliability, android, permissions |
 | [2026-12.f92p](decisions/2026-12-f92p-a-group-mesh-call-crosses-a-spool-as-casts-where-a-member-has-no-radio-path.md) | a group mesh call crosses a spool as casts where a member has no radio path | calls, spool, wire, groups |
 | [2026-12.fc65](decisions/2026-12-fc65-a-group-mesh-call-rides-a-wi-fi-direct-group-one-member-hosts.md) | a group mesh call rides a Wi-Fi Direct group one member hosts, and Bluetooth bridges the members off it | calls, wifi, groups, bluetooth |
 | [2026-12.k5bq](decisions/2026-12-k5bq-a-picture-fills-its-bubble-edge-to-edge.md) | A picture fills its bubble edge to edge | ui, attachments |

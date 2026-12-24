@@ -91,8 +91,9 @@ fun ConnectionStatusRow(
             }
 
             // Discovers only on screen (ADR 2026-09.535d) — a rule of the OS, not a fault, so it draws as
-            // Healthy does: positive with peers, muted without.
-            TransportHealth.Healthy, TransportHealth.ForegroundOnly -> {
+            // Healthy does: positive with peers, muted without. So does the Location switch off, which is the user's to
+            // turn on (GitHub #72): a peer that dialed us still counts.
+            TransportHealth.Healthy, TransportHealth.LocationOff, TransportHealth.ForegroundOnly -> {
                 if (neighborCount > 0) MaterialTheme.knitColors.positive else MaterialTheme.colorScheme.outline
             }
         }
@@ -230,6 +231,16 @@ private fun connectionLabel(
             }
         }
 
+        // The search finds nobody while the phone's Location switch is off (GitHub #72); a peer that dialed us still
+        // counts, and the chat list's banner has the way to the switch.
+        TransportHealth.LocationOff -> {
+            when {
+                count > 0 -> pluralStringResource(R.plurals.chat_connection_count, count, count)
+                relaying -> stringResource(R.string.chat_connection_relay_only)
+                else -> stringResource(R.string.chat_connection_location_off)
+            }
+        }
+
         // Peers we hold stay held (their links need no location); with none, name the rule rather than
         // "nobody nearby", which would blame the surroundings for what the OS is doing.
         TransportHealth.ForegroundOnly -> {
@@ -315,6 +326,13 @@ fun ConnectionStatusRowSinglePreview() =
 fun ConnectionStatusRowDisconnectedPreview() =
     KnitPreview {
         ConnectionStatusRow(neighborCount = 0, health = TransportHealth.Healthy)
+    }
+
+@Preview(showBackground = true)
+@Composable
+fun ConnectionStatusRowLocationOffPreview() =
+    KnitPreview {
+        ConnectionStatusRow(neighborCount = 0, health = TransportHealth.LocationOff)
     }
 
 @Preview(showBackground = true)

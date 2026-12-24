@@ -20,7 +20,7 @@
     <string name="mesh_notification_searching">Mesh is active and searching</string>
     <!-- TransportHealth.ForegroundOnly (ADR 2026-09.535d): on Android 10-12 the Wi-Fi search is refused off
          screen until Knit has been opened once. Tapping the notification opens Knit, which is the cure. -->
-    <string name="mesh_notification_foreground_only">Open Knit to keep searching for phones over Wi-Fi</string>
+    <string name="mesh_notification_foreground_only">Open Knit to keep searching for phones</string>
     <plurals name="mesh_notification_connected">
         <item quantity="one">Connected to %d nearby device</item>
         <item quantity="other">Connected to %d nearby devices</item>
@@ -200,7 +200,8 @@
     <string name="chat_connection_radio_off">Turn on Wi-Fi or Bluetooth to connect</string>
     <string name="chat_connection_airplane">Airplane mode is on — turn on Wi-Fi or Bluetooth</string>
     <string name="chat_connection_degraded">Mesh radio unavailable — another app may be using it</string>
-    <string name="chat_connection_foreground_only">Wi-Fi searches for phones only while Knit is open</string>
+    <string name="chat_connection_foreground_only">Knit searches for phones only while it is open</string>
+    <string name="chat_connection_location_off">Turn on Location to find phones nearby</string>
     <!--
       Connection header, Internet plane. These two replace the mesh line only when the Internet plane is
       carrying the conversation and the radios are not — saying "No mesh nodes connected" then would be
@@ -219,6 +220,7 @@
     <!-- Chat-list radio-off banner -->
     <string name="chatlist_radio_banner_bluetooth_off">Bluetooth is off — tap to turn it on for better range and reliability</string>
     <string name="chatlist_radio_banner_wifi_off">Wi-Fi is off — tap to turn it on for faster, longer-range mesh</string>
+    <string name="chatlist_radio_banner_location_off">Location is off — tap to turn it on so Knit can find phones nearby</string>
     <string name="chatlist_radio_banner_all_off">Knit can\'t connect — turn on Wi-Fi or Bluetooth to reach people nearby</string>
     <string name="chatlist_radio_banner_all_off_airplane">Airplane mode is on — turn it off or turn on Wi-Fi/Bluetooth to connect</string>
     <string name="chatlist_radio_banner_dismiss">Dismiss</string>
@@ -1790,8 +1792,10 @@
     <string name="diagnostics_status_healthy">Mesh status: Healthy</string>
     <string name="diagnostics_status_degraded">Mesh status: Degraded</string>
     <string name="diagnostics_status_degraded_hint">The radio may be in use by another app like Quick Share. Tap Restart mesh if it doesn\'t recover on its own.</string>
-    <string name="diagnostics_status_foreground_only">Mesh status: Wi-Fi search on screen only</string>
-    <string name="diagnostics_status_foreground_only_hint">On this version of Android, Knit can search for phones over Wi-Fi only while it is open; Bluetooth is unaffected. Opening Knit once keeps the Wi-Fi search going in the background.</string>
+    <string name="diagnostics_status_foreground_only">Mesh status: Searches on screen only</string>
+    <string name="diagnostics_status_foreground_only_hint">On this version of Android, Knit can search for phones only while it is open. Opening Knit once keeps the search going in the background.</string>
+    <string name="diagnostics_status_location_off">Mesh status: Location is off</string>
+    <string name="diagnostics_status_location_off_hint">On this version of Android, Bluetooth finds phones only while Location is on. The search doesn\'t read your position.</string>
     <string name="diagnostics_status_unavailable">Mesh status: Radios off</string>
     <string name="diagnostics_status_unavailable_hint">Wi-Fi and Bluetooth are both off (or airplane mode is on). Turn one on to join the mesh.</string>
     <!-- The same hint on a phone that only has one of the two radios, or neither — named so it never tells
@@ -1929,7 +1933,8 @@
     <string name="your_mesh_status_alone">No one in range right now. Knit keeps listening.</string>
     <string name="your_mesh_status_radios_off">Turn on Wi-Fi or Bluetooth to reach people nearby.</string>
     <string name="your_mesh_status_degraded">Another app has the radio. Knit picks up again when it lets go.</string>
-    <string name="your_mesh_status_foreground_only">Wi-Fi searches for phones only while Knit is open. Bluetooth keeps going.</string>
+    <string name="your_mesh_status_foreground_only">Knit searches for phones only while it is open. Phones already connected stay connected.</string>
+    <string name="your_mesh_status_location_off">Turn on Location to find people nearby. This version of Android needs it for the Bluetooth search.</string>
     <string name="your_mesh_carrying_heading">Carrying now</string>
     <plurals name="your_mesh_carrying">
         <item quantity="one">%d message for other people</item>

@@ -9,7 +9,7 @@
     <string name="channel_status_desc">Підтримує роботу mesh-мережі, коли застосунок у фоні</string>
     <string name="mesh_notification_title">Mesh-мережа Knit активна</string>
     <string name="mesh_notification_searching">Mesh-мережа активна, триває пошук</string>
-    <string name="mesh_notification_foreground_only">Відкрийте Knit, щоб і далі шукати телефони через Wi-Fi</string>
+    <string name="mesh_notification_foreground_only">Відкрийте Knit, щоб і далі шукати телефони</string>
     <plurals name="mesh_notification_connected">
         <item quantity="one">Підключено до %d пристрою поруч</item>
         <item quantity="few">Підключено до %d пристроїв поруч</item>
@@ -177,7 +177,8 @@
     <string name="chat_connection_radio_off">Увімкніть Wi-Fi або Bluetooth, щоб підключитися</string>
     <string name="chat_connection_airplane">Режим польоту — увімкніть Wi-Fi або Bluetooth</string>
     <string name="chat_connection_degraded">Радіо зайняте — можливо, іншим застосунком</string>
-    <string name="chat_connection_foreground_only">Wi-Fi шукає телефони, лише коли Knit відкритий</string>
+    <string name="chat_connection_foreground_only">Knit шукає телефони, лише коли він відкритий</string>
+    <string name="chat_connection_location_off">Увімкніть геолокацію, щоб знаходити телефони поруч</string>
     <string name="chat_connection_relay_only">Передавання через інтернет</string>
     <string name="chat_connection_relay_no_radios">Поруч немає радіо — передавання через інтернет</string>
     <string name="chat_connection_relay_live_desc">Інтернет-ретранслятори підключено</string>
@@ -187,6 +188,7 @@
     <string name="chat_connection_desc">%1$s. %2$s</string>
     <string name="chatlist_radio_banner_bluetooth_off">Bluetooth вимкнено — натисніть, щоб увімкнути його для більшої дальності й надійності</string>
     <string name="chatlist_radio_banner_wifi_off">Wi-Fi вимкнено — натисніть, щоб увімкнути його для швидшої mesh-мережі з більшою дальністю</string>
+    <string name="chatlist_radio_banner_location_off">Геолокацію вимкнено — натисніть, щоб увімкнути її, і Knit зможе знаходити телефони поруч</string>
     <string name="chatlist_radio_banner_all_off">Knit не може підключитися — увімкніть Wi-Fi або Bluetooth, щоб зв’язатися з людьми поруч</string>
     <string name="chatlist_radio_banner_all_off_airplane">Увімкнено режим польоту — вимкніть його або увімкніть Wi-Fi чи Bluetooth, щоб підключитися</string>
     <string name="chatlist_radio_banner_dismiss">Закрити</string>
@@ -1495,8 +1497,10 @@
     <string name="diagnostics_status_healthy">Стан mesh-мережі: справна</string>
     <string name="diagnostics_status_degraded">Стан mesh-мережі: з перебоями</string>
     <string name="diagnostics_status_degraded_hint">Радіо, можливо, використовує інший застосунок, наприклад Quick Share. Якщо мережа не відновиться сама, натисніть «Перезапустити mesh».</string>
-    <string name="diagnostics_status_foreground_only">Стан mesh-мережі: пошук через Wi-Fi лише на екрані</string>
-    <string name="diagnostics_status_foreground_only_hint">На цій версії Android Knit може шукати телефони через Wi-Fi, лише коли застосунок відкритий; на Bluetooth це не впливає. Якщо відкрити Knit один раз, пошук через Wi-Fi триватиме у фоні.</string>
+    <string name="diagnostics_status_foreground_only">Стан mesh-мережі: пошук лише на екрані</string>
+    <string name="diagnostics_status_foreground_only_hint">На цій версії Android Knit може шукати телефони, лише коли застосунок відкритий. Якщо відкрити Knit один раз, пошук триватиме у фоні.</string>
+    <string name="diagnostics_status_location_off">Стан mesh-мережі: геолокацію вимкнено</string>
+    <string name="diagnostics_status_location_off_hint">На цій версії Android Bluetooth знаходить телефони, лише коли ввімкнено геолокацію. Пошук не зчитує ваше місцеположення.</string>
     <string name="diagnostics_status_unavailable">Стан mesh-мережі: радіо вимкнено</string>
     <string name="diagnostics_status_unavailable_hint">Wi-Fi і Bluetooth вимкнено (або ввімкнено режим польоту). Увімкніть щось одне, щоб приєднатися до mesh-мережі.</string>
     <string name="diagnostics_status_unavailable_hint_ble_only">Bluetooth вимкнено (або ввімкнено режим польоту). На цьому телефоні немає Wi-Fi Aware, тож Bluetooth — єдиний шлях до mesh-мережі. Увімкніть його, щоб приєднатися.</string>
@@ -1600,7 +1604,8 @@
     <string name="your_mesh_status_alone">Поруч зараз нікого. Knit продовжує слухати.</string>
     <string name="your_mesh_status_radios_off">Увімкніть Wi-Fi або Bluetooth, щоб зв’язатися з людьми поруч.</string>
     <string name="your_mesh_status_degraded">Радіо зайняте іншим застосунком. Knit продовжить, щойно воно звільниться.</string>
-    <string name="your_mesh_status_foreground_only">Wi-Fi шукає телефони, лише коли Knit відкритий. Bluetooth працює й далі.</string>
+    <string name="your_mesh_status_foreground_only">Knit шукає телефони, лише коли він відкритий. Уже під’єднані телефони залишаються на зв’язку.</string>
+    <string name="your_mesh_status_location_off">Увімкніть геолокацію, щоб знаходити людей поруч. Цій версії Android вона потрібна для пошуку через Bluetooth.</string>
     <string name="your_mesh_carrying_heading">Зараз переноситься</string>
     <plurals name="your_mesh_carrying">
         <item quantity="one">%d повідомлення для інших людей</item>

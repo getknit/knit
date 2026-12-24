@@ -825,7 +825,12 @@ class MeshService : LifecycleService() {
                 getString(R.string.chat_connection_degraded)
             }
 
-            // The one surface a user sees *while* the Wi-Fi search is refused off screen — and tapping it
+            // Tapping it opens Knit, whose chat list has the way to the switch (`RadioWarning.LocationOff`).
+            TransportHealth.LocationOff -> {
+                getString(R.string.chat_connection_location_off)
+            }
+
+            // The one surface a user sees *while* the search is refused off screen — and tapping it
             // opens the app, which is what lifts the refusal (see [meshForegroundServiceTypes]).
             TransportHealth.ForegroundOnly -> {
                 getString(R.string.mesh_notification_foreground_only)
@@ -1013,11 +1018,14 @@ internal fun heartbeatLapsed(
  * (`PROCESS_STATE_FOREGROUND_SERVICE_LOCATION`); on 30-32 the capability also needs
  * `mAllowWhileInUsePermissionInFgs`, which the system grants only to a start from a TOP / visible uid —
  * neither the battery allowlist nor `BOOT_COMPLETED` counts (`ActiveServices.shouldAllowFgsWhileInUsePermissionLocked`,
- * android12-release). A boot- or sticky-restarted service therefore still discovers only on screen until
- * Knit is next opened: `KnitApp`'s `ON_RESUME` observer starts the service from a visible activity, the flag
- * is re-evaluated on every start while false, and [MeshService.onStartCommand] re-posts the state with the
- * type (ADR 2026-09.f69x). `WifiAwareTransport` names that residual as `TransportHealth.ForegroundOnly`
- * rather than churning the session. ADR 2026-09.535d.
+ * android12-release). A service started off screen (`BootReceiver`: a reboot, an update) therefore still
+ * discovers only on screen until Knit is next opened; on API 30 that covers the Bluetooth scan too, which
+ * `BluetoothMeshTransport` names (GitHub #72). A sticky restart of a service the flag was already true for kept
+ * it on an API 30 emulator (2026-12-23), so that start is not always one of them. What lifts it: `KnitApp`'s
+ * `ON_RESUME` observer starts the service from a visible activity, the flag is re-evaluated on every start while
+ * false, and [MeshService.onStartCommand] re-posts the state with the type (ADR 2026-09.f69x). `WifiAwareTransport`
+ * names that residual as `TransportHealth.ForegroundOnly` rather than churning the session. ADR 2026-09.535d, and ADR
+ * 2026-12.d33r for the Bluetooth scan.
  *
  * Why it stops at 32: from 33 discovery rides `NEARBY_WIFI_DEVICES` with `neverForLocation` and needs no
  * location at all, and from 34 a `location` type at runtime requires the `FOREGROUND_SERVICE_LOCATION`

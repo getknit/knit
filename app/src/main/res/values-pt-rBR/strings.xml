@@ -9,7 +9,7 @@
     <string name="channel_status_desc">Mantém a rede mesh ativa com o aplicativo em segundo plano</string>
     <string name="mesh_notification_title">A rede mesh do Knit está ativa</string>
     <string name="mesh_notification_searching">A rede mesh está ativa e procurando</string>
-    <string name="mesh_notification_foreground_only">Abra o Knit para continuar procurando celulares pelo Wi-Fi</string>
+    <string name="mesh_notification_foreground_only">Abra o Knit para continuar procurando celulares</string>
     <plurals name="mesh_notification_connected">
         <item quantity="one">Conectado a %d dispositivo por perto</item>
         <item quantity="many">Conectado a %d dispositivos por perto</item>
@@ -170,7 +170,8 @@
     <string name="chat_connection_radio_off">Ative o Wi-Fi ou o Bluetooth para conectar</string>
     <string name="chat_connection_airplane">Modo avião ativado — ative o Wi-Fi ou o Bluetooth</string>
     <string name="chat_connection_degraded">Rádio da rede mesh indisponível — outro app pode estar usando</string>
-    <string name="chat_connection_foreground_only">O Wi-Fi só procura celulares com o Knit aberto</string>
+    <string name="chat_connection_foreground_only">O Knit só procura celulares enquanto está aberto</string>
+    <string name="chat_connection_location_off">Ative a localização para encontrar celulares por perto</string>
     <string name="chat_connection_relay_only">Retransmitindo pela internet</string>
     <string name="chat_connection_relay_no_radios">Nenhum rádio por perto — retransmitindo pela internet</string>
     <string name="chat_connection_relay_live_desc">Retransmissores pela internet conectados</string>
@@ -180,6 +181,7 @@
     <string name="chat_connection_desc">%1$s. %2$s</string>
     <string name="chatlist_radio_banner_bluetooth_off">Bluetooth desativado — toque para ativar e ter mais alcance e estabilidade</string>
     <string name="chatlist_radio_banner_wifi_off">Wi-Fi desativado — toque para ativar e ter uma rede mesh mais rápida e de maior alcance</string>
+    <string name="chatlist_radio_banner_location_off">Localização desativada — toque para ativar e permitir que o Knit encontre celulares por perto</string>
     <string name="chatlist_radio_banner_all_off">O Knit não consegue conectar — ative o Wi-Fi ou o Bluetooth para alcançar pessoas por perto</string>
     <string name="chatlist_radio_banner_all_off_airplane">Modo avião ativado — desative-o ou ative o Wi-Fi/Bluetooth para conectar</string>
     <string name="chatlist_radio_banner_dismiss">Dispensar</string>
@@ -1464,8 +1466,10 @@
     <string name="diagnostics_status_healthy">Status da mesh: Normal</string>
     <string name="diagnostics_status_degraded">Status da mesh: Instável</string>
     <string name="diagnostics_status_degraded_hint">O rádio pode estar sendo usado por outro app, como o Quick Share. Toque em Reiniciar mesh se ele não se recuperar sozinho.</string>
-    <string name="diagnostics_status_foreground_only">Status da mesh: Busca via Wi-Fi só com o app aberto</string>
-    <string name="diagnostics_status_foreground_only_hint">Nesta versão do Android, o Knit só consegue procurar celulares por Wi-Fi enquanto está aberto; o Bluetooth não é afetado. Abrir o Knit uma vez mantém a busca via Wi-Fi funcionando em segundo plano.</string>
+    <string name="diagnostics_status_foreground_only">Status da mesh: Busca só com o app aberto</string>
+    <string name="diagnostics_status_foreground_only_hint">Nesta versão do Android, o Knit só consegue procurar celulares enquanto está aberto. Abrir o Knit uma vez mantém a busca funcionando em segundo plano.</string>
+    <string name="diagnostics_status_location_off">Status da mesh: Localização desativada</string>
+    <string name="diagnostics_status_location_off_hint">Nesta versão do Android, o Bluetooth só encontra celulares enquanto a localização está ativada. A busca não lê sua posição.</string>
     <string name="diagnostics_status_unavailable">Status da mesh: Rádios desligados</string>
     <string name="diagnostics_status_unavailable_hint">O Wi-Fi e o Bluetooth estão desligados (ou o modo avião está ativado). Ligue um deles para entrar na mesh.</string>
     <string name="diagnostics_status_unavailable_hint_ble_only">O Bluetooth está desligado (ou o modo avião está ativado). Este celular não tem Wi-Fi Aware, então o Bluetooth é a única forma de ele entrar na mesh. Ligue-o para entrar.</string>
@@ -1566,7 +1570,8 @@
     <string name="your_mesh_status_alone">Ninguém no alcance agora. O Knit continua escutando.</string>
     <string name="your_mesh_status_radios_off">Ative o Wi-Fi ou o Bluetooth para alcançar pessoas por perto.</string>
     <string name="your_mesh_status_degraded">Outro app está usando o rádio. O Knit volta quando ele liberar.</string>
-    <string name="your_mesh_status_foreground_only">O Wi-Fi só procura celulares enquanto o Knit está aberto. O Bluetooth continua funcionando.</string>
+    <string name="your_mesh_status_foreground_only">O Knit só procura celulares enquanto está aberto. Os celulares já conectados continuam conectados.</string>
+    <string name="your_mesh_status_location_off">Ative a localização para encontrar pessoas por perto. Esta versão do Android precisa dela para a busca por Bluetooth.</string>
     <string name="your_mesh_carrying_heading">Levando agora</string>
     <plurals name="your_mesh_carrying">
         <item quantity="one">%d mensagem para outras pessoas</item>

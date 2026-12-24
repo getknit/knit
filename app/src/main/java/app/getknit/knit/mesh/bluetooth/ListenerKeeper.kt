@@ -126,9 +126,14 @@ internal class ListenerKeeper(
 }
 
 /**
- * The Bluetooth plane's health, from whether the adapter is on and whether a listener is there to advertise: the one
- * writer of it, one step at a time, so a worker's failure is never overwritten by the bring-up it raced. [radio] is called
- * before a bring-up opens anything and assumes it will; [refresh] after each attempt, with what [listening] says then.
+ * The Bluetooth plane's health, from whether the adapter is on, whether Android 10/11 lets its scan hear anything, and
+ * whether a listener is there to advertise: the one writer of it, one step at a time, so a worker's failure is never
+ * overwritten by the bring-up it raced. [radio] is called before a bring-up opens anything and assumes it will; [refresh]
+ * after each attempt, with what [listening] says then; [scanBlock] with each block [ScanAccess] publishes (GitHub #72).
+ *
+ * The order, first that holds: the radio off is Unavailable; the Location switch off is LocationOff (the user's to flip,
+ * so it outranks the rest); the app-op refused off screen is ForegroundOnly (opening Knit lifts it); no listener is
+ * Degraded; else Healthy. The radio going off forgets the block, and the bring-up after it reads it again.
  */
 internal class ListenerHealth(
     private val listening: () -> Boolean,
@@ -136,11 +141,13 @@ internal class ListenerHealth(
 ) {
     private var on = false
     private var missing = false
+    private var block: ScanBlock? = null
 
     @Synchronized
     fun radio(on: Boolean) {
         this.on = on
         missing = false
+        if (!on) block = null
         tell()
     }
 
@@ -150,10 +157,18 @@ internal class ListenerHealth(
         tell()
     }
 
+    @Synchronized
+    fun scanBlock(block: ScanBlock?) {
+        this.block = block
+        tell()
+    }
+
     private fun tell() =
         publish(
             when {
                 !on -> TransportHealth.Unavailable
+                block == ScanBlock.LOCATION_OFF -> TransportHealth.LocationOff
+                block == ScanBlock.OFF_SCREEN -> TransportHealth.ForegroundOnly
                 missing -> TransportHealth.Degraded
                 else -> TransportHealth.Healthy
             },

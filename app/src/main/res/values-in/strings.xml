@@ -9,7 +9,7 @@
     <string name="channel_status_desc">Menjaga jaringan mesh tetap berjalan saat aplikasi di latar belakang</string>
     <string name="mesh_notification_title">Mesh Knit aktif</string>
     <string name="mesh_notification_searching">Mesh aktif dan sedang mencari</string>
-    <string name="mesh_notification_foreground_only">Buka Knit agar tetap mencari ponsel lewat Wi-Fi</string>
+    <string name="mesh_notification_foreground_only">Buka Knit agar tetap mencari ponsel</string>
     <plurals name="mesh_notification_connected">
         <item quantity="other">Terhubung ke %d perangkat di sekitar</item>
     </plurals>
@@ -156,7 +156,8 @@
     <string name="chat_connection_radio_off">Aktifkan Wi-Fi atau Bluetooth untuk terhubung</string>
     <string name="chat_connection_airplane">Mode pesawat aktif — aktifkan Wi-Fi atau Bluetooth</string>
     <string name="chat_connection_degraded">Radio mesh tak tersedia — dipakai aplikasi lain?</string>
-    <string name="chat_connection_foreground_only">Wi-Fi mencari ponsel hanya saat Knit terbuka</string>
+    <string name="chat_connection_foreground_only">Knit mencari ponsel hanya saat terbuka</string>
+    <string name="chat_connection_location_off">Aktifkan Lokasi untuk menemukan ponsel di sekitar</string>
     <string name="chat_connection_relay_only">Lewat relai internet</string>
     <string name="chat_connection_relay_no_radios">Tidak ada radio di sekitar — lewat relai internet</string>
     <string name="chat_connection_relay_live_desc">Relai internet terhubung</string>
@@ -166,6 +167,7 @@
     <string name="chat_connection_desc">%1$s. %2$s</string>
     <string name="chatlist_radio_banner_bluetooth_off">Bluetooth nonaktif — ketuk untuk mengaktifkannya agar jangkauan lebih luas dan koneksi lebih andal</string>
     <string name="chatlist_radio_banner_wifi_off">Wi-Fi nonaktif — ketuk untuk mengaktifkannya agar mesh lebih cepat dan jangkauannya lebih jauh</string>
+    <string name="chatlist_radio_banner_location_off">Lokasi nonaktif — ketuk untuk mengaktifkannya agar Knit bisa menemukan ponsel di sekitar</string>
     <string name="chatlist_radio_banner_all_off">Knit tidak dapat terhubung — aktifkan Wi-Fi atau Bluetooth untuk menjangkau orang di sekitar</string>
     <string name="chatlist_radio_banner_all_off_airplane">Mode pesawat aktif — nonaktifkan, atau aktifkan Wi-Fi/Bluetooth untuk terhubung</string>
     <string name="chatlist_radio_banner_dismiss">Abaikan</string>
@@ -1402,8 +1404,10 @@
     <string name="diagnostics_status_healthy">Status mesh: Sehat</string>
     <string name="diagnostics_status_degraded">Status mesh: Terganggu</string>
     <string name="diagnostics_status_degraded_hint">Radio mungkin sedang dipakai aplikasi lain seperti Quick Share. Ketuk Mulai ulang mesh jika tidak pulih sendiri.</string>
-    <string name="diagnostics_status_foreground_only">Status mesh: Pencarian Wi-Fi hanya saat di layar</string>
-    <string name="diagnostics_status_foreground_only_hint">Di versi Android ini, Knit hanya bisa mencari ponsel lewat Wi-Fi saat aplikasinya terbuka; Bluetooth tidak terpengaruh. Membuka Knit sekali membuat pencarian Wi-Fi tetap berjalan di latar belakang.</string>
+    <string name="diagnostics_status_foreground_only">Status mesh: Pencarian hanya saat di layar</string>
+    <string name="diagnostics_status_foreground_only_hint">Di versi Android ini, Knit hanya bisa mencari ponsel saat aplikasinya terbuka. Membuka Knit sekali membuat pencarian tetap berjalan di latar belakang.</string>
+    <string name="diagnostics_status_location_off">Status mesh: Lokasi nonaktif</string>
+    <string name="diagnostics_status_location_off_hint">Di versi Android ini, Bluetooth hanya menemukan ponsel saat Lokasi aktif. Pencarian ini tidak membaca posisi Anda.</string>
     <string name="diagnostics_status_unavailable">Status mesh: Radio nonaktif</string>
     <string name="diagnostics_status_unavailable_hint">Wi-Fi dan Bluetooth sama-sama nonaktif (atau mode pesawat aktif). Aktifkan salah satunya untuk bergabung ke jaringan mesh.</string>
     <string name="diagnostics_status_unavailable_hint_ble_only">Bluetooth nonaktif (atau mode pesawat aktif). Ponsel ini tidak punya Wi-Fi Aware, jadi Bluetooth satu-satunya jalan masuk ke jaringan mesh. Aktifkan untuk bergabung.</string>
@@ -1498,7 +1502,8 @@
     <string name="your_mesh_status_alone">Tidak ada siapa pun dalam jangkauan saat ini. Knit terus mendengarkan.</string>
     <string name="your_mesh_status_radios_off">Aktifkan Wi-Fi atau Bluetooth untuk menjangkau orang di sekitar.</string>
     <string name="your_mesh_status_degraded">Aplikasi lain sedang memakai radio. Knit melanjutkan lagi setelah radio dilepas.</string>
-    <string name="your_mesh_status_foreground_only">Wi-Fi mencari ponsel hanya saat Knit terbuka. Bluetooth tetap berjalan.</string>
+    <string name="your_mesh_status_foreground_only">Knit mencari ponsel hanya saat terbuka. Ponsel yang sudah terhubung tetap terhubung.</string>
+    <string name="your_mesh_status_location_off">Aktifkan Lokasi untuk menemukan orang di sekitar. Versi Android ini memerlukannya untuk pencarian Bluetooth.</string>
     <string name="your_mesh_carrying_heading">Sedang dibawa</string>
     <plurals name="your_mesh_carrying">
         <item quantity="other">%d pesan untuk orang lain</item>

@@ -160,6 +160,7 @@ object HudLine {
             status.switchedOff -> "off"
             status.dormant -> "dormant"
             status.health == TransportHealth.Unavailable -> "down"
+            status.health == TransportHealth.LocationOff -> "loc-off"
             status.health == TransportHealth.ForegroundOnly -> "fg-only"
             status.health == TransportHealth.Degraded -> "${status.linked}/${status.nearby}!"
             else -> "${status.linked}/${status.nearby}"

@@ -6,10 +6,11 @@ import app.getknit.knit.mesh.TransportStatus
 
 /**
  * Which radio-off warning the chat list should surface. [BluetoothOff]/[WifiOff] are "still meshing over the
- * other radio, but degraded" callouts (dismissible); [AllRadiosOff] means the app can't reach anyone at all
- * (not dismissible).
+ * other radio, but degraded" callouts (dismissible); [LocationOff] is a Bluetooth search that finds nobody while the
+ * phone's Location switch is off (Android 10-11, GitHub #72; dismissible, as a peer can still find us); [AllRadiosOff] means
+ * the app can't reach anyone at all (not dismissible).
  */
-enum class RadioWarning { BluetoothOff, WifiOff, AllRadiosOff }
+enum class RadioWarning { BluetoothOff, WifiOff, LocationOff, AllRadiosOff }
 
 /**
  * The banner (if any) to show for the current per-radio [statuses] (from `MeshManager.transportStatuses`).
@@ -28,6 +29,9 @@ fun radioWarningFor(statuses: List<TransportStatus>): RadioWarning? {
     if (present.isEmpty()) return null // no radio hardware at all — nothing the user can fix here
     val off = present.filter { it.health == TransportHealth.Unavailable }.map { it.kind }
     return when {
+        // Before every radio-off answer: Wi-Fi Aware reads off too while the switch is, and "turn on Wi-Fi" would not help.
+        present.any { it.health == TransportHealth.LocationOff } -> RadioWarning.LocationOff
+
         off.isEmpty() -> null
 
         // every present radio is up (or only Degraded)

@@ -168,6 +168,48 @@ class ScanPlanTest {
         assertEquals(ScanPlan.Posture.RELAXED, ScanPlan.gapAfterWindow(dark, false, { false }, 0, alone).posture)
     }
 
+    @Test
+    fun aBlockedWindowTakesOneWallTimeRereadThenTheSettledFloorAndNeverAsksForTheFloor() {
+        // GitHub #72: a window Android 10/11 gave no result. Whatever the links, the lonely clock or a hunt say.
+        var floorReads = 0
+        val floor = { floorReads++ >= 0 }
+        val lit = PowerState(interactive = true)
+        val reread =
+            ScanPlan.gapAfterWindow(
+                lit,
+                hunt = true,
+                floor = floor,
+                links = 0,
+                aloneForMs = 0,
+                blocked = ScanPlan.BlockedGap.REREAD,
+            )
+        assertEquals(ScanPlan.Gap(PowerPolicy.HUNT_IDLE_MS, keepsWallTime = true, posture = ScanPlan.Posture.BLOCKED), reread)
+        for (links in listOf(0, 3)) {
+            val gap =
+                ScanPlan.gapAfterWindow(
+                    lit,
+                    hunt = false,
+                    floor = floor,
+                    links = links,
+                    aloneForMs = 0,
+                    blocked = ScanPlan.BlockedGap.FLOOR,
+                )
+            assertEquals(PowerPolicy.settledIdleAfterScan(lit, links, 0), gap.ms)
+            assertFalse("a blocked floor is a power budget, ended by events", gap.keepsWallTime)
+            assertEquals(ScanPlan.Posture.BLOCKED, gap.posture)
+        }
+        assertEquals(0, floorReads)
+        // The lonely edge still reads as the clock says, so a block does not flap `bt scan lonely:`.
+        val dark = PowerState(interactive = false)
+        val alone = PowerPolicy.LONELY_AGGRESSIVE_WINDOW_MS
+        assertTrue(ScanPlan.gapAfterWindow(dark, false, { false }, 0, alone, blocked = ScanPlan.BlockedGap.FLOOR).lonelyRelaxed)
+        // A debug hold still wins: it is a trial's lever.
+        assertEquals(
+            ScanPlan.Posture.HELD,
+            ScanPlan.gapAfterWindow(dark, false, floor, 0, 0, held = true, blocked = ScanPlan.BlockedGap.FLOOR).posture,
+        )
+    }
+
     private fun heard(
         nodeId: String,
         rssi1m: Double? = null,

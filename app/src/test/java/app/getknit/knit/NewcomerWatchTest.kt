@@ -45,6 +45,15 @@ class NewcomerWatchTest {
     }
 
     @Test
+    fun aBlockedWindowSaysWhyItWasNotClean() {
+        // GitHub #72: Android 10/11 kept the scan registered and gave it nothing.
+        watch.end(watch.begin(), ranClean = true)
+        assertTrue(watch.end(watch.begin(), ranClean = false, why = "scan blocked LOCATION_OFF"))
+        assertFalse(watch.sees.value)
+        assertEquals(listOf(true to "", false to "scan blocked LOCATION_OFF"), changes)
+    }
+
+    @Test
     fun twoOverlappingWindowsAcrossOneOffEdge() {
         val before = watch.begin()
         watch.off("adapter off")

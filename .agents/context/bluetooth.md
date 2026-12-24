@@ -192,8 +192,8 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   read forgets it, and a `CAP_DOORBELL` HELLO or a never-sighted link never makes one. A link counts only while its readback says
   1M or 2M; Coded, unknown or no readback count as Coded.
   The heard set lapses only after 90 s and a whole 1M window without the peer, so it outlives one gap whatever the gap;
-  near ⊆ heard. `seesNewcomers` falls at once on adapter off and `stop()` and is set at each window's end from whether
-  the scan ran its length registered; `NewcomerWatch` owns it (value, flow and log callback under one lock), and a
+  near ⊆ heard. `seesNewcomers` falls at once on adapter off, `stop()` and a scan block's edge, and is set at each
+  window's end from whether the scan ran its length registered and unblocked (ADR 2026-12.d33r, the `ScanAccess` entry); `NewcomerWatch` owns it (value, flow and log callback under one lock), and a
   window's token taken before an off edge never writes at its end. A refused data write is re-pushed on the next
   reassert, never in a loop. Tests: `AwareCandidateTrackerTest`, `AwareFlagTest`, `NewcomerWatchTest`,
   `BleEndOfWindowTest`, `BleAdvertiserTest`, `BleAdvertPayloadTest`.
@@ -439,7 +439,7 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   or the fenced raise; a parked client is closed unread, and its ACL gets a stop's arm, bounded per pause. A death darkens
   the advert and spends a re-open budget (4 per adapter-on, 60 s doubling, one back after a 6 h life). On every API level a plane with no listener is
   retried from `advertLoop` (10 s doubling to 5 min, the elapsed clock), and `_health` is written by `ListenerHealth`
-  alone. `aired` / `form` / `psm` outlive a dark
+  alone (which also takes Android 10/11's scan block since ADR 2026-12.d33r, the `ScanAccess` entry). `aired` / `form` / `psm` outlive a dark
   advert: ask `airing` for "on the air now". A tag whose open failed goes back unspent. Lock order: the writer's, then
   `servers`; `PsmRotation.listening` is read with no lock, as a rotation holds the monitor through blocking opens.
   Tests: `ListenerPolicyTest`, `KeptListenerTest`, `ListenerWiringTest` (the transport's calls, on its source), `ListenerKeeperTest`,
@@ -493,6 +493,32 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   frame. Tests: `BleConnectArbiterTest`, `NusInboxTest`, `NusLinkPolicyTest`, `BondSettleTest`, and `BoardGattConnectTest` for
   `BoardGatt.connect`'s close discipline (closed on every exit but the one a kind keeps, `Link.close` unregistering
   when the disconnect throws, `Hold.release` once); the GATT behaviour itself is device-verified.
+
+- **When touching `ScanAccess`, `ScanAccessPolicy`, `ScanBlock`, `ListenerHealth.scanBlock`, `ScanPlan.BlockedGap` /
+  `Posture.BLOCKED`, `BleSideChannel.setScanBlocked` / `SideScanPolicy.restartsDeaf`, `NewcomerWatch.end`'s `why`,
+  `location/ScanLocationGate` / `AndroidScanLocationGate`, `FieldEvent.BtScan`'s `blocked`, or the transport's
+  `onScanAccessChanged` / `registerScanAccess` / `rereadScanAccess` / `rereadOwed`:** READ ADR 2026-12.d33r (GitHub
+  #72; it amends ADR 2026-09.535d and ADR 2026-09.tss4), then this file's 7fay and 2t49 entries. On API 29-30
+  `GattService` fixes a scan's location verdict at `startScan` (the Location switch, and the fine-location app-op for the
+  uid now) and returns no result and no error for the scan's life; API 31+ never reads it. The scan is still started
+  while blocked. The block is read just before each presence window and at its end (the start read blocks the window
+  whatever it found; the end read only for `LOCATION_OFF`, since the stack fixes the op at `startScan`, though the end
+  read still publishes), at each bring-up before the health goes up, on `LocationManager.MODE_CHANGED_ACTION`
+  (`RECEIVER_NOT_EXPORTED`, guarded), on `heal()` and when Knit comes on screen. Those late reads run on the main thread's
+  callers, so they never take the start fence's monitor: "stopped" is `StartFence.admits`, and a late read carries the
+  `ScanAccess.session()` it was launched in. A2 is `ScanAccess`'s own: a read of an ended session asks nothing, a read
+  overtaken by a newer read or an off edge never publishes, no lock is held across the gate's binder calls, and `stop()`
+  / adapter off forget the block. The side channel's block state has a lock of its own, never held across a binder call. `ListenerHealth` stays the one writer: radio off, then
+  `LocationOff`, then `ForegroundOnly` (`OFF_SCREEN`, from the op's answer, never the API level), then no listener. A
+  blocked window is not clean (`seesNewcomers` false, `bt newcomers unwatched (scan blocked …)`), counts no Aware miss and
+  no GATT quiet time (rule 4 still runs), hunts nothing, runs no Coded-only window, and its gap is the settled floor
+  (stretching; the events that lift a block wake the scan) except one elapsed-clock re-read after a bring-up. A side scan
+  running or started while blocked is deaf until restarted; the restart stays owed through the 30 s ration. Lines:
+  `bt scan blocked <LOCATION_OFF|OFF_SCREEN> (<why>)`, `bt scan unblocked (<why>)`, `bt location mode ignored (stopped)`,
+  `block=` on `bt state`, `ble-side rx → <tier> (unblocked restart)`, `rxDeaf=true` in the side diag. Tests:
+  `ScanAccessTest`, `ScanAccessWiringTest`, `BleSideScanBlockTest`, `ScanPlanTest`, `NewcomerWatchTest`,
+  `BleEndOfWindowTest`, `FieldEventSchemaTest`. The trial is the API 29 and 30 emulator rig
+  (`/media/walter/data/knit-trials/2026-12-23-api30-scan-deaf/`).
 
 - **When touching `BluetoothAudioMonitor`, `BtAudioState` (`of`, `contends`), `BtAudioPolicy`, `OwnDrops`,
   `MeshTransport.radioContended` / `BluetoothMeshTransport.onAudioChange`, or the audio reads of `huntNow` / `floorScan`

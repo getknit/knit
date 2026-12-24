@@ -138,6 +138,9 @@ internal class WearStatusSource(
 
 /** Pure: [WearInputs] and a wall clock in, the snapshot the watch draws out. */
 object WearStatusPolicy {
+    // On, but not finding peers: blocked by the Location switch, refused off screen, or seized.
+    private val IMPAIRED = setOf(TransportHealth.LocationOff, TransportHealth.ForegroundOnly, TransportHealth.Degraded)
+
     fun of(
         i: WearInputs,
         nowMs: Long,
@@ -234,7 +237,7 @@ object WearStatusPolicy {
         val healths = shortRange.map { it.health }.toSet()
         return when {
             TransportHealth.Healthy in healths -> MeshState.Alone
-            TransportHealth.ForegroundOnly in healths || TransportHealth.Degraded in healths -> MeshState.Degraded
+            healths.any { it in IMPAIRED } -> MeshState.Degraded
             else -> MeshState.NoRadio
         }
     }
@@ -246,7 +249,7 @@ object WearStatusPolicy {
         when (statuses.firstOrNull { it.kind == kind }?.health) {
             null -> Plane.Absent
             TransportHealth.Healthy -> Plane.Live
-            TransportHealth.ForegroundOnly, TransportHealth.Degraded -> Plane.Degraded
+            TransportHealth.LocationOff, TransportHealth.ForegroundOnly, TransportHealth.Degraded -> Plane.Degraded
             TransportHealth.Unavailable -> Plane.Down
         }
 

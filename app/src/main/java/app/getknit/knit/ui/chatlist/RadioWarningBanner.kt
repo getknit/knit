@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BluetoothDisabled
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.LocationOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
@@ -62,6 +63,7 @@ fun RadioWarningBanner(
         when (warning) {
             RadioWarning.BluetoothOff -> Icons.Filled.BluetoothDisabled
             RadioWarning.WifiOff -> Icons.Filled.WifiOff
+            RadioWarning.LocationOff -> Icons.Filled.LocationOff
             RadioWarning.AllRadiosOff -> Icons.Filled.Warning
         }
     Surface(
@@ -117,6 +119,10 @@ private fun bannerMessage(warning: RadioWarning): String =
             stringResource(R.string.chatlist_radio_banner_wifi_off)
         }
 
+        RadioWarning.LocationOff -> {
+            stringResource(R.string.chatlist_radio_banner_location_off)
+        }
+
         RadioWarning.AllRadiosOff -> {
             if (isAirplaneModeOn()) {
                 stringResource(R.string.chatlist_radio_banner_all_off_airplane)
@@ -145,6 +151,13 @@ fun RadioWarningBannerBluetoothPreview() =
 fun RadioWarningBannerWifiPreview() =
     KnitPreview {
         RadioWarningBanner(RadioWarning.WifiOff, onOpenSettings = {}, onDismiss = {})
+    }
+
+@Preview(showBackground = true)
+@Composable
+fun RadioWarningBannerLocationPreview() =
+    KnitPreview {
+        RadioWarningBanner(RadioWarning.LocationOff, onOpenSettings = {}, onDismiss = {})
     }
 
 @Preview(showBackground = true)

@@ -9,7 +9,7 @@
     <string name="channel_status_desc">Knit 在后台时让 Mesh 网络继续运行</string>
     <string name="mesh_notification_title">Knit 的 Mesh 网络正在运行</string>
     <string name="mesh_notification_searching">Mesh 网络正在运行，正在搜索附近设备</string>
-    <string name="mesh_notification_foreground_only">打开 Knit，继续通过 WLAN 搜索附近的手机</string>
+    <string name="mesh_notification_foreground_only">打开 Knit，继续搜索附近的手机</string>
     <plurals name="mesh_notification_connected">
         <item quantity="other">已连接 %d 台附近设备</item>
     </plurals>
@@ -156,7 +156,8 @@
     <string name="chat_connection_radio_off">打开 WLAN 或蓝牙以建立连接</string>
     <string name="chat_connection_airplane">飞行模式已开启，请打开 WLAN 或蓝牙</string>
     <string name="chat_connection_degraded">Mesh 无线连接不可用，可能有其他应用正在使用这项功能</string>
-    <string name="chat_connection_foreground_only">只有打开 Knit 时，才能通过 WLAN 搜索手机</string>
+    <string name="chat_connection_foreground_only">只有打开 Knit 时，才能搜索手机</string>
+    <string name="chat_connection_location_off">打开定位，即可发现附近的手机</string>
     <string name="chat_connection_relay_only">正通过互联网中继</string>
     <string name="chat_connection_relay_no_radios">未能建立附近的无线连接，正通过互联网中继</string>
     <string name="chat_connection_relay_live_desc">已连接互联网中继</string>
@@ -166,6 +167,7 @@
     <string name="chat_connection_desc">%1$s。%2$s</string>
     <string name="chatlist_radio_banner_bluetooth_off">蓝牙已关闭，点按开启可扩大通信范围并提升连接稳定性</string>
     <string name="chatlist_radio_banner_wifi_off">WLAN 已关闭，点按开启可提升 Mesh 网络的传输速度和通信范围</string>
+    <string name="chatlist_radio_banner_location_off">定位已关闭，点按开启，Knit 才能发现附近的手机</string>
     <string name="chatlist_radio_banner_all_off">Knit 无法连接，请打开 WLAN 或蓝牙以联系附近的人</string>
     <string name="chatlist_radio_banner_all_off_airplane">飞行模式已开启，请关闭飞行模式，或打开 WLAN 或蓝牙以建立连接</string>
     <string name="chatlist_radio_banner_dismiss">关闭提示</string>
@@ -1402,8 +1404,10 @@
     <string name="diagnostics_status_healthy">Mesh 状态：正常</string>
     <string name="diagnostics_status_degraded">Mesh 状态：受限</string>
     <string name="diagnostics_status_degraded_hint">无线功能可能正被其他应用（如快速分享）占用。如果没有自行恢复，请点按「重启 Mesh 网络」。</string>
-    <string name="diagnostics_status_foreground_only">Mesh 状态：仅在前台通过 WLAN 搜索</string>
-    <string name="diagnostics_status_foreground_only_hint">在当前 Android 版本上，Knit 只能在打开时通过 WLAN 搜索其他手机，蓝牙不受影响。打开一次 Knit 后，WLAN 搜索就能在后台继续。</string>
+    <string name="diagnostics_status_foreground_only">Mesh 状态：仅在前台搜索</string>
+    <string name="diagnostics_status_foreground_only_hint">在当前 Android 版本上，Knit 只能在打开时搜索其他手机。打开一次 Knit 后，搜索就能在后台继续。</string>
+    <string name="diagnostics_status_location_off">Mesh 状态：定位已关闭</string>
+    <string name="diagnostics_status_location_off_hint">在当前 Android 版本上，只有打开定位，蓝牙才能发现其他手机。搜索不会读取你的位置。</string>
     <string name="diagnostics_status_unavailable">Mesh 状态：无线功能已关闭</string>
     <string name="diagnostics_status_unavailable_hint">WLAN 和蓝牙均已关闭，或已开启飞行模式。打开其中一项即可加入 Mesh 网络。</string>
     <string name="diagnostics_status_unavailable_hint_ble_only">蓝牙已关闭，或已开启飞行模式。本机不支持 Wi-Fi Aware，只能通过蓝牙加入 Mesh 网络。请打开蓝牙。</string>
@@ -1498,7 +1502,8 @@
     <string name="your_mesh_status_alone">目前通信范围内没有其他人。Knit 会继续监听。</string>
     <string name="your_mesh_status_radios_off">打开 WLAN 或蓝牙，即可与附近的人连接。</string>
     <string name="your_mesh_status_degraded">其他应用正在占用无线功能，释放后 Knit 会恢复连接。</string>
-    <string name="your_mesh_status_foreground_only">只有打开 Knit 时才能通过 WLAN 搜索其他手机。蓝牙不受影响。</string>
+    <string name="your_mesh_status_foreground_only">只有打开 Knit 时才能搜索其他手机。已连接的手机会保持连接。</string>
+    <string name="your_mesh_status_location_off">打开定位，即可发现附近的人。当前 Android 版本的蓝牙搜索需要开启定位。</string>
     <string name="your_mesh_carrying_heading">目前暂存</string>
     <plurals name="your_mesh_carrying">
         <item quantity="other">为他人暂存了 %d 条消息</item>

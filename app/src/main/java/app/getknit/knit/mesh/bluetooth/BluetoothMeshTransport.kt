@@ -27,6 +27,7 @@ import app.getknit.knit.fieldlog.FieldEvent
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.NodeId
+import app.getknit.knit.location.ScanLocationGate
 import app.getknit.knit.mesh.ArrivingFile
 import app.getknit.knit.mesh.BleAdvertWrite
 import app.getknit.knit.mesh.BleBlindDrop
@@ -195,6 +196,9 @@ class BluetoothMeshTransport internal constructor(
     private val blindAdvert: Boolean = false,
     private val blindSwitch: Flow<Boolean> = flowOf(true),
     tagMarks: TagSchedule.MarkStore? = null,
+    // What Android 10/11 checks before a scan may hear anything (GitHub #72): the Location switch and the fine-location
+    // app-op, read through [scanAccess] on API 29-30 only. Never blocked by default (a test, a build that wires none).
+    scanLocation: ScanLocationGate = ScanLocationGate.NEVER_BLOCKED,
 ) : MeshTransport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
@@ -479,8 +483,20 @@ class BluetoothMeshTransport internal constructor(
     private val _health = MutableStateFlow(TransportHealth.Healthy)
     override val health = _health.asStateFlow()
 
-    // [_health]'s one writer (ADR 2026-12.7fay): the adapter's state, and whether [servers] has a listener to advertise.
+    // [_health]'s one writer (ADR 2026-12.7fay): the adapter's state, whether [servers] has a listener to advertise, and
+    // [scanAccess]'s block.
     private val listenerHealth = ListenerHealth({ servers.listening }) { _health.value = it }
+
+    // Whether Android 10/11 gives this phone's scans any result (GitHub #72, ADR 2026-12.d33r): read before every presence
+    // window and at its end, at each bring-up, on the Location switch's broadcast ([scanAccessWatch]), on heal() and when
+    // Knit comes on screen; never on API 31+. Each change moves the health, the side scan and `seesNewcomers` under its lock.
+    private val scanAccess = ScanAccess(Build.VERSION.SDK_INT, scanLocation, ::onScanAccessChanged)
+
+    @Volatile private var scanAccessWatch: AutoCloseable? = null
+
+    // Whether this bring-up's first blocked window still owes its one short re-read gap (A4): a sticky restart can scan
+    // before the service's foreground-location capability lands, and nothing announces that it has.
+    private val rereadOwed = AtomicBoolean(false)
 
     // The peers this phone has positive evidence run Wi-Fi Aware (GitHub #44, [AwareCandidateTracker]): near (wakes a
     // dormant Aware plane) and heard (keeps it attached), published with [reachable] and [near] from one snapshot.
@@ -909,6 +925,7 @@ class BluetoothMeshTransport internal constructor(
         // #142's stale `aclUp`) arms or releases an ACL in this one, as STATE_ON's clear already did for an adapter cycle.
         orphans.start()
         registerAvailability()
+        registerScanAccess()
         registerAclEdges()
         registerTimeChanges()
         audioMonitor.start()
@@ -957,7 +974,14 @@ class BluetoothMeshTransport internal constructor(
         arbiterJob = scope.launch { arbiter.busy.drop(1).collect { wakeScan() } }
         // Knit coming on screen starts a hunt now (CodedPhyPolicy.hunts); leaving it ends one at the next window, 12 s
         // on, so the falling edge wakes nothing. Nothing at all while the experiment is off: release never hunts.
-        visibleJob = scope.launch { appVisible.drop(1).filter { it }.collect { if (codedOn()) wakeScan() } }
+        // It also re-reads a scan block: Knit on screen is what lifts an off-screen one (GitHub #72).
+        visibleJob =
+            scope.launch {
+                appVisible.drop(1).filter { it }.collect {
+                    if (scanAccess.current != null) rereadScanAccess("visible")
+                    if (codedOn()) wakeScan()
+                }
+            }
         // A new cap re-runs the promotion decision now: a lower one sheds the weakest evictable links.
         capJob =
             scope.launch {
@@ -1059,6 +1083,7 @@ class BluetoothMeshTransport internal constructor(
         sideCapable.clear()
         awareCandidates.clear()
         unregisterAvailability()
+        unregisterScanAccess()
         unregisterAclEdges()
         unregisterTimeChanges()
         dropBlindSightings()
@@ -1129,6 +1154,7 @@ class BluetoothMeshTransport internal constructor(
         advertKeeper.dueNow(elapsed()) // the presence set is enabled again at once, whatever the stack last made of it
         listenerKeeper.dueNow(elapsed())
         advertWake.trySend(Unit)
+        if (scanAccess.gated) rereadScanAccess("heal") // Knit opened: the off-screen block may have lifted (GitHub #72)
         wake()
     }
 
@@ -1519,6 +1545,9 @@ class BluetoothMeshTransport internal constructor(
     private fun bringUp() {
         // Before anything opens a listener: the rotation below may fail on the worker first, and its word stands.
         listenerKeeper.start()
+        // Before the health goes up, so a radio raised with Location off never reads Healthy first (GitHub #72).
+        rereadOwed.set(true)
+        scanAccess.read("bring-up")
         listenerHealth.radio(on = true)
         sideChannel?.bringUp() // probes the controller first, so the advert below already carries its flag
         probeCoded()
@@ -3001,7 +3030,7 @@ class BluetoothMeshTransport internal constructor(
                     codedLagMs = it.codedLagMs,
                 )
             }
-        val plane = FieldEvent.BtScan(links.size, leLinkCount(), sighted.size, hunting, codedMode)
+        val plane = FieldEvent.BtScan(links.size, leLinkCount(), sighted.size, hunting, codedMode, blocked = scanAccess.current)
         return listOf(plane) + live + peers
     }
 
@@ -3040,14 +3069,19 @@ class BluetoothMeshTransport internal constructor(
             dialStarted.tryReceive()
             if (waitedBeforeWindow()) continue
             val power = powerState.state.value
-            val hunt = huntNow(power)
-            scanWindow(power, hunt)
+            // Read just before the window starts (GitHub #72): a scan Android 10/11 will give no result still starts, but
+            // hunts nothing and runs no Coded-only window (A4).
+            val startBlock = scanAccess.read("window")
+            val hunt = if (startBlock != null) noHunt() else huntNow(power)
+            val block = scanWindow(power, hunt, startBlock)
             // A cold hunt this window began (or one it ended) moves the gap after it too: a screen-off phone would
-            // otherwise sit out its settled gap before the hunt's first window (the 2026-10-20 amendment).
-            val gapHunt = if (noteColdSightings(power)) huntNow(power) else hunt
+            // otherwise sit out its settled gap before the hunt's first window (the 2026-10-20 amendment). A blocked
+            // window heard nobody, so it starts none.
+            val gapHunt = if (block == null && noteColdSightings(power)) huntNow(power) else hunt
             val aloneFor = aloneForMs()
             val held = scanHeld()
-            val gap = ScanPlan.gapAfterWindow(power, gapHunt, ::floorScan, links.size, aloneFor, held)
+            val blocked = ScanAccessPolicy.gap(block, rereadOwed = block != null && rereadOwed.getAndSet(false))
+            val gap = ScanPlan.gapAfterWindow(power, gapHunt, ::floorScan, links.size, aloneFor, held, blocked)
             if (held) scanHold.onHeldGap()
             lastGap = gap
             logLonelyTransition(gap.lonelyRelaxed, gap.ms, aloneFor)
@@ -3055,7 +3089,8 @@ class BluetoothMeshTransport internal constructor(
             if (gap.keepsWallTime) {
                 elapsedWait.receiveWithin(scanWake, gap.ms)
             } else {
-                // stretches: a power budget: the settled, linked and relaxed gaps (pj9w).
+                // stretches: a power budget: the settled, linked and relaxed gaps (pj9w), and a blocked scan's floor, whose
+                // end is an event that wakes it (the switch, a heal, Knit on screen; GitHub #72).
                 withTimeoutOrNull(gap.ms) { scanWake.receive() }
             }
         }
@@ -3123,6 +3158,15 @@ class BluetoothMeshTransport internal constructor(
         }
         hunting = hunt
         return hunt
+    }
+
+    /**
+     * A window Android 10/11 gives no result does not hunt (GitHub #72, A4): what it would hunt for it cannot hear. The
+     * hunt's edge memory is left alone, so the first unblocked window logs only a real change.
+     */
+    private fun noHunt(): Boolean {
+        hunting = false
+        return false
     }
 
     /** Whether [rangeHunt] holds anyone now, as [huntNow] reads it. */
@@ -3252,19 +3296,24 @@ class BluetoothMeshTransport internal constructor(
     /** Whether the person is using Knit now: its UI on screen and the screen lit. */
     private fun inUse(power: PowerState): Boolean = appVisible.value && power.interactive
 
-    /** One presence scan window, on the PHYs [nextScanPhys] picks, for the window [power] gives. */
+    /**
+     * One presence scan window, on the PHYs [nextScanPhys] picks, for the window [power] gives. [startBlock] is the
+     * [scanAccess] read taken just before it; the window is read again at its end, and either read blocks it (A3).
+     * Returns the window's block, null for a window Android let hear.
+     */
     private suspend fun scanWindow(
         power: PowerState,
         hunt: Boolean,
-    ) {
-        val phys = nextScanPhys(hunt)
+        startBlock: ScanBlock?,
+    ): ScanBlock? {
+        val phys = nextScanPhys(hunt, blocked = startBlock != null)
         scanner.phys = phys
         scanner.start(if (power.interactive || power.charging) ScanSettings.SCAN_MODE_BALANCED else ScanSettings.SCAN_MODE_LOW_POWER)
         val windowStart = elapsed()
         val window = newcomers.begin()
         val scanned = scanner.isScanning
-        // The clock codedOnly is measured on runs only while 1M is heard (ADR 2026-10.yvn6).
-        presence.onOneMListening(scanned && phys != ScanPhys.CODED, windowStart)
+        // The clock codedOnly is measured on runs only while 1M is heard (ADR 2026-10.yvn6); a blocked scan hears nothing.
+        presence.onOneMListening(scanned && phys != ScanPhys.CODED && startBlock == null, windowStart)
         val windowMs = PowerPolicy.dutyCycle(power).scanWindowMs
         nextWindowAt = windowStart + windowMs
         // Whether the window ran its whole length: a dial cut it short (a hunt's only) may have kept it from hearing a peer.
@@ -3283,27 +3332,29 @@ class BluetoothMeshTransport internal constructor(
         }
         // Still registered at the end: no onScanFailed in the window, and no adapter going off under it.
         val ranClean = scanned && scanner.isScanning && adapter?.isEnabled == true
+        val block = ScanAccessPolicy.windowBlock(startBlock, scanAccess.read("window end"))
         scanner.stop()
-        if (scanned) noteQuietScan(phys, elapsed() - windowStart)
-        endWindow(windowStart, ranClean, phys, full, window)
+        val verdict = ScanAccessPolicy.verdict(ranClean, block, full, phys)
+        if (scanned) noteQuietScan(elapsed() - windowStart, verdict.quietTime)
+        endWindow(windowStart, verdict, window)
+        return block
     }
 
     /**
      * A presence window that began at [startedAt] ended (GitHub #44): whether the plane watches for newcomers follows
-     * whether its scan [ranClean], a whole window on 1M counts as a miss for every Aware candidate it did not hear, and
-     * the sets are published again, so a peer that left drops out of `reachable`, `near` and the candidate sets within
-     * the presence linger plus one gap, with no sighting to republish them (the plan's [B] finding).
+     * whether its scan ran clean ([ScanAccessPolicy.verdict]: registered to the end, and not blocked by Android 10/11,
+     * GitHub #72), a whole clean window on 1M counts as a miss for every Aware candidate it did not hear, and the sets are
+     * published again, so a peer that left drops out of `reachable`, `near` and the candidate sets within the presence
+     * linger plus one gap, with no sighting to republish them (the plan's [B] finding).
      */
     private fun endWindow(
         startedAt: Long,
-        ranClean: Boolean,
-        phys: ScanPhys,
-        full: Boolean,
+        verdict: ScanAccessPolicy.Verdict,
         window: NewcomerWatch.Window,
     ) {
         // An off edge since the window began has the last word: the adapter is off or the plane stopped.
-        newcomers.end(window, ranClean)
-        awareCandidates.onWindow(startedAt, countsAsMiss = ranClean && full && phys != ScanPhys.CODED)
+        newcomers.end(window, verdict.clean, verdict.why)
+        awareCandidates.onWindow(startedAt, countsAsMiss = verdict.countsAsMiss)
         publishReachable()
     }
 
@@ -3317,7 +3368,10 @@ class BluetoothMeshTransport internal constructor(
      * link, an unlinked peer is heard on Coded alone, it [hunt]s, or another plane sees a peer it would dial that
      * Bluetooth has not sighted (the chase). Logs one line per edge of those windows.
      */
-    private fun nextScanPhys(hunt: Boolean): ScanPhys {
+    private fun nextScanPhys(
+        hunt: Boolean,
+        blocked: Boolean,
+    ): ScanPhys {
         val on = codedOn()
         val now = elapsed()
         val sighted = if (on) presence.snapshots(now) else emptyList()
@@ -3327,9 +3381,11 @@ class BluetoothMeshTransport internal constructor(
         val codedChase = ScanDemandPolicy.ChaseState(chase.deadlines.filterKeys { codedCapable.containsKey(it) })
         val chased = on && ScanDemandPolicy.chasing(codedChase, sighted.mapTo(HashSet()) { it.nodeId }, links.keys.toSet(), now)
         val alone = links.isEmpty()
-        val phys = CodedPhyPolicy.scanPhys(on, alone, far.isNotEmpty(), lastScanCoded, farWanted = hunt || chased)
+        // A blocked window never runs Coded alone (GitHub #72, A4), and the edge line says the Coded windows are off.
+        val planned = CodedPhyPolicy.scanPhys(on, alone, far.isNotEmpty(), lastScanCoded, farWanted = hunt || chased)
+        val phys = ScanAccessPolicy.phys(planned, blocked)
         lastScanCoded = phys == ScanPhys.CODED
-        val windows = ScanPlan.codedWindows(on, alone, far, hunt, chased)
+        val windows = !blocked && ScanPlan.codedWindows(on, alone, far, hunt, chased)
         if (windows != codedWindows) {
             codedWindows = windows
             val why = codedWindowsWhy(alone, hunt, far)
@@ -3346,15 +3402,16 @@ class BluetoothMeshTransport internal constructor(
     ): String = ScanPlan.codedWindowsWhy(alone, hunt, far) { chase.deadlines.keys.filter { codedCapable.containsKey(it) } }
 
     /**
-     * A window of [ms] ran on [phys]: GATT-payload quiet time, unless it was Coded-only — which cannot hear an iPhone. Rule
-     * 4 (a blinded payload past its slot's edge) runs whatever the PHY: it reads the wall clock, not quiet time.
+     * A window of [ms] ran: GATT-payload quiet time if [quietTime] ([ScanAccessPolicy.verdict]), which it is not when it
+     * was Coded-only (it cannot hear an iPhone) or blocked by Android 10/11 (it heard nobody, GitHub #72, A5). Rule 4 (a
+     * blinded payload past its slot's edge) runs whatever the window: it reads the wall clock, not quiet time.
      */
     private fun noteQuietScan(
-        phys: ScanPhys,
         ms: Long,
+        quietTime: Boolean,
     ) {
         if (!gattPeers) return
-        if (phys != ScanPhys.CODED) forgetQuietGattPayloads(ms)
+        if (quietTime) forgetQuietGattPayloads(ms)
         forgetPastEdgeGattPayloads()
     }
 
@@ -5773,6 +5830,7 @@ class BluetoothMeshTransport internal constructor(
                     BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
                         Log.i(TAG, "bluetooth adapter off")
                         listenerHealth.radio(on = false) // Bluetooth switched off (or airplane mode)
+                        scanAccess.clear("adapter off") // the bring-up after the off reads it again (GitHub #72)
                         newcomersOff("adapter off") // at once, not at the window's end (GitHub #44)
                         dropBlindSightings() // at once: a sighting queued before the off cannot put a phantom back
                         scope.launch {
@@ -5822,6 +5880,62 @@ class BluetoothMeshTransport internal constructor(
                     ContextCompat.RECEIVER_NOT_EXPORTED,
                 )
             }.onFailure { Log.w(TAG, "adapter-state receiver registration failed", it) }.isSuccess
+    }
+
+    // --- Android 10/11's location gate on scans (GitHub #72) ---
+
+    /**
+     * [scanAccess] changed, under its lock: one line per edge, the health at once, the side scan's word, and on a block
+     * `seesNewcomers` false at once (the scan still runs, deaf). Lifting it wakes both scan loops, so the presence scan
+     * hears again within a window and a side scan started deaf is restarted ([BleSideChannel.setScanBlocked]).
+     */
+    private fun onScanAccessChanged(
+        block: ScanBlock?,
+        why: String,
+    ) {
+        Log.i(TAG, if (block != null) "bt scan blocked $block ($why)" else "bt scan unblocked ($why)")
+        listenerHealth.scanBlock(block)
+        sideChannel?.setScanBlocked(block != null)
+        if (block != null) newcomersOff(ScanAccessPolicy.blockedWhy(block)) else wakeScan()
+    }
+
+    /**
+     * Opens [scanAccess] for this session and, on API 29-30, subscribes to the Location switch: guarded like
+     * [registerAvailability], in the gate, which answers null when a ROM refuses the receiver; the per-window read is then
+     * the only way back, at the next window. Called from [raise], before [bringUp] reads.
+     */
+    private fun registerScanAccess() {
+        scanAccess.open()
+        if (!scanAccess.gated || scanAccessWatch != null) return
+        scanAccessWatch = scanAccess.watch(::onLocationSwitch)
+        if (scanAccessWatch == null) Log.w(TAG, "bt location watch failed: scan blocks are read per window only")
+    }
+
+    /** [registerScanAccess] undone at stop: the block is forgotten, and no read in flight publishes after it. */
+    private fun unregisterScanAccess() {
+        scanAccessWatch?.close()
+        scanAccessWatch = null
+        scanAccess.close("stop")
+    }
+
+    /** The Location switch moved (the main thread): read again for the session this broadcast lands in, as `STATE_ON` is. */
+    private fun onLocationSwitch() {
+        if (!rereadScanAccess("location mode")) Log.i(TAG, "bt location mode ignored (stopped)")
+    }
+
+    /**
+     * Reads [scanAccess] again for [why], off the main thread (two binder calls). Callers run on the main thread (heal(),
+     * the switch's receiver), so this never takes the start fence's monitor, which a raise holds through its binder calls
+     * (ADR 2026-11.tmkt): "stopped" is the fence's volatile [StartFence.admits], and the read itself takes no monitor across
+     * its binder calls. A2 is [ScanAccess]'s own: the read carries the session it was launched in ([ScanAccess.session],
+     * a short lock with no binder call under it), so one that runs after a stop() or a later start() asks nothing and
+     * publishes nothing, and one overtaken by an adapter off or a newer read never publishes. Returns false while stopped.
+     */
+    private fun rereadScanAccess(why: String): Boolean {
+        if (!fence.admits) return false
+        val session = scanAccess.session() ?: return false
+        scope.launch { scanAccess.read(why, session) }
+        return true
     }
 
     private fun unregisterAvailability() {
@@ -6145,7 +6259,7 @@ class BluetoothMeshTransport internal constructor(
                 " near=${_near.value.map { it.nodeId }}" +
                 // After near=, bare ids and booleans only: knit-ios interop.py reads every `<id>:<number>` past linkScores=.
                 " awareNear=${_awareCandidatesNear.value} awareHeard=${_awareCandidatesHeard.value} aware=$awareAdvertised " +
-                "newcomers=${newcomers.sees.value}" +
+                "newcomers=${newcomers.sees.value} block=${scanAccess.current ?: "none"}" +
                 // A debug build's scan hold (#285): bare seconds left, no id, so interop.py's `<id>:<number>` read is untouched.
                 scanHold.remainingMs(now)?.let { " scanHold=${it / MS_PER_S}s" }.orEmpty(),
         )

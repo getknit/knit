@@ -32,14 +32,18 @@ data class Peer(
  *   screen — on API 29-32 Wi-Fi Aware publish/subscribe are gated on the foreground-only location app-op,
  *   and a service started off screen (a boot, a sticky restart) holds no background exemption for it (ADR
  *   2026-09.535d). Not a fault: whatever was up stays up, and opening Knit lifts it for the rest of the
- *   session. Ranked between [Healthy] and [Degraded] by the composite.
+ *   session. Bluetooth reads it too on API 30, where the scan is gated on the same app-op (GitHub #72). Ranked
+ *   between [LocationOff] and [Degraded] by the composite.
+ * - [LocationOff]: the radio is on, but the phone's Location switch is off, and API 29-30 give a Bluetooth scan
+ *   no results without it (GitHub #72). The plane still advertises and still takes a peer's dial; it finds nobody
+ *   itself. The switch is the user's to flip, so the UI names it. Ranked just below [Healthy] by the composite.
  * - [Degraded]: the radio is on but the last advertise/discover/attach attempt failed — typically
  *   because another app (e.g. Quick Share) has seized it. Usually self-heals; a mesh restart may help.
  * - [Unavailable]: the radio is switched off (the user turned Wi-Fi/Bluetooth off, or airplane mode is
  *   on) or absent — nothing the app can do but wait for the user to turn a radio back on. The UI turns
  *   this into an actionable "turn on Wi-Fi or Bluetooth" hint rather than a generic failure.
  */
-enum class TransportHealth { Healthy, ForegroundOnly, Degraded, Unavailable }
+enum class TransportHealth { Healthy, LocationOff, ForegroundOnly, Degraded, Unavailable }
 
 /**
  * Which physical radio a [MeshTransport] drives. [CompositeMeshTransport] tags each child with it so the

@@ -54,7 +54,7 @@ KINDS: dict[str, set[str] | None] = {
     "bt_down": {"peer", "reason", "life", "links", "phy", "rssi"},
     "bt_fail": {"peer", "reason", "dur", "streak"},
     "bt_phy": {"peer", "coded", "rssi"},
-    "bt_scan": {"links", "le", "sighted", "hunting", "coded"},
+    "bt_scan": {"links", "le", "sighted", "hunting", "coded", "blocked"},
     "bt_orphan": {"peer", "linked", "armed", "tries", "cleared", "age"},
     "bt_link": {"peer", "age", "tx", "rx", "phy", "rssi", "interval", "mtu", "earned"},
     "bt_peer": {"peer", "linked", "rssi", "rssi1m", "rssiCoded", "codedLag"},

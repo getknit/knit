@@ -25,7 +25,8 @@
 #    without types; ForbiddenMethodCall, which needs them, could now catch a fully-qualified call too.
 #    scripts/dex-bitmap-gate.sh is the matching check on the release dex, where library code is visible.
 #  - ForbiddenMethodCall: the MediaPlayer and MediaRecorder calls that wait on another process
-#    (.agents/rules/shared-shapes.md, shape 1), outside the files that make them off the main thread.
+#    (.agents/rules/shared-shapes.md, shape 1), outside the files that make them off the main thread, and the
+#    calls that read the phone's position, outside location/AndroidLocationSource.kt.
 #  - Every rule runs type-resolved on every source folder (.agents/context/toolchain.md). Those that guard
 #    production behaviour (a user's locale, an ignored result) skip the test folders, and the size rules skip
 #    src/debug, the adb bridge and demo harness. Each list below says why.
@@ -73,7 +74,8 @@ style:
       - '**/mesh/spool/OkHttpSpoolDialerSocketTest.kt' # ...and its MockWebServer test, whose fake spool is an okhttp3.WebSocketListener
       - '**/linkpreview/OkHttpPreviewFetcher.kt' # the link-preview fetch (rules/mesh.md)
       - '**/mesh/spool/OkHttpTicketIssuer.kt'    # the ticket key swap (rules/mesh.md, ADR 2026-10.3sk7)
-      - '**/location/AndroidLocationSource.kt'   # the one android.location importer (shares the list, so also exempt from the two bans above)
+      - '**/location/AndroidLocationSource.kt'   # the one android.location importer that reads a position (shares the list, so also exempt from the two bans above)
+      - '**/location/AndroidScanLocationGate.kt' # reads the Location switch for Android 10/11's Bluetooth scan gate, never a position (GitHub #72); ForbiddenMethodCall below holds it to that
       - '**/transfer/AndroidDirectWifi.kt'       # the one android.net.wifi.p2p importer (direct file transfer)
       - '**/ui/DeviceSupervision.kt'             # the one android.app.admin / UserManager importer (ADR 2026-09.a8ud)
       - '**/ui/DeviceSupervisionTest.kt'         # ...and its Robolectric test, which sets the shadows up
@@ -98,7 +100,8 @@ style:
         reason: >-
           The device's position is read in location/AndroidLocationSource.kt and nowhere else, behind the
           LocationSource seam: the only collector is the composer's staged tile, between the pin tap and the
-          send, so a second importer would be a second place the app could read where the user is.
+          send, so a second importer would be a second place the app could read where the user is. The one other
+          importer, location/AndroidScanLocationGate.kt, reads only whether the Location switch is on (GitHub #72).
       - value: 'android.app.admin.*'
         reason: >-
           Who administers the phone is read in ui/DeviceSupervision.kt and nowhere else, as one three-position
@@ -112,6 +115,7 @@ style:
     excludes:
       - '**/ui/media/MediaPlayerTeardown.kt'     # the one file allowed to release a player
       - '**/ui/voice/VoiceRecorder.kt'           # the one file allowed to drive a recorder, on threads of its own
+      - '**/location/AndroidLocationSource.kt'   # the one file allowed to read a position (ADR 2026-09.tss4)
       - '**/test/**'                             # a test may drive a player however it likes
       - '**/testDebug/**'
       - '**/androidTest/**'
@@ -139,6 +143,20 @@ style:
         reason: *recorder
       - value: 'android.media.MediaRecorder.getMaxAmplitude'
         reason: *recorder
+      - value: 'android.location.LocationManager.requestLocationUpdates'
+        reason: &position >-
+          The device's position is read in location/AndroidLocationSource.kt and nowhere else (ADR 2026-09.tss4).
+          location/AndroidScanLocationGate.kt may ask only whether the Location switch is on (ADR 2026-12.d33r).
+      - value: 'android.location.LocationManager.requestSingleUpdate'
+        reason: *position
+      - value: 'android.location.LocationManager.getLastKnownLocation'
+        reason: *position
+      - value: 'android.location.LocationManager.getCurrentLocation'
+        reason: *position
+      - value: 'androidx.core.location.LocationManagerCompat.requestLocationUpdates'
+        reason: *position
+      - value: 'androidx.core.location.LocationManagerCompat.getCurrentLocation'
+        reason: *position
   MagicNumber:
     ignorePropertyDeclaration: true        # theme/Color.kt + Type.kt literals
     ignoreLocalVariableDeclaration: true

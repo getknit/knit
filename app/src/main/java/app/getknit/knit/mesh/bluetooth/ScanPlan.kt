@@ -35,13 +35,15 @@ internal object ScanPlan {
 
     /**
      * The scan's posture for the gap after a window, by the name its log lines use: [HELD] (a debug build's hold,
-     * [ScanHold]), [HUNT], [FLOOR] (settled or audio-contended), [BOOST] (links held, promotion work), [LONELY] (no link,
-     * still aggressive) and [RELAXED] (no link, past the lonely window on battery). [wire] is the debug bridge's word.
+     * [ScanHold]), [BLOCKED] (Android 10/11 gave the window no result, GitHub #72), [HUNT], [FLOOR] (settled or
+     * audio-contended), [BOOST] (links held, promotion work), [LONELY] (no link, still aggressive) and [RELAXED] (no link,
+     * past the lonely window on battery). [wire] is the debug bridge's word.
      */
     enum class Posture(
         val wire: String,
     ) {
         HELD("held"),
+        BLOCKED("blocked"),
         HUNT("hunt"),
         FLOOR("floor"),
         BOOST("boost"),
@@ -61,9 +63,18 @@ internal object ScanPlan {
     )
 
     /**
+     * The gap after a window the stack gave no result (GitHub #72, [ScanAccessPolicy.gap]): one short [REREAD] on the
+     * elapsed clock, or the settled [FLOOR], a power budget.
+     */
+    enum class BlockedGap { REREAD, FLOOR }
+
+    /**
      * The gap after a presence window: the hunting gap while a debug [held] hold stands or it [hunt]s, else the settled
-     * [floor]'s or the duty cycle's. Only a hunting gap keeps wall time (ADR 2026-10.pj9w): the settled, linked and
-     * relaxed gaps are power budgets and stretch while the CPU sleeps.
+     * [floor]'s or the duty cycle's. A [blocked] window (GitHub #72) takes [ScanAccessPolicy.REREAD_GAP_MS] once, on the
+     * elapsed clock, or else the settled floor, which stretches: no relink waits on a scan that hears nothing, and every
+     * event that ends a block wakes the scan itself. It never asks [floor] (the window heard nobody to judge demand by).
+     * Only a hunting gap keeps wall time (ADR 2026-10.pj9w): the settled, linked and relaxed gaps are power budgets and
+     * stretch while the CPU sleeps.
      *
      * [held] is `…debug.SCAN --ez hold true` (#285, a device trial's lever): the hunt's gap, whatever the links, the floor,
      * Bluetooth audio or the lonely clock say, so a trial phone keeps scanning densely while it counts adverts. [floor] is
@@ -79,10 +90,15 @@ internal object ScanPlan {
         links: Int,
         aloneForMs: Long,
         held: Boolean = false,
+        blocked: BlockedGap? = null,
     ): Gap {
         if (held) return Gap(PowerPolicy.HUNT_IDLE_MS, keepsWallTime = true, posture = Posture.HELD)
-        if (hunt) return Gap(PowerPolicy.HUNT_IDLE_MS, keepsWallTime = true, posture = Posture.HUNT)
         val relaxed = links == 0 && PowerPolicy.lonelyRelaxed(power, aloneForMs)
+        if (blocked == BlockedGap.REREAD) return Gap(ScanAccessPolicy.REREAD_GAP_MS, keepsWallTime = true, Posture.BLOCKED, relaxed)
+        if (blocked == BlockedGap.FLOOR) {
+            return Gap(PowerPolicy.settledIdleAfterScan(power, links, aloneForMs), keepsWallTime = false, Posture.BLOCKED, relaxed)
+        }
+        if (hunt) return Gap(PowerPolicy.HUNT_IDLE_MS, keepsWallTime = true, posture = Posture.HUNT)
         val wallTime = PowerPolicy.hunting(power, links, aloneForMs)
         if (floor()) return Gap(PowerPolicy.settledIdleAfterScan(power, links, aloneForMs), wallTime, Posture.FLOOR, relaxed)
         val posture =

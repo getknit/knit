@@ -38,6 +38,7 @@ class HudLineTest {
         // Knit's own switch outranks every health, and dormancy outranks a health that only reads it.
         assertEquals("NAN off · cust 0", line(ble.copy(kind = TransportKind.WifiAware, switchedOff = true, dormant = true)))
         assertEquals("BLE down · cust 0", line(ble.copy(health = TransportHealth.Unavailable)))
+        assertEquals("BLE loc-off · cust 0", line(ble.copy(health = TransportHealth.LocationOff)))
         assertEquals("NAN fg-only · cust 0", line(ble.copy(kind = TransportKind.WifiAware, health = TransportHealth.ForegroundOnly)))
     }
 

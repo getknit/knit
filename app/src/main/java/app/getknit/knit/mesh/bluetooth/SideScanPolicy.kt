@@ -67,6 +67,16 @@ internal object SideScanPolicy {
         now: Long,
     ): Boolean = now - lastStartAt >= MIN_RESTART_GAP_MS
 
+    /**
+     * A running scan that may have started while Android 10/11 blocked it ([deaf], GitHub #72) is restarted once nothing
+     * [blocked] it: `GattService` fixes a scan's location verdict when it starts, so it stays deaf up to
+     * [PERIODIC_RESTART_MS] otherwise. Rationed by [mayRestart] like any start; the owed restart waits, never lapses.
+     */
+    fun restartsDeaf(
+        deaf: Boolean,
+        blocked: Boolean,
+    ): Boolean = deaf && !blocked
+
     /** A scan started at [startedAt] is due its periodic restart. */
     fun dueRestart(
         startedAt: Long,

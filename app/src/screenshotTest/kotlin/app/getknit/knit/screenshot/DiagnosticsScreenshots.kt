@@ -18,6 +18,7 @@ import app.getknit.knit.ui.diagnostics.KnownRowSelectablePreview
 import app.getknit.knit.ui.diagnostics.KnownRowsSelectingPreview
 import app.getknit.knit.ui.diagnostics.MeshControlsSectionDegradedPreview
 import app.getknit.knit.ui.diagnostics.MeshControlsSectionHealthyPreview
+import app.getknit.knit.ui.diagnostics.MeshControlsSectionLocationOffPreview
 import app.getknit.knit.ui.diagnostics.MeshControlsSectionUnavailableBleOnlyPreview
 import app.getknit.knit.ui.diagnostics.MeshControlsSectionUnavailablePreview
 import app.getknit.knit.ui.diagnostics.MetricsSectionEmptyPreview
@@ -60,6 +61,11 @@ fun MeshControlsSectionHealthy() = MeshControlsSectionHealthyPreview()
 @ComponentShots
 @Composable
 fun MeshControlsSectionDegraded() = MeshControlsSectionDegradedPreview()
+
+@PreviewTest
+@ComponentShots
+@Composable
+fun MeshControlsSectionLocationOff() = MeshControlsSectionLocationOffPreview()
 
 @PreviewTest
 @ComponentShots

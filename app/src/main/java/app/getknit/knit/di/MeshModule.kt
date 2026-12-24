@@ -48,6 +48,7 @@ import app.getknit.knit.fieldlog.batteryEdges
 import app.getknit.knit.fieldlog.netEdges
 import app.getknit.knit.fieldlog.readBattery
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.location.AndroidScanLocationGate
 import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CarryLedger
@@ -333,6 +334,9 @@ val meshModule =
                                     blindAdvert = BuildConfig.BLIND_ADVERT,
                                     blindSwitch = get<SettingsStore>().debugBleBlindAdvert,
                                     tagMarks = get<PresenceKeyRepository>().markStore(get()),
+                                    // Android 10/11's location gate on scans (GitHub #72): read on API 29-30 only, by the
+                                    // transport; the switch and the app-op, never a position.
+                                    scanLocation = AndroidScanLocationGate(ctx),
                                 )
                             bluetooth = bt
                             add(bt)

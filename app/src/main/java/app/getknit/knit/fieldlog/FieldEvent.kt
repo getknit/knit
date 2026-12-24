@@ -278,13 +278,17 @@ sealed interface FieldEvent {
         }
     }
 
-    /** The Bluetooth plane at a sample: links, the LE connections the phone holds, sightings, and the scan's mode. */
+    /**
+     * The Bluetooth plane at a sample: links, the LE connections the phone holds, sightings, and the scan's mode.
+     * [blocked] is why Android 10/11 gives the scan no result now (`ScanBlock`, GitHub #72), written only while one does.
+     */
     data class BtScan(
         val links: Int,
         val leLinks: Int,
         val sighted: Int,
         val hunting: Boolean,
         val codedMode: Enum<*>,
+        val blocked: Enum<*>? = null,
     ) : FieldEvent {
         override val kind get() = "bt_scan"
 
@@ -294,6 +298,7 @@ sealed interface FieldEvent {
             out.num("sighted", sighted.toLong())
             out.flag("hunting", hunting)
             out.enum("coded", codedMode)
+            blocked?.let { out.enum("blocked", it) }
         }
     }
 

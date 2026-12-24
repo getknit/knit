@@ -608,11 +608,12 @@ private fun MeshControlsSection(
     onRestart: () -> Unit,
     onScan: () -> Unit,
 ) {
-    // Status line: distinguish Healthy, ForegroundOnly (the Wi-Fi search refused off screen, ADR 2026-09.535d),
-    // Degraded (on but seized), and Unavailable (radios switched off).
+    // Status line: distinguish Healthy, LocationOff (the phone's switch blocks the Bluetooth search, GitHub #72),
+    // ForegroundOnly (the search refused off screen, ADR 2026-09.535d), Degraded (on but seized), and Unavailable (radios switched off).
     val statusRes =
         when (health) {
             TransportHealth.Healthy -> R.string.diagnostics_status_healthy
+            TransportHealth.LocationOff -> R.string.diagnostics_status_location_off
             TransportHealth.ForegroundOnly -> R.string.diagnostics_status_foreground_only
             TransportHealth.Degraded -> R.string.diagnostics_status_degraded
             TransportHealth.Unavailable -> R.string.diagnostics_status_unavailable
@@ -622,6 +623,7 @@ private fun MeshControlsSection(
     val hintRes =
         when (health) {
             TransportHealth.Healthy -> null
+            TransportHealth.LocationOff -> R.string.diagnostics_status_location_off_hint
             TransportHealth.ForegroundOnly -> R.string.diagnostics_status_foreground_only_hint
             TransportHealth.Degraded -> R.string.diagnostics_status_degraded_hint
             TransportHealth.Unavailable -> unavailableHintFor(radios)
@@ -635,7 +637,7 @@ private fun MeshControlsSection(
                     TransportHealth.Healthy -> MaterialTheme.colorScheme.onSurface
 
                     // The OS's rule, not a fault: the muted colour a switched-off radio's hint gets.
-                    TransportHealth.ForegroundOnly -> MaterialTheme.colorScheme.onSurfaceVariant
+                    TransportHealth.LocationOff, TransportHealth.ForegroundOnly -> MaterialTheme.colorScheme.onSurfaceVariant
 
                     TransportHealth.Degraded, TransportHealth.Unavailable -> MaterialTheme.colorScheme.error
                 },
@@ -931,13 +933,18 @@ private fun LiveTransportRow(
 private fun LiveTransportName(status: TransportStatus) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         // Health dot: the semantic positive when Healthy, error when Degraded (seized), muted outline when Unavailable
-        // (radio off) or ForegroundOnly (the OS refuses the search off screen) — neither is a fault, so neither
-        // should read as alarmingly as a seized radio.
+        // (radio off), LocationOff (the phone's switch blocks the search) or ForegroundOnly (the OS refuses the
+        // search off screen) — none is a fault, so none should read as alarmingly as a seized radio.
         val dotColor =
             when (status.health) {
                 TransportHealth.Healthy -> MaterialTheme.knitColors.positive
+
                 TransportHealth.Degraded -> MaterialTheme.colorScheme.error
-                TransportHealth.Unavailable, TransportHealth.ForegroundOnly -> MaterialTheme.colorScheme.outline
+
+                TransportHealth.Unavailable,
+                TransportHealth.LocationOff,
+                TransportHealth.ForegroundOnly,
+                -> MaterialTheme.colorScheme.outline
             }
         Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
         Spacer(Modifier.width(12.dp))
@@ -1993,6 +2000,13 @@ fun MeshControlsSectionHealthyPreview() =
 fun MeshControlsSectionDegradedPreview() =
     KnitPreview {
         MeshControlsSection(health = TransportHealth.Degraded, radios = RadioSupport.ALL, onRestart = {}, onScan = {})
+    }
+
+@Preview(showBackground = true)
+@Composable
+fun MeshControlsSectionLocationOffPreview() =
+    KnitPreview {
+        MeshControlsSection(health = TransportHealth.LocationOff, radios = RadioSupport.ALL, onRestart = {}, onScan = {})
     }
 
 @Preview(showBackground = true)
