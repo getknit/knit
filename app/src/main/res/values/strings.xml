@@ -584,6 +584,10 @@
     <string name="ptt_notif_no_slot">Bluetooth is full. Knit is trying to make room for the button.</string>
     <!-- PTT button notification: the phone had no Bluetooth connection left, one has been freed since, and the press was lost. -->
     <string name="ptt_notif_slot_freed">Bluetooth was full. Hold the button again to connect.</string>
+    <!-- The button refused the connection until it is paired in Android's own Bluetooth settings. Also on the settings screen. -->
+    <string name="ptt_notif_needs_pairing">The button wants to be paired. Pair it in Android\'s Bluetooth settings, then arm it again.</string>
+    <!-- Bluetooth is off, or this phone can't connect to the button at all. Also on the settings screen. -->
+    <string name="ptt_notif_failed">Knit can\'t connect to the button. Check that Bluetooth is on, then arm it again.</string>
     <string name="ptt_notif_disarm">Disarm</string>
     <string name="call_notif_unreachable">Can\'t reach them right now</string>
     <string name="call_notif_unproven">Waiting for their phone to respond</string>
@@ -1400,6 +1404,55 @@
     <string name="settings_relay_calls_subtitle">Every call goes through a TURN server, so the person you call never sees your IP address. That server sees both addresses, and a call connects only where one is available: your own, or one a relay offers.</string>
     <string name="settings_relay_calls_no_turn">Every call would go through a TURN server, so the person you call never sees your IP address. None is available right now: no relay you\'re connected to offers this phone one.</string>
     <string name="settings_relay_calls_no_turn_on">Every call goes through a TURN server, so the person you call never sees your IP address. None is available right now, so live calls can\'t connect until a relay offers one or you turn this off.</string>
+    <!-- Settings › Push-to-talk button (GitHub #71): a hardware Bluetooth button that talks in a walkie-talkie call or records a voice note. -->
+    <string name="settings_ptt_title">Push-to-talk button</string>
+    <string name="settings_ptt_subtitle">Talk or record a voice note with a Bluetooth button</string>
+    <string name="ptt_settings_no_button">No button chosen yet</string>
+    <string name="ptt_settings_not_armed">Not armed</string>
+    <string name="ptt_settings_connected">Button connected</string>
+    <string name="ptt_settings_connecting">Connecting to the button…</string>
+    <!-- The button's own battery. %1$d is a percentage: "Battery 80%". -->
+    <string name="ptt_settings_battery">Battery %1$d%%</string>
+    <string name="ptt_settings_forget">Forget button</string>
+    <string name="ptt_settings_forget_title">Forget this button?</string>
+    <string name="ptt_settings_forget_body">Knit stops listening to it and forgets its settings, including the chat its voice notes go to.</string>
+    <string name="ptt_settings_forget_confirm">Forget</string>
+    <!-- A switch. Armed: Knit listens to the button, also with the screen off, until it is switched off. -->
+    <string name="ptt_settings_arm_title">Arm the button</string>
+    <string name="ptt_settings_arm_on">Listening to the button, even with the screen off. A notification stays up while it\'s armed.</string>
+    <string name="ptt_settings_arm_off">Turn this on to use the button. Knit needs the microphone for it.</string>
+    <string name="ptt_settings_arming">Arming…</string>
+    <string name="ptt_settings_arm_failed">Couldn\'t arm the button. Try again.</string>
+    <!-- Why the button was disarmed without the user doing it. -->
+    <string name="ptt_settings_disarmed_expired">Disarmed because the button wasn\'t pressed for a long time.</string>
+    <string name="ptt_settings_disarmed_capped">Disarmed because the button seemed to be stuck down.</string>
+    <string name="ptt_settings_disarmed_storm">Disarmed because the button was pressed too many times in a minute.</string>
+    <string name="ptt_settings_bluetooth_denied">Knit needs the Nearby devices permission to use the button</string>
+    <string name="ptt_settings_mic_denied">Knit needs the microphone to use the button</string>
+    <string name="ptt_settings_mic_denied_settings">Turn on the microphone for Knit in Settings to use the button. Knit records only after you press it.</string>
+    <!-- A row: the chat the button's voice notes are sent to. The line under it is that chat's name, or one of the next two. -->
+    <string name="ptt_settings_target_title">Voice notes go to</string>
+    <string name="ptt_settings_target_none">No chat chosen</string>
+    <string name="ptt_settings_target_gone">That chat isn\'t available any more. Choose another.</string>
+    <string name="ptt_settings_target_clear">Don\'t send voice notes</string>
+    <!-- The title of the screen that chooses it, and its line when there is no chat to choose. -->
+    <string name="ptt_target_title">Send voice notes to</string>
+    <string name="ptt_target_empty">No chats yet. Voice notes can go to a person or a group you chat with.</string>
+    <string name="ptt_settings_mode_title">How to talk</string>
+    <string name="ptt_settings_mode_subtitle">Hold the button down while you talk, or press once to start and again to stop.</string>
+    <string name="ptt_settings_mode_hold">Hold</string>
+    <string name="ptt_settings_mode_tap">Press twice</string>
+    <string name="ptt_settings_help_title">How it works</string>
+    <!-- "Walkie-talkie call" is a mesh call. -->
+    <string name="ptt_settings_help_use">In a walkie-talkie call, the button talks. The rest of the time it records a voice note and sends it to the chat you chose when you stop.</string>
+    <string name="ptt_settings_help_limit">A voice note can last 2 minutes while you hold the button, or 1 minute if you press twice. Then it\'s sent.</string>
+    <string name="ptt_settings_help_wake">The button sleeps when you don\'t use it. Hold it until you hear that it\'s connected, then press it to talk.</string>
+    <string name="ptt_settings_help_sound">Knit always plays a sound before it records. If Do Not Disturb silences alarms, or alarm volume is off, the button makes no sound and won\'t record.</string>
+    <!-- The chat's menu, in a chat with one person or a group. -->
+    <string name="ptt_chat_use">Use for push-to-talk button</string>
+    <string name="ptt_chat_stop_using">Stop using for push-to-talk button</string>
+    <string name="ptt_chat_used">Voice notes from your button will go to this chat</string>
+    <string name="ptt_chat_not_used">Your button won\'t send voice notes to this chat</string>
     <string name="settings_calls_title">Calls</string>
     <string name="settings_calls_summary_relays">Servers from your relays</string>
     <string name="settings_calls_summary_own_stun">Your own STUN server</string>

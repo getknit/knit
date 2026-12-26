@@ -46,6 +46,7 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.di.CALL_SETTINGS_WIRED
 import app.getknit.knit.di.DEV_VIEW_WIRED
+import app.getknit.knit.di.PTT_WIRED
 import app.getknit.knit.di.STICKER_PACKS_WIRED
 import app.getknit.knit.legal.License
 import app.getknit.knit.mesh.MeshController
@@ -54,6 +55,7 @@ import app.getknit.knit.mesh.MeshStartGate
 import app.getknit.knit.mesh.spool.SpoolUrl
 import app.getknit.knit.moderation.MlTextModerator
 import app.getknit.knit.notifications.ConversationGate
+import app.getknit.knit.ptt.PttPins
 import app.getknit.knit.review.ReviewPrompter
 import app.getknit.knit.ui.about.AboutScreen
 import app.getknit.knit.ui.about.LicenseTextScreen
@@ -83,6 +85,8 @@ import app.getknit.knit.ui.onboarding.OnboardingScreen
 import app.getknit.knit.ui.preset.StartingPointScreen
 import app.getknit.knit.ui.profile.ProfileDetailsScreen
 import app.getknit.knit.ui.profile.ProfileScreen
+import app.getknit.knit.ui.ptt.PttSettingsScreen
+import app.getknit.knit.ui.ptt.PttTargetScreen
 import app.getknit.knit.ui.relay.InternetRelayScreen
 import app.getknit.knit.ui.relay.RelayDetailScreen
 import app.getknit.knit.ui.relay.RelayInviteInbox
@@ -144,6 +148,8 @@ internal object Routes {
 
     const val LORA_RADIO = "lora"
     const val CALLS = "calls"
+    const val PTT = "ptt"
+    const val PTT_TARGET = "pttTarget"
     const val SHARE = "share"
 
     // The optional `in` scopes the search to one thread — "Search" in a chat's overflow. Its hit is handed back
@@ -680,6 +686,7 @@ fun KnitApp(startRoute: String? = null) {
                     onOpenRelays = { navController.navigateFrom(entry, Routes.INTERNET_RELAYS) },
                     onOpenLora = { navController.navigateFrom(entry, Routes.LORA_RADIO) },
                     onOpenCalls = { navController.navigateFrom(entry, Routes.CALLS) },
+                    onOpenPtt = { navController.navigateFrom(entry, Routes.PTT) },
                     onOpenAbout = { navController.navigateFrom(entry, Routes.ABOUT) },
                     onOpenLicenses = { navController.navigateFrom(entry, Routes.LICENSES) },
                     onOpenBackup = { navController.navigateFrom(entry, Routes.backup()) },
@@ -785,6 +792,29 @@ fun KnitApp(startRoute: String? = null) {
             if (CALL_SETTINGS_WIRED) {
                 composable(Routes.CALLS) { entry ->
                     CallSettingsScreen(onBack = { navController.popFrom(entry) })
+                }
+            }
+            // The hardware push-to-talk button (GitHub #71): only in a build that wires it, as its view model is
+            // di/PttWiring's.
+            if (PTT_WIRED) {
+                composable(Routes.PTT) { entry ->
+                    PttSettingsScreen(
+                        onBack = { navController.popFrom(entry) },
+                        onChooseTarget = { navController.navigateFrom(entry, Routes.PTT_TARGET) },
+                    )
+                }
+                composable(Routes.PTT_TARGET) { entry ->
+                    val pins = koinInject<PttPins>()
+                    PttTargetScreen(
+                        onBack = { navController.popFrom(entry) },
+                        // Once: a second row tapped while the screen leaves must not replace the first.
+                        onPick = { conversationId ->
+                            navController.ifOnTop(entry) {
+                                pins.use(conversationId)
+                                popBackStack()
+                            }
+                        },
+                    )
                 }
             }
             composable(Routes.DIAGNOSTICS) { entry ->

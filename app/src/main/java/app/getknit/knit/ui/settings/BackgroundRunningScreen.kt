@@ -119,7 +119,7 @@ internal fun backgroundSummary(battery: BackgroundBattery): Int =
  * Pulls a text button back by its own start padding, so its label lines up with the status line above it rather than
  * sitting indented under it. `offset` mirrors under RTL, and the touch target keeps its full size.
  */
-private fun Modifier.alignedToText(): Modifier =
+internal fun Modifier.alignedToText(): Modifier =
     offset(x = -ButtonDefaults.TextButtonContentPadding.calculateLeftPadding(LayoutDirection.Ltr))
 
 /**

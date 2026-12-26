@@ -106,7 +106,7 @@ internal object PttBridge : KoinComponent {
             .put("link", session.linkState.value.name)
             .put("battery", session.battery.value ?: JSONObject.NULL)
             .put("capturing", session.capturing)
-            .put("lastDisarm", session.lastDisarm.value ?: JSONObject.NULL)
+            .put("lastDisarm", session.lastDisarm.value?.name ?: JSONObject.NULL)
             .put(
                 "paired",
                 device?.let { JSONObject().put("profile", it.profile).put("tail", it.address.takeLast(ADDRESS_TAIL)) } ?: JSONObject.NULL,

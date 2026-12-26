@@ -55,6 +55,8 @@ class SettingsScreenContentTest {
         calls: CallsSummary = CallsSummary(),
         onOpenCalls: () -> Unit = {},
         showCalls: Boolean = true,
+        onOpenPtt: () -> Unit = {},
+        showPtt: Boolean = true,
         battery: BackgroundBattery = BackgroundBattery.Unrestricted,
         onOpenBackgroundRunning: () -> Unit = {},
         onOpenAbout: () -> Unit = {},
@@ -99,6 +101,8 @@ class SettingsScreenContentTest {
                     showWatch = showWatch,
                     onOpenCalls = onOpenCalls,
                     showCalls = showCalls,
+                    onOpenPtt = onOpenPtt,
+                    showPtt = showPtt,
                     onOpenRelays = onOpenRelays,
                     onOpenLora = onOpenLora,
                     showInternetRelays = showInternetRelays,
@@ -339,6 +343,21 @@ class SettingsScreenContentTest {
     fun theCallsRowIsAbsentWithoutCalls() {
         render(showCalls = false)
         compose.onNodeWithTag("settings_calls").assertDoesNotExist()
+    }
+
+    /** GitHub #71: a build without the hardware push-to-talk button has no screen for its row to open. */
+    @Test
+    fun thePushToTalkRowOpensItsScreen() {
+        var opened = 0
+        render(onOpenPtt = { opened++ })
+        compose.onNodeWithTag("settings_ptt").performScrollTo().performClick()
+        assertEquals(1, opened)
+    }
+
+    @Test
+    fun thePushToTalkRowIsAbsentWithoutTheButton() {
+        render(showPtt = false)
+        compose.onNodeWithTag("settings_ptt").assertDoesNotExist()
     }
 
     @Test

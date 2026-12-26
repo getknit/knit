@@ -284,3 +284,30 @@ that does go out, after its start sound.
 
 *Rejected:* taking the send out of `ChatViewModel` to share it. The button sends to a DM or a group and nothing else, which
 is two calls; the chat routes every kind of message to every kind of conversation.
+
+## Amendment (2026-12-26): the settings screen
+
+Settings › Push-to-talk button (`ui/ptt/PttSettingsScreen`) arms the button, chooses the chat and the mode, and explains.
+Choosing a button is still to come; until then the debug bridge pairs one.
+
+- **The switch follows the session, never the tap.** `PttService.arm` does not start when the microphone or Bluetooth is
+  not granted, and says when it is Bluetooth, which trying again does not cure. A service started without them could not claim its foreground state, which is
+  a crash. An arming that has not taken in 5 s says so. The wait is the screen's, the service is not.
+- **What the user decides outlives the screen.** Forget, the chat and the mode are written on the app's scope: Back straight
+  after a tap would cancel a write on the screen's own, after the user was told it was done (ui-reviewer's design pass).
+- **An arming lasts no longer than its button.** Arming and disarming run whole inside the session's lock, but Forget's write
+  lands outside it, and an arming between the two read the old button (security review). So the armed session watches the
+  stored button and ends itself when it is forgotten or replaced. A chat or a mode is stored only beside a button, so a tap
+  just before Forget cannot leave one for the next.
+- **A service ends only the arming it held.** Off and on again quickly, the first service's `onDestroy` could disarm the
+  second arming (`PttSession.armings`), and a start that met the ending service was dropped (`stopSelfResult`).
+- **No route from outside.** `LaunchRequest` refuses the button's two screens in the notification route, which any app can
+  send.
+- **One rule says which chat.** `PttPins` offers the chat menu's item only where `PttPinGate` would let a note go, and the
+  screen says a chat is gone by that same answer. The menu and the picker set the chat and never arm.
+- **The mode is followed while armed.** A capture keeps the mode it opened in; the next press takes the new one.
+- **NEEDS_PAIRING and FAILED have their own words**, on the screen and in the notification, which said "waiting" for both.
+- **A press is silent, and so records nothing, under a Do Not Disturb that silences alarms** or with alarm volume at zero.
+  The screen says so, since nothing else could.
+- **Settings' own row never reads the button's state.** `PttSession` builds the button's link, whose adapter receiver lives as
+  long as the process.

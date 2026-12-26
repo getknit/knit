@@ -53,6 +53,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.R
 import app.getknit.knit.di.CALL_SETTINGS_WIRED
+import app.getknit.knit.di.PTT_WIRED
 import app.getknit.knit.mesh.lora.BoardBattery
 import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.lora.LoraPlane
@@ -107,6 +108,7 @@ fun SettingsScreen(
     onOpenRelays: () -> Unit = {},
     onOpenLora: () -> Unit = {},
     onOpenCalls: () -> Unit = {},
+    onOpenPtt: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenLicenses: () -> Unit = {},
     onOpenBackup: () -> Unit = {},
@@ -171,6 +173,7 @@ fun SettingsScreen(
         onOpenRelays = onOpenRelays,
         onOpenLora = onOpenLora,
         onOpenCalls = onOpenCalls,
+        onOpenPtt = onOpenPtt,
         onOpenAbout = onOpenAbout,
         onOpenLicenses = onOpenLicenses,
         onOpenBackup = onOpenBackup,
@@ -198,6 +201,7 @@ internal fun SettingsScreenContent(
     onOpenRelays: () -> Unit,
     onOpenLora: () -> Unit = {},
     onOpenCalls: () -> Unit = {},
+    onOpenPtt: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenLicenses: () -> Unit = {},
     onOpenBackup: () -> Unit = {},
@@ -216,6 +220,8 @@ internal fun SettingsScreenContent(
     // Same, for calls (experimental): only a build that wires live calls or speech (`CALL_SETTINGS_WIRED`) has a Calls
     // screen.
     showCalls: Boolean = CALL_SETTINGS_WIRED,
+    // Same, for the hardware push-to-talk button (GitHub #71).
+    showPtt: Boolean = PTT_WIRED,
     // Whether this phone has Wi-Fi Aware at all, so the Wi-Fi Aware switch shows only where there is a plane to switch.
     wifiAware: Boolean = rememberWifiAwareSupported(),
     // Whether low-power mode is offered (`LOW_POWER_OFFERED`, false since GitHub #44): its row stays in the code.
@@ -311,6 +317,15 @@ internal fun SettingsScreenContent(
             )
             // Not under the Internet plane's flag: the person's own TURN server relays a call without any relay.
             if (showCalls) CallsRow(summary = form.calls, onClick = onOpenCalls)
+            // A fixed line, never the button's state: reading that would build its link on every visit to Settings.
+            if (showPtt) {
+                NavigatingRow(
+                    title = stringResource(R.string.settings_ptt_title),
+                    subtitle = stringResource(R.string.settings_ptt_subtitle),
+                    onClick = onOpenPtt,
+                    modifier = Modifier.testTag("settings_ptt"),
+                )
+            }
 
             // How Knit reaches people beyond Bluetooth, which is always on and so has no row. The Wi-Fi Aware subtitle
             // states its battery trade (GitHub #44).

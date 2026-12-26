@@ -47,6 +47,11 @@ internal data class LaunchRequest(
         const val EXTRA_DEMO_ROUTE = "demo_route"
         const val EXTRA_DEMO_SCENE = "demo_scene"
 
+        // Any app can send this activity a route. The push-to-talk button's screens (`ptt`, `pttTarget`) arm a microphone and
+        // choose who hears it, and no notification leads there: they open from Knit alone.
+        // Compared in any case, as navigation matches a route.
+        private const val PTT_ROUTES = "ptt"
+
         /** No intent, or one whose extras would not read. */
         val PLAIN = LaunchRequest()
 
@@ -68,7 +73,7 @@ internal data class LaunchRequest(
                     type = intent.type,
                     // Read first and whatever the action: on 10 to 12L this read unparcels every value, so a bad one
                     // throws here, inside the catch, even on a launch that carries no route.
-                    route = intent.getStringExtra(MainActivity.EXTRA_ROUTE),
+                    route = intent.getStringExtra(MainActivity.EXTRA_ROUTE)?.takeUnless { it.startsWith(PTT_ROUTES, ignoreCase = true) },
                     text = if (share) intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() else null,
                     stream =
                         if (share) IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.toString() else null,

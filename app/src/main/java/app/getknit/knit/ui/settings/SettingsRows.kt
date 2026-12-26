@@ -47,7 +47,10 @@ internal fun SettingsSection(
     )
 }
 
-/** A titled switch row — every switch on Settings and on Settings › Chats shares it. */
+/**
+ * A titled switch row — every switch on Settings and on Settings › Chats shares it. [canToggle] false greys the switch and
+ * takes no tap, while what it last asked for is still under way.
+ */
 @Composable
 internal fun ToggleRow(
     title: String,
@@ -55,6 +58,7 @@ internal fun ToggleRow(
     enabled: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    canToggle: Boolean = true,
 ) {
     Row(
         modifier =
@@ -62,7 +66,7 @@ internal fun ToggleRow(
                 .fillMaxWidth()
                 // One toggle target: the row owns the switch so a screen reader announces the title +
                 // subtitle as the label with an on/off state, instead of an unlabelled switch node.
-                .toggleable(value = enabled, onValueChange = onToggle, role = Role.Switch)
+                .toggleable(value = enabled, enabled = canToggle, onValueChange = onToggle, role = Role.Switch)
                 .padding(top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -79,7 +83,7 @@ internal fun ToggleRow(
         }
         Spacer(Modifier.width(12.dp))
         // null handler: the row's toggleable owns the interaction (avoids a duplicate focus stop).
-        Switch(checked = enabled, onCheckedChange = null)
+        Switch(checked = enabled, onCheckedChange = null, enabled = canToggle)
     }
 }
 

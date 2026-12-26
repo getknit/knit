@@ -1,10 +1,12 @@
 package app.getknit.knit.ptt
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
@@ -17,10 +19,22 @@ import androidx.lifecycle.lifecycleScope
 import app.getknit.knit.MainActivity
 import app.getknit.knit.R
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
+
+/** What came of asking [PttService] to arm the button. */
+enum class PttArmStart {
+    STARTED,
+
+    /** Android's Nearby devices permission is missing, which asking again does not cure. */
+    NO_BLUETOOTH,
+
+    /** No microphone, or Android refused the start: Knit was not on screen by then. */
+    REFUSED,
+}
 
 /**
  * Holds the microphone's foreground state while the hardware PTT button is armed (GitHub #71). Android lets a
@@ -40,7 +54,8 @@ class PttService :
     KoinComponent {
     private val session: PttSession by inject()
     private val appScope: CoroutineScope by inject()
-    private var watching = false
+    private var held: Job? = null
+    private var lastStart = 0
 
     override fun onStartCommand(
         intent: Intent?,
@@ -48,6 +63,7 @@ class PttService :
         startId: Int,
     ): Int {
         super.onStartCommand(intent, flags, startId)
+        lastStart = startId
         // First, always: a started foreground service that stops before claiming the state is a crash.
         if (!claim(PttLinkState.IDLE)) {
             stopSelf()
@@ -60,8 +76,9 @@ class PttService :
             }
             return START_NOT_STICKY
         }
-        if (!watching) {
-            watching = true
+        // Again on every start: one that arrives while the last arming is ending is a new arming, not a repeat of it.
+        held?.cancel()
+        held =
             lifecycleScope.launch {
                 if (!session.arm()) {
                     Log.w(TAG, "no button paired")
@@ -72,19 +89,19 @@ class PttService :
                     if (armed) claim(link) else stop()
                 }
             }
-        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         // Outlives this service's own scope, which is cancelled with it: the capture must still be cancelled.
-        appScope.launch { session.serviceStopping() }
+        val arming = session.armings
+        appScope.launch { session.serviceStopping(arming) }
         super.onDestroy()
     }
 
     private fun stop() {
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Not while a newer start is on its way: it claims the state itself, and ending the service under it is a crash.
+        if (stopSelfResult(lastStart)) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     }
 
     // Posts (or updates) the armed notification under the microphone's foreground state; false when Android refused it
@@ -148,21 +165,37 @@ class PttService :
         internal fun notifText(link: PttLinkState): Int =
             when (link) {
                 PttLinkState.CONNECTED -> R.string.ptt_notif_connected
-
                 PttLinkState.NO_SLOT -> R.string.ptt_notif_no_slot
-
                 PttLinkState.SLOT_FREED -> R.string.ptt_notif_slot_freed
-
-                PttLinkState.IDLE, PttLinkState.DIALING, PttLinkState.WAITING, PttLinkState.NEEDS_PAIRING, PttLinkState.FAILED,
-                -> R.string.ptt_notif_waiting
+                PttLinkState.NEEDS_PAIRING -> R.string.ptt_notif_needs_pairing
+                PttLinkState.FAILED -> R.string.ptt_notif_failed
+                PttLinkState.IDLE, PttLinkState.DIALING, PttLinkState.WAITING -> R.string.ptt_notif_waiting
             }
 
-        /** Arms the paired button. Call only from Knit's own UI, while it is on screen. */
-        fun arm(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, PttService::class.java))
+        /**
+         * Arms the paired button. Call only from Knit's own UI, while it is on screen. Not started without the microphone
+         * or Bluetooth granted: a service that can't claim its state is a crash.
+         */
+        fun arm(context: Context): PttArmStart {
+            fun held(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !held(Manifest.permission.BLUETOOTH_CONNECT)) {
+                return PttArmStart.NO_BLUETOOTH
+            }
+            if (!held(Manifest.permission.RECORD_AUDIO)) return PttArmStart.REFUSED
+            return try {
+                ContextCompat.startForegroundService(context, Intent(context, PttService::class.java))
+                PttArmStart.STARTED
+            } catch (e: IllegalStateException) {
+                // ForegroundServiceStartNotAllowedException: Knit was not on screen by the time this ran.
+                Log.w(TAG, "arm refused: ${e.javaClass.simpleName}")
+                PttArmStart.REFUSED
+            }
         }
 
-        /** Disarms it from Knit's own UI. */
+        /**
+         * Disarms it from Knit's own UI. Asked of the service rather than stopping it: a stop that lands between a start and
+         * the service claiming its state is a crash.
+         */
         fun disarm(context: Context) {
             context.startService(Intent(context, PttService::class.java).setAction(ACTION_DISARM))
         }

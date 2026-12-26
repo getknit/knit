@@ -24,7 +24,7 @@ class PttControllerTest {
         var micOpens = true
         var noteResult = PttNoteResult.SENT
         val did = mutableListOf<String>()
-        val disarmed = mutableListOf<String>()
+        val disarmed = mutableListOf<PttDisarm>()
 
         override fun walkieServing() = walkie
 
@@ -64,7 +64,7 @@ class PttControllerTest {
             did += "note cancel"
         }
 
-        override fun disarm(why: String) {
+        override fun disarm(why: PttDisarm) {
             disarmed += why
         }
 
@@ -274,7 +274,7 @@ class PttControllerTest {
             t += limits.minGapMs + 1_000
             ptt.on(Down(t))
             assertEquals(listOf("cue NOTHING"), effects())
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             assertFalse(ptt.capturing)
             // The window slides: once the first note of it ages out, the next is taken.
             ptt.on(Down(limits.minGapMs + 1_000 + limits.windowMs))
@@ -287,26 +287,26 @@ class PttControllerTest {
             mode = PttMode.TOGGLE
             fake.target = false
             repeat(limits.maxPressesPerStorm) { ptt.on(Down(1_000L + it)) }
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             fake.target = true
             effects()
             ptt.on(Down(1_000L + limits.maxPressesPerStorm))
             assertEquals(listOf("cue DISARMED"), effects())
-            assertEquals(listOf("press storm"), fake.disarmed)
+            assertEquals(listOf(PttDisarm.STORM), fake.disarmed)
         }
 
     @Test
     fun armingLapsesAfterItsExpiryWithNoPress() =
         runTest {
             ptt.tick(limits.armExpiryMs - 1)
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             ptt.on(Down(1_000))
             ptt.on(Up(2_000))
             // From the last press, not the release.
             ptt.tick(1_000 + limits.armExpiryMs - 1)
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             ptt.tick(1_000 + limits.armExpiryMs)
-            assertEquals(listOf("expired"), fake.disarmed)
+            assertEquals(listOf(PttDisarm.EXPIRED), fake.disarmed)
         }
 
     @Test
@@ -320,10 +320,10 @@ class PttControllerTest {
                 ptt.on(Up(t + limits.walkieCapMs - 1_000))
                 t += limits.walkieCapMs + 1_000
             }
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             ptt.on(Down(t))
             ptt.on(Up(t + limits.walkieCapMs - 1_000))
-            assertEquals(listOf("captures ran to the cap"), fake.disarmed)
+            assertEquals(listOf(PttDisarm.CAPPED), fake.disarmed)
             effects()
             ptt.on(Down(t + 60_000))
             assertEquals(emptyList<String>(), effects())
@@ -341,7 +341,7 @@ class PttControllerTest {
             ptt.on(Up(83_000))
             ptt.on(Down(90_000))
             ptt.on(Up(90_000 + limits.walkieCapMs))
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
         }
 
     @Test
@@ -360,7 +360,7 @@ class PttControllerTest {
             effects()
             ptt.on(Down(t))
             assertEquals(listOf("cue NOTHING"), effects())
-            assertEquals(emptyList<String>(), fake.disarmed)
+            assertEquals(emptyList<PttDisarm>(), fake.disarmed)
             // Walkie bursts draw on the same budget.
             fake.walkie = true
             ptt.on(Down(t + 1_000))
@@ -380,7 +380,7 @@ class PttControllerTest {
             ptt.tick(2_000)
             assertFalse(ptt.capturing)
             ptt.tick(1_000 + limits.armExpiryMs)
-            assertEquals(listOf("expired"), fake.disarmed)
+            assertEquals(listOf(PttDisarm.EXPIRED), fake.disarmed)
         }
 
     @Test

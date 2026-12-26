@@ -89,6 +89,7 @@ class PttNoteSenderTest {
 
     private suspend fun TestScope.sender(pin: PttTarget? = DM): PttNoteSender {
         store = PttPreferenceStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { File(tmp.root, "s.preferences_pb") })
+        store.setDevice(PttDeviceRef("00:11:22:33:44:55", addressType = 0, profile = "hm10"))
         store.setTarget(pin)
         return PttNoteSender(store, gate, recorder, lazyOf(attachments), lazyOf(blobs), lazyOf(mesh), awake)
     }

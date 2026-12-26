@@ -2,7 +2,9 @@ package app.getknit.knit.ptt
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import app.getknit.knit.data.settings.PttPreferenceStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,7 +36,11 @@ class PttSessionTest {
 
         override fun arm(device: PttDeviceRef) = Unit
 
-        override fun disarm() = Unit
+        var closed = 0
+
+        override fun disarm() {
+            closed++
+        }
     }
 
     private class Notes : PttNotes {
@@ -44,7 +50,14 @@ class PttSessionTest {
 
         override suspend fun targetValid() = true
 
-        override suspend fun start() = true.also { did += "start" }
+        /** Held by a test that needs a press to keep the session's lock while something else queues behind it. */
+        var opening: CompletableDeferred<Unit>? = null
+
+        override suspend fun start(): Boolean {
+            opening?.await()
+            did += "start"
+            return true
+        }
 
         override suspend fun send() = PttNoteResult.SENT.also { did += "send" }
 
@@ -68,8 +81,10 @@ class PttSessionTest {
     private val notes = Notes()
     private val cues = mutableListOf<PttCue>()
 
+    private lateinit var store: PttPreferenceStore
+
     private suspend fun TestScope.armed(): PttSession {
-        val store = PttPreferenceStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { File(tmp.root, "s.preferences_pb") })
+        store = PttPreferenceStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { File(tmp.root, "s.preferences_pb") })
         store.setDevice(PttDeviceRef("00:11:22:33:44:55", addressType = 0, profile = "hm10"))
         val session =
             PttSession(
@@ -139,6 +154,78 @@ class PttSessionTest {
             runCurrent()
             assertEquals(listOf("start", "cancel"), notes.did)
             assertFalse(notes.watching)
+            assertFalse(session.armed.value)
+        }
+
+    /** Changed on the settings screen while armed: the note being held keeps its mode, and the next press takes the new one. */
+    @Test
+    fun aModeChangedWhileArmedAppliesToTheNextPress() =
+        runTest {
+            val session = armed()
+            press()
+            store.setMode(PttMode.TOGGLE)
+            runCurrent()
+            advanceTimeBy(3_000)
+            release()
+            assertEquals("a held note still ends on its release", listOf("start", "send"), notes.did)
+
+            advanceTimeBy(5_000)
+            press()
+            release()
+            assertTrue("a toggled one outlives it", session.capturing)
+        }
+
+    /** An arming that waited its turn reads the button then, not as it was asked: forgotten meanwhile, there is none. */
+    @Test
+    fun aButtonForgottenWhileAnArmingWaitedIsNotArmed() =
+        runTest {
+            val session = armed()
+            val opening = CompletableDeferred<Unit>()
+            notes.opening = opening
+            press() // holds the session until the microphone opens
+            val off = async { session.disarm() }
+            runCurrent()
+            val on = async { session.arm() }
+            runCurrent()
+            assertFalse("both still wait", off.isCompleted || on.isCompleted)
+
+            store.clear()
+            opening.complete(Unit)
+            assertFalse(on.await())
+            assertFalse(session.armed.value)
+        }
+
+    /** Forgotten under the armed session (an arming that read the button just before, the debug bridge): it ends itself. */
+    @Test
+    fun aButtonForgottenOrReplacedWhileArmedIsDisarmed() =
+        runTest {
+            val session = armed()
+            press()
+            store.clear()
+            runCurrent()
+            assertFalse(session.armed.value)
+            assertFalse(session.capturing)
+            assertEquals(1, link.closed)
+            assertEquals(listOf("start", "cancel"), notes.did)
+
+            store.setDevice(PttDeviceRef("00:11:22:33:44:55", addressType = 0, profile = "hm10"))
+            assertTrue(session.arm())
+            store.setDevice(PttDeviceRef("66:77:88:99:AA:BB", addressType = 0, profile = "hm10"))
+            runCurrent()
+            assertFalse("armed for the button before", session.armed.value)
+        }
+
+    /** Off and on again quickly: the first service's end lands after the second one's arming. */
+    @Test
+    fun aServiceGoingAwayEndsOnlyTheArmingItHeld() =
+        runTest {
+            val session = armed()
+            val first = session.armings
+            session.disarm()
+            assertTrue(session.arm())
+            session.serviceStopping(first)
+            assertTrue(session.armed.value)
+            session.serviceStopping(session.armings)
             assertFalse(session.armed.value)
         }
 }

@@ -18,8 +18,8 @@ class PttNotifTextTest {
                 PttLinkState.NO_SLOT to R.string.ptt_notif_no_slot,
                 PttLinkState.SLOT_FREED to R.string.ptt_notif_slot_freed,
                 PttLinkState.CONNECTED to R.string.ptt_notif_connected,
-                PttLinkState.NEEDS_PAIRING to waiting,
-                PttLinkState.FAILED to waiting,
+                PttLinkState.NEEDS_PAIRING to R.string.ptt_notif_needs_pairing,
+                PttLinkState.FAILED to R.string.ptt_notif_failed,
             ),
             said,
         )

@@ -11,7 +11,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -78,9 +80,14 @@ internal fun ShareTargetScreenContent(
     fileOnly: Boolean = false,
     onBack: () -> Unit,
     onPick: (conversationId: String) -> Unit,
+    // The push-to-talk button's chat is picked from the same list (`PttTargetScreen`), under its own words.
+    title: String = stringResource(R.string.share_target_title),
+    tag: String = "screen_share_target",
+    // Said in place of an empty list; null says nothing, as while the list is still loading.
+    emptyText: String? = null,
 ) {
     Scaffold(
-        modifier = Modifier.testTag("screen_share_target"),
+        modifier = Modifier.testTag(tag),
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -91,15 +98,26 @@ internal fun ShareTargetScreenContent(
                         )
                     }
                 },
-                title = { BarTitle(stringResource(R.string.share_target_title)) },
+                title = { BarTitle(title) },
             )
         },
     ) { padding ->
+        val targets = shareTargets(conversations, fileOnly)
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(vertical = 4.dp),
         ) {
-            items(shareTargets(conversations, fileOnly), key = { it.id }) { row ->
+            if (targets.isEmpty() && emptyText != null) {
+                item {
+                    Text(
+                        text = emptyText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp).testTag("share_target_empty"),
+                    )
+                }
+            }
+            items(targets, key = { it.id }) { row ->
                 ConversationListItem(row = row, now = now, onClick = { onPick(row.id) })
             }
         }

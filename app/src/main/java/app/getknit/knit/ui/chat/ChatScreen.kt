@@ -117,6 +117,7 @@ import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -276,6 +277,7 @@ import app.getknit.knit.mesh.protocol.StyleSpans
 import app.getknit.knit.mesh.protocol.Thumb
 import app.getknit.knit.normalizeSingleLine
 import app.getknit.knit.notifications.MuteFor
+import app.getknit.knit.ptt.PttOffer
 import app.getknit.knit.translate.InputLanguageTally
 import app.getknit.knit.translate.TranslateDirection
 import app.getknit.knit.translate.TranslateLang
@@ -420,6 +422,7 @@ fun ChatScreen(
     var showUpdateGrant by remember { mutableStateOf(false) }
     val pinned by viewModel.pinned.collectAsStateWithLifecycle()
     val mutedUntil by viewModel.mutedUntil.collectAsStateWithLifecycle()
+    val pttOffer by viewModel.pttOffer.collectAsStateWithLifecycle()
     val isSending by viewModel.isSending.collectAsStateWithLifecycle()
     val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
     val stagedAttachmentRelay by viewModel.stagedAttachmentRelay.collectAsStateWithLifecycle()
@@ -1027,6 +1030,11 @@ fun ChatScreen(
         canMute = viewModel.canMute,
         onMute = viewModel::mute,
         onUnmute = viewModel::unmute,
+        pttOffer = pttOffer,
+        onPttTarget = { on ->
+            viewModel.setPttTarget(on)
+            Toast.makeText(context, if (on) R.string.ptt_chat_used else R.string.ptt_chat_not_used, Toast.LENGTH_LONG).show()
+        },
         onCopy = { text ->
             copyScope.launch {
                 clipboard.setClipEntry(
@@ -1382,6 +1390,9 @@ internal fun ChatScreenContent(
     canMute: Boolean = false,
     onMute: (MuteFor) -> Unit = {},
     onUnmute: () -> Unit = {},
+    // Whether the push-to-talk button's voice notes could go here, or do (GitHub #71).
+    pttOffer: PttOffer = PttOffer.NONE,
+    onPttTarget: (Boolean) -> Unit = {},
     onCopy: (text: String) -> Unit,
     onSaveAttachment: (hash: String, key: String?, mime: String?) -> Unit,
     // A held video's plaintext for the player, and its save (ADR 2026-10.hmfe); defaulted for previews and tests.
@@ -1938,6 +1949,19 @@ internal fun ChatScreenContent(
                                         onClick = {
                                             headerMenuOpen = false
                                             if (mutedUntil == null) muteChoosing = true else onUnmute()
+                                        },
+                                    )
+                                }
+                                // A DM or a group, once a button is chosen (GitHub #71).
+                                if (pttOffer != PttOffer.NONE) {
+                                    val inUse = pttOffer == PttOffer.IN_USE
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(if (inUse) R.string.ptt_chat_stop_using else R.string.ptt_chat_use)) },
+                                        leadingIcon = { Icon(Icons.Outlined.RadioButtonChecked, contentDescription = null) },
+                                        modifier = Modifier.testTag("chat_ptt_target"),
+                                        onClick = {
+                                            headerMenuOpen = false
+                                            onPttTarget(!inUse)
                                         },
                                     )
                                 }

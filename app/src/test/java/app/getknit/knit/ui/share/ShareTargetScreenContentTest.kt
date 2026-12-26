@@ -1,6 +1,8 @@
 package app.getknit.knit.ui.share
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -74,5 +76,26 @@ class ShareTargetScreenContentTest {
         compose.onNodeWithTag("chat_row_dm-1").assertIsDisplayed()
         compose.onNodeWithTag("chat_row_nearby").assertDoesNotExist()
         compose.onNodeWithTag("chat_row_meshtastic").assertDoesNotExist()
+    }
+
+    /** The push-to-talk button's picker says when there is no chat to pick; a list still loading, or a share's, says nothing. */
+    @Test
+    fun anEmptyListSaysSoOnlyWhenGivenTheWords() {
+        val words = mutableStateOf<String?>(null)
+        compose.setContent {
+            KnitTheme {
+                ShareTargetScreenContent(
+                    conversations = listOf(row("nearby", "Nearby", isRoom = true)),
+                    now = now,
+                    fileOnly = true,
+                    onBack = {},
+                    onPick = {},
+                    emptyText = words.value,
+                )
+            }
+        }
+        compose.onNodeWithTag("share_target_empty").assertDoesNotExist()
+        words.value = "No chats yet"
+        compose.onNodeWithTag("share_target_empty").assertTextEquals("No chats yet")
     }
 }

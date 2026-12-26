@@ -147,6 +147,8 @@ import app.getknit.knit.moderation.ImageScreeningService
 import app.getknit.knit.notifications.ChatMuteHandle
 import app.getknit.knit.notifications.MuteFor
 import app.getknit.knit.notifications.Notifier
+import app.getknit.knit.ptt.PttOffer
+import app.getknit.knit.ptt.PttPins
 import app.getknit.knit.redact.CoveredCopies
 import app.getknit.knit.redact.FaceDetector
 import app.getknit.knit.transfer.OfferOutcome
@@ -1014,6 +1016,8 @@ class ChatViewModel(
     faces: FaceDetector? = null,
     // The chats the user muted (ADR 2026-11.sp7k): null in a rig that wires none, which offers no Mute.
     mutes: ChatMutes? = null,
+    // Whether the push-to-talk button's voice notes go here (GitHub #71): null in a build or a rig without the button.
+    private val pttPins: PttPins? = null,
     // The composer's sticker tray (ADR 2026-11.rk6d), local to this phone: null in a rig that wires none, which draws no
     // tray and offers no Save sticker.
     private val stickers: StickerRepository? = null,
@@ -4169,6 +4173,16 @@ class ChatViewModel(
     /** Ends this chat's mute. */
     fun unmute() {
         muteHandle?.unmute()
+    }
+
+    /** What the menu offers for the push-to-talk button: nothing unless one is chosen and a note may go to this chat. */
+    val pttOffer: StateFlow<PttOffer> =
+        (pttPins?.offer(conversationId) ?: flowOf(PttOffer.NONE))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PttOffer.NONE)
+
+    /** Sends the push-to-talk button's voice notes to this chat, or stops. It never arms the button. */
+    fun setPttTarget(on: Boolean) {
+        if (on) pttPins?.use(conversationId) else pttPins?.stop(conversationId)
     }
 
     /**

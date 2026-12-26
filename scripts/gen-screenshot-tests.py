@@ -172,6 +172,7 @@ SAFE = {
     "RelayDetailScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "SearchScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
     "SettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
+    "PttSettingsScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "ShareTargetScreenContent": "Scaffold body: a lazy list last, its actions in the list or the top bar",
     "StartingPointScreenContent": "Scaffold body: one scrolling column, its controls inside",
     "StickerPacksScreenContent": "Scaffold body: a lazy list last, Remove in each row; the empty state is one short text",

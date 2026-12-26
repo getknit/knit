@@ -49,6 +49,15 @@ class LaunchRequestTest {
         assertEquals("chat/nearby", LaunchRequest.read(intent, demoRoutes = false, demoScenes = false).route)
     }
 
+    /** GitHub #71: any app can send a route, and these screens arm a microphone. */
+    @Test
+    fun aRouteToThePushToTalkButtonsScreensIsRefused() {
+        for (route in listOf("ptt", "pttTarget", "PTT", "PttTARGET")) {
+            val intent = Intent(Intent.ACTION_MAIN).putExtra(MainActivity.EXTRA_ROUTE, route)
+            assertEquals(route, null, LaunchRequest.read(intent, demoRoutes = false, demoScenes = false).route)
+        }
+    }
+
     @Test
     fun aViewKeepsItsLinkAndReadsNoShareExtras() {
         // The share's keys are poisoned: a VIEW that read them would throw and come back plain.

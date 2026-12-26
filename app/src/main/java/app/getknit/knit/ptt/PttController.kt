@@ -74,6 +74,18 @@ enum class PttStop {
     WALKIE_CONNECTED,
 }
 
+/** Why the button disarmed itself: the settings screen says it until the next arming. */
+enum class PttDisarm {
+    /** Armed and not pressed for too long. */
+    EXPIRED,
+
+    /** One capture after another ran to its cap: a button held down by something, or stuck. */
+    CAPPED,
+
+    /** Far more presses than a person makes. */
+    STORM,
+}
+
 /** The effects a press can have. Implemented over WalkieTalk, the note recorder, the cue player and the stores. */
 interface PttActions {
     /** Whether a walkie or group-walkie session is connected now (`TalkSession.serving`). */
@@ -103,7 +115,7 @@ interface PttActions {
     suspend fun noteCancel()
 
     /** Disarms on a limit: clears the armed state and updates the notification. */
-    fun disarm(why: String)
+    fun disarm(why: PttDisarm)
 
     fun log(line: String)
 }
@@ -249,7 +261,7 @@ class PttController(
         }
         if (!active) return
         val since = lastPress ?: armedAt ?: return
-        if (now - since >= limits.armExpiryMs) trip("expired")
+        if (now - since >= limits.armExpiryMs) trip(PttDisarm.EXPIRED)
     }
 
     private suspend fun down(now: Long) {
@@ -346,7 +358,7 @@ class PttController(
                 )
             }
         }
-        if (cappedRun >= limits.maxCappedRun) trip("captures ran to the cap")
+        if (cappedRun >= limits.maxCappedRun) trip(PttDisarm.CAPPED)
     }
 
     private suspend fun cancel(
@@ -400,7 +412,7 @@ class PttController(
         while (presses.isNotEmpty() && now - presses.first() >= limits.stormWindowMs) presses.removeFirst()
         if (presses.size <= limits.maxPressesPerStorm) return false
         capture?.let { cancel(it, now) }
-        trip("press storm")
+        trip(PttDisarm.STORM)
         return true
     }
 
@@ -422,7 +434,7 @@ class PttController(
         return false
     }
 
-    private fun trip(why: String) {
+    private fun trip(why: PttDisarm) {
         actions.log("ptt: disarmed, $why")
         active = false
         armedAt = null

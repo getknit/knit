@@ -6,6 +6,7 @@ import app.getknit.knit.data.settings.PttPreferenceStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,13 +76,18 @@ class PttSession(
     /** Whether the button is armed. False again on a disarm by limit: `PttService` stops when it goes false. */
     val armed: StateFlow<Boolean> = _armed.asStateFlow()
 
-    private val _lastDisarm = MutableStateFlow<String?>(null)
+    private val _lastDisarm = MutableStateFlow<PttDisarm?>(null)
 
-    /** Why the button last disarmed on its own (a limit, the expiry), for the notification and the settings screen. */
-    val lastDisarm: StateFlow<String?> = _lastDisarm.asStateFlow()
+    /** Why the button last disarmed on its own, for the settings screen: null again at the next arming. */
+    val lastDisarm: StateFlow<PttDisarm?> = _lastDisarm.asStateFlow()
 
     val linkState: StateFlow<PttLinkState> get() = link.state
     val battery: StateFlow<Int?> get() = link.battery
+
+    /** Counts the armings, so a service that is going away ends only the one it held ([serviceStopping]). */
+    @Volatile
+    var armings = 0
+        private set
 
     private var mode = PttMode.HOLD
     private val controller = PttController(actions(), mode = { mode }, limits = limits)
@@ -95,35 +101,65 @@ class PttSession(
      * foreground state, never from the background.
      */
     suspend fun arm(): Boolean {
-        val device = store.device.first() ?: return false
-        mode = store.mode.first()
         lock.withLock {
             if (_armed.value) return true
+            // Read under the lock, so a button forgotten while this waited is not armed.
+            val device = store.device.first() ?: return false
+            mode = store.mode.first()
             controller.armed(clock())
+            armings++
             _armed.value = true
             _lastDisarm.value = null
+            link.arm(device)
+            running?.cancel()
+            running = scope.launch(dispatcher) { run(device) }
         }
-        link.arm(device)
-        running?.cancel()
-        running =
-            scope.launch(dispatcher) {
-                launch { link.events.collect { e -> lock.withLock { controller.on(e) } } }
-                launch { watch() }
-                launch { notes?.watch() }
-            }
         Log.i(TAG, "armed")
         return true
+    }
+
+    private suspend fun run(device: PttDeviceRef) =
+        coroutineScope {
+            launch { disarmOnceNot(device) }
+            launch { link.events.collect { e -> lock.withLock { controller.on(e) } } }
+            launch { watch() }
+            // Followed while armed: a capture keeps the mode it opened in, and the next press takes the new one.
+            launch { store.mode.collect { m -> lock.withLock { mode = m } } }
+            launch { notes?.watch() }
+        }
+
+    // The button was forgotten or another one chosen, whenever that lands: an arming that read the old one just before must
+    // not outlive it, armed for a button the settings screen no longer shows.
+    private suspend fun disarmOnceNot(device: PttDeviceRef) {
+        store.device.first { it != device }
+        lock.withLock {
+            controller.stop(PttStop.DISARMED, clock())
+            off()
+        }
     }
 
     /** Disarmed from the notification or the settings screen: a capture is cancelled. */
     suspend fun disarm() = end(PttStop.DISARMED)
 
-    /** The armed service is going away, whoever stopped it: a capture is cancelled. */
-    suspend fun serviceStopping() = end(PttStop.SERVICE_STOPPED)
+    /**
+     * The armed service is going away, whoever stopped it: a capture is cancelled. [arming] is the [armings] it saw as it
+     * went: one made since belongs to the service that follows it, and stays.
+     */
+    suspend fun serviceStopping(arming: Int) = end(PttStop.SERVICE_STOPPED, arming)
 
-    private suspend fun end(why: PttStop) {
-        scope.launch(dispatcher) { lock.withLock { controller.stop(why, clock()) } }.join()
-        off()
+    private suspend fun end(
+        why: PttStop,
+        only: Int? = null,
+    ) {
+        // Off inside the lock too: an arming that waited on it must not have its link closed after it.
+        scope
+            .launch(dispatcher) {
+                lock.withLock {
+                    if (only != null && only != armings) return@withLock
+                    controller.stop(why, clock())
+                    off()
+                }
+            }.join()
     }
 
     private fun off() {
@@ -184,7 +220,7 @@ class PttSession(
             }
 
             // Called inside the controller, under the lock: only flips state; the service sees [armed] go false.
-            override fun disarm(why: String) {
+            override fun disarm(why: PttDisarm) {
                 _lastDisarm.value = why
                 off()
             }

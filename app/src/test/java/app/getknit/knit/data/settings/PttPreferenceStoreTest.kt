@@ -63,6 +63,7 @@ class PttPreferenceStoreTest {
             val store = PttPreferenceStore(newDataStore())
             val old = PttTarget("peer-a", PttTargetKind.DM)
             val new = PttTarget("group-b", PttTargetKind.GROUP)
+            store.setDevice(DEVICE)
             store.setTarget(new)
             store.unpin(old)
             assertEquals("a pin set since stays", new, store.target.first())
@@ -72,11 +73,26 @@ class PttPreferenceStoreTest {
             assertNull(store.target.first())
         }
 
+    /** A chat or a mode tapped just before "Forget" may be written after it: it must not wait there for the next button. */
+    @Test
+    fun aChoiceThatLandsAfterTheButtonWasForgottenIsNotKept() =
+        runTest {
+            val store = PttPreferenceStore(newDataStore())
+            store.setDevice(DEVICE)
+            store.clear()
+            store.setTarget(PttTarget("peer-a", PttTargetKind.DM))
+            store.setMode(PttMode.TOGGLE)
+            store.setDevice(DEVICE)
+            assertNull(store.target.first())
+            assertEquals(PttMode.HOLD, store.mode.first())
+        }
+
     @Test
     fun aTargetKindThisBuildDoesNotKnowReadsAsNoTarget() =
         runTest {
             val data = newDataStore()
             val store = PttPreferenceStore(data)
+            store.setDevice(DEVICE)
             store.setTarget(PttTarget("room", PttTargetKind.DM))
             data.edit { it[stringPreferencesKey("ptt_target_kind")] = "ROOM" }
             assertNull(store.target.first())
@@ -96,5 +112,9 @@ class PttPreferenceStoreTest {
         for (key in keys) {
             assertTrue(key.name, SettingsKeys.TRANSIENT_PREFIXES.any { key.name.startsWith(it) })
         }
+    }
+
+    private companion object {
+        val DEVICE = PttDeviceRef("F4:84:4C:41:19:D9", addressType = 0, profile = "hm10")
     }
 }

@@ -61,11 +61,12 @@ class PttPreferenceStore(
             PttTarget(id, kind)
         }
 
+    /** Pins [target], or none. Not without a button: a choice that lands after the button was forgotten is forgotten too. */
     suspend fun setTarget(target: PttTarget?) =
         dataStore.edit { prefs ->
             if (target == null) {
                 prefs.unpin()
-            } else {
+            } else if (prefs[KEY_ADDRESS] != null) {
                 prefs[KEY_TARGET_ID] = target.id
                 prefs[KEY_TARGET_KIND] = target.kind.name
             }
@@ -86,7 +87,8 @@ class PttPreferenceStore(
     val mode: Flow<PttMode> =
         dataStore.data.map { prefs -> PttMode.entries.firstOrNull { it.name == prefs[KEY_MODE] } ?: PttMode.HOLD }
 
-    suspend fun setMode(mode: PttMode) = dataStore.edit { it[KEY_MODE] = mode.name }
+    /** Not without a button either, as [setTarget]. */
+    suspend fun setMode(mode: PttMode) = dataStore.edit { prefs -> if (prefs[KEY_ADDRESS] != null) prefs[KEY_MODE] = mode.name }
 
     /** Forgets the button and the conversation (sign-out, wipe, or the user unpairing it). */
     suspend fun clear() =

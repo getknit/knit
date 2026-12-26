@@ -25,11 +25,15 @@ import app.getknit.knit.ptt.PttLimits
 import app.getknit.knit.ptt.PttNoteSender
 import app.getknit.knit.ptt.PttNotes
 import app.getknit.knit.ptt.PttPinGate
+import app.getknit.knit.ptt.PttPins
+import app.getknit.knit.ptt.PttService
 import app.getknit.knit.ptt.PttSession
 import app.getknit.knit.ptt.PttWakeLock
 import app.getknit.knit.ptt.PttWalkie
 import app.getknit.knit.ui.OfferedConversations
 import app.getknit.knit.ui.call.WalkieTalk
+import app.getknit.knit.ui.ptt.PttSettingsViewModel
+import app.getknit.knit.ui.ptt.PttTargetNames
 import app.getknit.knit.ui.voice.MicTurn
 import app.getknit.knit.ui.voice.VoiceRecorder
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +41,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.Module
+import org.koin.core.module.dsl.viewModel
 import org.koin.core.scope.Scope
 import org.koin.dsl.module
 import java.util.concurrent.Executors
@@ -53,6 +58,30 @@ private fun pttGraph(): Module =
         // which a debug build wraps so the bridge can press a button nobody holds (src/debug only).
         single<PttButtonLink> {
             pttLinkForBuild(pttButtonLink(androidContext(), get<BleConnectArbiter>(), get<CoroutineScope>(), get<BleSlotReserve>()))
+        }
+        // Shared by the note sender, which refuses by it, and the settings screen, which says when a chat is gone. Its
+        // database is opened by the first question, not by building it.
+        single {
+            val koin = getKoin()
+            PttPinGate(
+                offered = lazy { koin.get<OfferedConversations>() },
+                groups = lazy { koin.get<GroupRepository>() },
+                me = { koin.get<Identity>().nodeId() },
+            )
+        }
+        single { PttPins(get(), get(), get<CoroutineScope>()) }
+        viewModel {
+            val koin = getKoin()
+            val context = androidContext()
+            val names = PttTargetNames(context, get(), get(), get(), me = { koin.get<Identity>().nodeId() })
+            PttSettingsViewModel(
+                store = get(),
+                session = get(),
+                pins = get(),
+                describe = names::of,
+                armButton = { PttService.arm(context) },
+                appScope = get<CoroutineScope>(),
+            )
         }
         single {
             val cues = PttCuePlayer(androidContext())
@@ -112,18 +141,13 @@ fun Scope.pttSlotSpares(): suspend () -> Set<String> {
     }
 }
 
-// The voice note a press records. The gate's database is opened by the first arming, not by building the session.
+// The voice note a press records.
 private fun Scope.noteSender(): PttNotes {
     val koin = getKoin()
     val context = androidContext()
     return PttNoteSender(
         store = get(),
-        gate =
-            PttPinGate(
-                offered = lazy { koin.get<OfferedConversations>() },
-                groups = lazy { koin.get<GroupRepository>() },
-                me = { koin.get<Identity>().nodeId() },
-            ),
+        gate = get(),
         recorder = VoiceRecorder(context, MicTurn.Who.BUTTON),
         attachments = lazy { koin.get<AttachmentStore>() },
         blobs = lazy { koin.get<BlobRepository>() },

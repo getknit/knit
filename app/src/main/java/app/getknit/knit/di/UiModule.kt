@@ -46,6 +46,7 @@ import app.getknit.knit.mesh.lora.LoraStatusRepository
 import app.getknit.knit.mesh.lora.meshcore.MeshcoreForget
 import app.getknit.knit.mesh.power.LowPowerSource
 import app.getknit.knit.moderation.ImageScreeningService
+import app.getknit.knit.ptt.PttPins
 import app.getknit.knit.redact.FaceDetector
 import app.getknit.knit.transfer.TransferManager
 import app.getknit.knit.translate.ChatTranslation
@@ -179,6 +180,7 @@ val uiModule =
                 stickers = get<StickerRepository>(),
                 stickerPacks = if (STICKER_PACKS_WIRED) get<StickerPackSource>() else null,
                 previewThumbs = get<PreviewThumbs>(),
+                pttPins = if (PTT_WIRED) get<PttPins>() else null,
                 // An album's pictures and a delete outlive the chat screen (ADR 2026-12.tpnz).
                 appScope = get<CoroutineScope>(),
             )
