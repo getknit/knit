@@ -86,4 +86,20 @@ class PttProfilesTest {
         assertNull(PttProfiles.batteryPercent(bytes()))
         assertNull(PttProfiles.batteryPercent(bytes(50, 0)))
     }
+
+    @Test
+    fun anAdvertNamesItsFamilyAndAnyOtherIsAuto() {
+        assertEquals("hm10", PttProfiles.forAdvert(listOf(PttProfiles.HM10.service)))
+        assertEquals("inrico", PttProfiles.forAdvert(listOf(PttProfiles.HM10.service, PttProfiles.INRICO.service)))
+        assertEquals(PttProfiles.AUTO, PttProfiles.forAdvert(emptyList()))
+        assertEquals(PttProfiles.AUTO, PttProfiles.forAdvert(listOf(PttProfiles.BATTERY_SERVICE)))
+    }
+
+    @Test
+    fun autoNamesNoProfileSoDiscoveryPicksBySpecificServiceFirst() {
+        assertNull(PttProfiles.byName(PttProfiles.AUTO))
+        val both = setOf(PttProfiles.HM10.service, PttProfiles.AINA.service)
+        assertSame(PttProfiles.AINA, PttProfiles.forServices(both, PttProfiles.AUTO))
+        assertSame(PttProfiles.HM10, PttProfiles.forServices(setOf(PttProfiles.HM10.service), PttProfiles.AUTO))
+    }
 }

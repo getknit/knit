@@ -32,6 +32,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PttLinkSessionTest {
     private class Dial(
+        val device: PttDeviceRef,
         val request: PttDialRequest,
         val inbox: SendChannel<PttLinkItem>,
         val onConnected: () -> Unit,
@@ -81,7 +82,7 @@ class PttLinkSessionTest {
             inbox: SendChannel<PttLinkItem>,
             onConnected: () -> Unit,
         ): PttDialEnd {
-            val d = Dial(request, inbox, onConnected, CompletableDeferred())
+            val d = Dial(device, request, inbox, onConnected, CompletableDeferred())
             dials += d
             dialTimes += now()
             autoDial?.let { (ms, end) ->
@@ -190,6 +191,29 @@ class PttLinkSessionTest {
         runCurrent()
         return link
     }
+
+    @Test
+    fun armUpperCasesTheAddressTheStackWillBeGiven() =
+        runTest {
+            val (s, _) = session()
+            // Android 13's association prints its address in lower case; getRemoteDevice refuses that.
+            s.arm(PttDeviceRef("f4:84:4c:41:19:d9", PttLinkPolicy.ADDRESS_TYPE_PUBLIC, "hm10"))
+            runCurrent()
+            assertEquals("F4:84:4C:41:19:D9", dialer.watched)
+            assertEquals(
+                "F4:84:4C:41:19:D9",
+                dialer.dials
+                    .single()
+                    .device.address,
+            )
+            assertEquals(
+                PttDialMode.DIRECT,
+                dialer.dials
+                    .single()
+                    .request.mode,
+            )
+            s.disarm()
+        }
 
     @Test
     fun armDialsDirectThenAWindowThatRanOutRegistersInTheBackground() =

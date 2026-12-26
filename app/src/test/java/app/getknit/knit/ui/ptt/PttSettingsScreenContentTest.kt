@@ -1,6 +1,7 @@
 package app.getknit.knit.ui.ptt
 
 import android.content.Context
+import android.provider.Settings
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
@@ -39,14 +40,18 @@ class PttSettingsScreenContentTest {
         button: PttButtonUi?,
         loaded: Boolean = true,
         canArm: Boolean = true,
+        choice: PttChoice = PttChoice.IDLE,
+        disarmedToChoose: Boolean = false,
     ) = compose.setContent {
         KnitTheme {
             PttSettingsScreenContent(
-                state = PttSettingsState(loaded, button),
+                state = PttSettingsState(loaded, button, choice, disarmedToChoose),
                 canArm = canArm,
                 onBack = {},
                 onArm = { asked += "arm $it" },
                 onForget = { asked += "forget" },
+                onChoose = { asked += "button" },
+                onOpenSettings = { asked += it },
                 onChooseTarget = { asked += "choose" },
                 onStopSendingTo = { asked += "stop $it" },
                 onMode = { asked += "$it" },
@@ -73,6 +78,45 @@ class PttSettingsScreenContentTest {
     }
 
     @Test
+    fun withNoButtonOneIsChosenAndTheLineSaysHowToWakeIt() {
+        render(button = null)
+        compose.onNodeWithTag("ptt_choice").assertTextEquals(context.getString(R.string.ptt_settings_choose_hint))
+        tap("ptt_choose")
+        assertEquals(listOf("button"), asked)
+    }
+
+    @Test
+    fun whileLookingNothingElseTakesATap() {
+        render(PttButtonUi(), choice = PttChoice.LOOKING)
+        for (tag in listOf("ptt_choose", "ptt_forget", "ptt_arm")) compose.onNodeWithTag(tag).assertIsNotEnabled()
+        compose.onNodeWithTag("ptt_choice").assertTextEquals(context.getString(R.string.ptt_settings_choosing))
+    }
+
+    @Test
+    fun aSwitchInTheWayIsNamedAndOpened() {
+        render(button = null, choice = PttChoice.LOCATION_OFF)
+        compose.onNodeWithTag("ptt_choice").assertTextEquals(context.getString(R.string.ptt_settings_choose_location_off))
+        tap("ptt_choice_settings")
+        assertEquals(listOf(Settings.ACTION_LOCATION_SOURCE_SETTINGS), asked)
+    }
+
+    @Test
+    fun aPhoneWithoutTheListSaysSoAndOffersNothing() {
+        render(button = null, choice = PttChoice.UNSUPPORTED)
+        compose.onNodeWithTag("ptt_choice").assertTextEquals(context.getString(R.string.ptt_settings_choose_unsupported))
+        compose.onNodeWithTag("ptt_choose").assertDoesNotExist()
+    }
+
+    /** A chosen button leaves the line out until there is something to say. */
+    @Test
+    fun anotherButtonCanBeChosen() {
+        render(PttButtonUi())
+        compose.onNodeWithTag("ptt_choice").assertDoesNotExist()
+        tap("ptt_choose")
+        assertEquals(listOf("button"), asked)
+    }
+
+    @Test
     fun anArmedButtonShowsItsLinkAndBatteryAndDisarms() {
         render(PttButtonUi(PttLinkState.CONNECTED, battery = 80, armed = true))
         compose.onNodeWithTag("ptt_status").assertTextEquals(context.getString(R.string.ptt_settings_connected))
@@ -92,6 +136,19 @@ class PttSettingsScreenContentTest {
         compose.onNodeWithTag("ptt_arm").assertIsOff()
         tap("ptt_arm")
         assertEquals(listOf("arm true"), asked)
+    }
+
+    /** Its own reason wins over an older one, and waits for the list to close: until then the switch takes no tap. */
+    @Test
+    fun aButtonDisarmedToChooseAnotherSaysSo() {
+        render(PttButtonUi(disarmed = PttDisarm.EXPIRED), disarmedToChoose = true)
+        compose.onNodeWithTag("ptt_disarmed").assertTextEquals(context.getString(R.string.ptt_settings_disarmed_choosing))
+    }
+
+    @Test
+    fun whileTheListIsOpenTheDisarmIsNotExplained() {
+        render(PttButtonUi(), choice = PttChoice.LOOKING, disarmedToChoose = true)
+        compose.onNodeWithTag("ptt_disarmed").assertDoesNotExist()
     }
 
     @Test

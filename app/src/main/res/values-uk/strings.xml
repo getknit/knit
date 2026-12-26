@@ -1147,6 +1147,15 @@
     <string name="settings_ptt_title">Кнопка push-to-talk</string>
     <string name="settings_ptt_subtitle">Говоріть або записуйте голосове повідомлення кнопкою Bluetooth</string>
     <string name="ptt_settings_no_button">Кнопку ще не вибрано</string>
+    <string name="ptt_settings_choose">Вибрати кнопку</string>
+    <string name="ptt_settings_choose_another">Вибрати іншу кнопку</string>
+    <string name="ptt_settings_choose_hint">Потримайте кнопку, щоб вона прокинулася, а потім виберіть її у списку.</string>
+    <string name="ptt_settings_choosing">Пошук кнопки. Утримуйте її, доки Android не покаже її у списку.</string>
+    <string name="ptt_settings_choose_nothing">Кнопку не знайдено. Потримайте її, щоб вона прокинулася, і спробуйте ще раз.</string>
+    <string name="ptt_settings_choose_bluetooth_off">Увімкніть Bluetooth, щоб вибрати кнопку.</string>
+    <string name="ptt_settings_choose_location_off">Увімкніть геолокацію, щоб вибрати кнопку. Android потребує її для пошуку пристроїв Bluetooth.</string>
+    <string name="ptt_settings_choose_failed">Не вдалося додати кнопку. Спробуйте ще раз.</string>
+    <string name="ptt_settings_choose_unsupported">Цей телефон не може додати кнопку push-to-talk.</string>
     <string name="ptt_settings_not_armed">Вимкнено</string>
     <string name="ptt_settings_connected">Кнопку підключено</string>
     <string name="ptt_settings_connecting">Підключення до кнопки…</string>
@@ -1163,6 +1172,7 @@
     <string name="ptt_settings_disarmed_expired">Вимкнено, бо кнопку довго не натискали.</string>
     <string name="ptt_settings_disarmed_capped">Вимкнено, бо кнопка, схоже, застрягла натиснутою.</string>
     <string name="ptt_settings_disarmed_storm">Вимкнено, бо кнопку натиснули забагато разів за хвилину.</string>
+    <string name="ptt_settings_disarmed_choosing">Вимкнено, щоб ви могли вибрати іншу кнопку. Увімкніть знову, щоб користуватися цією.</string>
     <string name="ptt_settings_bluetooth_denied">Щоб користуватися кнопкою, Knit потрібен дозвіл «Пристрої поблизу»</string>
     <string name="ptt_settings_mic_denied">Щоб користуватися кнопкою, Knit потрібен мікрофон</string>
     <string name="ptt_settings_mic_denied_settings">Увімкніть мікрофон для Knit у налаштуваннях, щоб користуватися кнопкою. Knit записує лише після її натискання.</string>

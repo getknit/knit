@@ -1124,6 +1124,15 @@
     <string name="settings_ptt_title">Bouton push-to-talk</string>
     <string name="settings_ptt_subtitle">Parlez ou enregistrez un message vocal avec un bouton Bluetooth</string>
     <string name="ptt_settings_no_button">Aucun bouton choisi pour l’instant</string>
+    <string name="ptt_settings_choose">Choisir un bouton</string>
+    <string name="ptt_settings_choose_another">Choisir un autre bouton</string>
+    <string name="ptt_settings_choose_hint">Maintenez le bouton appuyé un instant pour le réveiller, puis choisissez-le dans la liste.</string>
+    <string name="ptt_settings_choosing">Recherche du bouton. Maintenez-le appuyé jusqu’à ce qu’Android l’affiche dans une liste.</string>
+    <string name="ptt_settings_choose_nothing">Aucun bouton trouvé. Maintenez le bouton appuyé pour le réveiller, puis réessayez.</string>
+    <string name="ptt_settings_choose_bluetooth_off">Activez le Bluetooth pour choisir un bouton.</string>
+    <string name="ptt_settings_choose_location_off">Activez la localisation pour choisir un bouton. Android en a besoin pour chercher des appareils Bluetooth.</string>
+    <string name="ptt_settings_choose_failed">Impossible d’ajouter le bouton. Réessayez.</string>
+    <string name="ptt_settings_choose_unsupported">Ce téléphone ne peut pas ajouter de bouton push-to-talk.</string>
     <string name="ptt_settings_not_armed">Désactivé</string>
     <string name="ptt_settings_connected">Bouton connecté</string>
     <string name="ptt_settings_connecting">Connexion au bouton…</string>
@@ -1140,6 +1149,7 @@
     <string name="ptt_settings_disarmed_expired">Désactivé, car le bouton n’a pas servi pendant longtemps.</string>
     <string name="ptt_settings_disarmed_capped">Désactivé, car le bouton semblait coincé.</string>
     <string name="ptt_settings_disarmed_storm">Désactivé, car le bouton a été pressé trop de fois en une minute.</string>
+    <string name="ptt_settings_disarmed_choosing">Désactivé pour vous permettre de choisir un autre bouton. Réactivez-le pour utiliser celui-ci.</string>
     <string name="ptt_settings_bluetooth_denied">Knit a besoin de l’autorisation Appareils à proximité pour utiliser le bouton</string>
     <string name="ptt_settings_mic_denied">Knit a besoin du micro pour utiliser le bouton</string>
     <string name="ptt_settings_mic_denied_settings">Activez le micro pour Knit dans les Paramètres pour utiliser le bouton. Knit n’enregistre qu’après un appui.</string>

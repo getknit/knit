@@ -7,6 +7,13 @@
      The vibration is half of every cue: the phone is in a pocket. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- The button is chosen in Android's own device list (CompanionDeviceManager.associate); a phone without it can
+         still install Knit, and is told choosing is not supported there. No companion permission: the association is
+         only a record, and nothing observes the button's presence. -->
+    <uses-feature
+        android:name="android.software.companion_device_setup"
+        android:required="false" />
+
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.VIBRATE" />
 

@@ -90,6 +90,8 @@ internal class PttLinkSession(
         out.receiveAsFlow().filter { it.generation == generation }.map { it.event }
 
     override fun arm(device: PttDeviceRef) {
+        // Upper case on the way in: the stack refuses a lower-case address, which a policy check would let through.
+        val ref = PttLinkPolicy.normalized(device)
         synchronized(lock) {
             stopLocked()
             val g = ++generation
@@ -97,8 +99,8 @@ internal class PttLinkSession(
             sightings = seen
             _battery.value = null
             _state.value = PttLinkState.DIALING
-            dialer.watch(device.address)
-            job = scope.launch { follow(device, g, seen) }
+            dialer.watch(ref.address)
+            job = scope.launch { follow(ref, g, seen) }
         }
     }
 

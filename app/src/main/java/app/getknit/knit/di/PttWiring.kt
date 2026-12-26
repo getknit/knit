@@ -15,10 +15,13 @@ import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.settings.PttPreferenceStore
 import app.getknit.knit.data.settings.PttTargetKind
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.location.AndroidScanLocationGate
 import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.mesh.bluetooth.BleConnectArbiter
 import app.getknit.knit.mesh.bluetooth.BleSlotReserve
+import app.getknit.knit.mesh.bluetooth.ptt.PttCompanionChooser
 import app.getknit.knit.mesh.bluetooth.ptt.pttButtonLink
+import app.getknit.knit.ptt.PttButtonChooser
 import app.getknit.knit.ptt.PttButtonLink
 import app.getknit.knit.ptt.PttCuePlayer
 import app.getknit.knit.ptt.PttLimits
@@ -39,17 +42,30 @@ import app.getknit.knit.ui.voice.VoiceRecorder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
 import org.koin.core.scope.Scope
 import org.koin.dsl.module
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 /** Whether this build wires the hardware PTT button (GitHub #71, `-PpttButton`): off, nothing below is built. */
 const val PTT_WIRED: Boolean = BuildConfig.PTT_BUTTON
 
 fun pttModule(): Module? = if (PTT_WIRED) pttGraph() else null
+
+// Two short calls into the system server; the wipe that follows goes on without them.
+private const val GIVE_BACK_MS = 1_000L
+
+/** Has Android forget the button before the app's data is cleared (SignOut). On a thread of its own, waited for briefly. */
+fun givePttButtonBack() {
+    if (!PTT_WIRED) return
+    val chooser = GlobalContext.getOrNull()?.getOrNull<PttButtonChooser>() ?: return
+    thread(name = "ptt-give-back") { runBlocking { chooser.release(keep = null) } }.join(GIVE_BACK_MS)
+}
 
 private fun pttGraph(): Module =
     module {
@@ -59,6 +75,8 @@ private fun pttGraph(): Module =
         single<PttButtonLink> {
             pttLinkForBuild(pttButtonLink(androidContext(), get<BleConnectArbiter>(), get<CoroutineScope>(), get<BleSlotReserve>()))
         }
+        // Android's own device list, for choosing the button (the Bluetooth plane's). It reads the Location switch first.
+        single<PttButtonChooser> { PttCompanionChooser(androidContext(), AndroidScanLocationGate(androidContext())) }
         // Shared by the note sender, which refuses by it, and the settings screen, which says when a chat is gone. Its
         // database is opened by the first question, not by building it.
         single {
@@ -80,6 +98,7 @@ private fun pttGraph(): Module =
                 pins = get(),
                 describe = names::of,
                 armButton = { PttService.arm(context) },
+                chooser = get(),
                 appScope = get<CoroutineScope>(),
             )
         }

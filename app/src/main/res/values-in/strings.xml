@@ -1078,6 +1078,15 @@
     <string name="settings_ptt_title">Tombol push-to-talk</string>
     <string name="settings_ptt_subtitle">Bicara atau rekam pesan suara dengan tombol Bluetooth</string>
     <string name="ptt_settings_no_button">Belum ada tombol yang dipilih</string>
+    <string name="ptt_settings_choose">Pilih tombol</string>
+    <string name="ptt_settings_choose_another">Pilih tombol lain</string>
+    <string name="ptt_settings_choose_hint">Tahan tombol sebentar untuk membangunkannya, lalu ketuk tombol itu di daftar.</string>
+    <string name="ptt_settings_choosing">Mencari tombol. Tahan sampai Android menampilkannya dalam daftar.</string>
+    <string name="ptt_settings_choose_nothing">Tombol tidak ditemukan. Tahan tombol untuk membangunkannya, lalu coba lagi.</string>
+    <string name="ptt_settings_choose_bluetooth_off">Aktifkan Bluetooth untuk memilih tombol.</string>
+    <string name="ptt_settings_choose_location_off">Aktifkan Lokasi untuk memilih tombol. Android memerlukannya untuk mencari perangkat Bluetooth.</string>
+    <string name="ptt_settings_choose_failed">Tidak dapat menambahkan tombol. Coba lagi.</string>
+    <string name="ptt_settings_choose_unsupported">Ponsel ini tidak dapat menambahkan tombol push-to-talk.</string>
     <string name="ptt_settings_not_armed">Tidak aktif</string>
     <string name="ptt_settings_connected">Tombol terhubung</string>
     <string name="ptt_settings_connecting">Menghubungkan ke tombol…</string>
@@ -1094,6 +1103,7 @@
     <string name="ptt_settings_disarmed_expired">Dinonaktifkan karena tombol lama tidak ditekan.</string>
     <string name="ptt_settings_disarmed_capped">Dinonaktifkan karena tombol tampaknya macet.</string>
     <string name="ptt_settings_disarmed_storm">Dinonaktifkan karena tombol terlalu sering ditekan dalam satu menit.</string>
+    <string name="ptt_settings_disarmed_choosing">Dinonaktifkan agar Anda dapat memilih tombol lain. Aktifkan lagi untuk memakai tombol ini.</string>
     <string name="ptt_settings_bluetooth_denied">Knit memerlukan izin Perangkat di sekitar untuk memakai tombol</string>
     <string name="ptt_settings_mic_denied">Knit memerlukan mikrofon untuk memakai tombol</string>
     <string name="ptt_settings_mic_denied_settings">Aktifkan mikrofon untuk Knit di Setelan agar dapat memakai tombol. Knit hanya merekam setelah Anda menekannya.</string>

@@ -57,9 +57,10 @@ internal fun pttButtonLink(
 private const val TAG = "PttButton"
 
 /**
- * The [PttDialer] for a BLE push-to-talk puck, through the shared [BoardGatt] core: the only `android.bluetooth.*`
- * importer for the button. Its decisions live in [PttLinkPolicy], [PttProfiles] and [PttLinkSession], which are
- * JVM-tested; this class wires them to the stack, and its GATT behaviour is device-verified only (P9 + BS-PTT).
+ * The [PttDialer] for a BLE push-to-talk puck, through the shared [BoardGatt] core: the button link's only
+ * `android.bluetooth.*` importer ([PttCompanionChooser] is the chooser's). Its decisions live in [PttLinkPolicy],
+ * [PttProfiles] and [PttLinkSession], which are JVM-tested; this class wires them to the stack, and its GATT behaviour
+ * is device-verified only (P9 + BS-PTT).
  *
  * What is the button's here, against the core's other kinds:
  * - **No MTU exchange.** A button value is one or two bytes, and an exchange is one more op that can race a bonded
@@ -277,11 +278,9 @@ internal class PttButtonGatt(
     }
 
     /**
-     * A sighting scan: low power, filtered in the controller. A public address is filtered on the address alone, the
-     * whole identity. The public `ScanFilter.setDeviceAddress(String)` names the address public, and the typed form is
-     * not in the public SDK, so a random or unknown-type puck is filtered on its profile's advertised service (the
-     * BS-PTT advertises FFE0) and its address is checked here, in the callback; with no profile, the address filter
-     * is the only one. The scanner is fetched afresh per scan (shape 3), and every start is the caller's to pace
+     * A sighting scan: low power, filtered in the controller on [PttLinkPolicy.sightPlan] (the address, the family's
+     * advertised service, or both, ORed; the BS-PTT advertises FFE0), and every hit's address checked here, in the
+     * callback. The scanner is fetched afresh per scan (shape 3), and every start is the caller's to pace
      * ([PttLinkPolicy.SCAN_START_GAP_MS]).
      */
     override suspend fun sight(
@@ -299,7 +298,7 @@ internal class PttButtonGatt(
             }
         // For the trial: whether an address filter or the profile's service carried the scan (the FFE0-in-the-advert
         // question: a puck that puts its service only in the scan response is missed by a passive service filter).
-        Log.i(TAG, "ptt sighting scan start filter=${if (byAddress(device)) "address" else "service"}")
+        Log.i(TAG, "ptt sighting scan start filter=${PttLinkPolicy.sightPlan(device).label}")
         val outcome = CompletableDeferred<PttSight>()
         val callback =
             object : ScanCallback() {
@@ -335,18 +334,10 @@ internal class PttButtonGatt(
         }
     }
 
-    private fun byAddress(device: PttDeviceRef): Boolean =
-        device.addressType == PttLinkPolicy.ADDRESS_TYPE_PUBLIC || PttProfiles.byName(device.profile) == null
-
     private fun sightFilters(device: PttDeviceRef): List<ScanFilter> {
-        val filter = ScanFilter.Builder()
-        val service = PttProfiles.byName(device.profile)?.service
-        if (byAddress(device) || service == null) {
-            filter.setDeviceAddress(device.address)
-        } else {
-            filter.setServiceUuid(ParcelUuid(service))
-        }
-        return listOf(filter.build())
+        val plan = PttLinkPolicy.sightPlan(device)
+        val byAddress = if (plan.byAddress) listOf(ScanFilter.Builder().setDeviceAddress(device.address).build()) else emptyList()
+        return byAddress + plan.services.map { ScanFilter.Builder().setServiceUuid(ParcelUuid(it)).build() }
     }
 
     /** The Battery Service's level, else one beside the button (the BS-PTT serves both), else null. */

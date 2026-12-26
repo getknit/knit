@@ -1,5 +1,13 @@
 package app.getknit.knit.ui.ptt
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,11 +41,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.flowWithLifecycle
 import app.getknit.knit.R
 import app.getknit.knit.ptt.PttDisarm
 import app.getknit.knit.ptt.PttLinkState
@@ -91,6 +107,21 @@ internal fun PttSettingsScreen(
             onDismiss = { micDeniedForGood = false },
         )
     }
+    val context = LocalContext.current
+    val activity = LocalActivity.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val list =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            viewModel.onChosen(result.resultCode, result.data)
+        }
+    LaunchedEffect(viewModel, lifecycle) {
+        // Only while on screen: Android opens nothing for an app in the background.
+        viewModel.lists.flowWithLifecycle(lifecycle).collect { list.launch(IntentSenderRequest.Builder(it).build()) }
+    }
+    LifecycleResumeEffect(viewModel) {
+        viewModel.onReturn()
+        onPauseOrDispose {}
+    }
     PttSettingsScreenContent(
         state = state,
         canArm = mic.hasMicrophone,
@@ -98,6 +129,8 @@ internal fun PttSettingsScreen(
         onBack = onBack,
         onArm = { on -> if (on) mic.runOrRequestThen(viewModel::arm) else viewModel.disarm() },
         onForget = viewModel::forget,
+        onChoose = { activity?.let(viewModel::choose) },
+        onOpenSettings = { action -> openSettings(context, action) },
         onChooseTarget = onChooseTarget,
         onStopSendingTo = viewModel::stopSendingTo,
         onMode = viewModel::setMode,
@@ -113,6 +146,8 @@ internal fun PttSettingsScreenContent(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onArm: (Boolean) -> Unit = {},
     onForget: () -> Unit = {},
+    onChoose: () -> Unit = {},
+    onOpenSettings: (action: String) -> Unit = {},
     onChooseTarget: () -> Unit = {},
     onStopSendingTo: (conversationId: String) -> Unit = {},
     onMode: (PttMode) -> Unit = {},
@@ -149,9 +184,12 @@ internal fun PttSettingsScreenContent(
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.testTag("ptt_no_button"),
                 )
+                Choosing(state.choice, first = true, enabled = true, onChoose, onOpenSettings)
             } else {
-                ButtonStatus(button, onForget)
-                ArmRows(button, canArm, onArm)
+                val looking = state.choice == PttChoice.LOOKING
+                ButtonStatus(button, canForget = !looking, onForget)
+                Choosing(state.choice, first = false, enabled = !button.arming, onChoose, onOpenSettings)
+                ArmRows(button, state.disarmedToChoose && !looking, canArm && !looking, onArm)
                 TargetRows(button.target, onChooseTarget, onStopSendingTo)
                 ChoiceRow(
                     title = stringResource(R.string.ptt_settings_mode_title),
@@ -171,10 +209,81 @@ internal fun PttSettingsScreenContent(
     }
 }
 
+/** Opens Android's own list of nearby devices, and says how that went. [first]: no button is chosen yet. */
+@Composable
+private fun Choosing(
+    choice: PttChoice,
+    first: Boolean,
+    enabled: Boolean,
+    onChoose: () -> Unit,
+    onOpenSettings: (action: String) -> Unit,
+) {
+    // With a button already chosen, a phone that can't choose has nothing more to say.
+    if (choice == PttChoice.UNSUPPORTED && !first) return
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val canChoose = enabled && choice != PttChoice.LOOKING
+        if (first && choice != PttChoice.UNSUPPORTED) {
+            Button(onClick = onChoose, enabled = canChoose, modifier = Modifier.testTag("ptt_choose")) {
+                Text(stringResource(R.string.ptt_settings_choose))
+            }
+        } else if (!first) {
+            TextButton(onClick = onChoose, enabled = canChoose, modifier = Modifier.alignedToText().testTag("ptt_choose")) {
+                Text(stringResource(R.string.ptt_settings_choose_another))
+            }
+        }
+        // Beside a chosen button the line waits until there is something to say.
+        if (first || choice != PttChoice.IDLE) {
+            Text(
+                text = stringResource(choiceText(choice)),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("ptt_choice"),
+            )
+        }
+        settingsFor(choice)?.let { action ->
+            TextButton(onClick = { onOpenSettings(action) }, modifier = Modifier.alignedToText().testTag("ptt_choice_settings")) {
+                Text(stringResource(R.string.action_open_settings))
+            }
+        }
+    }
+}
+
+@StringRes
+internal fun choiceText(choice: PttChoice): Int =
+    when (choice) {
+        PttChoice.IDLE -> R.string.ptt_settings_choose_hint
+        PttChoice.LOOKING -> R.string.ptt_settings_choosing
+        PttChoice.BLUETOOTH_OFF -> R.string.ptt_settings_choose_bluetooth_off
+        PttChoice.LOCATION_OFF -> R.string.ptt_settings_choose_location_off
+        PttChoice.NOTHING_FOUND -> R.string.ptt_settings_choose_nothing
+        PttChoice.FAILED -> R.string.ptt_settings_choose_failed
+        PttChoice.UNSUPPORTED -> R.string.ptt_settings_choose_unsupported
+    }
+
+/** The switch that stands in the way, by Android's settings action. */
+private fun settingsFor(choice: PttChoice): String? =
+    when (choice) {
+        PttChoice.BLUETOOTH_OFF -> Settings.ACTION_BLUETOOTH_SETTINGS
+        PttChoice.LOCATION_OFF -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+        else -> null
+    }
+
+private fun openSettings(
+    context: Context,
+    action: String,
+) {
+    try {
+        context.startActivity(Intent(action))
+    } catch (_: ActivityNotFoundException) {
+        // A phone without that page: the line above the button already names the switch.
+    }
+}
+
 /** Where the button stands, its battery, and the way to forget it. */
 @Composable
 private fun ButtonStatus(
     button: PttButtonUi,
+    canForget: Boolean,
     onForget: () -> Unit,
 ) {
     var forgetting by rememberSaveable { mutableStateOf(false) }
@@ -197,7 +306,7 @@ private fun ButtonStatus(
         TextButton(
             onClick = { forgetting = true },
             // An arming under way would arm the button that was just forgotten.
-            enabled = !button.arming,
+            enabled = canForget && !button.arming,
             modifier = Modifier.alignedToText().testTag("ptt_forget"),
         ) {
             Text(stringResource(R.string.ptt_settings_forget))
@@ -229,6 +338,7 @@ private fun ButtonStatus(
 @Composable
 private fun ArmRows(
     button: PttButtonUi,
+    disarmedToChoose: Boolean,
     canArm: Boolean,
     onArm: (Boolean) -> Unit,
 ) {
@@ -248,9 +358,10 @@ private fun ArmRows(
             canToggle = !button.arming && (canArm || button.armed),
             modifier = Modifier.testTag("ptt_arm"),
         )
-        if (button.disarmed != null && !button.armed && !button.arming) {
+        val disarmed = if (disarmedToChoose) R.string.ptt_settings_disarmed_choosing else button.disarmed?.let(::disarmedText)
+        if (disarmed != null && !button.armed && !button.arming) {
             Text(
-                text = stringResource(disarmedText(button.disarmed)),
+                text = stringResource(disarmed),
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(top = 8.dp).testTag("ptt_disarmed"),
             )
@@ -396,4 +507,28 @@ fun PttSettingsScreenFaultPreview() =
 fun PttSettingsScreenNoButtonPreview() =
     KnitPreview {
         PttSettingsScreenContent(state = PttSettingsState(loaded = true), onBack = {})
+    }
+
+/** The longest line under the choose button, with the way to the switch it names. */
+@Preview(showBackground = true)
+@Composable
+fun PttSettingsScreenLocationOffPreview() =
+    KnitPreview {
+        PttSettingsScreenContent(state = PttSettingsState(loaded = true, choice = PttChoice.LOCATION_OFF), onBack = {})
+    }
+
+/** Choosing another button: neither Forget nor the switch takes a tap. */
+@Preview(showBackground = true)
+@Composable
+fun PttSettingsScreenLookingPreview() =
+    KnitPreview {
+        PttSettingsScreenContent(
+            state =
+                PttSettingsState(
+                    loaded = true,
+                    button = PttButtonUi(target = PttTargetUi.Named("dm-1", "Ada Lovelace")),
+                    choice = PttChoice.LOOKING,
+                ),
+            onBack = {},
+        )
     }

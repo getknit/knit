@@ -505,7 +505,7 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   `gatt-read`, `ptt-dial`.
 
 - **When touching `mesh/bluetooth/ptt/` (`PttProfiles`, `PttProfile`, `PttPress`, `PttLinkPolicy`, `PttEventOrder`,
-  `PttLinkSession`, `PttDialer`, `PttButtonGatt`, `pttButtonLink`, `PttDropRun`, `PttWakeOnce`) or the `ptt/PttButton.kt` seam it implements:** READ
+  `PttLinkSession`, `PttDialer`, `PttButtonGatt`, `pttButtonLink`, `PttDropRun`, `PttWakeOnce`, `PttChoicePolicy`, `PttCompanionChooser`) or the `ptt/PttButton.kt` seam it implements:** READ
   GitHub #71's plan (the bluetooth and security design passes of 2026-12-13), ADR 2026-09.hp88 (the two dial modes) and
   the `BoardGatt` entry above. A puck sleeps and advertises only after a press: one direct dial of at most 10 s on arm
   and on a sighting (`PttLinkSession.advertising`, or a hit of its own sighting scan, at most one per 30 s), else
@@ -513,11 +513,12 @@ Bluetooth-adjacent routing that lives in another subsystem's file under `.agents
   no hourly direct net. A refusal inside 3 s, a connect that never started and a failed setup back off (5 s doubling to
   5 min); only a window that ran out goes straight to a background registration. When the stack can't place the puck (type
   unknown on any API or random before 33 and not bonded, two background refusals at once in a row, an unbonded puck after
-  a `STATE_ON`) no client is held: WAITING, and a low-power sighting scan (`PttButtonGatt.sight`: address filter for a
-  public address, the profile's service UUID plus an address check in the callback otherwise, since the typed
-  `setDeviceAddress` is not public) in 10-min windows, starts at least 60 s apart against the app's 5-per-30-s budget, as
+  a `STATE_ON`) no client is held: WAITING, and a low-power sighting scan (`PttButtonGatt.sight` on `PttLinkPolicy.sightPlan`, filters
+  ORed and every hit's address checked in the callback: the address alone for a public address; the profile's service
+  for a random one, since the typed `setDeviceAddress` is not public; both for an unknown type (every chooser result
+  below API 35); every family's service for `PttProfiles.AUTO`) in 10-min windows, starts at least 60 s apart against the app's 5-per-30-s budget, as
   the mesh's own scanners pace theirs, held off and stopped while `BleConnectArbiter.busy`, and logging
-  `ptt sighting scan start filter=address|service`; its hit takes `advertising`'s path and the dial is direct. A direct dial a
+  `ptt sighting scan start filter=address|service|address+service`; its hit takes `advertising`'s path and the dial is direct. A direct dial a
   sighting earned that runs its window out (or is refused late) counts as a failure: the next sighting dial, and the next
   sighting scan, wait `backoffMs` (5 s doubling to 5 min), reset by a link, so a puck that is seen and never takes a
   connection is not dialled every scan gap for ever (cbbb1e0c's shape). A subscribe that times

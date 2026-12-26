@@ -208,7 +208,7 @@ lines.
   `KEEP_AFTER_LEAVE_MS` / `TOMB_MS` (twice it) keep a left session's floors and retired kids, and each member's newest
   beacon, for as long as a recording could still pass it.
 - **When touching `ptt/` (`PttController`, `PttLimits`, `PttSession`, `PttService`, `PttCuePlayer`, `AlarmCueSpeaker`,
-  `PttNoteSender`, `PttPinGate`, `PttPins`, `PttWakeLock`), `ui/ptt/` (`PttSettingsScreen`, `PttSettingsViewModel`,
+  `PttNoteSender`, `PttPinGate`, `PttPins`, `PttWakeLock`), the `PttButtonChooser` seam, `ui/ptt/` (`PttSettingsScreen`, `PttSettingsViewModel`,
   `PttTargetNames`, `PttTargetScreen`), `ui/voice/MicTurn`, `res/raw/knit_ptt_*.wav`, the `PttButtonLink` seam in `ptt/PttButton.kt`), `data/settings/PttPreferenceStore`,
   `SettingsKeys.PTT_PREFIX`, `di/PttWiring` (`PTT_WIRED`, `BuildConfig.PTT_BUTTON`, `-PpttButton`), `app/src/ptt/`,
   `WalkieTalk.serving` or the debug `PttBridge` / `BridgedPttButtonLink`:** READ ADR 2026-12.9f2t (GitHub #71), then ADR

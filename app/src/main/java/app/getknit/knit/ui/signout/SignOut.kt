@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
+import app.getknit.knit.di.givePttButtonBack
 import app.getknit.knit.mesh.MeshService
 import app.getknit.knit.notifications.ConversationShortcuts
 
@@ -24,6 +25,9 @@ import app.getknit.knit.notifications.ConversationShortcuts
  * (not `MeshService.stop`, which records "mesh off" — moot here, but the same door), then the notifications
  * and conversation shortcuts that name threads the next identity never had.
  *
+ * One thing the platform's clear leaves behind on Android 11 (read on an emulator, 2026-12-26) is its own record of the
+ * hardware push-to-talk button, with the button's address: that is given back first (GitHub #71).
+ *
  * The same wipe is the storage-unavailable screen's Start over (ADR 2026-10.47rw): a phone whose Keystore will not
  * unwrap its storage key can hold nothing worth keeping that this app could read, and the platform's clear also
  * drops the app's Keystore keys, so the next open mints under a fresh one.
@@ -32,11 +36,15 @@ object SignOut {
     private const val TAG = "SignOut"
 
     /** Does not return normally: the platform kills the process once the wipe is requested. */
-    fun here(context: Context) {
+    fun here(
+        context: Context,
+        givePttButtonBack: () -> Unit = ::givePttButtonBack,
+    ) {
         val app = context.applicationContext
         app.stopService(Intent(app, MeshService::class.java))
         NotificationManagerCompat.from(app).cancelAll()
         ConversationShortcuts.wipeAll(app)
+        givePttButtonBack()
         Log.i(TAG, "signing out: clearing this phone's data")
         val cleared = app.getSystemService(ActivityManager::class.java).clearApplicationUserData()
         if (!cleared) Log.w(TAG, "the platform refused to clear the app's data")

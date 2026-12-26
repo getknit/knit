@@ -105,6 +105,17 @@ internal object PttProfiles {
     /** Matched in this order when the puck's own choice is absent: the specific 128-bit services before generic `FFE0`. */
     val ALL: List<PttProfile> = listOf(INRICO, AINA, HM10)
 
+    /**
+     * Stored when the chooser could not tell the family (Android 13 returns only the address, or the advert named no
+     * known service): no profile has this name, so [byName] is null, [forServices] picks by [ALL]'s order after
+     * discovery, and the sighting scan looks for every family's service ([PttLinkPolicy.sightPlan]). Never `hm10` by
+     * default: a guessed family would be preferred over the puck's real one when it serves both.
+     */
+    const val AUTO = "auto"
+
+    /** The family whose service an advert lists, by [ALL]'s order, else [AUTO]. */
+    fun forAdvert(services: Collection<UUID>): String = ALL.firstOrNull { it.service in services }?.name ?: AUTO
+
     /** The profile called [name], or null. */
     fun byName(name: String?): PttProfile? = ALL.firstOrNull { it.name == name }
 

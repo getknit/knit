@@ -288,7 +288,7 @@ is two calls; the chat routes every kind of message to every kind of conversatio
 ## Amendment (2026-12-26): the settings screen
 
 Settings › Push-to-talk button (`ui/ptt/PttSettingsScreen`) arms the button, chooses the chat and the mode, and explains.
-Choosing a button is still to come; until then the debug bridge pairs one.
+The button itself is chosen as the next amendment says.
 
 - **The switch follows the session, never the tap.** `PttService.arm` does not start when the microphone or Bluetooth is
   not granted, and says when it is Bluetooth, which trying again does not cure. A service started without them could not claim its foreground state, which is
@@ -311,3 +311,47 @@ Choosing a button is still to come; until then the debug bridge pairs one.
   The screen says so, since nothing else could.
 - **Settings' own row never reads the button's state.** `PttSession` builds the button's link, whose adapter receiver lives as
   long as the process.
+
+## Amendment (2026-12-26): choosing the button in Android's own list
+
+The settings screen opens Android's list of nearby devices (`CompanionDeviceManager.associate`) through the
+`PttButtonChooser` seam; `PttCompanionChooser` is the Bluetooth plane's half. The system scans, draws the list and hands back
+the one device the user tapped, so Knit asks for no permission and reads no other device.
+
+- **Two services and a name.** The filters are Inrico's and AINA's services, or a name with "ptt" in any case. `FFE0` alone is
+  no filter: it is the HM-10 module's generic serial service, and in our captures a battery advertised it too. Android shows a
+  device that any one filter matches (read in the Android 10, 11 and 14 sources).
+- **The profile may be `auto`.** It comes from the services the button advertised, when Android passes them on. Otherwise
+  `PttProfiles.AUTO` lets discovery decide. Guessing `hm10` would prefer the wrong service on a button that serves two.
+- **The stored button is the truth, never Android's record.** Knit asks for nothing a record unlocks: there is no companion
+  service, no presence watch and no background permission. Forget and a replacement give the old record back once the store
+  is written.
+- **A record has one side effect.** By Android's documentation, an app that holds one may start activities from the
+  background. Two of the peer update's starts are normally blocked there: reopening Knit after an install (`UpdateLanded`)
+  and showing the installer's confirmation (`UpdateStatusReceiver`). With a button chosen they may go through. Accepted: the
+  user asked for that install. Not tried on a phone.
+- **Signing out gives the record back too**, before the wipe. Android 11 keeps it, with the button's address, when the app's
+  data is cleared (read on an emulator).
+- **Choosing disarms first**, and never re-arms: the screen says why the button is off. A connected button does not advertise,
+  and a waiting link takes one the moment it wakes, so an armed button would be missing from the list.
+- **The request comes from the screen's activity.** Android 10 to 12 cast the manager's context to an `Activity` and throw on
+  any other (every choice failed on Android 11 until the emulator trial). They also drop the request when that activity is
+  destroyed, so a rotation during the search ends it and the screen is back at the start.
+- **Location must be on**, on every version, or the system's scan hears nothing. The screen says so and opens the switch.
+- **Knit keeps its own time limit.** Android 10 and 11 stop looking after 20 s and say nothing. Newer versions report it.
+- **A phone without `companion_device_setup` can't choose a button**, and the screen says so. The feature is declared
+  `required="false"`, so no store hides Knit from such a phone.
+
+- **Android's scan runs beside the mesh.** It is the system's, so `BleConnectArbiter` can't see it, and for its 20 s or so a
+  mesh dial may time out and back off. Accepted: it happens only when the user asks for the list.
+
+Driven end to end with a stand-in button (Bumble) on Android 10, 11 and 16 emulators on 2026-12-26: choosing, arming, the
+link, closing the list, a rotation, Home, and Forget. Signing out was driven on 11. Android 12 to 15 and a real button are
+still owed. On Android 11 the system's own list app can crash after a pick, when an earlier list was closed: it never lets go
+of the closed one. The pick had already reached Knit.
+
+*Not covered:* a button on a changing private address, chosen on Android 14 or older, where its address type can't be read.
+Unless it is bonded, it is waited for and never found.
+
+*Rejected:* a scan and a list of Knit's own. It needs the scan permission's answer and the location rules on Android 10 and 11,
+to draw what the system already draws.

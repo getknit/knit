@@ -1101,6 +1101,15 @@
     <string name="settings_ptt_title">Push-to-Talk-Taste</string>
     <string name="settings_ptt_subtitle">Mit einer Bluetooth-Taste sprechen oder eine Sprachnachricht aufnehmen</string>
     <string name="ptt_settings_no_button">Noch keine Taste ausgewählt</string>
+    <string name="ptt_settings_choose">Taste auswählen</string>
+    <string name="ptt_settings_choose_another">Andere Taste auswählen</string>
+    <string name="ptt_settings_choose_hint">Halte die Taste kurz gedrückt, um sie zu wecken, und tippe sie dann in der Liste an.</string>
+    <string name="ptt_settings_choosing">Taste wird gesucht. Halte sie, bis Android sie in einer Liste anzeigt.</string>
+    <string name="ptt_settings_choose_nothing">Keine Taste gefunden. Halte die Taste, um sie zu wecken, und versuche es noch einmal.</string>
+    <string name="ptt_settings_choose_bluetooth_off">Schalte Bluetooth ein, um eine Taste auszuwählen.</string>
+    <string name="ptt_settings_choose_location_off">Schalte den Standort ein, um eine Taste auszuwählen. Android braucht ihn, um nach Bluetooth-Geräten zu suchen.</string>
+    <string name="ptt_settings_choose_failed">Die Taste konnte nicht hinzugefügt werden. Versuche es noch einmal.</string>
+    <string name="ptt_settings_choose_unsupported">Mit diesem Smartphone lässt sich keine Push-to-Talk-Taste hinzufügen.</string>
     <string name="ptt_settings_not_armed">Nicht aktiviert</string>
     <string name="ptt_settings_connected">Taste verbunden</string>
     <string name="ptt_settings_connecting">Verbindung zur Taste wird hergestellt…</string>
@@ -1117,6 +1126,7 @@
     <string name="ptt_settings_disarmed_expired">Deaktiviert, weil die Taste lange nicht gedrückt wurde.</string>
     <string name="ptt_settings_disarmed_capped">Deaktiviert, weil die Taste zu klemmen schien.</string>
     <string name="ptt_settings_disarmed_storm">Deaktiviert, weil die Taste in einer Minute zu oft gedrückt wurde.</string>
+    <string name="ptt_settings_disarmed_choosing">Deaktiviert, damit du eine andere Taste auswählen konntest. Aktiviere sie wieder, um sie zu nutzen.</string>
     <string name="ptt_settings_bluetooth_denied">Knit braucht die Berechtigung „Geräte in der Nähe“, um die Taste zu nutzen</string>
     <string name="ptt_settings_mic_denied">Knit braucht das Mikrofon, um die Taste zu nutzen</string>
     <string name="ptt_settings_mic_denied_settings">Aktiviere in den Einstellungen das Mikrofon für Knit, um die Taste zu nutzen. Knit nimmt erst auf, wenn du sie drückst.</string>

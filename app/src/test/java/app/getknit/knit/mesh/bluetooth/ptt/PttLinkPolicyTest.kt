@@ -4,6 +4,7 @@ import app.getknit.knit.mesh.bluetooth.BleSlotReserve.Room
 import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.ptt.PttLinkPolicy.Step
 import app.getknit.knit.ptt.PttButtonEvent
+import app.getknit.knit.ptt.PttDeviceRef
 import app.getknit.knit.ptt.PttLinkState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -327,5 +328,45 @@ class PttLinkPolicyTest {
             state(noSlot = true, freed = true, room = Room.MAKING),
         )
         assertEquals("and that ask lapsing", PttLinkState.WAITING, state(noSlot = true, freed = true))
+    }
+
+    @Test
+    fun aPublicPuckIsSightedByItsAddressAlone() {
+        val plan = PttLinkPolicy.sightPlan(PttDeviceRef("F4:84:4C:41:19:D9", PttLinkPolicy.ADDRESS_TYPE_PUBLIC, "hm10"))
+        assertEquals(PttLinkPolicy.SightPlan(byAddress = true, services = emptyList()), plan)
+        assertEquals("address", plan.label)
+    }
+
+    @Test
+    fun aRandomPuckIsSightedByItsFamilysServiceNeverAPublicAddressFilter() {
+        val plan = PttLinkPolicy.sightPlan(PttDeviceRef("C4:00:00:00:00:01", PttLinkPolicy.ADDRESS_TYPE_RANDOM, "hm10"))
+        assertEquals(PttLinkPolicy.SightPlan(byAddress = false, services = listOf(PttProfiles.HM10.service)), plan)
+        assertEquals("service", plan.label)
+    }
+
+    @Test
+    fun anUnknownTypeIsSightedByAddressAndService() {
+        // Every chooser result below API 35: a public puck advertising no known service is still heard.
+        val plan = PttLinkPolicy.sightPlan(PttDeviceRef("F4:84:4C:41:19:D9", null, "hm10"))
+        assertEquals(PttLinkPolicy.SightPlan(byAddress = true, services = listOf(PttProfiles.HM10.service)), plan)
+        assertEquals("address+service", plan.label)
+    }
+
+    @Test
+    fun anUnknownFamilyIsSightedByEveryFamilysService() {
+        val all = PttProfiles.ALL.map { it.service }
+        assertEquals(
+            all,
+            PttLinkPolicy.sightPlan(PttDeviceRef("C4:00:00:00:00:01", PttLinkPolicy.ADDRESS_TYPE_RANDOM, PttProfiles.AUTO)).services,
+        )
+        assertEquals(all, PttLinkPolicy.sightPlan(PttDeviceRef("F4:84:4C:41:19:D9", null, "gone")).services)
+    }
+
+    @Test
+    fun normalizedUpperCasesTheAddressOnly() {
+        assertEquals(
+            PttDeviceRef("F4:84:4C:41:19:D9", 0, "hm10"),
+            PttLinkPolicy.normalized(PttDeviceRef("f4:84:4c:41:19:d9", 0, "hm10")),
+        )
     }
 }

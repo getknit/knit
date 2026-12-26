@@ -5,7 +5,10 @@ import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.meshcore.NusLinkPolicy
 import app.getknit.knit.ptt.PttButtonEvent
+import app.getknit.knit.ptt.PttDeviceRef
 import app.getknit.knit.ptt.PttLinkState
+import java.util.Locale
+import java.util.UUID
 
 /**
  * The PTT button link's decisions, Android-free and clock-free (the session passes `now`), modelled on
@@ -37,6 +40,7 @@ import app.getknit.knit.ptt.PttLinkState
  *   moves. The BS-PTT, the one button tried, wakes only to a long press, and asleep it neither advertises nor heeds a short
  *   one. A refusal most likely sends it back to sleep, so what connects on that registration is the next long press.
  */
+@Suppress("TooManyFunctions") // every pure decision of the button's link, each small and tested apart
 internal object PttLinkPolicy {
     /** A direct dial's window: short, since a sleeping puck answers none and the arbiter pauses the mesh scan for it. */
     const val DIRECT_WINDOW_MS = 10_000L
@@ -380,6 +384,37 @@ internal object PttLinkPolicy {
         if (addressType != ADDRESS_TYPE_RANDOM || bonded) return true
         return octets[0].toInt(HEX) shr RANDOM_KIND_SHIFT == STATIC_RANDOM
     }
+
+    /**
+     * What a sighting scan for [device] filters on (ADR 2026-12.9f2t; filters in one scan are ORed, and every hit's
+     * address is checked in the callback). A public puck: its address, the whole identity. A random one: its family's
+     * advertised service, since the public `ScanFilter.setDeviceAddress(String)` names the address public. An unknown
+     * type (every chooser result below API 35, and the debug bridge): both, so a public puck that advertises no known
+     * service is still heard. An unknown family ([PttProfiles.AUTO]): every family's service.
+     */
+    fun sightPlan(device: PttDeviceRef): SightPlan {
+        if (device.addressType == ADDRESS_TYPE_PUBLIC) return SightPlan(byAddress = true, services = emptyList())
+        val services = PttProfiles.byName(device.profile)?.let { listOf(it.service) } ?: PttProfiles.ALL.map { it.service }
+        return SightPlan(byAddress = device.addressType != ADDRESS_TYPE_RANDOM, services = services)
+    }
+
+    /** A sighting scan's filters: the address when [byAddress], and one filter per entry of [services]. */
+    data class SightPlan(
+        val byAddress: Boolean,
+        val services: List<UUID>,
+    ) {
+        /** For the scan's log line. */
+        val label: String
+            get() =
+                when {
+                    byAddress && services.isNotEmpty() -> "address+service"
+                    byAddress -> "address"
+                    else -> "service"
+                }
+    }
+
+    /** [device] with its address in the upper case `BluetoothAdapter.getRemoteDevice` demands (`MacAddress` prints lower). */
+    fun normalized(device: PttDeviceRef): PttDeviceRef = device.copy(address = device.address.uppercase(Locale.ROOT))
 
     /** The address as a log line may carry it: the last two octets at most. */
     fun tail(address: String): String = "…" + address.takeLast(TAIL_CHARS)
