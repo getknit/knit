@@ -27,18 +27,23 @@ interface PttWalkie {
     suspend fun cancel()
 }
 
-/**
- * The voice note a press records where no walkie session is up (GitHub #71 Phase 2). Until it is wired, no
- * conversation is ever a valid target, so a press with no walkie only cues [PttCue.NOTHING].
- */
+/** The voice note a press records where no walkie session is up ([PttNoteSender]); null and none is ever recorded. */
 interface PttNotes {
-    fun targetValid(): Boolean
+    /** Whether the pinned conversation may get a note now, asked afresh; [start] records for the one this answered on. */
+    suspend fun targetValid(): Boolean
 
     suspend fun start(): Boolean
 
+    /** Stops the recording and sends it. Never throws but to be cancelled, and leaves the microphone closed. */
     suspend fun send(): PttNoteResult
 
     suspend fun cancel()
+
+    /** Why the note being recorded can no longer go out, or null when it can or none is. Asked about once a second. */
+    fun mustStop(): PttStop?
+
+    /** Keeps an eye on the pinned conversation while the button is armed. Runs until cancelled, and never throws else. */
+    suspend fun watch()
 }
 
 /**
@@ -104,6 +109,7 @@ class PttSession(
             scope.launch(dispatcher) {
                 launch { link.events.collect { e -> lock.withLock { controller.on(e) } } }
                 launch { watch() }
+                launch { notes?.watch() }
             }
         Log.i(TAG, "armed")
         return true
@@ -114,9 +120,6 @@ class PttSession(
 
     /** The armed service is going away, whoever stopped it: a capture is cancelled. */
     suspend fun serviceStopping() = end(PttStop.SERVICE_STOPPED)
-
-    /** An exit that is not the button's, from outside the session (the target went invalid, the chat took the mic). */
-    suspend fun stop(why: PttStop) = scope.launch(dispatcher) { lock.withLock { controller.stop(why, clock()) } }.join()
 
     private suspend fun end(why: PttStop) {
         scope.launch(dispatcher) { lock.withLock { controller.stop(why, clock()) } }.join()
@@ -131,8 +134,8 @@ class PttSession(
         Log.i(TAG, "disarmed")
     }
 
-    // About once a second while armed: the caps and the arming expiry, and the edges of a walkie connecting and a
-    // call taking the microphone, each of which ends a note being recorded.
+    // About once a second while armed: the caps and the arming expiry, the edges of a walkie connecting and a call taking
+    // the microphone, and a note whose conversation or microphone went, each of which ends a note being recorded.
     private suspend fun watch() {
         var wasWalkie = walkie?.serving() == true
         var wasCall = callHoldsMic(walkie?.serving() == true)
@@ -143,6 +146,7 @@ class PttSession(
             val isCall = callHoldsMic(isWalkie)
             lock.withLock {
                 if (isCall && !wasCall) controller.stop(PttStop.CALL_STARTING, now)
+                notes?.mustStop()?.let { controller.stop(it, now) }
                 if (isWalkie && !wasWalkie) controller.stop(PttStop.WALKIE_CONNECTED, now)
                 controller.tick(now)
             }
@@ -157,7 +161,7 @@ class PttSession(
 
             override fun callHoldsMic() = this@PttSession.callHoldsMic(walkieServing())
 
-            override fun targetValid() = notes?.targetValid() == true
+            override suspend fun targetValid() = notes?.targetValid() == true
 
             override fun cue(cue: PttCue) = cues(cue)
 

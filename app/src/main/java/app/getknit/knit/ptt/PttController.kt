@@ -83,7 +83,7 @@ interface PttActions {
     fun callHoldsMic(): Boolean
 
     /** Whether the pinned conversation may get a note now: an accepted, unblocked DM or a group this phone is in. */
-    fun targetValid(): Boolean
+    suspend fun targetValid(): Boolean
 
     /** Plays [cue] with its vibration; false when neither could be played, and then nothing records. */
     fun cue(cue: PttCue): Boolean

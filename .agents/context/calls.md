@@ -208,7 +208,8 @@ lines.
   `KEEP_AFTER_LEAVE_MS` / `TOMB_MS` (twice it) keep a left session's floors and retired kids, and each member's newest
   beacon, for as long as a recording could still pass it.
 - **When touching `ptt/` (`PttController`, `PttLimits`, `PttSession`, `PttService`, `PttCuePlayer`, `AlarmCueSpeaker`,
-  `res/raw/knit_ptt_*.wav`, the `PttButtonLink` seam in `ptt/PttButton.kt`), `data/settings/PttPreferenceStore`,
+  `PttNoteSender`, `PttPinGate`, `PttWakeLock`), `ui/voice/MicTurn`,
+   `res/raw/knit_ptt_*.wav`, the `PttButtonLink` seam in `ptt/PttButton.kt`), `data/settings/PttPreferenceStore`,
   `SettingsKeys.PTT_PREFIX`, `di/PttWiring` (`PTT_WIRED`, `BuildConfig.PTT_BUTTON`, `-PpttButton`), `app/src/ptt/`,
   `WalkieTalk.serving` or the debug `PttBridge` / `BridgedPttButtonLink`:** READ ADR 2026-12.9f2t (GitHub #71), then ADR
   2026-11.ry36 and 2026-10.79yb. A hardware button's down talks in a connected walkie session, else records a voice note
@@ -221,5 +222,7 @@ lines.
   a `PttControllerTest` case: up, a lost link and the caps send; disarm, the service stopping, the target going invalid,
   the chat's recorder and a revoked RECORD_AUDIO cancel; a call starting or a walkie connecting sends the note. The note
   budget refuses (it never disarms, the user's call of 2026-12-13); only a press storm or the 12 h expiry disarm. Every
-  `ptt_` key is transient (no backup carries a pin). The notification is `VISIBILITY_PRIVATE`. The button's link
+  `ptt_` key is transient (no backup carries a pin). A note goes only to the conversation pinned at the press, checked
+  again after it is stored and right before `sendChat`; the check asks `OfferedConversations`, never `ConversationGate`,
+  and **refuses when it cannot tell**. `MicTurn` belongs to the recording, never to whoever stops it. The notification is `VISIBILITY_PRIVATE`. The button's link
   (`mesh/bluetooth/ptt/`) is the Bluetooth plane's: READ `bluetooth.md`.

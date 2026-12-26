@@ -154,13 +154,21 @@ class VoiceRecorderTest {
     ) = Mic(name, unanswered, failing).also(mics::add)
 
     /** The recorder under test, which gets [using] in turn from the platform. */
-    private fun voice(vararg using: Mic): VoiceRecorder {
+    private fun voice(vararg using: Mic): VoiceRecorder = voice(MicTurn(), MicTurn.Who.CHAT, *using)
+
+    private fun voice(
+        turn: MicTurn,
+        who: MicTurn.Who,
+        vararg using: Mic,
+    ): VoiceRecorder {
         val recorders = ConcurrentLinkedQueue(using.map { it.recorder })
         return VoiceRecorder(
             newRecorder = { recorders.remove() },
             sampleRate = { 16_000 },
             newPipe = { Pipe().also(pipes::add).let { VoicePipe(it.input, it.output) } },
             clock = now::get,
+            turn = turn,
+            who = who,
         ).also(voices::add)
     }
 
@@ -207,6 +215,82 @@ class VoiceRecorderTest {
     private fun <T> Deferred<T>.answer(what: String): T {
         until(what) { isCompleted }
         return getCompleted()
+    }
+
+    /** GitHub #71: the chat's user is looking at it, so its recording takes the microphone from the PTT button's. */
+    @Test
+    fun aChatsRecordingEndsTheButtonsAndOpensOnlyOnceItIsClosed() {
+        val turn = MicTurn(waitMs = NEVER_MS)
+        val slow = mic("button", unanswered = setOf("reset"))
+        val button = voice(turn, MicTurn.Who.BUTTON, slow)
+        val chat = voice(turn, MicTurn.Who.CHAT, mic("chat"))
+        assertTrue(button.starting().answer("the button's microphone"))
+        assertFalse(button.lost())
+
+        val start = chat.starting()
+        until("the button's recording to be told") { slow.isAsked("reset") }
+        assertTrue(button.lost())
+        assertFalse("opened beside the button's", "chat prepare" in log)
+        slow.answer("reset")
+
+        assertTrue(start.answer("the chat's microphone"))
+        assertEquals(
+            listOf("button prepare", "button start", "button reset", "button release", "chat prepare", "chat start"),
+            log.toList(),
+        )
+        assertNull("what the button heard is dropped", button.stopping().answer("the button's note"))
+    }
+
+    @Test
+    fun aButtonsRecordingThatWillNotCloseDoesNotKeepTheMicrophoneFromTheChat() {
+        val turn = MicTurn(waitMs = 1)
+        val stuck = mic("button", unanswered = setOf("reset"))
+        val button = voice(turn, MicTurn.Who.BUTTON, stuck)
+        assertTrue(button.starting().answer("the button's microphone"))
+        assertTrue(voice(turn, MicTurn.Who.CHAT, mic("chat")).starting().answer("the chat's microphone"))
+    }
+
+    /** The user slid to cancel, or left the chat, while the button's recording was still closing. */
+    @Test
+    fun aChatCancelledWhileItWaitsForTheButtonsNeverOpensAndLeavesTheTurnFree() {
+        val turn = MicTurn(waitMs = NEVER_MS)
+        val slow = mic("button", unanswered = setOf("reset"))
+        assertTrue(voice(turn, MicTurn.Who.BUTTON, slow).starting().answer("the button's microphone"))
+        val chat = voice(turn, MicTurn.Who.CHAT, mic("chat"))
+        val start = chat.starting()
+        until("the button's recording to be told") { slow.isAsked("reset") }
+
+        chat.cancel()
+        assertFalse(start.answer("the refusal"))
+        slow.answer("reset")
+        until("the chat's turn to end") { !turn.chatHolds() }
+        assertFalse("opened after its cancel", "chat prepare" in log)
+        assertTrue(voice(turn, MicTurn.Who.BUTTON, mic("next")).starting().answer("the button's next"))
+    }
+
+    @Test
+    fun theButtonDoesNotRecordWhileAChatDoesAndMayOnceItIsDone() {
+        val turn = MicTurn()
+        val chat = voice(turn, MicTurn.Who.CHAT, mic("chat"))
+        val button = voice(turn, MicTurn.Who.BUTTON, mic("button"))
+        assertFalse(button.mustWait())
+        assertTrue(chat.starting().answer("the chat's microphone"))
+        assertTrue(button.mustWait())
+        assertFalse(button.starting().answer("the refusal"))
+        assertFalse("the chat's was touched", chat.lost())
+
+        chat.cancel()
+        until("the chat's microphone to be let go") { !button.mustWait() }
+        assertTrue(button.starting().answer("the button's microphone"))
+    }
+
+    /** The turn goes with the recording, not with a caller that remembers to give it back. */
+    @Test
+    fun aMicrophoneThatWouldNotOpenLeavesNobodysTurnTaken() {
+        val turn = MicTurn(waitMs = NEVER_MS)
+        val broken = arrayOf(mic("a", failing = setOf("start")), mic("b", failing = setOf("start")))
+        assertFalse(voice(turn, MicTurn.Who.BUTTON, *broken).starting().answer("the failure"))
+        assertTrue(voice(turn, MicTurn.Who.CHAT, mic("chat")).starting().answer("the chat's microphone"))
     }
 
     @Test
@@ -395,6 +479,9 @@ class VoiceRecorderTest {
         /** Real threads: a bound for CI's one-vCPU runner, never reached by a passing run. */
         const val AWAIT_S = 10L
         const val POLL_MS = 2L
+
+        /** Longer than any test may run ([hang]): a wait that has to end by being answered. */
+        const val NEVER_MS = 120_000L
 
         /** What [adts] frames are made of, at its default rate. */
         const val SAMPLE_RATE = 22_050

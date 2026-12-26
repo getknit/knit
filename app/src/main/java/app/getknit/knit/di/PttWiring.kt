@@ -8,19 +8,30 @@ import app.getknit.knit.call.CallManager
 import app.getknit.knit.call.CallPhase
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.call.WalkiePolicy
+import app.getknit.knit.data.AttachmentStore
+import app.getknit.knit.data.BlobRepository
 import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.settings.PttPreferenceStore
 import app.getknit.knit.data.settings.PttTargetKind
+import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.mesh.bluetooth.BleConnectArbiter
 import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.ptt.pttButtonLink
 import app.getknit.knit.ptt.PttButtonLink
 import app.getknit.knit.ptt.PttCuePlayer
 import app.getknit.knit.ptt.PttLimits
+import app.getknit.knit.ptt.PttNoteSender
+import app.getknit.knit.ptt.PttNotes
+import app.getknit.knit.ptt.PttPinGate
 import app.getknit.knit.ptt.PttSession
+import app.getknit.knit.ptt.PttWakeLock
 import app.getknit.knit.ptt.PttWalkie
+import app.getknit.knit.ui.OfferedConversations
 import app.getknit.knit.ui.call.WalkieTalk
+import app.getknit.knit.ui.voice.MicTurn
+import app.getknit.knit.ui.voice.VoiceRecorder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
@@ -50,8 +61,7 @@ private fun pttGraph(): Module =
                 store = get(),
                 cues = cues::play,
                 walkie = walkie(),
-                // Phase 2 wires the voice note; until then a press with no walkie session cues "nothing to talk to".
-                notes = null,
+                notes = noteSender(),
                 callHoldsMic = callHoldsMic(),
                 scope = get<CoroutineScope>(),
                 // One thread: the cue's tone is waited out on it before the microphone opens.
@@ -100,6 +110,26 @@ fun Scope.pttSlotSpares(): suspend () -> Set<String> {
             }
         setOfNotNull(call) + session.orEmpty() + pinned.orEmpty()
     }
+}
+
+// The voice note a press records. The gate's database is opened by the first arming, not by building the session.
+private fun Scope.noteSender(): PttNotes {
+    val koin = getKoin()
+    val context = androidContext()
+    return PttNoteSender(
+        store = get(),
+        gate =
+            PttPinGate(
+                offered = lazy { koin.get<OfferedConversations>() },
+                groups = lazy { koin.get<GroupRepository>() },
+                me = { koin.get<Identity>().nodeId() },
+            ),
+        recorder = VoiceRecorder(context, MicTurn.Who.BUTTON),
+        attachments = lazy { koin.get<AttachmentStore>() },
+        blobs = lazy { koin.get<BlobRepository>() },
+        mesh = lazy { koin.get<MeshController>() },
+        awake = PttWakeLock(context),
+    )
 }
 
 // The walkie a press talks in, where this build has one.

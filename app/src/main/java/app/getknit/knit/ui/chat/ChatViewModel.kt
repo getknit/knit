@@ -5310,12 +5310,13 @@ class ChatViewModel(
         // failure: MediaRecorder.stop() throws a bare RuntimeException when the encoder produced nothing,
         // so a tap logged a scary warning and toasted "couldn't record". Cancelling instead resets the
         // recorder cleanly and says the one useful thing — hold the button.
-        val tooShort = recorder.elapsedMs() < MIN_VOICE_MS
+        val tooShort = recorder.elapsedMs() < VoiceRecorder.MIN_DURATION_MS
         if (tooShort) {
             recorder.cancel()
             _voiceRecording.value = null
             // Held long enough, and the microphone still had not opened: the phone's fault, not the finger's.
-            val neverOpened = ended.phase == VoicePhase.Starting && SystemClock.elapsedRealtime() - recordingAskedAt >= MIN_VOICE_MS
+            val heldMs = SystemClock.elapsedRealtime() - recordingAskedAt
+            val neverOpened = ended.phase == VoicePhase.Starting && heldMs >= VoiceRecorder.MIN_DURATION_MS
             _events.tryEmit(if (neverOpened) R.string.chat_voice_record_failed else R.string.chat_voice_too_short)
             return
         }
@@ -5338,7 +5339,7 @@ class ChatViewModel(
         // Second gate, on the bytes rather than the clock: the encoder can lag the button, so a press
         // held just past the threshold may still have produced less audio than it looked like.
         // durationMs is pure header arithmetic, so this costs nothing.
-        if ((VoiceAudio.durationMs(bytes) ?: 0) < MIN_VOICE_MS) {
+        if ((VoiceAudio.durationMs(bytes) ?: 0) < VoiceRecorder.MIN_DURATION_MS) {
             _events.tryEmit(R.string.chat_voice_too_short)
             return
         }
@@ -5598,12 +5599,6 @@ class ChatViewModel(
 
         /** How often an open chat re-asks which call to put first: a route or a neighbour can come or go meanwhile. */
         const val MESH_CALL_RECHECK_MS = 5_000L
-
-        /**
-         * Shortest voice note worth staging. Below this it is a fumbled press rather than speech, and
-         * discarding it silently beats leaving an unsendable blip in the composer.
-         */
-        const val MIN_VOICE_MS = 700
     }
 }
 

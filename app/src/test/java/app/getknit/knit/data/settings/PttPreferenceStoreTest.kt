@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -37,7 +36,6 @@ class PttPreferenceStoreTest {
             assertNull(store.device.first())
             assertNull(store.target.first())
             assertEquals(PttMode.HOLD, store.mode.first())
-            assertFalse(store.undoWindow.first())
         }
 
     @Test
@@ -48,17 +46,30 @@ class PttPreferenceStoreTest {
             store.setDevice(device)
             store.setTarget(PttTarget("group-abc", PttTargetKind.GROUP))
             store.setMode(PttMode.TOGGLE)
-            store.setUndoWindow(true)
             assertEquals(device, store.device.first())
             assertEquals(PttTarget("group-abc", PttTargetKind.GROUP), store.target.first())
             assertEquals(PttMode.TOGGLE, store.mode.first())
-            assertTrue(store.undoWindow.first())
             store.setDevice(device.copy(addressType = null))
             assertNull(store.device.first()?.addressType)
             store.clear()
             assertNull(store.device.first())
             assertNull(store.target.first())
             assertEquals(PttMode.HOLD, store.mode.first())
+        }
+
+    @Test
+    fun unpinningClearsOnlyThePinItNames() =
+        runTest {
+            val store = PttPreferenceStore(newDataStore())
+            val old = PttTarget("peer-a", PttTargetKind.DM)
+            val new = PttTarget("group-b", PttTargetKind.GROUP)
+            store.setTarget(new)
+            store.unpin(old)
+            assertEquals("a pin set since stays", new, store.target.first())
+            store.unpin(PttTarget(new.id, PttTargetKind.DM))
+            assertEquals("the kind counts too", new, store.target.first())
+            store.unpin(new)
+            assertNull(store.target.first())
         }
 
     @Test
@@ -81,7 +92,6 @@ class PttPreferenceStoreTest {
                 PttPreferenceStore.KEY_TARGET_ID,
                 PttPreferenceStore.KEY_TARGET_KIND,
                 PttPreferenceStore.KEY_MODE,
-                PttPreferenceStore.KEY_UNDO,
             )
         for (key in keys) {
             assertTrue(key.name, SettingsKeys.TRANSIENT_PREFIXES.any { key.name.startsWith(it) })

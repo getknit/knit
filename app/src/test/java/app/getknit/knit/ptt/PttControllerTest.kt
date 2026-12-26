@@ -30,7 +30,7 @@ class PttControllerTest {
 
         override fun callHoldsMic() = call
 
-        override fun targetValid() = target
+        override suspend fun targetValid() = target
 
         override fun cue(cue: PttCue): Boolean {
             did += "cue $cue"

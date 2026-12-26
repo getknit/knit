@@ -249,3 +249,38 @@ Weighed in a bluetooth-reviewer design pass and rejected:
 - giving up a link this phone dialed rather than one that dials it, so the shed peer does not dial back into the table;
 - non-connectable adverts while the budget is held, which would hide this phone from every peer for the whole arming;
 - a second shed, which breaks the one link per arming of the 2026-12-15 amendment.
+
+## Amendment (2026-12-26): the voice note
+
+A press with no walkie session now records. `PttNoteSender` stands behind the `PttNotes` seam, over its own `VoiceRecorder`
+and `MeshController.sendChat`. To the other phone it is an ordinary voice note, and nothing on the wire changes.
+
+- **The gate refuses when it cannot tell.** `PttPinGate` asks `OfferedConversations` itself. `ConversationGate`, which
+  notification replies use, lets a thread open when the check fails. That suits words someone just typed, not a recording
+  nobody is watching. A check that throws or takes 3 s refuses and keeps the pin.
+- **The pin's kind must match its id.** The chat list also offers Nearby, the bridged rooms and a commons, so "offered" alone
+  would let a room's id through as a DM. A group must also have a row this phone is in. The send names a peer or a group,
+  never neither, which `sendChat` reads as the Nearby room.
+- **Asked at the press, and again last.** The send goes stop, store, check, `sendChat`, so a block that lands while the note
+  is stored still stops it. The note is for the conversation pinned at the press. If the pin has moved or been cleared, the
+  note goes to neither.
+- **A pin that is gone is forgotten**, whichever check finds it: while armed, at the press or at the send. Otherwise lifting a
+  block would bring it back unasked. This replaces a hook on each path that removes a conversation. *Not covered:* a pin
+  that goes and returns between two armings, and a deleted chat or a dropped verification mid-note, which
+  `OfferedConversations.changes` does not watch. The send catches those last two, after the note was recorded.
+- **One microphone, held by the recording** (`MicTurn`). A chat's recorder ends the button's, drops what it heard and opens
+  once it has closed. The button never starts while a chat records. The turn belongs to the recording's own work, so a send
+  that throws cannot leave it taken. A media process that hangs over closing costs the chat 2 s once, not its microphone. A
+  chat's press let go inside that wait says it couldn't record.
+- **A throw is a failed note.** One that escaped would end the session, which would still read armed (security review,
+  2026-12-26). Every way out closes the microphone and lets go of the wake lock.
+- **A wake lock** runs from the microphone opening to the end of the send, 135 s at most: the cap is a timer, which a
+  suspended CPU stretches. Refused presses take none.
+- **Revoking RECORD_AUDIO** needs no exit of its own: Android ends the process.
+
+*Rejected:* a take-back window, a few seconds in which a second press unsends the note (the maintainer's call, 2026-12-26). It
+delays every note by its length and needs a cue of its own. A press under 0.7 s sends nothing. An accidental hold longer than
+that does go out, after its start sound.
+
+*Rejected:* taking the send out of `ChatViewModel` to share it. The button sends to a DM or a group and nothing else, which
+is two calls; the chat routes every kind of message to every kind of conversation.

@@ -49,7 +49,10 @@ import java.util.concurrent.Executors
  * caller that is itself cancelled, a microphone that opens after the caller gave up) ends with it released, which is
  * why the work belongs to no ViewModel's scope and why the owning ViewModel calls [cancel] from `onCleared`.
  *
- * Not thread-safe: drive it from a single thread (the ViewModel's).
+ * Not thread-safe: drive it from a single thread (the ViewModel's, or the PTT button's session).
+ *
+ * Every recording takes its turn at the microphone ([MicTurn]) as [who]: a chat's ends the PTT button's, which [stop]
+ * then gives nothing for ([lost]).
  */
 class VoiceRecorder internal constructor(
     private val newRecorder: () -> MediaRecorder,
@@ -57,8 +60,14 @@ class VoiceRecorder internal constructor(
     private val newPipe: () -> VoicePipe = VoicePipe::open,
     // One that only runs forward: a wall clock put right mid-note would move the counter, the cap and [stop]'s cut.
     private val clock: () -> Long = SystemClock::elapsedRealtime,
+    private val turn: MicTurn = MicTurn(),
+    private val who: MicTurn.Who = MicTurn.Who.CHAT,
 ) {
-    constructor(context: Context) : this(newRecorder = { mediaRecorder(context) })
+    /** A chat's recorder. */
+    constructor(context: Context) : this(context, MicTurn.Who.CHAT)
+
+    internal constructor(context: Context, who: MicTurn.Who) :
+        this(newRecorder = { mediaRecorder(context) }, turn = MicTurn.app, who = who)
 
     /** The recording being opened or made; null once it is told to end, however long its teardown then takes. */
     private var capture: Capture? = null
@@ -79,6 +88,12 @@ class VoiceRecorder internal constructor(
      */
     fun amplitude(): Float = capture?.level ?: 0f
 
+    /** Whether the recording going on here was ended for another recorder's ([MicTurn]): there is nothing left to keep. */
+    fun lost(): Boolean = capture?.isOver() == true
+
+    /** Whether a [start] now would be refused because a chat is recording: only ever so for the PTT button's. */
+    fun mustWait(): Boolean = who == MicTurn.Who.BUTTON && turn.chatHolds()
+
     /**
      * Opens the microphone and returns true once it records. False when it could not be opened — already in use by a
      * call or another app, a device without one, or a media process that has not answered within [OPEN_TIMEOUT_MS] —
@@ -98,7 +113,7 @@ class VoiceRecorder internal constructor(
             opened = answer == true && capture === mine
         } finally {
             if (!opened) {
-                mine.end(keep = false)
+                val _ = mine.end(keep = false)
                 if (capture === mine) capture = null
             }
         }
@@ -122,7 +137,10 @@ class VoiceRecorder internal constructor(
         val mine = capture ?: return null
         capture = null
         val said = mine.longestMs() + TAIL_MS
-        mine.end(keep = true)
+        if (!mine.end(keep = true)) {
+            Log.i(TAG, "voice recording was ended for another; nothing kept")
+            return null
+        }
         if (withTimeoutOrNull(CLOSE_TIMEOUT_MS) { mine.work.join() } == null) {
             Log.w(TAG, "voice recorder has not shut down in $CLOSE_TIMEOUT_MS ms; keeping what it captured")
         }
@@ -142,7 +160,7 @@ class VoiceRecorder internal constructor(
 
     /** Abandons the recording, open or still opening, and discards its bytes. Safe to call when not recording. */
     fun cancel() {
-        capture?.end(keep = false)
+        val _ = capture?.end(keep = false)
         capture = null
     }
 
@@ -178,7 +196,7 @@ class VoiceRecorder internal constructor(
         val work: Job =
             recordings.launch {
                 after?.join()
-                record()
+                if (!turn.hold(who, drop = { val _ = end(keep = false) }) { record() }) opened.complete(false)
             }
 
         fun elapsedMs(): Long = startedAt?.let { clock() - it } ?: 0L
@@ -193,10 +211,13 @@ class VoiceRecorder internal constructor(
         /** What has been captured so far; whole once the recording's work has finished. */
         fun bytes(): ByteArray = sink.toByteArray()
 
-        /** Says the recording is over, without waiting for it. The first call decides. */
-        fun end(keep: Boolean) {
-            over.complete(keep)
+        fun isOver(): Boolean = over.isCompleted
+
+        /** Says the recording is over, without waiting for it. The first call decides, and only it is answered true. */
+        fun end(keep: Boolean): Boolean {
+            val first = over.complete(keep)
             opened.complete(false)
+            return first
         }
 
         private suspend fun record() {
@@ -295,6 +316,9 @@ class VoiceRecorder internal constructor(
     }
 
     companion object {
+        /** The shortest voice note worth sending: a press let go sooner was a fumble. Asked of the clock and of the bytes. */
+        const val MIN_DURATION_MS = 700
+
         /** Longest voice note the composer will record. Well inside the 8 MiB attachment cap at [BIT_RATE]. */
         const val MAX_DURATION_MS = 5 * 60 * 1000L
 

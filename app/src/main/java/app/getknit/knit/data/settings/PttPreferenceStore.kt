@@ -1,8 +1,8 @@
 package app.getknit.knit.data.settings
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -22,9 +22,8 @@ data class PttTarget(
 
 /**
  * The hardware push-to-talk button (GitHub #71), over the settings DataStore: the button the user paired, the
- * conversation its notes go to, hold or toggle, and whether the hold-to-send undo window is on. Nothing here says the
- * button is armed: arming lives only as long as the service that holds the microphone, so a restart, a reboot or a
- * restore never arms it.
+ * conversation its notes go to, and hold or toggle. Nothing here says the button is armed: arming lives only as long as
+ * the service that holds the microphone, so a restart, a reboot or a restore never arms it.
  *
  * Every key starts `ptt_` ([SettingsKeys.PTT_PREFIX]), which no backup carries: the button's address and whom the user
  * talks to are this phone's, and a restore must not bring back a pin to someone since blocked or a group since left.
@@ -65,24 +64,29 @@ class PttPreferenceStore(
     suspend fun setTarget(target: PttTarget?) =
         dataStore.edit { prefs ->
             if (target == null) {
-                prefs.remove(KEY_TARGET_ID)
-                prefs.remove(KEY_TARGET_KIND)
+                prefs.unpin()
             } else {
                 prefs[KEY_TARGET_ID] = target.id
                 prefs[KEY_TARGET_KIND] = target.kind.name
             }
         }
 
+    /** Unpins [target] if it is still the one pinned: a pin the user has just set in its place stays. */
+    suspend fun unpin(target: PttTarget) =
+        dataStore.edit { prefs ->
+            if (prefs[KEY_TARGET_ID] == target.id && prefs[KEY_TARGET_KIND] == target.kind.name) prefs.unpin()
+        }
+
+    private fun MutablePreferences.unpin() {
+        remove(KEY_TARGET_ID)
+        remove(KEY_TARGET_KIND)
+    }
+
     /** Hold (the default) or toggle, for buttons whose press arrives as a click. */
     val mode: Flow<PttMode> =
         dataStore.data.map { prefs -> PttMode.entries.firstOrNull { it.name == prefs[KEY_MODE] } ?: PttMode.HOLD }
 
     suspend fun setMode(mode: PttMode) = dataStore.edit { it[KEY_MODE] = mode.name }
-
-    /** Whether a note waits a few seconds before it is sent, so a press can take it back. */
-    val undoWindow: Flow<Boolean> = dataStore.data.map { it[KEY_UNDO] ?: false }
-
-    suspend fun setUndoWindow(on: Boolean) = dataStore.edit { it[KEY_UNDO] = on }
 
     /** Forgets the button and the conversation (sign-out, wipe, or the user unpairing it). */
     suspend fun clear() =
@@ -101,6 +105,5 @@ class PttPreferenceStore(
         val KEY_TARGET_ID = stringPreferencesKey("ptt_target_id")
         val KEY_TARGET_KIND = stringPreferencesKey("ptt_target_kind")
         val KEY_MODE = stringPreferencesKey("ptt_mode")
-        val KEY_UNDO = booleanPreferencesKey("ptt_undo_window")
     }
 }

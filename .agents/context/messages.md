@@ -508,7 +508,8 @@ lines.
   ended is closed at once. A slow media process records on after `stop`, so the note is cut at the release
   (`VoiceAudio.firstMs`), timed from before the platform was asked to start. `VoicePhase` is what the composer shows:
   the dot is red, and "Recording" to TalkBack, only while the microphone is open, and the composer stays taken through
-  `Finishing`, or a second note would replace the first as it was staged. Tests: `VoiceRecorderTest`,
+  `Finishing`, or a second note would replace the first as it was staged. The PTT button's recorder shares the
+  microphone: a chat's recording ends the button's (`MicTurn`, ADR 2026-12.9f2t). Tests: `VoiceRecorderTest`,
   `VoiceAudioTest`, `ChatViewModelTest`'s recording cases; on an emulator `VoiceRecorderInstrumentedTest`.
 - **When touching `BlobDao.observeSizes`, `BlobRepository.observeSizes`, or `ChatViewModel`'s `heldHashes` /
   `heldSizes`:** READ ADR 2026-09.fjcw. The chat's one blob-table subscription is keyed to the window's
