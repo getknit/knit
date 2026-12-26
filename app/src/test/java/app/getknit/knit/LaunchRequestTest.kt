@@ -49,10 +49,10 @@ class LaunchRequestTest {
         assertEquals("chat/nearby", LaunchRequest.read(intent, demoRoutes = false, demoScenes = false).route)
     }
 
-    /** GitHub #71: any app can send a route, and these screens arm a microphone. */
+    /** Any app can send a route (GitHub #71): a screen no notification leads to is refused. `RouteInboxTest` has the shapes. */
     @Test
-    fun aRouteToThePushToTalkButtonsScreensIsRefused() {
-        for (route in listOf("ptt", "pttTarget", "PTT", "PttTARGET")) {
+    fun aRouteNoNotificationSendsIsRefused() {
+        for (route in listOf("settings", "backup?restore=true", "pttTarget")) {
             val intent = Intent(Intent.ACTION_MAIN).putExtra(MainActivity.EXTRA_ROUTE, route)
             assertEquals(route, null, LaunchRequest.read(intent, demoRoutes = false, demoScenes = false).route)
         }

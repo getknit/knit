@@ -47,4 +47,38 @@ class RouteInboxTest {
         assertNull(inbox.pending.value)
         assertNull(inbox.consume())
     }
+
+    @Test
+    fun theRoutesKnitSendsItselfAreTakenFromOutside() {
+        for (route in listOf("chat/nearby", "chat/g-0123456789abcdef", "chat/commons:relay", "requests")) {
+            assertEquals(route, RouteInbox.fromOutside(route))
+        }
+    }
+
+    /** Navigation matches a route in any case, and `conversationOf` does not: `CHAT/x` would open x past the gate. */
+    @Test
+    fun everyOtherRouteIsRefusedFromOutside() {
+        val refused =
+            listOf(
+                null,
+                "",
+                "chat/",
+                "settings",
+                "ptt",
+                "PTT",
+                "pttTarget",
+                "backup?restore=true",
+                "relays/detail?relay=x",
+                "CHAT/x",
+                "Requests",
+                "requests/x",
+                "requests?x=1",
+                "chat/x?messageId=1",
+                "chat/x/y",
+                " chat/x",
+                "chat/x#y",
+                "chatMedia/x",
+            )
+        for (route in refused) assertNull("$route", RouteInbox.fromOutside(route))
+    }
 }

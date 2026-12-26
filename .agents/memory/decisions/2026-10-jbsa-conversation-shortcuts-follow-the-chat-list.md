@@ -91,3 +91,13 @@ over a disabled pinned one does, are the device trial's to confirm. The regressi
 `OfferedConversationsTest`, `RouteInboxConversationTest`, `NotificationActionReceiverTest`'s gate cases and
 `ChatViewModelTest.aGroupThreadWhoseRowIsGoneNeverSendsAsADm`, and on a device
 `ConversationShortcutsPlatformTest`.
+
+## Amendment (2026-12-26): only Knit's own routes are taken
+
+`MainActivity` is exported, so the route extra a notification tap carries is any app's to send. It was navigated to as
+written: another app could open Settings, the backup screen or, with GitHub #71, the screen that arms the push-to-talk
+button. The gate above had a hole too. Navigation matches a route in any case and `RouteInbox.conversationOf` does not, so
+`CHAT/<id>` opened a thread the gate had never judged.
+
+`RouteInbox.fromOutside` now takes the two shapes Knit sends, exactly: `chat/<id>` with nothing after the id, and `requests`.
+A screen added later is refused until it is listed. The debug builds' `demo_route` is separate and unchanged.

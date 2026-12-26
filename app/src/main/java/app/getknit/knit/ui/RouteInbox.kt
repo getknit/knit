@@ -31,6 +31,17 @@ class RouteInbox {
     }
 
     companion object {
+        // One id and nothing after it: no query, and no second segment.
+        private val THREAD = Regex("chat/[^/?#]+")
+
+        /**
+         * [route] when it is one of the two Knit's own notifications and shortcuts send, a thread or the requests inbox, else
+         * null. [MainActivity][app.getknit.knit.MainActivity] is exported, so any app can send any route: every other screen
+         * opens from inside Knit alone, and a new one is refused until it is added here. The case is exact, though navigation
+         * ignores it: `CHAT/<id>` would open a thread that [conversationOf] had not recognized and the gate had not judged.
+         */
+        fun fromOutside(route: String?): String? = route?.takeIf { it == Routes.MESSAGE_REQUESTS || THREAD.matches(it) }
+
         /**
          * The conversation a thread route opens (`chat/<id>`, with or without its query), or null for any other route —
          * the id `KnitApp` asks the conversation gate about before it opens a thread from outside (ADR 2026-10.jbsa).

@@ -301,8 +301,8 @@ Choosing a button is still to come; until then the debug bridge pairs one.
   just before Forget cannot leave one for the next.
 - **A service ends only the arming it held.** Off and on again quickly, the first service's `onDestroy` could disarm the
   second arming (`PttSession.armings`), and a start that met the ending service was dropped (`stopSelfResult`).
-- **No route from outside.** `LaunchRequest` refuses the button's two screens in the notification route, which any app can
-  send.
+- **No route from outside.** Any app can send the notification route, so `RouteInbox.fromOutside` takes only the two shapes
+  Knit sends itself, neither of them the button's screens (the 2026-12-26 amendment of ADR 2026-10.jbsa).
 - **One rule says which chat.** `PttPins` offers the chat menu's item only where `PttPinGate` would let a note go, and the
   screen says a chat is gone by that same answer. The menu and the picker set the chat and never arm.
 - **The mode is followed while armed.** A capture keeps the mode it opened in; the next press takes the new one.

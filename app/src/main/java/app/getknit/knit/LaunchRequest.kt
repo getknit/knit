@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.core.content.IntentCompat
+import app.getknit.knit.ui.RouteInbox
 
 /**
  * What [MainActivity] takes from an intent, read in one place before anything else asks the intent for an extra
@@ -35,7 +36,7 @@ internal data class LaunchRequest(
     val text: String? = null,
     /** A share's `EXTRA_STREAM`, as the sender wrote it: nothing here reads it, and the chat checks it first (#284). */
     val stream: String? = null,
-    /** A notification tap's deep-link route ([MainActivity.EXTRA_ROUTE], e.g. "chat/<id>"). */
+    /** A notification tap's deep-link route ([MainActivity.EXTRA_ROUTE], e.g. "chat/<id>"), if [RouteInbox.fromOutside] takes it. */
     val route: String? = null,
     /** Debug and demo builds: the screen a launch asks for (`--es demo_route chat/nearby`). */
     val demoRoute: String? = null,
@@ -46,11 +47,6 @@ internal data class LaunchRequest(
         private const val TAG = "LaunchRequest"
         const val EXTRA_DEMO_ROUTE = "demo_route"
         const val EXTRA_DEMO_SCENE = "demo_scene"
-
-        // Any app can send this activity a route. The push-to-talk button's screens (`ptt`, `pttTarget`) arm a microphone and
-        // choose who hears it, and no notification leads there: they open from Knit alone.
-        // Compared in any case, as navigation matches a route.
-        private const val PTT_ROUTES = "ptt"
 
         /** No intent, or one whose extras would not read. */
         val PLAIN = LaunchRequest()
@@ -73,7 +69,7 @@ internal data class LaunchRequest(
                     type = intent.type,
                     // Read first and whatever the action: on 10 to 12L this read unparcels every value, so a bad one
                     // throws here, inside the catch, even on a launch that carries no route.
-                    route = intent.getStringExtra(MainActivity.EXTRA_ROUTE)?.takeUnless { it.startsWith(PTT_ROUTES, ignoreCase = true) },
+                    route = RouteInbox.fromOutside(intent.getStringExtra(MainActivity.EXTRA_ROUTE)),
                     text = if (share) intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() else null,
                     stream =
                         if (share) IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.toString() else null,

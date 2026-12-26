@@ -12,6 +12,8 @@ import app.getknit.knit.MainActivity
 import app.getknit.knit.R
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
+import app.getknit.knit.ui.RouteInbox
+import app.getknit.knit.ui.Routes
 import app.getknit.knit.ui.theme.Appearance
 import app.getknit.knit.ui.theme.ThemePreferences
 import io.mockk.every
@@ -131,7 +133,18 @@ class MessageNotifierTest {
         receive(dm("alice"))
 
         val tap = shadowOf(conversations().getValue("alice").contentIntent).savedIntent
-        assertEquals("chat/alice", tap.getStringExtra(MainActivity.EXTRA_ROUTE))
+        val route = tap.getStringExtra(MainActivity.EXTRA_ROUTE)
+        assertEquals("chat/alice", route)
+        assertEquals("the activity takes no route it does not list", route, RouteInbox.fromOutside(route))
+    }
+
+    @Test
+    fun tappingTheMessageRequestsNotificationOpensTheInbox() {
+        notifier.notifyMessageRequests(1)
+
+        val route = shadowOf(conversations().values.single().contentIntent).savedIntent.getStringExtra(MainActivity.EXTRA_ROUTE)
+        assertEquals(Routes.MESSAGE_REQUESTS, route)
+        assertEquals("the activity takes no route it does not list", route, RouteInbox.fromOutside(route))
     }
 
     @Test
