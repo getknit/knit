@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
 import app.getknit.knit.mesh.bluetooth.AclDropWatch
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve
 import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.meshcore.NusLinkPolicy
 import app.getknit.knit.ptt.PttButtonEvent
@@ -247,6 +248,33 @@ internal object PttLinkPolicy {
 
     /** The wait before the dial after [failures] failures in a row. */
     fun backoffMs(failures: Int): Long = doubled(failures, FAILURE_BASE_MS, FAILURE_CAP_MS)
+
+    /**
+     * What the button's link says while no link stands (ADR 2026-12.9f2t, the 2026-12-25 amendment). [noSlot]: the stack
+     * dropped the last connection and nothing was freed since; [slotFreed]: a slot was freed after such a drop, so that
+     * press was lost and the next long press links; [room]: what the mesh does about it now.
+     * - A drop while the mesh makes room says so ([PttLinkState.NO_SLOT]). The budget is taken at the shed, seconds before
+     *   the entry is free, and [BleSlotReserve.room] reads that gap as making room too.
+     * - A drop once the link given up has freed its entry ([BleSlotReserve.Room.KEPT]) gets nothing more, and no freed slot
+     *   is coming: [PttLinkState.SLOT_FREED], hold the button again. The entry is still kept, held a moment by another app or
+     *   by the shed peer's refused re-dial (trial 2026-12-25). Read as NO_SLOT it would stand for good.
+     * - A drop whose ask lapsed with nothing freed is a plain wait: nobody is making room, and the next press asks again.
+     * - [PttLinkState.SLOT_FREED] holds over the registrations and the direct dials that follow, which never say DIALING over it.
+     * - Otherwise a [direct] dial is DIALING, and a registration WAITING.
+     */
+    fun stateFor(
+        noSlot: Boolean,
+        slotFreed: Boolean,
+        room: BleSlotReserve.Room,
+        direct: Boolean,
+    ): PttLinkState =
+        when {
+            noSlot && room == BleSlotReserve.Room.KEPT -> PttLinkState.SLOT_FREED
+            noSlot && room == BleSlotReserve.Room.MAKING -> PttLinkState.NO_SLOT
+            !noSlot && slotFreed -> PttLinkState.SLOT_FREED
+            direct -> PttLinkState.DIALING
+            else -> PttLinkState.WAITING
+        }
 
     /** The wait before the registration after the [drops]th drop of a run. */
     fun dropWaitMs(drops: Int): Long = doubled(drops, DROP_BASE_MS, DROP_CAP_MS)

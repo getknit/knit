@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.bluetooth.ptt
 
+import app.getknit.knit.mesh.bluetooth.BleSlotReserve.Room
 import app.getknit.knit.mesh.bluetooth.LinkParams
 import app.getknit.knit.mesh.bluetooth.ptt.PttLinkPolicy.Step
 import app.getknit.knit.ptt.PttButtonEvent
@@ -299,5 +300,32 @@ class PttLinkPolicyTest {
         order.take(PttLinkItem.Notified(PttPress.Down, 1L))
         assertEquals(emptyList<PttButtonEvent>(), order.take(PttLinkItem.Disconnected(133, 2L)))
         assertEquals("nothing held survives the end", emptyList<PttButtonEvent>(), order.take(PttLinkItem.Subscribed(3L)))
+    }
+
+    @Test
+    fun whatTheLinkSaysWithNoLinkStanding() {
+        fun state(
+            noSlot: Boolean = false,
+            freed: Boolean = false,
+            room: Room = Room.NONE,
+            direct: Boolean = false,
+        ) = PttLinkPolicy.stateFor(noSlot, freed, room, direct)
+        assertEquals(PttLinkState.WAITING, state())
+        assertEquals(PttLinkState.DIALING, state(direct = true))
+        assertEquals("a drop while room is made", PttLinkState.NO_SLOT, state(noSlot = true, room = Room.MAKING))
+        assertEquals("over a direct dial too", PttLinkState.NO_SLOT, state(noSlot = true, room = Room.MAKING, direct = true))
+        assertEquals("once the link given up freed its entry", PttLinkState.SLOT_FREED, state(noSlot = true, room = Room.KEPT))
+        assertEquals(PttLinkState.SLOT_FREED, state(noSlot = true, freed = true, room = Room.KEPT, direct = true))
+        assertEquals("an ask that lapsed", PttLinkState.WAITING, state(noSlot = true))
+        assertEquals(PttLinkState.DIALING, state(noSlot = true, direct = true))
+        assertEquals("a freed slot", PttLinkState.SLOT_FREED, state(freed = true))
+        assertEquals("never DIALING over it", PttLinkState.SLOT_FREED, state(freed = true, direct = true))
+        assertEquals(PttLinkState.SLOT_FREED, state(freed = true, room = Room.KEPT))
+        assertEquals(
+            "a drop after a slot of the mesh's own was freed asks again",
+            PttLinkState.NO_SLOT,
+            state(noSlot = true, freed = true, room = Room.MAKING),
+        )
+        assertEquals("and that ask lapsing", PttLinkState.WAITING, state(noSlot = true, freed = true))
     }
 }

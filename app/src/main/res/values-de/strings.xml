@@ -446,7 +446,8 @@
     <string name="ptt_notif_armed">Push-to-Talk-Taste bereit</string>
     <string name="ptt_notif_connected">Taste verbunden. Zum Sprechen gedrückt halten.</string>
     <string name="ptt_notif_waiting">Warte auf die Taste. Halte sie kurz gedrückt, um sie aufzuwecken.</string>
-    <string name="ptt_notif_no_slot">Keine Bluetooth-Verbindung für die Taste frei. Knit versucht es weiter.</string>
+    <string name="ptt_notif_no_slot">Bluetooth ist ausgelastet. Knit versucht, Platz für die Taste zu schaffen.</string>
+    <string name="ptt_notif_slot_freed">Bluetooth war ausgelastet. Halte die Taste zum Verbinden noch einmal gedrückt.</string>
     <string name="ptt_notif_disarm">Deaktivieren</string>
     <string name="call_notif_unreachable">Gerade nicht erreichbar</string>
     <string name="call_notif_unproven">Warten auf Antwort vom anderen Smartphone</string>

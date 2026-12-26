@@ -48,8 +48,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * ([PttDialer.sight]); a hit takes the same path as [advertising], and the dial that follows is direct.
  *
  * **Drops.** A connection the stack dropped with its GATT table full ([PttDialEnd.DroppedByStack]) is reported to [slots],
- * where the mesh makes room, and reads [PttLinkState.NO_SLOT] until a slot is freed or the puck links. A freed slot cuts
- * the wait for the next registration short. The slot goes back on a disarm, a re-arm and every terminal end.
+ * where the mesh makes room, and reads [PttLinkState.NO_SLOT] while it does. A freed slot cuts the wait for the next
+ * registration short and reads [PttLinkState.SLOT_FREED] (that press was lost: hold it again) until a link, the adapter
+ * going off or bouncing, or the end of the arming; so does a drop once the mesh gave its link up, as nothing more is freed
+ * ([PttLinkPolicy.stateFor]). The slot goes back on a disarm, a re-arm and every terminal end.
  *
  * **Clocks.** [clock] is `elapsedRealtime`, which every event carries; the session's own waits (a failure's backoff, the
  * second low-power ask, the settle before a low-power ask against sparse parameters, the background registration's
@@ -208,26 +210,32 @@ internal class PttLinkSession(
         private var sightingEarned = false
 
         // The stack dropped the last connection and nothing has been freed since: NO_SLOT, whatever the next dial does.
+        // Once a slot was freed after one, SLOT_FREED until a link or a stack restart ([PttLinkPolicy.stateFor]).
         private val dropRun = PttDropRun()
         private var noSlot = false
+        private var slotFreed = false
         private var freedSeen = slots.freed.value
         private var freedDial = false
 
         // When a slot was freed under the dial running, or the last one: a drop it ends in soon after was already under way.
         private var freedInDialAt: Long? = null
 
-        private fun waiting() = setState(g, if (noSlot) PttLinkState.NO_SLOT else PttLinkState.WAITING)
+        private fun waiting() = show(direct = false)
+
+        private fun show(direct: Boolean) = setState(g, PttLinkPolicy.stateFor(noSlot, slotFreed, slots.room(), direct))
 
         private fun dropsOver() {
             dropRun.reset()
             noSlot = false
+            slotFreed = false
         }
 
         /** The mesh gave a slot up: the next registration is worth making at once. */
         private fun onFreed() {
             freedSeen = slots.freed.value
-            val said = noSlot
+            val said = noSlot || slotFreed
             dropsOver()
+            slotFreed = said
             if (said) waiting()
             log("ptt $who a slot was freed")
         }
@@ -351,7 +359,7 @@ internal class PttLinkSession(
             val viaSighting = dialMode == PttDialMode.DIRECT && sightingEarned
             sightingEarned = false
             if (dialMode == PttDialMode.DIRECT) lastDirectAt = started
-            if (dialMode == PttDialMode.DIRECT && !noSlot) setState(g, PttLinkState.DIALING) else waiting()
+            show(direct = dialMode == PttDialMode.DIRECT)
             val window = if (dialMode == PttDialMode.DIRECT) PttLinkPolicy.DIRECT_WINDOW_MS else PttLinkPolicy.BACKGROUND_WINDOW_MS
             val request = PttDialRequest(dialMode, window, requireBond, PttLinkPolicy.leAddressType(sdkInt, device.addressType))
             log("ptt $who dial ${dialMode.name.lowercase()} window=${window}ms")
@@ -581,6 +589,8 @@ internal class PttLinkSession(
                     }
                 // A registration still standing needs no new one when a slot is freed: only the state and the run move.
                 val freed = async { awaitFreed() }
+                // Nor when the mesh stops making room on the clock (an ask that lapsed): only what it says moves.
+                val room = launch { followRoom(request.mode == PttDialMode.DIRECT, connected) }
                 freedInDialAt = null
                 var expired = false
                 var result: Outcome? = null
@@ -613,6 +623,7 @@ internal class PttLinkSession(
                 }
                 expiry.cancel()
                 freed.cancel()
+                room.cancel()
                 checkNotNull(result)
             }
 
@@ -675,6 +686,21 @@ internal class PttLinkSession(
                 elapsedWait.sleep(PttLinkPolicy.PARAMS_SETTLE_MS)
                 if (!gaveUp) log("ptt $who conn params still sparse after $asks asks: kept")
                 gaveUp = true
+            }
+        }
+
+        /**
+         * Says again what the link is whenever what the mesh does about the button's entry may have moved on the clock alone
+         * (an ask lapsed, a shed overdue: [BleSlotReserve.msUntilRoomDue]), on the elapsed clock, while the dial waits for a
+         * connect; never while no drop is said. A freed slot has its own signal. Runs until cancelled.
+         */
+        private suspend fun followRoom(
+            direct: Boolean,
+            connected: AtomicBoolean,
+        ) {
+            while (true) {
+                elapsedWait.sleep((if (noSlot) slots.msUntilRoomDue() else null) ?: awaitCancellation())
+                if (!connected.get()) show(direct)
             }
         }
 

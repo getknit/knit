@@ -215,3 +215,37 @@ until ours sticks. A puck that asks again after every update would keep both rad
 that the 8 s settle ends on time on a phone with nothing else to wake its CPU (`ElapsedWait` never wakes one). A late ask is
 no worse than none. *Unproven:* that the 3 min drops come from the margin and not from the puck's firmware. Two drops in
 three sparse links, and none in two at LOW_POWER, is a small sample. The device trial decides.
+
+## Amendment (2026-12-25): a full table costs two presses, and the button says so
+
+**The trial.** On the P9 (Android 17) with all 8 entries taken, the first press met the full table and was lost for good:
+the puck slept after the refusal, as the 2026-12-15 amendment expected. The mesh gave up the Pixel 5's link. The Pixel 5
+then dialed back with a growing backoff (22:53:12, :40, 22:54:05, :44), and each dial was refused at the reserved budget
+(`atCap=true`). Each refused ACL held the freed entry about 7 s, so a second press in one of those windows was lost as well.
+The notification went back to "waiting for the button" once the slot was freed, and never said the press was lost. A second
+lost press would have left it at NO_SLOT for good: once the budget is held the reserve frees nothing more to clear it.
+
+**Shorter hold.** Android 17 sets a 4 s idle timer of its own when a refused channel closes. The unlinked arm waited its
+2 s settle, then attached (which cancels the timer) and left (which sets it afresh), so it added about 2.3 s to every hold. At
+the reserved budget, a channel whose ACL connect edge is already in hand is armed after 0.3 s (`OrphanAclPolicy.settleMs`):
+long enough for a disconnect edge to land, so a peer that hung up at the refusal is not dialed back. The
+full settle exists only to wait for that edge, and for a link that might take the ACL over. At the reserved budget nothing is
+dialed and every peer's channel is refused, so no such link can come. An edge that comes after the refusal, or a mesh with
+room, keeps the settle, and every bound of #150 still applies. The line is `bt slot full: unlinked acl … arms in 300ms`.
+
+**What the button says.** After a drop that was said, a freed slot reads SLOT_FREED: "Bluetooth was full. Hold the button
+again to connect." It holds over registrations and direct dials until a link, the adapter going off or bouncing, a disarm
+or a terminal end. A drop once the link given up has freed its entry reads SLOT_FREED too, since nothing more will be freed.
+The budget is taken at the shed, seconds before the closed link's ACL frees the entry, so that gap still reads NO_SLOT
+("trying to make room"); it ends with the freed signal, or 8 s after the shed on the clock alone. An ask that lapses with
+nothing freed stops saying NO_SLOT and reads a plain wait, since nobody is making room and the next press asks again
+(`PttLinkPolicy.stateFor`, `BleSlotReserve.room`).
+
+With this puck a full table costs two presses: the first meets the table, and the second, told to, links unless a refused
+peer's ACL holds the entry at that moment.
+
+Weighed in a bluetooth-reviewer design pass and rejected:
+
+- giving up a link this phone dialed rather than one that dials it, so the shed peer does not dial back into the table;
+- non-connectable adverts while the budget is held, which would hide this phone from every peer for the whole arming;
+- a second shed, which breaks the one link per arming of the 2026-12-15 amendment.

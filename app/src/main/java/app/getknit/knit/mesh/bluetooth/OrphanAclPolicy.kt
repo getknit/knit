@@ -606,6 +606,31 @@ internal class OrphanAclPolicy<D>(
     }
 
     companion object {
+        /**
+         * How long the transport waits before it arms the ACL of a channel that never became a link: the channel is ms
+         * old, and the ACL's connect edge comes from the Bluetooth app's process and can trail it.
+         */
+        const val UNLINKED_SETTLE_MS = 2_000L
+
+        /**
+         * [settleMs]'s short settle: past the lag of the ACL's own edges (about 25 ms, P9 2026-12-25), so a peer that hung up
+         * at the refusal is seen gone, and its arm does not dial it back into the entry freed for the button.
+         */
+        const val RESERVED_SETTLE_MS = 300L
+
+        /**
+         * The settle before an unlinked channel's arm (ADR 2026-12.9f2t, the 2026-12-25 amendment). [RESERVED_SETTLE_MS] for
+         * a channel that ended while the mesh held all the budget reserved for the push-to-talk button ([reservedFull]: no
+         * dial of ours runs, and a peer's channel is refused) once its ACL's connect edge is in hand ([edgeSeen]): the full
+         * settle waits for that edge alone, and a refused peer's ACL holds the entry freed for the button. The stack set a
+         * 4 s idle timer as the channel closed; an arm 2 s later cancels it and sets it afresh as it leaves, about 2.3 s more
+         * per refusal (P9, 2026-12-25). An edge not yet in, or a mesh with room, keeps [UNLINKED_SETTLE_MS].
+         */
+        fun settleMs(
+            reservedFull: Boolean,
+            edgeSeen: Boolean,
+        ): Long = if (reservedFull && edgeSeen) RESERVED_SETTLE_MS else UNLINKED_SETTLE_MS
+
         /** How long an ACL may outlive its channel before it counts as an orphan: the arm drops one in about 4 s. */
         const val GRACE_MS = 15_000L
 

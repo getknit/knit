@@ -580,4 +580,21 @@ class OrphanAclPolicyTest {
 
         open(addr, now = 1_200 + OrphanAclPolicy.SECOND_CLOSE_MS) // never pinned Pending
     }
+
+    @Test
+    fun anUnlinkedArmSkipsTheSettleOnlyAtTheReservedCapWithItsEdgeInHand() {
+        val settle = OrphanAclPolicy.UNLINKED_SETTLE_MS
+        // The transport reads the edge as the channel ends: the connect edge came first (P9, 2026-12-25: 0.8 s before).
+        policy.onAcl(addr, up = true, now = 1_000)
+        val edgeFirst = policy.aclUp(addr)
+        assertEquals(300L, OrphanAclPolicy.settleMs(reservedFull = true, edgeSeen = edgeFirst))
+        assertEquals("a mesh with room keeps the settle", settle, OrphanAclPolicy.settleMs(reservedFull = false, edgeSeen = edgeFirst))
+        // The refusal first: no edge yet, so the settle waits for it as it always did.
+        val other = "AA:BB:CC:DD:EE:02"
+        val refusalFirst = policy.aclUp(other)
+        assertEquals(settle, OrphanAclPolicy.settleMs(reservedFull = true, edgeSeen = refusalFirst))
+        // An ACL whose disconnect followed is not in hand: nothing to arm, and an attach would dial.
+        policy.onAcl(addr, up = false, now = 2_000)
+        assertEquals(settle, OrphanAclPolicy.settleMs(reservedFull = true, edgeSeen = policy.aclUp(addr)))
+    }
 }

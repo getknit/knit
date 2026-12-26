@@ -581,7 +581,9 @@
     <!-- The button sleeps when it is not used; some wake only to a long press, and then reconnect. -->
     <string name="ptt_notif_waiting">Waiting for the button. Hold it for a moment to wake it.</string>
     <!-- The phone holds a fixed number of Bluetooth connections, and all are taken (by Knit's links or other apps). -->
-    <string name="ptt_notif_no_slot">No free Bluetooth connection for the button. Knit will keep trying.</string>
+    <string name="ptt_notif_no_slot">Bluetooth is full. Knit is trying to make room for the button.</string>
+    <!-- PTT button notification: the phone had no Bluetooth connection left, one has been freed since, and the press was lost. -->
+    <string name="ptt_notif_slot_freed">Bluetooth was full. Hold the button again to connect.</string>
     <string name="ptt_notif_disarm">Disarm</string>
     <string name="call_notif_unreachable">Can\'t reach them right now</string>
     <string name="call_notif_unproven">Waiting for their phone to respond</string>

@@ -434,7 +434,8 @@
     <string name="ptt_notif_armed">对讲按键已启用</string>
     <string name="ptt_notif_connected">按键已连接。按住即可说话。</string>
     <string name="ptt_notif_waiting">正在等待按键。按住片刻将其唤醒。</string>
-    <string name="ptt_notif_no_slot">没有空闲的蓝牙连接可供按键使用。Knit 会继续尝试。</string>
+    <string name="ptt_notif_no_slot">蓝牙连接已满。Knit 正在尝试为按键腾出位置。</string>
+    <string name="ptt_notif_slot_freed">刚才蓝牙连接已满。再次按住按键即可连接。</string>
     <string name="ptt_notif_disarm">停用</string>
     <string name="call_notif_unreachable">暂时联系不上对方</string>
     <string name="call_notif_unproven">正在等待对方手机响应</string>

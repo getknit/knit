@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.util.Log
+import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -94,14 +95,7 @@ class PttService :
             NotificationChannel(CHANNEL, getString(R.string.ptt_notif_channel), NotificationManager.IMPORTANCE_LOW),
         )
         val title = getString(R.string.ptt_notif_armed)
-        val text =
-            getString(
-                when (link) {
-                    PttLinkState.CONNECTED -> R.string.ptt_notif_connected
-                    PttLinkState.NO_SLOT -> R.string.ptt_notif_no_slot
-                    else -> R.string.ptt_notif_waiting
-                },
-            )
+        val text = getString(notifText(link))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), FLAGS)
         val disarm = PendingIntent.getService(this, 1, Intent(this, PttService::class.java).setAction(ACTION_DISARM), FLAGS)
         val public =
@@ -148,6 +142,20 @@ class PttService :
         private const val NOTIFICATION_ID = 7_100
         private const val ACTION_DISARM = "app.getknit.knit.ptt.DISARM"
         private const val FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+
+        /** What the armed notification says while the button's link stands at [link]. */
+        @StringRes
+        internal fun notifText(link: PttLinkState): Int =
+            when (link) {
+                PttLinkState.CONNECTED -> R.string.ptt_notif_connected
+
+                PttLinkState.NO_SLOT -> R.string.ptt_notif_no_slot
+
+                PttLinkState.SLOT_FREED -> R.string.ptt_notif_slot_freed
+
+                PttLinkState.IDLE, PttLinkState.DIALING, PttLinkState.WAITING, PttLinkState.NEEDS_PAIRING, PttLinkState.FAILED,
+                -> R.string.ptt_notif_waiting
+            }
 
         /** Arms the paired button. Call only from Knit's own UI, while it is on screen. */
         fun arm(context: Context) {

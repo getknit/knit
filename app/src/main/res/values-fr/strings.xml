@@ -458,7 +458,8 @@
     <string name="ptt_notif_armed">Bouton push-to-talk activé</string>
     <string name="ptt_notif_connected">Bouton connecté. Maintenez-le pour parler.</string>
     <string name="ptt_notif_waiting">En attente du bouton. Maintenez-le un instant pour le réveiller.</string>
-    <string name="ptt_notif_no_slot">Aucune connexion Bluetooth libre pour le bouton. Knit continue d’essayer.</string>
+    <string name="ptt_notif_no_slot">Le Bluetooth est saturé. Knit essaie de faire de la place pour le bouton.</string>
+    <string name="ptt_notif_slot_freed">Le Bluetooth était saturé. Maintenez de nouveau le bouton pour le connecter.</string>
     <string name="ptt_notif_disarm">Désactiver</string>
     <string name="call_notif_unreachable">Impossible de joindre cette personne pour le moment</string>
     <string name="call_notif_unproven">En attente de la réponse de son téléphone</string>

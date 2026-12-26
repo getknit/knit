@@ -2814,9 +2814,12 @@ class BluetoothMeshTransport internal constructor(
      * dial of ours that failed after its connect returned. Nothing arms that ACL at link-up, so it is armed here and
      * watched as an unlinked channel's end under [nodeId] (unknown for a HELLO that never came: armed, not watched).
      *
-     * It waits [UNLINKED_SETTLE_MS] first, on the elapsed clock: the channel is ms old, and the ACL's connect edge comes
-     * from another process and can trail it, while an ACL that never came up must arm nothing and dial nothing. A link
-     * that came up on the address meanwhile (a cross-dial over the same ACL) takes it over. A cross-dial that starts
+     * It waits [OrphanAclPolicy.UNLINKED_SETTLE_MS] first, on the elapsed clock: the channel is ms old, and the ACL's connect
+     * edge comes from another process and can trail it, while an ACL that never came up must arm nothing and dial nothing. A
+     * link that came up on the address meanwhile (a cross-dial over the same ACL) takes it over. At the budget reserved for
+     * the push-to-talk button, with the edge already in, it waits 0.3 s (`OrphanAclPolicy.settleMs`, ADR 2026-12.9f2t's
+     * 2026-12-25 amendment): nothing is dialed and every peer's channel is refused there, so no link can come to take it
+     * over, and each full settle kept the refused ACL, in the entry freed for the button, 2.3 s longer. A cross-dial that starts
      * after the arm stays safe: the arm only arms the idle timer, and when it fires `l2c_link_timeout` disconnects only
      * while the link holds no channel (`if (!p_lcb->ccb_queue.p_first_ccb)`, android12 and android16 alike).
      *
@@ -2841,10 +2844,12 @@ class BluetoothMeshTransport internal constructor(
         val held = unlinkedSettling.compute(address) { _, old -> old?.also { if (nodeId != null) it.nodeId = nodeId } ?: mine }
         if (held !== mine) return
         val endedAt = elapsed()
+        val settleMs = OrphanAclPolicy.settleMs(reservedFull = slotsFull(), edgeSeen = orphans.aclUp(address))
+        if (settleMs < OrphanAclPolicy.UNLINKED_SETTLE_MS) Log.i(TAG, "bt slot full: unlinked acl $address arms in ${settleMs}ms")
         scope
             .launch(Dispatchers.IO) {
                 try {
-                    settleUnlinked(device, mine, endedAt)
+                    settleUnlinked(device, mine, endedAt, settleMs)
                 } finally {
                     unlinkedSettling.remove(address, mine)
                 }
@@ -2855,9 +2860,10 @@ class BluetoothMeshTransport internal constructor(
         device: BluetoothDevice,
         settle: UnlinkedSettle,
         endedAt: Long,
+        settleMs: Long,
     ) {
         val address = device.address
-        elapsedWait.sleep(UNLINKED_SETTLE_MS)
+        elapsedWait.sleep(settleMs)
         if (address in linkAddresses.values) return
         val nodeId = settle.nodeId
         if (nodeId != null) orphans.onLinkEnded(address, nodeId, device, endedAt, linked = false)
@@ -6528,10 +6534,6 @@ class BluetoothMeshTransport internal constructor(
 
         // How many drained pokes wait for custody's collector: one per peer of a full radio, and a lost one costs a look.
         private const val DRAINED_BUFFER = 16
-
-        // How long a channel that never became a link waits before its ACL is armed and watched ([armUnlinked]): the
-        // ACL's connect edge comes from the Bluetooth app's process and can trail the channel.
-        private const val UNLINKED_SETTLE_MS = 2_000L
 
         // A silent link's close (#203) that has not returned by now is logged `bt link close slow`: it holds nothing up.
         private const val CLOSE_SLOW_MS = 5_000L

@@ -330,6 +330,50 @@ class BleSlotReserveTest {
         }
     }
 
+    @Test
+    fun roomReadsMakingUntilTheShedLinksEntryIsFreeThenKept() {
+        assertEquals(BleSlotReserve.Room.NONE, slots.room())
+        assertNull(slots.msUntilRoomDue())
+        slots.onDrop()
+        assertEquals(BleSlotReserve.Room.MAKING, slots.room())
+        assertEquals(BleSlotReserve.ASK_MS, slots.msUntilRoomDue())
+        val overdue = checkNotNull(slots.onShed(ADDRESS, 6))
+        now += 1_000
+        assertEquals("the budget is taken seconds before the entry is free", BleSlotReserve.Room.MAKING, slots.room())
+        assertEquals(BleSlotReserve.FREED_OVERDUE_MS - 1_000, slots.msUntilRoomDue())
+        assertTrue(slots.onAclDown(ADDRESS))
+        assertEquals(BleSlotReserve.Room.KEPT, slots.room())
+        assertNull(slots.msUntilRoomDue())
+        slots.onDrop()
+        assertEquals("a drop with the link given up asks nothing", BleSlotReserve.Room.KEPT, slots.room())
+        slots.release()
+        assertEquals(BleSlotReserve.Room.NONE, slots.room())
+        assertFalse(slots.onOverdue(overdue))
+    }
+
+    @Test
+    fun roomIsKeptOnceTheShedIsOverdueEvenWithNoCheck() {
+        shed()
+        now += BleSlotReserve.FREED_OVERDUE_MS - 1
+        assertEquals(BleSlotReserve.Room.MAKING, slots.room())
+        now += 1
+        assertEquals("a transport stopped before its overdue check", BleSlotReserve.Room.KEPT, slots.room())
+    }
+
+    @Test
+    fun roomIsNoneOnceAnAskLapsesOrAnEntryOfTheMeshsOwnIsFreed() {
+        slots.onDrop()
+        now += BleSlotReserve.ASK_MS - 1
+        assertEquals(BleSlotReserve.Room.MAKING, slots.room())
+        now += 1
+        assertEquals(BleSlotReserve.Room.NONE, slots.room())
+        slots.onDrop()
+        assertEquals(BleSlotReserve.Room.MAKING, slots.room())
+        assertNotNull(slots.awaitDown(setOf(ADDRESS)))
+        assertTrue(slots.onAclDown(ADDRESS))
+        assertEquals("no link went: the table may fill again", BleSlotReserve.Room.NONE, slots.room())
+    }
+
     private companion object {
         const val ADDRESS = "6A:00:00:00:00:01"
     }

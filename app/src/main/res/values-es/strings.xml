@@ -458,7 +458,8 @@
     <string name="ptt_notif_armed">Botón de pulsar para hablar activado</string>
     <string name="ptt_notif_connected">Botón conectado. Mantenlo presionado para hablar.</string>
     <string name="ptt_notif_waiting">Esperando el botón. Mantenlo presionado un momento para activarlo.</string>
-    <string name="ptt_notif_no_slot">No hay ninguna conexión Bluetooth libre para el botón. Knit seguirá intentándolo.</string>
+    <string name="ptt_notif_no_slot">El Bluetooth está lleno. Knit intenta hacer sitio para el botón.</string>
+    <string name="ptt_notif_slot_freed">El Bluetooth estaba lleno. Mantén presionado el botón otra vez para conectarlo.</string>
     <string name="ptt_notif_disarm">Desactivar</string>
     <string name="call_notif_unreachable">No se puede contactar a esa persona en este momento</string>
     <string name="call_notif_unproven">Esperando que su teléfono responda</string>

@@ -34,6 +34,13 @@ class BleSlotReserve(
         val cap: Int? = null,
     )
 
+    /**
+     * What the mesh does about the button's entry, for what the button says ([room]): nothing ([NONE]: no ask stands, it
+     * lapsed, or an entry of the mesh's own was freed); making room ([MAKING]: an ask stands, or the link given up has not
+     * freed its entry yet); or done for this arming ([KEPT]: the link went and its entry is free, nothing more will go).
+     */
+    enum class Room { NONE, MAKING, KEPT }
+
     private class Awaited(
         val addresses: Set<String>,
         val token: Long,
@@ -47,6 +54,7 @@ class BleSlotReserve(
     // The addresses whose ACL went down since the ask began, and has not come up again: a read's can beat its result.
     private val down = HashSet<String>()
     private var shedAddress: String? = null
+    private var shedAt = 0L
     private var tokens = 0L
 
     /** Moves on every change the mesh's loops must look at again. */
@@ -107,6 +115,31 @@ class BleSlotReserve(
         return listOfNotNull(held.hushUntil, held.askedAt?.plus(ASK_MS)).map { it - now }.filter { it > 0 }.minOrNull()
     }
 
+    /**
+     * What the mesh does about the button's entry now. The budget is taken at the shed, seconds before the closed link's
+     * ACL frees the entry, so a shed reads [Room.MAKING] until [freed] moves, or [FREED_OVERDUE_MS] past it: a transport
+     * stopped before its overdue check must not leave it so for good.
+     */
+    fun room(): Room =
+        synchronized(lock) {
+            val held = _hold.value
+            val now = clock()
+            when {
+                held.cap != null -> if (awaited != null && now - shedAt < FREED_OVERDUE_MS) Room.MAKING else Room.KEPT
+                pending(held, now) -> Room.MAKING
+                else -> Room.NONE
+            }
+        }
+
+    /** How long until [room] stops reading [Room.MAKING] on the clock alone, or null while it reads anything else. */
+    fun msUntilRoomDue(): Long? =
+        synchronized(lock) {
+            if (room() != Room.MAKING) return null
+            val held = _hold.value
+            val due = if (held.cap != null) shedAt + FREED_OVERDUE_MS else checkNotNull(held.askedAt) + ASK_MS
+            (due - clock()).coerceAtLeast(1L)
+        }
+
     /** The ask waiting for an answer, or null. */
     fun pendingAsk(): Hold? = _hold.value.takeIf { pending(it, clock()) }
 
@@ -156,6 +189,7 @@ class BleSlotReserve(
             val cap = (links - 1).coerceIn(1, PromotionConfig.DEFAULT_MAX_LINKS)
             _hold.value = held.copy(askedAt = null, cap = cap)
             shedAddress = address
+            shedAt = clock()
             await(setOfNotNull(address))
         }
 

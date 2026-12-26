@@ -60,6 +60,12 @@ enum class PttLinkState {
      */
     NO_SLOT,
 
+    /**
+     * The stack dropped the button's last connection, and a slot was freed for it or is kept for it: that press is lost and
+     * the button sleeps, so the next long press links it.
+     */
+    SLOT_FREED,
+
     /** Connected and subscribed. */
     CONNECTED,
 

@@ -910,7 +910,7 @@ class PttLinkSessionTest {
             slots.onAclDown("6A:00:00:00:00:01")
             runCurrent()
             assertEquals("registered on the signal", dials + 1, dialer.dials.size)
-            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals("that press was lost: hold it again", PttLinkState.SLOT_FREED, s.state.value)
             assertEquals("the wake lock goes with that registration", runs + 1, dialer.runsOver)
             assertEquals("and only once it is made", dials + 1, dialer.releases.last())
             // Another app took the slot: the run starts over, and no second link is asked for.
@@ -921,6 +921,7 @@ class PttLinkSessionTest {
             drop()
             assertEquals(null, slots.pendingAsk())
             assertEquals(5, slots.cap(null))
+            assertEquals("nothing more is freed, so the next press is the advice", PttLinkState.SLOT_FREED, s.state.value)
         }
 
     @Test
@@ -938,7 +939,7 @@ class PttLinkSessionTest {
             assertEquals(PttLinkState.NO_SLOT, s.state.value)
             slots.onOverdue(1L)
             runCurrent()
-            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
             assertEquals(dials, dialer.dials.size)
             open(PttLinkItem.Subscribed(1L))
             assertEquals(PttLinkState.CONNECTED, s.state.value)
@@ -966,9 +967,9 @@ class PttLinkSessionTest {
             assertEquals("registered with no wait", dials + 1, dialer.dials.size)
             assertEquals("the wake lock goes with it", runs + 1, dialer.runsOver)
             assertEquals("and only once it is made", dials + 1, dialer.releases.last())
-            assertEquals("no second signal is coming to clear it", PttLinkState.WAITING, s.state.value)
+            assertEquals("the press it was is lost all the same", PttLinkState.SLOT_FREED, s.state.value)
             drop()
-            assertEquals("the next one is a drop like any other", PttLinkState.NO_SLOT, s.state.value)
+            assertEquals("the next one meets the link already given up", PttLinkState.SLOT_FREED, s.state.value)
             assertEquals(dials + 1, dialer.dials.size)
         }
 
@@ -983,7 +984,7 @@ class PttLinkSessionTest {
             runCurrent()
             slots.onAclDown("6A:00:00:00:00:01")
             runCurrent()
-            assertEquals(PttLinkState.WAITING, s.state.value)
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
             assertEquals(null, slots.pendingAsk())
             val dials = dialer.dials.size
             advanceTimeBy(PttLinkPolicy.FREED_EXCUSE_MS + 1)
@@ -991,6 +992,106 @@ class PttLinkSessionTest {
             assertEquals(PttLinkState.NO_SLOT, s.state.value)
             assertTrue("this press asks, not the one after it", slots.pendingAsk() != null)
             assertEquals("and waits like a first drop", dials, dialer.dials.size)
+        }
+
+    @Test
+    fun aDropOnceTheLinkIsGivenUpSaysHoldAgainNotNoSlot() =
+        runTest {
+            // Trial 2026-12-25: the shed peer re-dials, is refused at the cap, and its ACL holds the freed entry ~7 s, so the
+            // second press can meet a full table too. The mesh gives nothing more, so no freed slot comes to clear NO_SLOT.
+            val s = registered()
+            drop()
+            val overdue = checkNotNull(slots.onShed(null, 6))
+            runCurrent()
+            assertEquals("the budget is taken before the entry is free", PttLinkState.NO_SLOT, s.state.value)
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS)
+            runCurrent()
+            assertEquals("a registration in that gap still says room is being made", PttLinkState.NO_SLOT, s.state.value)
+            slots.onOverdue(overdue)
+            runCurrent()
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
+            advanceTimeBy(PttLinkPolicy.FREED_EXCUSE_MS + 1)
+            drop()
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
+            assertEquals("nothing more is asked", null, slots.pendingAsk())
+            advanceTimeBy(PttLinkPolicy.DROP_BASE_MS + BleSlotReserve.ASK_MS)
+            runCurrent()
+            assertEquals("over the next registration, and past an ask's time", PttLinkState.SLOT_FREED, s.state.value)
+            open(PttLinkItem.Subscribed(1L))
+            assertEquals(PttLinkState.CONNECTED, s.state.value)
+            answerDisconnect()
+            runCurrent()
+            assertEquals("a link clears it", PttLinkState.WAITING, s.state.value)
+        }
+
+    @Test
+    fun aFreedSlotHoldsOverADirectDialUntilTheStackRestarts() =
+        runTest {
+            val s = registered()
+            drop()
+            slots.onOverdue(checkNotNull(slots.onShed(null, 6)))
+            runCurrent()
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
+            advanceTimeBy(PttLinkPolicy.SIGHTING_DIAL_GAP_MS)
+            s.advertising()
+            runCurrent()
+            assertEquals(PttDialMode.DIRECT, lastRequest().mode)
+            assertEquals("a direct dial never says DIALING over it", PttLinkState.SLOT_FREED, s.state.value)
+            answer(PttDialEnd.TimedOut)
+            runCurrent()
+            assertEquals("nor does the wait after it", PttLinkState.SLOT_FREED, s.state.value)
+            dialer.adapterOnEdges.value = 1L
+            runCurrent()
+            assertEquals("the stack's table went with the restart", PttLinkState.WAITING, s.state.value)
+        }
+
+    @Test
+    fun theAdapterGoingOffClearsAFreedSlot() =
+        runTest {
+            val s = registered()
+            drop()
+            slots.onOverdue(checkNotNull(slots.onShed(null, 6)))
+            runCurrent()
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
+            dialer.adapterOn.value = false
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            dialer.adapterOn.value = true
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+        }
+
+    @Test
+    fun anAskThatLapsedNoLongerSaysRoomIsBeingMade() =
+        runTest {
+            // No link could go (the last one, or all spared): nothing is freed, and the next press asks again.
+            val s = registered()
+            drop()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            advanceTimeBy(BleSlotReserve.ASK_MS - 1)
+            runCurrent()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(PttLinkState.WAITING, s.state.value)
+            drop()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            assertTrue(slots.pendingAsk() != null)
+        }
+
+    @Test
+    fun aShedWhoseFreedSignalNeverCameStopsSayingNoSlot() =
+        runTest {
+            // The transport stopped inside the shed's 8 s: its overdue check never ran, and the reserve outlives it.
+            val s = registered()
+            drop()
+            checkNotNull(slots.onShed(null, 6))
+            advanceTimeBy(BleSlotReserve.FREED_OVERDUE_MS - 1)
+            runCurrent()
+            assertEquals(PttLinkState.NO_SLOT, s.state.value)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(PttLinkState.SLOT_FREED, s.state.value)
         }
 
     @Test
