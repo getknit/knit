@@ -37,8 +37,8 @@ document:
   message that was mostly one long link was hard to react or reply to.
 - If a contact restored or reinstalled Knit, a message still on its way to them could be lost when your phones
   stayed out of range. Your phone now keeps a copy and sends it the next time the two of you are nearby.
-- Other apps can no longer open Knit on an inner screen such as Settings or Backup, or on a chat with someone
-  you've blocked. They can still open the chats in your list.
+- Knit is stricter about what other apps on your phone can ask it to open. Its notifications and your chat
+  shortcuts work as before.
 
 ## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
 
