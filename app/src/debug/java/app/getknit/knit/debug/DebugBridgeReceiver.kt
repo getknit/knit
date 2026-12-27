@@ -405,9 +405,12 @@ import java.util.Locale
  *   Battery Saver (`cmd power set-mode 1`) and lifts after a minute on the charger; `STATE` carries the same `lowPower`.
  * - [ACTION_PHY] — the **BLE Coded PHY experiment** (ADR 2026-10.yvn6; `BuildConfig.BLE_CODED_PHY`, else an error).
  *   `--es mode off|auto|coded|1m` stores the mode (`SettingsStore.debugBlePhyMode`, applied live), `--es txpower
- *   high|medium` re-raises the Coded advert, and `--ei stepDown|stepUp|stepDownReads|minGapMs|stepUpHoldMs N` and
- *   `--ei stepUpFast|stepUpFastHoldMs N` (−62, 10000) and `--ei flapWindowMs|stepUpBackoffMaxMs N` (300000, 300000:
- *   the step-up backoff of a link that flaps, #169) override the step thresholds, `--ei credit N` the dB a Coded
+ *   high|medium` re-raises the Coded advert, and `--ei stepDown|stepUp|stepDownReads|minGapMs|stepUpHoldMs N` (−88,
+ *   −78, 5, 20000, 30000), `--ei stepDownFast|stepDownFastReads N` (−92, 2: a link past that line steps after two weak
+ *   reads, not five), `--ei stepUpFast|stepUpFastHoldMs N` (−62, 10000) and `--ei flapWindowMs|stepUpBackoffMaxMs
+ *   N` (300000, 300000: the step-up backoff of a link that flaps, #169) override the step thresholds, `--ei rangeDrop N`
+ *   the smoothed link RSSI at or under which a 1M/2M link that drops counts as lost at range (−82; its own line since
+ *   the 2026-12-26 amendment, no longer the step-down's), `--ei credit N` the dB a Coded
  *   advert reading gains on the 1M scale (12), `--ei fastAdvertMs|fastHoldMs N` the Coded advert's interval after a
  *   link at range drops (250) and how long it holds (180000) — on the dialing side, how long the scan hunts the lost
  *   peer — with `--ei huntInUseHoldMs N` that hunt's bound while Knit is open on a lit screen (1800000), `--ei oneMWeak N`
@@ -5554,6 +5557,9 @@ class DebugBridgeReceiver :
                 stepDownDbm = int("stepDown") ?: t.stepDownDbm,
                 stepUpDbm = int("stepUp") ?: t.stepUpDbm,
                 stepDownReads = int("stepDownReads") ?: t.stepDownReads,
+                stepDownFastDbm = int("stepDownFast") ?: t.stepDownFastDbm,
+                stepDownFastReads = int("stepDownFastReads")?.coerceAtLeast(1) ?: t.stepDownFastReads,
+                rangeDropDbm = int("rangeDrop") ?: t.rangeDropDbm,
                 minSwitchGapMs = int("minGapMs")?.toLong() ?: t.minSwitchGapMs,
                 stepUpHoldMs = int("stepUpHoldMs")?.toLong() ?: t.stepUpHoldMs,
                 stepUpFastDbm = int("stepUpFast") ?: t.stepUpFastDbm,
@@ -5590,7 +5596,10 @@ class DebugBridgeReceiver :
                 JSONObject()
                     .put("stepDown", tuned.stepDownDbm)
                     .put("stepDownReads", tuned.stepDownReads)
+                    .put("stepDownFast", tuned.stepDownFastDbm)
+                    .put("stepDownFastReads", tuned.stepDownFastReads)
                     .put("stepUp", tuned.stepUpDbm)
+                    .put("rangeDrop", tuned.rangeDropDbm)
                     .put("stepUpHoldMs", tuned.stepUpHoldMs)
                     .put("stepUpFast", tuned.stepUpFastDbm)
                     .put("stepUpFastHoldMs", tuned.stepUpFastHoldMs)

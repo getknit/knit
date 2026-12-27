@@ -672,7 +672,8 @@ that reports `isLeCodedPhySupported`:
   listens on Coded 15 ms in every 60 while it connects, and the stack's own direct-connect timeout is 30 s. The
   tie-break and every dial rule are untouched.
 - **A drop at range makes the dialed side's Coded advert fast.** When a link with a PHY handle ends on its own
-  (`eof`) on Coded or at the step-down edge, the smaller id — the side the other dials back — advertises Coded every
+  (`eof`) on Coded or at or under −82 link RSSI (`PhyTuning.rangeDropDbm`, its own line since the step-down moved to
+  −88), the smaller id — the side the other dials back — advertises Coded every
   250 ms for 3 min (`CodedAdvertPace`, `PhyTuning.fastAdvertMs` / `fastHoldMs`), until that peer links again. The
   interval moves in place (`BleAdvertiser.setInterval`: disable, `setAdvertisingParameters`, enable; same set, same
   address), 2.5 s after the drop so it stays out of the stack's pause and resume around the disconnection (9utz). Two
@@ -703,7 +704,8 @@ that reports `isLeCodedPhySupported`:
   each other: the responder refuses, and its own dial never clears the dwell (the first walk, the ADR's
   amendment). A dialer heard on 1M keeps shzv's tie-break.
 - **`BlePhyControl` per capable link** — a GATT client on the link's ACL, the `BleDoorbell` pattern — reads link
-  RSSI and asks `PhyStepper` (pure, JVM-tested) to step down to Coded S=8 and back up to 1M or 2M — the step-up
+  RSSI and asks `PhyStepper` (pure, JVM-tested) to step down to Coded S=8 (five smoothed reads at −88 or weaker, two
+  once past −92) and back up to 1M or 2M (30 s at −78 or stronger, 10 s at −62; the ADR's 2026-12-26 amendment) — the step-up
   passes both masks and the controller picks, so a link that visited Coded is never pinned to 1M; only the `1m`
   mode asks for 1M alone. A link that flaps backs off its step-up, never its step-down: a step-down within 5 min of
   the last step-up doubles the time AUTO holds the link on Coded before it may step up (20 s to a 5 min cap,

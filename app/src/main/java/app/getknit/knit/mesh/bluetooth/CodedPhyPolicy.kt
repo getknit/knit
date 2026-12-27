@@ -49,13 +49,34 @@ enum class LinkPhy { ONE_M, TWO_M, CODED, UNKNOWN }
 /**
  * The field-tunable thresholds of [PhyStepper], in link RSSI (`BluetoothGatt.readRemoteRssi`, which reads ~20 dB
  * stronger than an advert at the same spot — 2026-10-01 spike: link −70 where the adverts read the −90s). The
- * defaults are a first guess for the walk test; `…debug.PHY` overrides them on a debug build.
+ * defaults began as a first guess for the walk test; `…debug.PHY` overrides them on a debug build.
  */
 data class PhyTuning(
-    /** Step a 1M link down to Coded once its smoothed link RSSI has been at or under this for [stepDownReads] reads. */
+    /**
+     * Step a 1M link down to Coded once its smoothed link RSSI has been at or under this for [stepDownReads] reads in a
+     * row, or sooner past [stepDownFastDbm]. −88 since ADR 2026-10.yvn6's 2026-12-26 amendment (−82 before): AUTO stepped
+     * links to Coded, about a fifth of 1M's throughput, more eagerly than the maintainer's walks needed, and a phone held
+     * in a hand read −82 across a room (the 2026-10-02 bench). Not what makes a drop count as at range: [rangeDropDbm] is.
+     */
     val stepDownDbm: Int = STEP_DOWN_DBM,
-    val stepDownReads: Int = 3,
-    /** Step a Coded link back up once its smoothed link RSSI has held at or over this for [stepUpHoldMs]. */
+    /**
+     * At or under [edgeDbm] the link is read every [edgeReadMs] (2 s), so five reads span 8 s from the first weak one:
+     * longer than a hand in the way, which three (4 s) were not (the 2026-12-26 amendment).
+     */
+    val stepDownReads: Int = 5,
+    /**
+     * A link falling fast does not wait for five: once [stepDownFastReads] reads in a row are weak and the smoothed RSSI
+     * is at or under this, it steps (the 2026-12-26 amendment, after review). Some walk-aways lost the link 11–18 s after
+     * the old rule's step, and five reads at −88 would have spent most of that. Two reads, so one freak read from a link
+     * hovering at −87 does not step it (one stronger than about −106 cannot), and a hand dip to −90 for 10 s (#169's
+     * series) still does not.
+     */
+    val stepDownFastDbm: Int = STEP_DOWN_FAST_DBM,
+    val stepDownFastReads: Int = 2,
+    /**
+     * Step a Coded link back up once its smoothed link RSSI has held at or over this for [stepUpHoldMs]: −78 since the
+     * 2026-12-26 amendment (−72 before), the same 10 dB of hysteresis over [stepDownDbm].
+     */
     val stepUpDbm: Int = STEP_UP_DBM,
     val stepUpHoldMs: Long = 30_000,
     /**
@@ -91,8 +112,9 @@ data class PhyTuning(
     /**
      * A link is fading ([LinkFade], ADR 2026-10.79yb's ninth amendment) once its smoothed link RSSI is at or under this,
      * or once [fadeStaleReads] reads in a row went unanswered (counted, never timed: a sleeping CPU stops the reads,
-     * not the clock). Link RSSI, the scale the step thresholds read: −95 sits under the step-down, near where the
-     * 2026-10-13 Coded link dropped (−103 at its end). `…debug.PHY --ei fade`.
+     * not the clock). Link RSSI, the scale the step thresholds read: −95 sits under the step-down (7 dB since the
+     * 2026-12-26 amendment, 13 before), near where the 2026-10-13 Coded link dropped (−103 at its end).
+     * `…debug.PHY --ei fade`.
      */
     val fadeDbm: Int = FADE_DBM,
     val fadeStaleReads: Int = 3,
@@ -102,6 +124,13 @@ data class PhyTuning(
      */
     val fadeExitDbm: Int = FADE_EXIT_DBM,
     val fadeExitHoldMs: Long = 10_000,
+    /**
+     * A link that went down on its own on 1M or 2M at or under this smoothed link RSSI went down at range
+     * ([CodedPhyPolicy.fastAdvertAfterDrop], [CodedPhyPolicy.huntAfterDrop]). It was the step-down line until the
+     * 2026-12-26 amendment moved that to −88; a 1M link lost between −82 and −88 is still a peer just out of reach, so
+     * the drop rule kept −82 and its own field. `…debug.PHY --ei rangeDrop`.
+     */
+    val rangeDropDbm: Int = RANGE_DROP_DBM,
     /** What a Coded advert reading is worth on the 1M scale ([CodedPhyPolicy.effectiveRssi]); `…debug.PHY --ei credit`. */
     val codedCreditDb: Double = CodedPhyPolicy.CODED_RSSI_CREDIT_DB,
     /** The Coded advert's interval while a far peer that just dropped is wanted back ([CodedAdvertPace]). */
@@ -176,8 +205,10 @@ data class PhyTuning(
 ) {
     private companion object {
         // Negative defaults can't be inlined without tripping MagicNumber (as PromotionConfig's floor).
-        const val STEP_DOWN_DBM = -82
-        const val STEP_UP_DBM = -72
+        const val STEP_DOWN_DBM = -88
+        const val STEP_DOWN_FAST_DBM = -92
+        const val STEP_UP_DBM = -78
+        const val RANGE_DROP_DBM = -82
         const val STEP_UP_FAST_DBM = -62
         const val EDGE_DBM = -75
         const val FADE_DBM = -95
@@ -262,8 +293,8 @@ object CodedPhyPolicy {
     /**
      * Whether a link that just went down on its own (not evicted or stopped) should make this phone's Coded advert fast
      * for a while. Only on the side that is dialed — the smaller id; the larger dials back ([drives]) and needs the
-     * other's advert, not its own — and only when the link was on Coded or at the step-down edge as it went, the place
-     * a peer that drops is just out of reach. A Coded advert once a second gave the far dialer of the 2026-10-01 walk
+     * other's advert, not its own — and only when the link was on Coded or at or under [PhyTuning.rangeDropDbm] as it
+     * went, the place a peer that drops is just out of reach. A Coded advert once a second gave the far dialer of the 2026-10-01 walk
      * one link in four dials; [PhyTuning.fastAdvertMs] gives it four times the chances.
      */
     fun fastAdvertAfterDrop(
@@ -291,12 +322,16 @@ object CodedPhyPolicy {
         dialsBack: Boolean = drives(localNodeId, peerNodeId),
     ): Boolean = dialsBack && droppedAtRange(phy, linkRssi, tuning)
 
-    /** Whether a link went down where its peer is just out of reach: on Coded, or at or under the step-down as it went. */
+    /**
+     * Whether a link went down where its peer is just out of reach: on Coded, or at or under [PhyTuning.rangeDropDbm] as
+     * it went — never the step-down line, which moved to −88 in the 2026-12-26 amendment while a 1M drop at −83..−88
+     * stayed a drop at range. [linkRssi] is the side's own smoothed link RSSI ([PhyLinkStatus.linkRssi]).
+     */
     private fun droppedAtRange(
         phy: LinkPhy,
         linkRssi: Int?,
         tuning: PhyTuning,
-    ): Boolean = phy == LinkPhy.CODED || (linkRssi != null && linkRssi <= tuning.stepDownDbm)
+    ): Boolean = phy == LinkPhy.CODED || (linkRssi != null && linkRssi <= tuning.rangeDropDbm)
 
     /**
      * Whether the presence scan hunts: the lonely gap ([app.getknit.knit.mesh.power.PowerPolicy.HUNT_IDLE_MS]) and every
@@ -734,17 +769,29 @@ class PhyStepper(
      * AUTO's step rule. A Coded link steps up after either hold: [PhyTuning.stepUpFastHoldMs] at
      * [PhyTuning.stepUpFastDbm] or stronger, [PhyTuning.stepUpHoldMs] at [PhyTuning.stepUpDbm]. [decide] runs once per
      * read (every 5 s above [PhyTuning.edgeDbm]), so a 10 s hold is met on the third strong read. A link that has
-     * flapped waits out [stepUpBackoffMs] on Coded first (#169); the step-down never waits on it.
+     * flapped waits out [stepUpBackoffMs] on Coded first (#169); the step-down never waits on it. A 1M or 2M link steps
+     * down after [PhyTuning.stepDownReads] weak reads, or [PhyTuning.stepDownFastReads] once it is past
+     * [PhyTuning.stepDownFastDbm] ([weakEnough]).
      */
     private fun autoTarget(
         t: PhyTuning,
         now: Long,
     ): Action? =
         when {
-            phy != LinkPhy.CODED && weakReads >= t.stepDownReads -> Action.REQUEST_CODED
+            phy != LinkPhy.CODED && weakEnough(t) -> Action.REQUEST_CODED
             phy == LinkPhy.CODED && heldStrong(t, now) && backedOff(t, now) -> Action.REQUEST_FAST
             else -> null
         }
+
+    /**
+     * Whether the weak streak asks for Coded: [PhyTuning.stepDownReads] reads in a row at or under the step-down, or
+     * [PhyTuning.stepDownFastReads] of them with the smoothed RSSI now at or under [PhyTuning.stepDownFastDbm].
+     */
+    private fun weakEnough(t: PhyTuning): Boolean {
+        if (weakReads >= t.stepDownReads) return true
+        val s = smoothedRssi ?: return false
+        return weakReads >= t.stepDownFastReads && s <= t.stepDownFastDbm
+    }
 
     /** Whether the link has been on Coded for [stepUpBackoffMs] since its last step-down; true if it opened there. */
     private fun backedOff(

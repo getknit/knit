@@ -158,7 +158,8 @@ internal class BlePhyControl(
             val _ = runCatching { g.readPhy() }
             while (currentCoroutineContext().isActive && !disconnected) {
                 if (drives) act(g, stepper.decide(mode(), now()))
-                // stretches: the RSSI cadence (yvn6, dark): step-down counts reads, but a step-up hold spans a sleep on two reads (open).
+                // stretches: the RSSI cadence (yvn6, on in release): a step-down counts reads, never time (five weak, or two past
+                // the fast line), so a sleep delays it without shortening it; a step-up hold may span a sleep between two reads.
                 withTimeoutOrNull(stepper.nextReadMs()) { pokes.receive() }
                 if (!disconnected) readRssi(g)
             }

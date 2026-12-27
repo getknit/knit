@@ -20,6 +20,11 @@ document:
 
 ## Unreleased
 
+### Changed
+
+- Bluetooth between Android phones now waits longer before switching to its slower long-range mode, and
+  switches back sooner. Holding the phone in your hand is less likely to slow your messages and photos.
+
 ### Fixed
 
 - On Android 10 and 11, Knit can't find people over Bluetooth while the phone's Location switch is off. It now

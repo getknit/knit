@@ -1070,9 +1070,12 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
 - `…debug.PHY` — the **BLE Coded PHY experiment** (ADR 2026-10.yvn6; builds with `BuildConfig.BLE_CODED_PHY`, else
   an error; also a segmented row under Diagnostics' Transports). `--es mode off|auto|coded|1m` stores the mode
   (applied live, persists — a `debug_` key), `--es txpower high|medium` re-raises the Coded advert, `--ei stepDown
-  N` / `stepUp` / `stepDownReads` / `minGapMs` / `stepUpHoldMs` / `stepUpFast` / `stepUpFastHoldMs` (the fast step-up
+  N` / `stepUp` / `stepDownReads` / `minGapMs` / `stepUpHoldMs` (−88, −78, 5, 20000, 30000 since yvn6's 2026-12-26
+  amendment) / `stepDownFast` / `stepDownFastReads` (−92, 2: a link past that line steps after two weak reads, not
+  five) / `stepUpFast` / `stepUpFastHoldMs` (the fast step-up
   tier, −62 held 10 s) / `flapWindowMs` / `stepUpBackoffMaxMs` (the step-up backoff of a link that flaps, 5 min each,
-  #169) override the step thresholds and `--ei credit N` the
+  #169) override the step thresholds, `--ei rangeDrop N` the smoothed link RSSI at or under which a 1M/2M link that
+  drops counts as lost at range (−82; the step-down's line until that amendment, echoed in `tuning`) and `--ei credit N` the
   dB a Coded advert reading gains on the 1M scale (default 12, what every −90 floor reads), and `--ei fastAdvertMs N`
   / `fastHoldMs N` the Coded advert's interval after a link at range drops (250) and how long it holds (180000) — on
   the dialing side, how long the scan hunts the lost peer — and `--ei huntInUseHoldMs N` that hunt's bound while Knit
@@ -1099,7 +1102,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   split. A walk's record is logcat: `bt coded heard <id> hits=… rssi=a..b 1m=… eff=… dwell=… promotable=…
   dials=…` once a minute per unlinked peer heard on Coded, `bt scan coded windows on|off`, `bt refused client … codedOnly=`,
   `bt initiating to … via=coded`, `bt phy <id> step-up hold none|slow|fast (rssi=…)` as a Coded link's smoothed RSSI
-  crosses −72 / −62, and at a drop `bt phy <id> link dropped on <PHY> rssi=… (<reason>)` then
+  crosses −78 / −62, and at a drop `bt phy <id> link dropped on <PHY> rssi=… (<reason>)` then
   `bt coded advert fast (…)` / `slow` and any `bt coded advert refused` on the dialed side, `bt hunt <id>: lost at
   range…` (or `bt hunt <id>: cold sighting on Coded, for <ms>ms (rssi=…)` / `bt hunt <id>: cold hunt over
   (linked|backoff|gone|off)` for a cold one, and `bt coded advert fast (cold <id>, …)` on the dialed side) then `bt scan → hunt (lost=[…] inUse=…)` / `bt scan hunt held (… streaming|call)` / `bt scan hunt over` on the dialing side — raise the buffer first (`adb logcat -G 16M`; the default 256 KiB holds ~40 min).

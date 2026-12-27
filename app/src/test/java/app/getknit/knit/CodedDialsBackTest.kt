@@ -33,6 +33,9 @@ class CodedDialsBackTest {
         val dialsBack = CodedPhyPolicy.dialsBack(clearB, blindedA, "b", "a")
         assertTrue(CodedPhyPolicy.fastAdvertAfterDrop("b", "a", LinkPhy.CODED, -99, tuning, dialsBack))
         assertFalse(CodedPhyPolicy.huntAfterDrop("b", "a", LinkPhy.CODED, -99, tuning, dialsBack))
+        // The same for a 1M link lost over the step-down but under the range-drop line (yvn6's 2026-12-26 amendment).
+        assertTrue(CodedPhyPolicy.fastAdvertAfterDrop("b", "a", LinkPhy.ONE_M, -85, tuning, dialsBack))
+        assertFalse(CodedPhyPolicy.huntAfterDrop("b", "a", LinkPhy.ONE_M, -85, tuning, dialsBack))
         assertEquals(
             ColdAction.FAST_ADVERT,
             CodedPhyPolicy.coldHunt(

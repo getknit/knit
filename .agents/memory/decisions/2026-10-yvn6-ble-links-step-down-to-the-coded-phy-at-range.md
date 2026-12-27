@@ -689,3 +689,120 @@ state holds off:
 The record changes with it: `bt scan hunt held (… streaming|call)` replaces `(… a2dp)`, the floor line gives
 `(streaming|call, links=…)`, and a hunt under a call ends ` call`. `radioContended`, which ICM reads (ADR 2026-10.486r),
 stays A2DP streaming alone. Owed: the #362 trial legs in `.agents/context/bluetooth.md`'s entry for the monitor.
+
+## Amendment 2026-12-26 — the step-down moves to −88 over five reads, with a fast line at −92; the step-up to −78; a drop keeps −82
+
+Status: Accepted (2026-12-26). The maintainer accepted the −88 / five reads / −78 values on ad-hoc walks; the fast line
+came after those walks, in review. The measured trial below is owed.
+
+**Why.** The case for the change is the maintainer's experience that AUTO stepped links to Coded too eagerly, where a
+link moves about a fifth of what 1M moves; the 2026-10-02 (3) bench note that a phone held in a hand read −82 across a
+room; and the walks below. The logs do not show that 1M carries the −82..−95 band. What they do is limit how late the
+step may come.
+
+**What was observed.**
+
+- On 2026-12-11 the maintainer set `…debug.PHY --ei stepDown -88 --ei stepDownReads 5 --ei stepUp -78` on the Pixel 7,
+  8 and 9 (2.14.0-alpha.1 debug) and walked with them. On 2026-12-26 they reported no complaints. No logs or numbers
+  were kept, so this is a maintainer's acceptance, not a measured trial. In those walks the drop rule below followed
+  the override to −88, and there was no fast line.
+- At or under −75 the link is read every 2 s, at α 0.5, so three weak reads spanned 4 s from the first: a hand in the
+  way could trip them.
+- How late the step may come, from the step-down to the drop on Coded under the old rule:
+  - The Pixel walks of 2026-10-04 and 2026-10-05 (`~/knit-trials/`, the driver or the side reading the walk) stepped
+    at −87 to −90 smoothed. Step to drop: −90→−97 in 11 s, −88→−101 in 45 s, −89→−101 in 47 s, −87→−89 in 63 s,
+    −89→−99 in 116 s.
+  - The Xiaomi log of #169 (2.9.0-alpha.0, 43 h, the non-driver, whose reads lag the driver's) has, among others,
+    11 s, 18 s, 54 s, 61 s, 101 s and 155 s from a step to the drop. Its 1M or 2M links read −87 and −96 as they were
+    lost. That is a lagging side's reading of links being lost, not evidence that 1M holds to −96.
+  - The 2026-10-09 log held a Coded link to −99 at the spot where a peer on 1M alone was lost.
+  - So most falls leave 45 s or more after the old step, and 8 s more is affordable there. The 11–18 s falls are not.
+
+**What changed.**
+
+- `PhyTuning.stepDownDbm` −82 → −88, `stepDownReads` 3 → 5, `stepUpDbm` −72 → −78. Five reads at the 2 s edge cadence
+  span 8 s from the first weak one. The 10 dB of hysteresis stays.
+- **The fast line.** `PhyTuning.stepDownFastDbm` −92, `stepDownFastReads` 2: a link steps once its weak streak is two
+  reads long and its smoothed RSSI is at or under −92, without waiting for five (`PhyStepper.weakEnough`). Two reads,
+  so a single freak read from a link hovering at −87 does not step it: a raw read stronger than about −106 cannot.
+  `minSwitchGapMs` still bounds it. Modelled at the stepper's cadence, one decision per read, with the time left counted
+  to a smoothed −97, as the logged drops were read (the raw signal gets there about 2 s sooner):
+  - −58 to −95 at once: the old lines stepped 6 s after the fall, five reads alone 12 s, with the fast line 6 s.
+    −58 to −100 at once: old 6 s, five reads 10 s, fast line 4 s.
+  - A steady fall of 0.85 dB/s, which under the old lines stepped at −87.7 and reached −97 smoothed 11.7 s later (the
+    11 s fall above): five reads alone left 1.7 s before −97, the fast line 5.7 s (a step at −92.9).
+  - 1 dB/s: old step at −88.6 with 9.7 s left; five reads 1.7 s, fast line 5.7 s. 1.5 dB/s: old 5.7 s left; five
+    reads none, fast line 3.7 s. At 2 dB/s and steeper no rule here steps before −97.
+  - The hand dips: −90 for 10 s every 2 min (#169's series) steps on none of them; −92 for 10 s on none. −95 for 8 s
+    or longer steps, as it did under the old lines.
+  - −91 as the fast line gained 2 s on the two slowest falls and nothing on the faster ones, a dB from the five-read
+    band; −90 stepped on −92 dips. −92 stays.
+- Unchanged: the fast step-up (−62 held 10 s), `stepUpHoldMs`, `edgeDbm` (−75, so the whole −92..−75 band is still read
+  every 2 s), `rssiAlpha`, `minSwitchGapMs`, the #169 backoff and its window, the fade fields, the request timeout.
+- **This supersedes the 2026-10-14 amendment's sentence** that the step-down is "never later than three weak reads
+  and the 20 s gap". It is now five weak reads, or two past −92, and the gap. The intent of that sentence holds: a late
+  step-down at the edge costs the link, so a link falling past −92 steps on its second weak read, not its fifth, and
+  only a link lingering in −88..−92 waits for five. On a fast fall that is about when the old rule stepped; on a slow
+  one it is later, where the logs show the time to spare.
+- **The drop rule gets its own line.** `CodedPhyPolicy.droppedAtRange` read `stepDownDbm` to judge whether a 1M or 2M
+  link that went down on its own went at range, which starts `RangeHunt` on the dialing side and the fast Coded advert
+  on the dialed side. At −88 a 1M link lost at −83..−88 would have stopped counting, and those are the links the new
+  step-down leaves on 1M. It now reads `PhyTuning.rangeDropDbm`, default −82, so the shipped drop behaviour does not
+  move. A Coded drop is at range whatever the line, as before. It compares each side's own smoothed link RSSI
+  (`PhyLinkStatus.linkRssi`).
+- `…debug.PHY --ei stepDownFast N`, `--ei stepDownFastReads N` and `--ei rangeDrop N` set the new fields, and the
+  reply's `tuning` shows them. No log line changed.
+
+**The interactions checked.**
+
+- *`weakReads` through the minimum gap.* The count keeps running inside `minSwitchGapMs` and resets only on a PHY
+  change or a read over −88. Both streaks are shorter than the 20 s gap, so a link weak straight after a step-up still
+  steps down as the gap ends, as #169 saw. This change does not move that.
+- *The #169 backoff.* Untouched. The series it was sized on (−90 for 10 s every 2 min) no longer steps at all. A dip to
+  −95 for 10 s does: 30 steps in 30 min without the backoff, 15 with it (`PhyStepUpBackoffTest`).
+- *`LinkFade` (−95 to enter, −90 held 10 s to leave).* The step-down line now sits 7 dB over the fade line, not 13. On a
+  fall the step itself lands lower: at −92 to −95 on the falls modelled, about where a fade starts. A fade only sends a
+  walkie chunk through a relay as well as the radio, so the two together cost a few bytes, never the link. The exit at
+  −90 still sits under the step-down.
+
+**What it costs.** A link that falls slowly through −88..−92 steps up to 8 s later than three reads at −82 did, and a
+steady link in −88..−82 keeps 1M where it used to move to Coded. Falls of 2 dB/s and steeper beat every rule modelled
+here. Links lost in −82..−88 are lost on 1M; the range-drop line keeps the hunt and the fast advert for them.
+
+**Not taken.**
+
+- *Five reads with no fast line,* the values the maintainer walked. They left under 2 s before the drop on the 11 s
+  falls.
+- *Keeping the drop rule on `stepDownDbm`.* It would have narrowed the drops that hunt, a behaviour nobody trialled.
+- *Moving `edgeDbm`, the fast step-up or the fade line with the step lines.* The edge cadence already covers −92..−75,
+  and no evidence bears on the others.
+- *Moving `BlePhyControl`'s read cadence to `elapsedWait`.* The step-down counts reads, so a sleep delays it without
+  shortening it; reading through a sleep is a battery change outside this one. Its `// stretches:` reason was
+  rewritten for the five reads and the fast line, and for the feature being on in release.
+- *Weighting the `codedOnly` 1M-listening clock by scan duty* and *#407 (the Coded advert that stays dark).* Separate
+  problems, not touched here.
+
+Tests: `CodedPhyPolicyTest` (four weak reads at −90 do not step and five do; a Coded link at −77 steps up after the
+slow hold; the step rules it already held, at the new lines), `PhyStepLinesTest` (a smoothed −88 is weak and −87 is
+not; a link at −88 or −91 waits for five; a fall from −58 to −95 steps on the fourth read, past the fast line, where
+five alone took the seventh; a single −105 read from a −87 hover does not step; a link wobbling at −83..−87 stays on
+1M, where the old lines stepped it; a link hovering at −87/−79 steps neither way; a Coded link at −79 never steps up;
+a 1M drop at −85 is at range on both sides whatever `stepDownDbm` is tuned to, and only `rangeDropDbm` moves it),
+`PhyStepUpBackoffTest` (the dip series at the new lines, #169's series no longer stepping, the walk-away timings),
+`CodedDialsBackTest` (a 1M drop at −85 between a clear and a blinded side), `LinkFadeTest` (a link at the step-down
+is not fading).
+
+**The trial owed.** Two Coded-capable lab phones (the P7, P8 or P9) in AUTO, `adb logcat -G 16M` on both, on a build
+with these defaults and no `…debug.PHY` overrides (`--ez resetTuning true` first). The maintainer's walks did not run
+the fast line, so this trial is its first.
+
+- **The decisive leg:** at least three steady walk-aways to the drop, two with the driver's (the larger id's) screen
+  off in a pocket and one in a hand. Each passes if the driver logs `bt phy <id> ONE_M→CODED` (or `TWO_M→CODED`)
+  before the drop, no `gave up`, the drop as `bt phy <id> link dropped on CODED rssi=…`, and no step ask (`bt phy <id>
+  ask …`) at a smoothed reading weaker than −95. Run the same walks on main 22efb1d12 (the old lines) for comparison.
+- About 15 min across a room with the phone in a hand (link reading in the −80s). It passes if no `ONE_M→CODED` shows
+  while the smoothed reads (`bt phy <id> rssi=… smoothed=…`, debug level, logged at or under −75) stay over −88.
+- A walk back in: the step-up after 30 s at −78 or 10 s at −62 (`bt phy <id> step-up hold …`, then `CODED→…`).
+- A 1M drop over −88, a link lost before it stepped. It passes if `bt phy <id> link dropped on ONE_M|TWO_M rssi=…
+  (eof)` at −82 or weaker is followed by `bt hunt <id>: lost at range…` on the dialing side and `bt coded advert fast
+  (…)` on the dialed side.

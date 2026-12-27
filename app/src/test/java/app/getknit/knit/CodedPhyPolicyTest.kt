@@ -274,8 +274,8 @@ class CodedPhyPolicyTest {
             "the dialer's own advert is not what brings the link back",
             CodedPhyPolicy.fastAdvertAfterDrop("b", "a", LinkPhy.CODED, linkRssi = -90, tuning = tuning),
         )
-        // On 1M at the step-down edge: it died before it could step.
-        assertTrue(CodedPhyPolicy.fastAdvertAfterDrop("a", "b", LinkPhy.ONE_M, linkRssi = tuning.stepDownDbm, tuning = tuning))
+        // On 1M at the range-drop line: it died before it could step.
+        assertTrue(CodedPhyPolicy.fastAdvertAfterDrop("a", "b", LinkPhy.ONE_M, linkRssi = tuning.rangeDropDbm, tuning = tuning))
         assertFalse(CodedPhyPolicy.fastAdvertAfterDrop("a", "b", LinkPhy.ONE_M, linkRssi = -60, tuning = tuning))
         assertFalse(CodedPhyPolicy.fastAdvertAfterDrop("a", "b", LinkPhy.TWO_M, linkRssi = null, tuning = tuning))
     }
@@ -288,7 +288,7 @@ class CodedPhyPolicyTest {
             "the dialed side advertises fast instead; its hunt would dial nobody",
             CodedPhyPolicy.huntAfterDrop("a", "b", LinkPhy.CODED, linkRssi = -99, tuning = tuning),
         )
-        assertTrue(CodedPhyPolicy.huntAfterDrop("b", "a", LinkPhy.ONE_M, linkRssi = tuning.stepDownDbm, tuning = tuning))
+        assertTrue(CodedPhyPolicy.huntAfterDrop("b", "a", LinkPhy.ONE_M, linkRssi = tuning.rangeDropDbm, tuning = tuning))
         assertFalse(
             "a close drop is not a far peer",
             CodedPhyPolicy.huntAfterDrop("b", "a", LinkPhy.TWO_M, linkRssi = -60, tuning = tuning),
@@ -442,33 +442,34 @@ class CodedPhyPolicyTest {
 
     @Test
     fun offNeverActs() {
-        assertEquals(Action.STAY, stepper(LinkPhy.ONE_M, -95, -95, -95, -95).decide(CodedPhyMode.OFF, now = 10_000))
+        assertEquals(Action.STAY, stepper(LinkPhy.ONE_M, -95, -95, -95, -95, -95).decide(CodedPhyMode.OFF, now = 10_000))
     }
 
     @Test
-    fun threeWeakReadsStepDownAndTwoDoNot() {
-        assertEquals(Action.STAY, stepper(LinkPhy.ONE_M, -90, -90).decide(CodedPhyMode.AUTO, now = 10_000))
-        assertEquals(Action.REQUEST_CODED, stepper(LinkPhy.ONE_M, -90, -90, -90).decide(CodedPhyMode.AUTO, now = 10_000))
+    fun fiveWeakReadsStepDownAndFourDoNot() {
+        assertEquals(Action.STAY, stepper(LinkPhy.ONE_M, -90, -90, -90, -90).decide(CodedPhyMode.AUTO, now = 10_000))
+        assertEquals(Action.REQUEST_CODED, stepper(LinkPhy.ONE_M, -90, -90, -90, -90, -90).decide(CodedPhyMode.AUTO, now = 10_000))
     }
 
     @Test
     fun aStrongReadResetsTheWeakStreak() {
-        // Smoothed (α 0.5): −90, −90, −70, −80 — the −70 ends the streak and −80 is not weak enough to restart it.
-        val s = stepper(LinkPhy.ONE_M, -90, -90, -50, -90)
+        // Smoothed (α 0.5): four at −90, then −70, −90. The −70 ends the streak, so the last read is its first again; a
+        // count that carried on would make it the fifth.
+        val s = stepper(LinkPhy.ONE_M, -90, -90, -90, -90, -50, -110)
         assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 10_000))
     }
 
     @Test
     fun aCodedLinkJustOverTheStepUpLineWaitsTheSlowHold() {
-        val s = stepper(LinkPhy.CODED, -68)
+        val s = stepper(LinkPhy.CODED, -77)
         assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 29_000))
-        s.onRssi(-68, now = 30_000)
+        s.onRssi(-77, now = 30_000)
         assertEquals(Action.REQUEST_FAST, s.decide(CodedPhyMode.AUTO, now = 30_000))
     }
 
     @Test
     fun aStrongCodedLinkStepsUpAfterTheFastHold() {
-        // #113: a link back at −55 waited out the 30 s hold meant for the band just over −72.
+        // #113: a link back at −55 waited out the 30 s hold meant for the band just over the step-up line.
         val s = stepper(LinkPhy.CODED, -55)
         assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 9_999))
         assertEquals(Action.REQUEST_FAST, s.decide(CodedPhyMode.AUTO, now = 10_000))
@@ -477,7 +478,7 @@ class CodedPhyPolicyTest {
     @Test
     fun aReadUnderTheFastTierFallsBackToTheSlowHold() {
         val s = stepper(LinkPhy.CODED, -55) // both holds from 0
-        assertEquals(StepUpHold.SLOW, s.onRssi(-77, now = 5_000)) // smoothed −66: under −62, still over −72
+        assertEquals(StepUpHold.SLOW, s.onRssi(-77, now = 5_000)) // smoothed −66: under −62, still over −78
         s.onRssi(-66, now = 10_000)
         assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 10_000))
         s.onRssi(-66, now = 25_000)
@@ -488,14 +489,14 @@ class CodedPhyPolicyTest {
 
     @Test
     fun theFastTierStillWaitsOutTheMinimumGap() {
-        val s = stepper(LinkPhy.ONE_M, -90, -90, -90)
-        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 3_000))
-        assertTrue(s.onPhy(LinkPhy.CODED, succeeded = true, now = 3_200))
-        // Straight back in: smoothed −70, −60, −55, … — fast from 5 s, its hold met at 15 s.
-        (4_000L..23_000L step 1_000L).forEach { s.onRssi(-50, now = it) }
-        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 15_000))
-        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 23_199))
-        assertEquals(Action.REQUEST_FAST, s.decide(CodedPhyMode.AUTO, now = 23_200))
+        val s = stepper(LinkPhy.ONE_M, -90, -90, -90, -90, -90)
+        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 5_000))
+        assertTrue(s.onPhy(LinkPhy.CODED, succeeded = true, now = 5_200))
+        // Straight back in: smoothed −70, −60, −55, … — fast from 7 s, its hold met at 17 s.
+        (6_000L..25_000L step 1_000L).forEach { s.onRssi(-50, now = it) }
+        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 17_000))
+        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 25_199))
+        assertEquals(Action.REQUEST_FAST, s.decide(CodedPhyMode.AUTO, now = 25_200))
     }
 
     @Test
@@ -551,29 +552,29 @@ class CodedPhyPolicyTest {
         val s = stepper(LinkPhy.CODED, -60)
         assertEquals(Action.REQUEST_FAST, s.decide(CodedPhyMode.AUTO, now = 30_000))
         assertTrue(s.onPhy(LinkPhy.ONE_M, succeeded = true, now = 30_500))
-        // Straight back out of range: weak enough to step down (smoothed −80, −90, −95, −97.5)…
-        listOf(31_000L, 32_000L, 33_000L, 34_000L).forEach { s.onRssi(-100, now = it) }
+        // Straight back out of range: weak enough to step down (smoothed −80, −90, then past the −92 fast line)…
+        (31_000L..36_000L step 1_000L).forEach { s.onRssi(-100, now = it) }
         // …but not within 20 s of the last switch.
-        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 35_000))
+        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 37_000))
         assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 50_500))
         assertEquals(1, s.switches)
     }
 
     @Test
     fun anUnansweredRequestIsGivenUpAndNeverRepeated() {
-        val s = stepper(LinkPhy.TWO_M, -90, -90, -90)
-        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 3_000))
-        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 5_999))
-        assertEquals(Action.GIVE_UP, s.decide(CodedPhyMode.AUTO, now = 6_000))
+        val s = stepper(LinkPhy.TWO_M, -90, -90, -90, -90, -90)
+        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 5_000))
+        assertEquals(Action.STAY, s.decide(CodedPhyMode.AUTO, now = 7_999))
+        assertEquals(Action.GIVE_UP, s.decide(CodedPhyMode.AUTO, now = 8_000))
         assertTrue(s.gaveUp)
         assertEquals(Action.STAY, s.decide(CodedPhyMode.CODED, now = 60_000))
     }
 
     @Test
     fun aRequestAnsweredWithAnotherPhyIsGivenUp() {
-        val s = stepper(LinkPhy.ONE_M, -90, -90, -90)
-        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 3_000))
-        assertFalse(s.onPhy(LinkPhy.ONE_M, succeeded = true, now = 3_200)) // the peer cannot do Coded
+        val s = stepper(LinkPhy.ONE_M, -90, -90, -90, -90, -90)
+        assertEquals(Action.REQUEST_CODED, s.decide(CodedPhyMode.AUTO, now = 5_000))
+        assertFalse(s.onPhy(LinkPhy.ONE_M, succeeded = true, now = 5_200)) // the peer cannot do Coded
         assertTrue(s.gaveUp)
         assertEquals(LinkPhy.ONE_M, s.phy)
     }

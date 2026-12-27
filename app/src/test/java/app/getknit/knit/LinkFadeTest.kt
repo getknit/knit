@@ -24,6 +24,16 @@ class LinkFadeTest {
     }
 
     @Test
+    fun aLinkAtTheStepDownLineIsNotYetFading() {
+        // ADR 2026-10.yvn6's 2026-12-26 amendment moved the step-down to −88: still over the fade line, 7 dB now, so a
+        // link the stepper sends to Coded is not fading on the read that sends it.
+        assertTrue(tuning.fadeDbm < tuning.stepDownDbm)
+        val fade = fade()
+        repeat(10) { assertNull(fade.onRead(tuning.stepDownDbm.toDouble(), it * 2_000L)) }
+        assertFalse(fade.fading)
+    }
+
+    @Test
     fun aReadAtTheFloorFadesTheLinkOnceAndAReadAboveItDoesNot() {
         val fade = fade()
         assertNull(fade.onRead(-94.9, 2_000))
