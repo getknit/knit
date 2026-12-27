@@ -14,6 +14,11 @@ import androidx.compose.ui.test.tryPerformAccessibilityChecks
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.services.storage.TestStorage
+import app.getknit.knit.data.settings.PttPreferenceStore
+import app.getknit.knit.data.settings.PttTarget
+import app.getknit.knit.data.settings.PttTargetKind
+import app.getknit.knit.demo.DemoSeeder
+import app.getknit.knit.ptt.ABSENT_BUTTON
 import app.getknit.knit.ui.SeededUiTest
 import app.getknit.knit.ui.chat.emojiOnlyCount
 import app.getknit.knit.ui.theme.OutlineDark
@@ -22,6 +27,7 @@ import com.google.android.apps.common.testing.accessibility.framework.Accessibil
 import com.google.android.apps.common.testing.accessibility.framework.AccessibilityViewCheckResult
 import com.google.android.apps.common.testing.accessibility.framework.checks.TextContrastCheck
 import com.google.android.apps.common.testing.accessibility.framework.integrations.espresso.AccessibilityValidator
+import kotlinx.coroutines.runBlocking
 import org.hamcrest.BaseMatcher
 import org.hamcrest.Description
 import org.junit.Before
@@ -29,6 +35,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestName
 import org.junit.runner.RunWith
+import org.koin.core.context.GlobalContext
 import java.util.Locale
 
 /**
@@ -236,6 +243,21 @@ class AccessibilityInstrumentedTest : SeededUiTest() {
             compose.onNodeWithTag("search_input").performTextInput("zzzz")
             awaitTag("search_empty")
         }
+
+    // The push-to-talk button (GitHub #71): the screen before a button is chosen, with one and its chat, and the chat picker.
+    @Test fun pttNoButton() = audit(route = "ptt") { awaitTag("ptt_choose") }
+
+    @Test
+    fun ptt() {
+        runBlocking {
+            val store = GlobalContext.get().get<PttPreferenceStore>()
+            store.setDevice(ABSENT_BUTTON)
+            store.setTarget(PttTarget(DemoSeeder.SAM, PttTargetKind.DM))
+        }
+        audit(route = "ptt") { awaitTag("ptt_target_clear") } // there once the pinned chat has its name
+    }
+
+    @Test fun pttTarget() = audit(route = "pttTarget") { awaitContentDescription("Sam") }
 
     /**
      * Launches [route], waits for its seeded content via [awaitContent], then audits the whole screen. A

@@ -378,7 +378,7 @@ jobs:
     runs-on: ubuntu-latest
     # The androidTest suites (app/src/androidTest/, .agents/context/testing.md) on the two Gradle Managed Devices
     # app/build.gradle.kts defines: headless aosp-atd emulators Gradle downloads, boots and tears down itself.
-    # The seeded suites (ui/, uiauto/, a11y/) need both APKs built with -PseedDemo=true — SEED_DEMO is inlined into
+    # The seeded suites (ui/, uiauto/, ptt/, a11y/) need both APKs built with -PseedDemo=true — SEED_DEMO is inlined into
     # the test DEX, and they fail loudly without it; everything else runs from an unseeded build (see the steps). The
     # BLE pair suite needs a second phone and is left out. The accessibility checks are API 34+, so pixel8api34 runs
     # that one package. The report XML lists an assumption skip as a <failure>; Gradle counts it as skipped. Advisory until it has been green here a few times: the hosted runner is slower than any
@@ -409,13 +409,13 @@ jobs:
       # and BackupRoundTripTest's read-back lost that race every time (run 38830030015).
       # One Gradle call per package: under the orchestrator the runner keeps only the first entry of a comma-separated
       # package / notPackage list. The APKs are built once per pass; each call boots the emulator again.
-      - name: Seeded UI and UIAutomator suites (pixel7api33)
+      - name: Seeded UI, UIAutomator and push-to-talk suites (pixel7api33)
         env:
           PASS: seeded
         run: |
           rc=0
           keep() { mkdir -p "instrumented/$1" && cp -r app/build/reports/androidTests/managedDevice app/build/outputs/androidTest-results/managedDevice "instrumented/$1/" 2>/dev/null; true; }
-          for pkg in ui uiauto; do
+          for pkg in ui uiauto ptt; do
             ./gradlew :app:pixel7api33DebugAndroidTest -PseedDemo=true \
               -Pandroid.testInstrumentationRunnerArguments.package=app.getknit.knit.$pkg \
               -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \

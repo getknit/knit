@@ -149,7 +149,7 @@ had happened.
 
 `app/src/androidTest/` is reviewed by the same `unit-test-reviewer` persona, against the shapes and rules above and
 the five below (I1–I5), which a JVM test never meets. CI runs it on headless aosp-atd emulators (the advisory "Instrumented
-tests" job): one Gradle call per package, `ui` and `uiauto` from a seeded build, `data`, `moderation`, `notifications`
+tests" job): one Gradle call per package, `ui`, `uiauto` and `ptt` from a seeded build, `data`, `moderation`, `notifications`
 and `text` from an unseeded one, `a11y` seeded on API 34. `blepair` needs a second phone and never runs there.
 `transfer` (`DirectGroupProbeTest` and `DirectGroupBackgroundProbeTest`, ADR 2026-11.8zm5) needs a phone's Wi-Fi Direct, which no emulator has: it runs only
 on Device Farm phones, from an unseeded build, as the package `app.getknit.knit.transfer`, and skips in a seeded one,
@@ -230,13 +230,22 @@ device from a known signal and checks what comes out against it:
   and WebRTC's canceller would take it out. It is what a WebRTC bump owes before a phone trial. Which key exchange DTLS
   chose is not in libwebrtc's stats, so post-quantum against classical still needs a capture, and a peer on another
   WebRTC version still needs two devices.
+- `ptt.PttServiceInstrumentedTest`: the armed push-to-talk button (GitHub #71) in the app's own graph, pressed through
+  `BridgedPttButtonLink` with no button there: a held press leaves a voice note of its length in the pinned chat; a
+  disarm from the notification, a forgotten button and a chat's recorder each drop it and free the microphone; fast
+  switching off and on ends armed; and the lock screen's notification names nothing. Its negatives go through a disarm
+  first, which joins the session's lock, so no note can still be on its way. It can't show a press in the background:
+  Android gives an instrumented app the microphone it may refuse a real one, so that stays a trial over adb.
+  `ptt.PttArmPermissionInstrumentedTest` has the refusals, and needs the orchestrator's clear to begin ungranted;
+  `ptt.PttCueInstrumentedTest` plays the start cue on the alarm stream, waits a sound out and cuts one cue off with the next.
 - `ui.camera.PhotoCaptureInstrumentedTest` and `ui.scan.QrScanInstrumentedTest`: CameraX capture through the photo
   screen's `jpegBytes`, and analysis frames through the scanner's `scan`, both `internal` for this, with a code drawn
   into a frame laid out as the camera's are. The emulator's analysis frames carry no row padding, so that case means
   something only on a phone.
 
-None needs the seed or a clean slate, so they run in whichever pass takes their package: CI's unseeded pass for `data`,
-its seeded pass for `ui`, and every package FTL and Device Farm take (`notPackage app.getknit.knit.uiauto`), which is
+Only `PttServiceInstrumentedTest` needs the seed (its pinned chat), and only `PttArmPermissionInstrumentedTest` a clean
+slate, of grants, which the orchestrator gives it in either build. The rest run in whichever pass takes their package:
+CI's unseeded pass for `data`, its seeded pass for `ui`, and every package FTL and Device Farm take (`notPackage app.getknit.knit.uiauto`), which is
 where they meet real phones' codecs. The microphone and camera suites grant their permission with `GrantPermissionRule`
 and fail, never skip, on a device without the hardware (I5): the managed emulators have audio in and an emulated back
 camera. A chat's file bubble draws no preview, so `PdfRenderer` has nothing to test.
