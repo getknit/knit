@@ -5,6 +5,7 @@ import androidx.room3.useWriterConnection
 import androidx.room3.withWriteTransaction
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.mesh.MeshMetrics
+import app.getknit.knit.mesh.PresenceKeyEngine
 import app.getknit.knit.mesh.bluetooth.TagSchedule
 import app.getknit.knit.mesh.crypto.PresenceKeyPolicy
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -30,6 +32,7 @@ import kotlin.concurrent.thread
  * inside an enclosing transaction, and marks only the current key: a generation a fresh pair demoted, the next key or a
  * gone one throws, so nothing airs under it. The JVM runs the framework SQLite in memory, not SQLCipher in WAL: what it
  * pins is the order and the checks; the device count (`presenceMarksDurable` against `presenceMarkWrites`) is the rest.
+ * Beside it, a restore's link-owed resets over the same SQL.
  */
 class PresenceKeyRepositoryTest : RoomDbTest() {
     private val repo by lazy { PresenceKeyRepository(db) }
@@ -151,6 +154,43 @@ class PresenceKeyRepositoryTest : RoomDbTest() {
                 assertNotEquals("the era alone moves it too", newEra, nextTick())
                 watcher.cancel()
             }
+        }
+
+    @Test
+    fun aRestoreStartsTheOwedResetsAfreshWithNoneSealed() =
+        runTest {
+            repo.setLinkOwedResets(setOf("alice", "bob"), now = 10)
+            repo.recordLinkOwedReset("bob", PresenceKeyEngine.KeptReset(byteArrayOf(1, 2), rootTag = 7L))
+
+            repo.setLinkOwedResets(setOf("bob", "carol"), now = 20)
+
+            assertEquals("alice's is gone, and bob's old seal with it", mapOf("bob" to null, "carol" to null), repo.linkOwedResets())
+        }
+
+    @Test
+    fun aSealedResetIsKeptForThePeerItIsForAndNeverBringsBackOneNoLongerOwed() =
+        runTest {
+            repo.setLinkOwedResets(setOf("alice", "bob"), now = 10)
+            val kept = PresenceKeyEngine.KeptReset(byteArrayOf(1, 2), rootTag = 7L)
+
+            repo.recordLinkOwedReset("alice", kept)
+            repo.recordLinkOwedReset("carol", kept)
+
+            val owed = repo.linkOwedResets()
+            assertEquals("carol was owed none", setOf("alice", "bob"), owed.keys)
+            assertArrayEquals(byteArrayOf(1, 2), owed.getValue("alice")?.wire)
+            assertEquals(7L, owed.getValue("alice")?.rootTag)
+            assertNull(owed.getValue("bob"))
+        }
+
+    @Test
+    fun aDroppedResetLeavesTheOthersOwed() =
+        runTest {
+            repo.setLinkOwedResets(setOf("alice", "bob"), now = 10)
+
+            repo.dropLinkOwedReset("alice")
+
+            assertEquals(setOf("bob"), repo.linkOwedResets().keys)
         }
 
     private fun held(generation: Long) = PresenceKeyPolicy.Held(generation, ByteArray(32) { generation.toByte() }, rootTag = 1L)

@@ -19,6 +19,8 @@ import io.mockk.mockk
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -55,6 +57,116 @@ class RepositoryChangesTest : RoomDbTest() {
                 ),
                 seen,
             )
+        }
+
+    private val edit =
+        MessageRepository.EditWrite(
+            messageId = "m1",
+            senderId = PEER,
+            body = "see you at six",
+            styles = "styles",
+            mentions = "[\"mention\"]",
+            bodyLang = "en",
+            authorReads = "en,es",
+            editSeq = 1,
+            editSentAt = 5_000L,
+            editedAt = 4_000L,
+            editId = "e1",
+        )
+
+    @Test
+    fun aReceivedEditWritesEachValueToItsColumnAndReportsItsRowOnlyWhenItWins() =
+        runTest {
+            messages.save(msg("m1"))
+            seen.clear()
+            assertTrue(messages.applyEdit(edit, MessageEntity.MODERATION_TEXT_FLAGGED, PEER))
+            assertEquals(
+                msg("m1").copy(
+                    body = "see you at six",
+                    styles = "styles",
+                    mentions = "[\"mention\"]",
+                    bodyLang = "en",
+                    authorReads = "en,es",
+                    moderation = MessageEntity.MODERATION_TEXT_FLAGGED,
+                    editSeq = 1,
+                    editSentAt = 5_000L,
+                    editedAt = 4_000L,
+                    editId = "e1",
+                ),
+                messages.find("m1"),
+            )
+            assertEquals(listOf(DataChange.Message("m1", PEER)), seen)
+
+            seen.clear()
+            assertFalse("the same edit again", messages.applyEdit(edit, MessageEntity.MODERATION_NONE, PEER))
+            assertEquals("an edit that lost says nothing", emptyList<DataChange>(), seen)
+        }
+
+    @Test
+    fun ourOwnEditWritesEachValueToItsColumnAndReportsItsRowOnlyWhenItIsNext() =
+        runTest {
+            messages.save(msg("m1", sender = "me"))
+            seen.clear()
+            val own = edit.copy(senderId = "me")
+            assertTrue(messages.applyOwnEdit(own, draftTranslatedFrom = "fr", conversationId = PEER))
+            assertEquals(
+                msg("m1", sender = "me").copy(
+                    body = "see you at six",
+                    styles = "styles",
+                    mentions = "[\"mention\"]",
+                    bodyLang = "en",
+                    authorReads = "en,es",
+                    draftTranslatedFrom = "fr",
+                    editSeq = 1,
+                    editSentAt = 4_000L, // our clock is both stamps of our own edit
+                    editedAt = 4_000L,
+                    editId = "e1",
+                ),
+                messages.find("m1"),
+            )
+            assertEquals(listOf(DataChange.Message("m1", PEER)), seen)
+
+            seen.clear()
+            val racing = own.copy(body = "see you at seven", editId = "e1b")
+            assertFalse("numbered like the first", messages.applyOwnEdit(racing, draftTranslatedFrom = null, conversationId = PEER))
+            assertEquals("an edit that lost says nothing", emptyList<DataChange>(), seen)
+        }
+
+    @Test
+    fun anUnsentMessageIsRewrittenAndReportedAndOneThatLeftIsNot() =
+        runTest {
+            val unsent = msg("m1", sender = "me").copy(pendingKey = true)
+            messages.save(unsent)
+            seen.clear()
+
+            suspend fun rewrite(body: String) =
+                messages.rewriteUnsent(
+                    unsent,
+                    body = body,
+                    styles = "styles",
+                    mentions = "[\"mention\"]",
+                    bodyLang = "en",
+                    authorReads = "en,es",
+                    draftTranslatedFrom = "fr",
+                )
+            assertTrue(rewrite("see you at six"))
+            val rewritten =
+                unsent.copy(
+                    body = "see you at six",
+                    styles = "styles",
+                    mentions = "[\"mention\"]",
+                    bodyLang = "en",
+                    authorReads = "en,es",
+                    draftTranslatedFrom = "fr",
+                )
+            assertEquals("no edit's mark or number", rewritten, messages.find("m1"))
+            assertEquals(listOf(DataChange.Message("m1", PEER)), seen)
+
+            messages.clearPending("m1")
+            seen.clear()
+            assertFalse(rewrite("see you at seven"))
+            assertEquals("see you at six", messages.find("m1")?.body)
+            assertEquals(emptyList<DataChange>(), seen)
         }
 
     @Test
