@@ -71,6 +71,7 @@ import app.getknit.knit.ui.chat.arrivalText
 import app.getknit.knit.ui.chat.attachmentWaitHint
 import app.getknit.knit.ui.chat.attachmentWaitTitle
 import app.getknit.knit.ui.chat.stopped
+import app.getknit.knit.ui.components.longPressOverTaps
 import app.getknit.knit.ui.preview.KnitPreview
 import app.getknit.knit.ui.theme.KnitMotion
 import java.util.Locale
@@ -242,7 +243,10 @@ fun VoiceNoteBubble(
     }
     Column(modifier = modifier.width(BUBBLE_WIDTH), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         VoiceNoteRow(label, shown, progress, playing, accent, peaks, onToggle, onSeek, onLongClick)
-        VoiceTranscript(transcript, onTranscribe)
+        // Its Transcribe button takes the press too.
+        Column(Modifier.longPressOverTaps(onLongClick), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            VoiceTranscript(transcript, onTranscribe)
+        }
     }
 }
 

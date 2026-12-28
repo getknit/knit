@@ -288,6 +288,7 @@ import app.getknit.knit.ui.components.MuteChoices
 import app.getknit.knit.ui.components.PeerNameText
 import app.getknit.knit.ui.components.PermissionDeniedDialog
 import app.getknit.knit.ui.components.RoomAvatar
+import app.getknit.knit.ui.components.longPressOverTaps
 import app.getknit.knit.ui.components.noAutofillMenu
 import app.getknit.knit.ui.components.peerBadge
 import app.getknit.knit.ui.components.skeletonBlockColor
@@ -3416,13 +3417,14 @@ private fun ColumnScope.NotRelayedMarker(
     // In a commons nothing else carries the attachment, so the marker says it was not uploaded at all.
     commons: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     Row(
         modifier =
             Modifier
                 .align(Alignment.End)
                 .clip(RoundedCornerShape(4.dp))
-                .clickable(onClick = onClick, role = Role.Button)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick, role = Role.Button)
                 .padding(horizontal = 2.dp, vertical = 1.dp)
                 .testTag("chat_relay_marker"),
         verticalAlignment = Alignment.CenterVertically,
@@ -3764,7 +3766,7 @@ internal fun MessageBubble(
                                         .padding(6.dp)
                                 } else {
                                     Modifier
-                                },
+                                }.longPressOverTaps { showPicker = true },
                             ) {
                                 QuotedMessage(
                                     quote = quote,
@@ -4058,7 +4060,11 @@ internal fun MessageBubble(
                                             text = stringResource(R.string.translate_hidden),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.clickable { translationRevealed = true },
+                                            modifier =
+                                                Modifier.longPressOverTaps { showPicker = true }.clickable {
+                                                    translationRevealed =
+                                                        true
+                                                },
                                         )
                                     } else {
                                         // The card above draws the position, as it does for the original: not the token too.
@@ -4073,6 +4079,7 @@ internal fun MessageBubble(
                                                     onLinkClick = { url -> openUrl(context, url) },
                                                 ),
                                             style = plainBody,
+                                            modifier = Modifier.longPressOverTaps { showPicker = true },
                                         )
                                     }
                                 } else {
@@ -4094,6 +4101,8 @@ internal fun MessageBubble(
                                                 codeBackground = LocalContentColor.current.copy(alpha = CODE_WASH_ALPHA),
                                             ),
                                         style = bodyStyle,
+                                        // A link takes the press for itself, and a long one can fill the bubble.
+                                        modifier = Modifier.longPressOverTaps { showPicker = true },
                                     )
                                 }
                                 when {
@@ -4102,6 +4111,7 @@ internal fun MessageBubble(
                                             from = translated.from,
                                             showingOriginal = showingOriginal,
                                             onToggle = { showingOriginal = !showingOriginal },
+                                            modifier = Modifier.longPressOverTaps { showPicker = true },
                                             onNotThisLanguage =
                                                 if (translated.guessed) {
                                                     { onTranslateNotLanguage(row, translated.from) }
@@ -4116,6 +4126,7 @@ internal fun MessageBubble(
                                             shown = translation,
                                             onDownload = { direction -> onDownloadTranslateModel(row, direction) },
                                             onDismiss = { onDismissTranslation(row.id) },
+                                            modifier = Modifier.longPressOverTaps { showPicker = true },
                                         )
                                     }
                                 }
@@ -4125,7 +4136,11 @@ internal fun MessageBubble(
                         // visually separate. This says the photo will not take the Internet shortcut; the
                         // tick below still reports whether the message itself got there.
                         if (row.attachmentRelay.marksNotRelayed()) {
-                            NotRelayedMarker(commons = relayIsCommons, onClick = { onExplainRelay(row.attachmentRelay) })
+                            NotRelayedMarker(
+                                commons = relayIsCommons,
+                                onClick = { onExplainRelay(row.attachmentRelay) },
+                                onLongClick = { showPicker = true },
+                            )
                         }
                         // Under a picture that meets the bubble's bottom edge the time and tick ride on it instead (ADR 2026-12.k5bq).
                         if (!media.metaOnMedia) {

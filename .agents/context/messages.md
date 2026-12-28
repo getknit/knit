@@ -213,7 +213,9 @@ lines.
   chat's own window so the soft keyboard stays up and the chat does not reflow; a `Popup`, `ModalBottomSheet` or
   `AlertDialog` there is a window of its own and closes the keyboard. The host draws a menu's content apart from the
   bubble, so a value that arrives after it opens (the Translate offer) is read inside the content, never captured: a
-  capture that changes in the frame the layer first composes is lost. Tests: `ChatScreenContentTest` (one root,
+  capture that changes in the frame the layer first composes is lost. Anything tappable inside the bubble takes the
+  press from the bubble's own long press, a link in the text included: give it an `onLongClick`, or where it has no such
+  parameter (a link, a `TextButton`) put `longPressOverTaps` (`ui/components/`) around it, never both. Tests: `ChatScreenContentTest` (one root,
   composer still focused), `MessageBubbleMenuTest` (a late Translate offer).
 - **When touching the per-chat mute — `ChatMute` (`silences`, `personalMention`, `active`, `labelStyle`), `MuteFor`,
   `ChatMutes` / `ChatMuteStore` (the `chat_muted_until` key), `SettingsStore.chatMutes`,

@@ -1,6 +1,12 @@
 package app.getknit.knit.ui.chat
 
+import android.app.Application
+import android.content.Intent
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
@@ -8,13 +14,16 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.ui.theme.KnitTheme
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -46,15 +55,18 @@ class MessageBubbleMenuTest {
 
     private val edited = mutableListOf<String>()
 
+    private val jumpedTo = mutableListOf<String>()
+
     private fun bubble(
         shown: ChatRow = row,
         onEdit: ((ChatRow) -> Unit)? = null,
+        list: Modifier = Modifier,
         offersTranslate: suspend (ChatRow) -> Boolean = { false },
     ) {
         compose.setContent {
             KnitTheme {
                 MessageMenuHost {
-                    LazyColumn {
+                    LazyColumn(list) {
                         item {
                             MessageBubble(
                                 row = shown,
@@ -67,6 +79,7 @@ class MessageBubbleMenuTest {
                                 onDelete = {},
                                 onBlock = {},
                                 onCopy = {},
+                                onQuoteClick = { jumpedTo += it },
                                 onTranslate = { translated += it.id },
                                 offersTranslate = offersTranslate,
                             )
@@ -166,7 +179,73 @@ class MessageBubbleMenuTest {
         compose.onNodeWithTag("chat_bubble_edited", useUnmergedTree = true).assertDoesNotExist()
     }
 
+    // A link is a clickable of its own over the words, so a press on it never reached the bubble's long press.
+    @Test
+    fun aLongPressOnALinkOpensTheMenuAndNotTheLink() {
+        bubble(shown = row.copy(body = LINK))
+
+        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { longClick() }
+
+        compose.onNodeWithTag("chat_message_menu").assertExists()
+        assertNull(openedLink())
+    }
+
+    // A list stopped mid-fling takes the press before anything inside it, as the chat's noTapsUntil does (#418).
+    @Test
+    fun aPressTheListTookFirstOpensNoMenuOverALink() {
+        var taken = 0
+        val takesPresses =
+            Modifier.pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val pressed = awaitPointerEvent(PointerEventPass.Initial).changes.filter { it.pressed && !it.previousPressed }
+                        pressed.forEach { it.consume() }
+                        taken += pressed.size
+                    }
+                }
+            }
+        bubble(shown = row.copy(body = LINK), list = takesPresses)
+
+        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { longClick() }
+        compose.waitForIdle()
+
+        assertEquals(1, taken)
+        compose.onNodeWithTag("chat_message_menu").assertDoesNotExist()
+        assertNull(openedLink())
+    }
+
+    @Test
+    fun aTapOnALinkStillOpensIt() {
+        bubble(shown = row.copy(body = LINK))
+
+        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { click() }
+        compose.waitForIdle()
+
+        assertEquals(LINK, openedLink()?.dataString)
+        compose.onNodeWithTag("chat_message_menu").assertDoesNotExist()
+    }
+
+    @Test
+    fun aLongPressOnAQuoteOpensTheMenuAndATapStillJumps() {
+        val quote = QuoteView(messageId = "q1", author = "Ann", snippet = "earlier", hasAttachment = false, state = QuoteState.Verified)
+        bubble(shown = row.copy(quote = quote))
+
+        compose.onNodeWithTag("chat_quote", useUnmergedTree = true).performTouchInput { click() }
+        compose.waitForIdle()
+        assertEquals(listOf("q1"), jumpedTo)
+
+        compose.onNodeWithTag("chat_quote", useUnmergedTree = true).performTouchInput { longClick() }
+        compose.onNodeWithTag("chat_message_menu").assertExists()
+        assertEquals(listOf("q1"), jumpedTo)
+    }
+
+    private fun openedLink(): Intent? = shadowOf(ApplicationProvider.getApplicationContext<Application>()).nextStartedActivity
+
     private companion object {
         const val AWAIT_MS = 5_000L
+
+        // Long enough to fill the bubble over several lines.
+        const val LINK =
+            "https://example.org/a/very/long/path/that/wraps/over/several/lines/of/the/bubble/and/leaves/no/plain/words/to/press"
     }
 }

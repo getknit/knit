@@ -30,6 +30,8 @@ document:
 - On Android 10 and 11, Knit can't find people over Bluetooth while the phone's Location switch is off. It now
   says so and takes you to the switch. After a restart or a Knit update on Android 11, its notification asks
   you to open Knit so it can search again.
+- Holding down a link, a quoted message or a button inside a message now opens the message's menu. Before, a
+  message that was mostly one long link was hard to react or reply to.
 
 ## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
 

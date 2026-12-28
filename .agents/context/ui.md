@@ -26,6 +26,9 @@ Paths are under `ui/`.
   `RoomAvatar`. A name field: `DisplayNameField`.
 - **Loading:** a skeleton on `skeletonPulseAlpha` (`Skeleton.kt`) for a list; `WaitingIndicator` (`chat/`) for an
   attachment, which goes still after 30 s.
+- **A long press on something that holds a link or a button:** `longPressOverTaps` (`components/`), around the inner
+  thing, which takes the press for itself. Never over a child with an `onLongClick` of its own: both would fire. It
+  tells a press a child took (the main pass) from one a list or a guard around it took first (the initial pass).
 - **Motion:** `KnitMotion` (`theme/Motion.kt`), never a `tween` or a duration at the call site. ADR 047.
 - **An accent drawn as text on a tinted fill:** `readableOn` (`theme/ReadableColor.kt`).
 - **Text that reads left to right everywhere** (an id, a key, a log line): `leftToRight()`.

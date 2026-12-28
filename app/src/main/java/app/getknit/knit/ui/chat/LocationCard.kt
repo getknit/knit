@@ -52,6 +52,7 @@ import app.getknit.knit.location.GeoUri
 import app.getknit.knit.location.LocationFix
 import app.getknit.knit.location.LocationPrecision
 import app.getknit.knit.ui.components.leftToRight
+import app.getknit.knit.ui.components.longPressOverTaps
 import app.getknit.knit.ui.preview.KnitPreview
 import java.util.Date
 
@@ -128,7 +129,7 @@ fun LocationCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onCopy, modifier = Modifier.testTag("chat_location_copy")) {
+            IconButton(onClick = onCopy, modifier = Modifier.longPressOverTaps(onLongClick).testTag("chat_location_copy")) {
                 Icon(
                     Icons.Filled.ContentCopy,
                     contentDescription = stringResource(R.string.chat_location_copy),
