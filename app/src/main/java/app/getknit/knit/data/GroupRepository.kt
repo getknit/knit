@@ -179,12 +179,15 @@ class GroupRepository(
         memberId: String,
         rejoinedAt: Long,
         rekey: Boolean,
+        // False for a rejoin read off a frame `blocked_frames` names (revision 180): the roster moves, no line is
+        // written.
+        notice: Boolean = true,
     ) {
         db.withWriteTransaction {
             if (rekey) groupRatchet.retireSendChains(groupId)
             val clocks = dao.clocksOf(groupId, memberId) ?: GroupMemberClockEntity(groupId, memberId)
             dao.putClocks(clocks.copy(rejoinedAt = rejoinedAt))
-            messages.save(StatusNotices.memberRejoined(groupId, memberId, rejoinedAt))
+            if (notice) messages.save(StatusNotices.memberRejoined(groupId, memberId, rejoinedAt))
         }
         changes.emit(DataChange.Conversation(groupId))
     }

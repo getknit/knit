@@ -145,6 +145,12 @@ class ReactionRepository(
         reactorNodeId: String,
     ): String? = dao.emojiFor(messageId, reactorNodeId)
 
+    /** The `updatedAt` of [reactorNodeId]'s reaction to [messageId], or null if none is held. */
+    suspend fun updatedAt(
+        messageId: String,
+        reactorNodeId: String,
+    ): Long? = dao.find(messageId, reactorNodeId)?.updatedAt
+
     /** Removes all reactions for a deleted message, since the reactions table has no FK cascade. */
     suspend fun deleteForMessage(messageId: String) = dao.deleteForMessage(messageId)
 

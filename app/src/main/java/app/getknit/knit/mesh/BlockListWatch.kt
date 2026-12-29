@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The block list's presentation hooks (ADR 2026-11.nsbf): diffs [blocked] and hands each id that joined it to
@@ -28,6 +29,10 @@ import kotlinx.coroutines.launch
  * person still showing one (`MeshManager.sweepLocalStorage`). An unblock has no such backstop, so it is recorded only
  * once acted on, and the next start's diff runs it again. Presentation only — never custody, relay or a key want (ADR
  * 2026-09.bts9).
+ *
+ * [actingOnBlock] holds an id while its round's hook runs (in memory: a round never outlives its process), and
+ * `InboundPipeline.unblockOwed` reads it ahead of [actedOn]. A change made meanwhile is acted on once the round ends,
+ * as the next value.
  */
 class BlockListWatch(
     private val blocked: Flow<Set<String>>,
@@ -38,6 +43,12 @@ class BlockListWatch(
     private val onFailure: (Exception) -> Unit = {},
 ) {
     private val baselined = MutableStateFlow(false)
+
+    // [actingOnBlock]'s ids: recorded as acted on, their hook not finished.
+    private val acting: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Whether [nodeId]'s round is running now: [actedOn] holds it and its hook has not finished. */
+    fun actingOnBlock(nodeId: String): Boolean = nodeId in acting
 
     /** True once the first value is acted on: a change after it is a diff. What a test awaits before changing the list. */
     val ready: StateFlow<Boolean> = baselined.asStateFlow()
@@ -50,8 +61,16 @@ class BlockListWatch(
                 var acted = now
                 if (before != null) {
                     val joined = now - before
-                    if (joined.isNotEmpty()) runRound(onFailure) { recordActed(before + joined) }
-                    for (id in joined) if (!tried(id, onBlocked)) acted = acted - id
+                    acting += joined
+                    try {
+                        if (joined.isNotEmpty()) runRound(onFailure) { recordActed(before + joined) }
+                        for (id in joined) {
+                            if (!tried(id, onBlocked)) acted = acted - id
+                            acting -= id
+                        }
+                    } finally {
+                        acting -= joined
+                    }
                     for (id in before - now) if (!tried(id, onUnblocked)) acted = acted + id
                 }
                 // The next value diffs against what was acted on, so a failed id is tried again then, as at the next start.

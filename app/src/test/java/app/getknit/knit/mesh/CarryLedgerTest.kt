@@ -171,7 +171,7 @@ class CarryLedgerTest : RoomDbTest() {
 
             // At the cap the row more neighbours carry goes first (§5), and with it its holders.
             assertTrue(repo.store(dm("c", sentAt = 3L), ForwardStore.ORIGIN_RELAY, now = 0L))
-            assertFalse(repo.has("a"))
+            assertFalse(repo.has("a", now = 0L))
             assertEquals(listOf(0, 1, 0), listOf("a", "b", "c").map(carry::spread))
             repo.remove("b")
             assertEquals("a receipt's purge takes them too", 0, carry.spread("b"))
@@ -188,7 +188,7 @@ class CarryLedgerTest : RoomDbTest() {
             // The source makes the older newcomer the one to go: it evicts itself.
             assertFalse(repo.store(dm("back", sentAt = 1L), ForwardStore.ORIGIN_RELAY, now = 0L, source = "p"))
             assertEquals(0, carry.spread("back"))
-            assertTrue(repo.has("held"))
+            assertTrue(repo.has("held", now = 0L))
         }
 
     // --- the memo (§6) ---

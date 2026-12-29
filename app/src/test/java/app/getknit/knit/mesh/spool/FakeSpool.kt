@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap
  * byte-level record vectors are pinned by [SpoolRecordsTest] against `docs/SPOOL_PROTOCOL.md`.
  */
 
+@Suppress("LargeClass") // the daemon's whole record plane, its store kept private to it
 class FakeSpool(
     private val maxPull: Int = 64,
     private val maxFrames: Int = 400,
@@ -71,7 +72,7 @@ class FakeSpool(
     // The spool-wide scope cap the HELLO advertises, and — separately — the count past which a SUB for a
     // scope not yet held is refused `quota` (null = never), the way the daemon's store enforces it.
     private val maxScopes: Int = 64,
-    private val scopeQuota: Int? = null,
+    @Volatile internal var scopeQuota: Int? = null,
     // `retryMs` on a quota refusal, when the spool has an opinion about when to come back.
     private val quotaRetryMs: Long? = null,
     // Overrides the HELLO's `maxRecord` (default `maxBlob + 512`) — small enough and a SUB will not fit.
@@ -107,7 +108,174 @@ class FakeSpool(
     // scope, whatever the tickets (S-7.8-4), never into a commons (S-7.8-3), and is never stored or answered. Null = a
     // spool without sigs, which skips a SIG unanswered.
     private val sig: SpoolSigInfo? = null,
+    // The reference daemon's record bucket and strike window, for `sub` records ([RecordLimits]); null takes every record.
+    private val recordLimits: RecordLimits? = null,
+    // Refuse every `sub` record whole with this code and `retryMs` (a `rate` with no `q`, as the daemon's bucket sends it;
+    // any other code with the record's `q`), subscribing nothing. Null takes them as usual.
+    var refuseSubRecords: Pair<String, Long?>? = null,
+    // What [subTimes] stamps each `sub` record with.
+    private val subClock: () -> Long = { 0L },
+    // A relay's store life, the daemon's `maxTtlMs`: each scope lives by its own TTL clamped to it ([lifeOf]: a commons's
+    // pinned TTL, else the latest SUB's declared one, else this), and a blob or attachment pushed more than that long ago by
+    // [lifeClock] is gone from its scope, as a real store ages it out, and the digest says so; its tombstone lapses one TTL
+    // after the removal. Null keeps every blob and tombstone until a scenario expires it, as before. The life is read at
+    // each record, so a clock jump ages the store at the next one.
+    private val lifeMs: Long? = null,
+    private val lifeClock: () -> Long = { 0L },
 ) : SpoolDialer {
+    /**
+     * knit-spool's per-connection record bucket: [burst] tokens refilled at [perSecond], one per record and, for a `sub`,
+     * one per entry after the first. A record that finds it dry is refused whole `rate` with no `q` and no scope (the daemon
+     * refuses before it decodes); a `sub` entry that does is refused `rate` with every entry after it, scoped. Each refused
+     * record strikes once; [strikes] strikes in [windowMs] close the connection (4003 in the daemon), counted in
+     * [abuseCloses].
+     */
+    class RecordLimits(
+        val perSecond: Double = 50.0,
+        val burst: Double = 200.0,
+        val strikes: Int = 8,
+        val windowMs: Long = 10_000L,
+        val clock: () -> Long,
+        // knit-spool's per-connection push bucket, charged by every `push` and `aput` (`SPOOL_RATE_PUSHES`, default 10/s,
+        // burst 4×): a dry one refuses the record `rate` with its `q`, its scope and the wait, and strikes. Null: no bucket.
+        val pushesPerSecond: Double? = null,
+        val pushBurst: Double = 40.0,
+    )
+
+    /** Pushes and aputs refused `rate` by [RecordLimits]' push bucket, every connection together. */
+    @Volatile
+    var pushRateRefusals = 0
+
+    /** When each `sub` record arrived ([subClock]), in order. */
+    val subTimes: MutableList<Long> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** The entry count of every `sub` record received, in order. */
+    val subRecordSizes: MutableList<Int> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** Scopes (hex) whose every push is refused `quota`, as a store at its scope total refuses a recreate (S-6.2-9). */
+    val pushQuota: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** How many pushes reached this spool per scope (hex), refused ones included. */
+    val pushAttempts = ConcurrentHashMap<String, Int>()
+
+    /** Every PUSH the store refused ([pushRefusal]), as "scope hex/blob id hex:code", in order: for a failure message. */
+    val pushRefusals: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    /** Answers at most this many LISTs per scope, then none (a bound for a test that might list without end). */
+    @Volatile
+    var answersListsUpTo: Int? = null
+
+    /** Keeps no push or `aput`. */
+    @Volatile
+    var keepsNothing = false
+
+    // The anchor each [keepsNothing] answer names: a new one every push.
+    private val keptNothing =
+        java.util.concurrent.atomic
+            .AtomicLong()
+
+    /** Every `aput` is refused with this code (none of the per-chunk ones a client steps over), when set. */
+    @Volatile
+    var refuseAputsWith: String? = null
+
+    /** With [keepsNothing], each push is answered with this error code instead of `ok` (`rate` with a zero wait). */
+    @Volatile
+    var keptRefusal: String? = null
+
+    /** The `aput` of this chunk index is refused with [refuseChunkWith] (`rate` with a zero wait), every time. */
+    @Volatile
+    var refuseChunk: Int? = null
+
+    @Volatile
+    var refuseChunkWith: String = SpoolErrCode.BAD_ID
+
+    /** [refuseChunk] refuses its chunk once, then is cleared. */
+    @Volatile
+    var refuseChunkOnce = false
+
+    /** The next push alone is refused with this code (then cleared); `rate` with a zero wait. */
+    @Volatile
+    var refuseNextPushWith: String? = null
+
+    /**
+     * The next push finds its scope's subscription gone: it is answered `not_subscribed`, and so is every later push into
+     * that scope until a SUB names it again.
+     */
+    @Volatile
+    var unsubscribesNextPush = false
+
+    // The scopes [unsubscribesNextPush] dropped, until a SUB names them again.
+    private val lostSubscriptions: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Each connection's first `aput` is refused `err ticket` with this word, when set. */
+    @Volatile
+    var ticketFirstAputWith: String? = null
+
+    // The connections whose first `aput` [ticketFirstAputWith] answered.
+    internal val firstAputAnswered: MutableSet<Any> = ConcurrentHashMap.newKeySet()
+
+    /** The next `aput` alone is refused with this code (then cleared). */
+    @Volatile
+    var refuseNextAputWith: String? = null
+
+    /** Every socket is dropped once this many `aput`s have been stored (then cleared). */
+    @Volatile
+    var dropSocketsAfterAputs: Int? = null
+
+    private val storedAputs =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+
+    /** Refuses every push and `aput` that carries no stamp with `pow`, whether or not it holds the scope. */
+    @Volatile
+    var demandsStamps = false
+
+    /** Refuses with `pow` every push whose stamp is for another UTC day than this one, when set: the spool's day moved. */
+    @Volatile
+    var stampDay: Long? = null
+
+    /** As [stampDay], for `aput`s alone. */
+    @Volatile
+    var aputStampDay: Long? = null
+
+    /** Holds the `pow` a SUB draws, for the scopes asked: a spool slow to answer that SUB. */
+    val subPow = SubPowHold()
+
+    /** Refuses every `aput` that carries no stamp with `pow`, as [demandsStamps] does, pushes left alone. */
+    @Volatile
+    var aputsDemandStamps = false
+
+    /** Pushes that carried no stamp, by scope hex, refused ones included. */
+    val unstampedPushes = ConcurrentHashMap<String, Int>()
+
+    /** `aput`s that carried no stamp, by scope hex, refused ones included. */
+    val unstampedAputs = ConcurrentHashMap<String, Int>()
+
+    /** How many times each blob id (hex) was pushed here, refused ones included. */
+    val pushesOf = ConcurrentHashMap<String, Int>()
+
+    /** Called with each push's scope hex as it arrives, on the pushing client's own call: where a push ran. */
+    @Volatile
+    var pushSeen: ((String) -> Unit)? = null
+
+    /** Connections closed for striking out ([RecordLimits]). */
+    @Volatile
+    var abuseCloses = 0
+        private set
+
+    /** Records refused `rate` whole by [RecordLimits]' bucket, by record type. */
+    val refusedByType = ConcurrentHashMap<String, Int>()
+
+    /** `sub` entries refused `rate` ([RecordLimits]), a whole record's or a record's tail. */
+    @Volatile
+    var refusedSubEntries = 0
+        private set
+
+    /** `sub` records refused `rate`, whole or in part ([RecordLimits]). */
+    @Volatile
+    var rateRefusedRecords = 0
+        private set
+
     // Settable, so a test can play the operator changing it — a rotated invite reverted, a restart without the
     // room's setting. A HELLO reads it as a connection opens and a DIGEST as it is answered: change it, then
     // [dropSockets], as a daemon restart would.
@@ -130,14 +298,121 @@ class FakeSpool(
         val bytes: Int get() = chunks.values.sumOf { it.size }
     }
 
+    /** One scope's store. Each tombstone set maps an id to when its tombstone lapses (the daemon's `expires_at`), oldest first. */
     private class ScopeState {
         val live = LinkedHashMap<String, ByteArray>()
-        val tombstones = LinkedHashSet<String>()
+        val tombstones = LinkedHashMap<String, Long>()
         val attachments = LinkedHashMap<String, Attachment>()
-        val attachTombstones = LinkedHashSet<String>()
+        val attachTombstones = LinkedHashMap<String, Long>()
     }
 
     private val scopes = ConcurrentHashMap<String, ScopeState>()
+
+    // When each live blob was stored, by "scope hex/blob id hex", while [lifeMs] is set.
+    private val storedAt = ConcurrentHashMap<String, Long>()
+
+    // When each attachment's first chunk was stored, by "scope hex/aid hex", while [lifeMs] is set.
+    private val attachedAt = ConcurrentHashMap<String, Long>()
+
+    /**
+     * The life [scopeHex]'s store keeps a blob, an attachment or a tombstone for, as the daemon applies it: the room's pinned
+     * TTL for a commons, else the latest SUB's declared one (the daemon applies a declaration whether or not this fake echoes
+     * it, [echoesDeclaredBounds]), else [lifeMs]; each clamped to [lifeMs], the daemon's `maxTtlMs`. Null without [lifeMs].
+     */
+    private fun lifeOf(scopeHex: String): Long? =
+        lifeMs?.let { cap -> minOf(cap, roomFor(scopeHex)?.ttlMs ?: declaredBounds[scopeHex]?.ttlMs ?: cap) }
+
+    /** When a tombstone written now in [scopeHex] lapses: one scope life on (the daemon's `now + ttlMs`), never without a life. */
+    private fun tombstoneExpiry(scopeHex: String): Long = lifeOf(scopeHex)?.let { lifeClock() + it } ?: Long.MAX_VALUE
+
+    /** The daemon's `ScopeStore.tombstoneCap`: `max(2 × maxFrames, 1024)` per set, oldest dropped first. */
+    private fun capTombstones(
+        scopeHex: String,
+        tombstones: LinkedHashMap<String, Long>,
+    ) {
+        val cap = maxOf(2 * maxFramesFor(scopeHex), TOMBSTONE_FLOOR)
+        while (tombstones.size > cap) tombstones.remove(tombstones.keys.first())
+    }
+
+    private fun tombstone(
+        scopeHex: String,
+        state: ScopeState,
+        idHex: String,
+    ) {
+        state.tombstones[idHex] = tombstoneExpiry(scopeHex)
+        capTombstones(scopeHex, state.tombstones)
+    }
+
+    private fun attachTombstone(
+        scopeHex: String,
+        state: ScopeState,
+        aidHex: String,
+    ) {
+        state.attachTombstones[aidHex] = tombstoneExpiry(scopeHex)
+        capTombstones(scopeHex, state.attachTombstones)
+    }
+
+    /**
+     * The daemon's `sweepScope`: ages out every blob and attachment that arrived more than its scope's life ago
+     * (`arrivedAt + ttl < now`, [lifeOf]), off the live set and tombstoned (S-6.2-4) so a re-push of the same bytes is
+     * refused `tombstoned` until that tombstone lapses, one life after the removal (`expiresAt < now`); then drops every
+     * lapsed tombstone, a blob's and an attachment's alike. A blob's scope digest is told when its live set moved.
+     */
+    @Synchronized
+    fun ageOut() {
+        if (lifeMs == null) return
+        val now = lifeClock()
+        val touched = LinkedHashSet<String>()
+        lapsed(storedAt, now).forEach { (scopeHex, idHex) ->
+            val state = scopes[scopeHex]
+            if (state?.live?.remove(idHex) != null) {
+                tombstone(scopeHex, state, idHex)
+                touched += scopeHex
+            }
+        }
+        lapsed(attachedAt, now).forEach { (scopeHex, aidHex) ->
+            val state = scopes[scopeHex]
+            if (state?.attachments?.remove(aidHex) != null) attachTombstone(scopeHex, state, aidHex)
+        }
+        scopes.values.forEach { state ->
+            state.tombstones.values.removeIf { it < now }
+            state.attachTombstones.values.removeIf { it < now }
+        }
+        touched.forEach { gossip(SpoolCodec.encode(digestRecord(unhex(it)))) }
+    }
+
+    /**
+     * Takes out of [arrivals] ("scope hex/id hex" → when it arrived) every entry past its scope's life at [now]
+     * (`arrivedAt + ttl < now`), as (scope hex, id hex) pairs.
+     */
+    private fun lapsed(
+        arrivals: ConcurrentHashMap<String, Long>,
+        now: Long,
+    ): List<Pair<String, String>> =
+        arrivals.entries
+            .toList()
+            .mapNotNull { (key, at) ->
+                val (scopeHex, idHex) = key.split('/', limit = 2)
+                val life = lifeOf(scopeHex)
+                (scopeHex to idHex).takeIf { life != null && at + life < now && arrivals.remove(key, at) }
+            }
+
+    /** How many scopes the store holds: what [scopeQuota] caps. */
+    internal val heldScopeCount: Int get() = scopes.size
+
+    /**
+     * The daemon's store rule for a scope it does not hold: past [scopeQuota] it is refused `quota`, whether a SUB or a PUSH
+     * would create it (knit-spool `SpoolServer.handlePush`: a push into an unknown scope meets the new-scope gates, the
+     * stamp's first). A commons exists from the spool's boot, so it is never a new scope. Not modelled: the daemon reclaiming
+     * a bare scope, and `requireSub`'s `not_subscribed` for a push into a scope the socket never SUBbed.
+     */
+    private fun refusesNewScope(scopeHex: String): Boolean =
+        scopeQuota?.let { !scopes.containsKey(scopeHex) && roomFor(scopeHex) == null && scopes.size >= it } == true
+
+    /** From now on the store takes no scope it doesn't already hold: a SUB or a PUSH that would create one is refused `quota`. */
+    fun freezeScopes() {
+        synchronized(this) { scopeQuota = scopes.size }
+    }
 
     // What the latest SUB for each scope declared ([echoesDeclaredBounds]).
     private val declaredBounds = ConcurrentHashMap<String, ScopeBounds>()
@@ -162,6 +437,15 @@ class FakeSpool(
     /** Every blob id a PULL asked for — how a test proves the client stopped re-requesting something. */
     val pulled = mutableListOf<String>()
 
+    /** Every blob id a PULL asked for, beside the tag of the client that asked ([dialerFor]; empty for an untagged dial). */
+    val pulledBy: MutableList<Pair<String, String>> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** How many times the client dialled with [tag] pulled [blobIdHex]. */
+    fun pullsBy(
+        tag: String,
+        blobIdHex: String,
+    ): Int = synchronized(pulledBy) { pulledBy.count { it == tag to blobIdHex } }
+
     /** SUB stamps the spool was handed, by scope hex — lets a test assert PoW actually rode along. */
     val stamps = ConcurrentHashMap<String, PowStamp>()
 
@@ -170,6 +454,11 @@ class FakeSpool(
 
     /** `err pow` answers, by scope hex: the daemon's §6.4 gate on a scope it does not hold. */
     val powRefusals = ConcurrentHashMap<String, Int>()
+
+    /** Holds [scopeHex] from the start, so a SUB into it needs no stamp (§6.4). */
+    fun hold(scopeHex: String) {
+        val _ = scopes.getOrPut(scopeHex) { ScopeState() }
+    }
 
     /** Sheds [scopeHex] as the daemon's store may (S-6.2-8): the next request for it meets the creation gates. */
     fun forget(scopeHex: String) {
@@ -232,9 +521,208 @@ class FakeSpool(
         muted = false
     }
 
-    override suspend fun dial(url: String): SpoolSocket {
+    override suspend fun dial(url: String): SpoolSocket = dialAs(tag = null)
+
+    /**
+     * A dialer whose sockets carry [tag] (a lab node's name), so [holdPushes] can hold what that one client pushes while
+     * every other client, and the same client's pulls, go on as ever.
+     */
+    fun dialerFor(tag: String): SpoolDialer =
+        object : SpoolDialer {
+            override suspend fun dial(url: String): SpoolSocket = dialAs(tag)
+        }
+
+    // The tags whose pushes are held ([holdPushes]), and what they pushed meanwhile, in push order: (tag, scope, blob id hex,
+    // bytes). Guarded by the spool, as every scope write is.
+    private val heldTags = mutableSetOf<String>()
+    private val heldPushes = mutableListOf<HeldPush>()
+
+    private class HeldPush(
+        val tag: String,
+        val scope: ByteArray,
+        val idHex: String,
+        val data: ByteArray,
+    )
+
+    /**
+     * From now on until [releasePushes], what a client dialled through [dialerFor] with [tag] pushes is taken and answered
+     * OK, as a push the relay stored, but neither listed nor fanned out: the relay is that client's dead end, a pipe held
+     * on its way out, while the client's rounds run as usual and it still pulls what others push.
+     */
+    @Synchronized
+    fun holdPushes(tag: String) {
+        heldTags += tag
+    }
+
+    // The (client, scope hex) pairs whose push answers are held ([holdPushReplies]; a null client is an untagged one, a null
+    // scope every scope), and the answers held, by client.
+    private val replyHeld = mutableSetOf<Pair<String?, String?>>()
+    private val heldReplies = mutableListOf<Pair<String?, () -> Unit>>()
+
+    /**
+     * From now on until [releasePushReplies], what a client with [tag] (null: one dialled through the spool itself) pushes into
+     * [scopeHex] (null: any scope) is stored and fanned out as ever, but its OK is not sent: a relay that took the push and
+     * is slow to say so, which holds the client's round behind it.
+     */
+    @Synchronized
+    fun holdPushReplies(
+        tag: String? = null,
+        scopeHex: String? = null,
+    ) {
+        replyHeld += tag to scopeHex
+    }
+
+    /** Ends every [holdPushReplies] for [tag]: every answer it held goes now. */
+    @Synchronized
+    fun releasePushReplies(tag: String? = null) {
+        replyHeld.removeAll { it.first == tag }
+        val due = heldReplies.filter { it.first == tag }
+        heldReplies.removeAll(due.toSet())
+        due.forEach { it.second() }
+    }
+
+    @Synchronized
+    private fun repliesHeld(
+        tag: String?,
+        scopeHex: String,
+    ): Boolean = (tag to null) in replyHeld || (tag to scopeHex) in replyHeld
+
+    /** Ends [holdPushes] for [tag]: everything it held is stored and fanned out now, in push order, and the digests told. */
+    @Synchronized
+    fun releasePushes(tag: String) {
+        if (!heldTags.remove(tag)) return
+        val due = heldPushes.filter { it.tag == tag }
+        heldPushes.removeAll(due.toSet())
+        val touched = LinkedHashMap<String, ByteArray>()
+        for (push in due) {
+            if (admit(push.scope, push.idHex, push.data, from = null, tag = tag)) touched[hex(push.scope)] = push.scope
+        }
+        touched.values.forEach { gossip(SpoolCodec.encode(digestRecord(it))) }
+    }
+
+    // Per client tag, the scopes its pushes are dropped from ([dropPushes]).
+    private val dropInto = ConcurrentHashMap<String, (String) -> Boolean>()
+
+    @Volatile
+    private var ahavesHeld = false
+    private val heldAhaves: MutableList<() -> Unit> = Collections.synchronizedList(mutableListOf())
+
+    /** From now on until [releaseAhaves], an `ahave` is taken and not answered: a client's attachment pass waits on it. */
+    fun holdAhaves() {
+        ahavesHeld = true
+    }
+
+    /** Answers every held `ahave` with what the store holds now, and stops holding. */
+    fun releaseAhaves() {
+        ahavesHeld = false
+        val due = synchronized(heldAhaves) { heldAhaves.toList().also { heldAhaves.clear() } }
+        due.forEach { it() }
+    }
+
+    /** Every push [dropPushes] dropped, as (scope hex, blob id hex), in order. */
+    val dropped: MutableList<Pair<String, String>> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** The bytes of each push [dropPushes] dropped, by blob id hex: what a scenario opens to see which frame it was. */
+    val droppedData: MutableMap<String, ByteArray> = ConcurrentHashMap()
+
+    /**
+     * From now on until [stopDropping], a push from the client dialled with [tag] into a scope [which] answers true for is
+     * answered OK and kept nowhere: that scope never holds the blob, while the client's other scopes take theirs as usual.
+     * The client's later rounds push it again and meet the same answer. Each drop is recorded in [dropped].
+     */
+    fun dropPushes(
+        tag: String,
+        which: (scopeHex: String) -> Boolean,
+    ) {
+        dropInto[tag] = which
+    }
+
+    /** Ends [dropPushes] for [tag]: the next round's pushes land. */
+    fun stopDropping(tag: String) {
+        dropInto.remove(tag)
+    }
+
+    /**
+     * Releases only the held pushes of [tag] that [which] accepts (by scope hex and blob bytes): each is stored and fanned out
+     * now, in push order, and the digests of the scopes it touched are told. The rest stay held, and so does [tag].
+     */
+    @Synchronized
+    fun releasePushes(
+        tag: String,
+        which: (scopeHex: String, data: ByteArray) -> Boolean,
+    ) {
+        if (tag !in heldTags) return
+        val due = heldPushes.filter { it.tag == tag && which(hex(it.scope), it.data) }
+        heldPushes.removeAll(due.toSet())
+        val touched = LinkedHashMap<String, ByteArray>()
+        for (push in due) {
+            if (admit(push.scope, push.idHex, push.data, from = null, tag = tag)) touched[hex(push.scope)] = push.scope
+        }
+        touched.values.forEach { gossip(SpoolCodec.encode(digestRecord(it))) }
+    }
+
+    /** The pushes held for [tag] now, as (scope hex, blob bytes), in push order: what a selective release would pick from. */
+    @Synchronized
+    fun heldPushesOf(tag: String): List<Pair<String, ByteArray>> = heldPushes.filter { it.tag == tag }.map { hex(it.scope) to it.data }
+
+    /** Whether [tag]'s pushes are held now. */
+    @Synchronized
+    fun holdsPushesOf(tag: String): Boolean = tag in heldTags
+
+    /**
+     * Stores one pushed blob in [scope] and fans it out to every other subscriber: the push path's common half, which a
+     * held push takes at its release. [from] is the pushing socket, [tag] the held client's, each left out of the fan-out.
+     * True when the blob was new here.
+     */
+    private fun admit(
+        scope: ByteArray,
+        idHex: String,
+        data: ByteArray,
+        from: FakeSocket?,
+        tag: String?,
+    ): Boolean = admitLive(scope, idHex, data).also { fresh -> if (fresh) fanOut(scope, idHex, data, from, tag) }
+
+    /** Stores one pushed blob in [scope]'s live set, evicting past the cap: true when it was new here. */
+    private fun admitLive(
+        scope: ByteArray,
+        idHex: String,
+        data: ByteArray,
+    ): Boolean {
+        val scopeHex = hex(scope)
+        val state = scopes.getOrPut(scopeHex) { ScopeState() }
+        if (idHex in state.tombstones) return false
+        val fresh = state.live.put(idHex, data) == null
+        if (fresh && lifeMs != null) storedAt["$scopeHex/$idHex"] = lifeClock()
+        if (fresh) {
+            pushed.add(idHex)
+            pushedInto.add(scopeHex to idHex)
+            pushedData[idHex] = data
+        }
+        while (state.live.size > maxFramesFor(scopeHex)) {
+            val eldest = state.live.keys.first()
+            state.live.remove(eldest)
+            storedAt.remove("$scopeHex/$eldest")
+            tombstone(scopeHex, state, eldest)
+        }
+        return fresh
+    }
+
+    /** Live fan-out to every *other* subscriber: not [from], the pushing socket, and not [tag]'s, a held client's own. */
+    private fun fanOut(
+        scope: ByteArray,
+        idHex: String,
+        data: ByteArray,
+        from: FakeSocket?,
+        tag: String?,
+    ) {
+        synchronized(sockets) { sockets.toList() }
+            .filterNot { it === from || (tag != null && it.tag == tag) }
+            .forEach { it.deliverEvent(scope, idHex, data) }
+    }
+
+    private fun dialAs(tag: String?): SpoolSocket {
         if (blackholed) return BlackHoleSocket()
-        val socket = FakeSocket()
+        val socket = FakeSocket(tag)
         synchronized(sockets) { sockets.add(socket) }
         val listed = rooms
         socket.emit(
@@ -315,7 +803,8 @@ class FakeSpool(
     ) {
         val state = scopes[scopeHex] ?: return
         state.live.remove(blobIdHex)
-        state.tombstones.add(blobIdHex)
+        storedAt.remove("$scopeHex/$blobIdHex")
+        tombstone(scopeHex, state, blobIdHex)
         gossip(SpoolCodec.encode(digestRecord(unhex(scopeHex))))
     }
 
@@ -518,6 +1007,9 @@ class FakeSpool(
     /** Every APUT this spool was sent, stored or refused, as "aidHex:index" — proves a client never tried. */
     val aputs: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
+    /** Every `aput` this spool was sent, as (scope hex, `aid:idx`), in order: which scope a chunk went into. */
+    val aputsInto: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
+
     /**
      * Refuses `size` to every `aput` whose `total` is over this many chunks, under the files gate, whatever this
      * connection's ticket says — the spool reading an `am` the client did not see (a chunk of the same `aid` charged on
@@ -609,7 +1101,9 @@ class FakeSpool(
         }
     }
 
-    private inner class FakeSocket : SpoolSocket {
+    private inner class FakeSocket(
+        val tag: String? = null,
+    ) : SpoolSocket {
         private val channel = Channel<ByteArray>(Channel.UNLIMITED)
         private val subscribed = mutableSetOf<String>()
 
@@ -670,12 +1164,18 @@ class FakeSpool(
         // lab drives two real nodes at it from Dispatchers.Default. Nothing in here suspends.
         private fun handle(bytes: ByteArray) =
             synchronized(this@FakeSpool) {
+                ageOut()
                 handleLocked(bytes)
             }
 
         @Suppress("CyclomaticComplexMethod") // a flat dispatch over the record registry
         private fun handleLocked(bytes: ByteArray) {
-            when (SpoolCodec.peekType(bytes)) {
+            val type = SpoolCodec.peekType(bytes)
+            // [RecordLimits]' bucket takes every record but the HELLO; a `sub` is charged per entry in [admitted].
+            val limits = recordLimits
+            val charged = type != SpoolRecordType.HELLO && type != SpoolRecordType.SUB
+            if (limits != null && charged && !recordAdmitted(limits, type)) return
+            when (type) {
                 SpoolRecordType.HELLO -> {}
 
                 // the client's answer; nothing to do
@@ -727,24 +1227,131 @@ class FakeSpool(
             }
         }
 
+        // [RecordLimits]' bucket and strike times for this connection.
+        private var tokens = recordLimits?.burst ?: 0.0
+        private var refilledAt = recordLimits?.clock?.invoke() ?: 0L
+
+        // [RecordLimits]' push bucket for this connection.
+        private var pushTokens = recordLimits?.pushBurst ?: 0.0
+        private var pushRefilledAt = recordLimits?.clock?.invoke() ?: 0L
+
+        /** Whether a push or aput may be stored: a token from the push bucket, or a `rate` refusal of it, and a strike. */
+        private fun pushAdmitted(
+            q: Long,
+            scope: ByteArray,
+        ): Boolean {
+            val limits = recordLimits ?: return true
+            val rate = limits.pushesPerSecond ?: return true
+            val now = limits.clock()
+            pushTokens = (pushTokens + (now - pushRefilledAt) * rate / 1_000.0).coerceAtMost(limits.pushBurst)
+            pushRefilledAt = now
+            if (pushTokens >= 1.0) {
+                pushTokens -= 1.0
+                return true
+            }
+            pushRateRefusals++
+            val wait = ((1.0 - pushTokens) * 1_000.0 / rate).toLong() + 1
+            emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.RATE, q = q, scope = scope, retryMs = wait)))
+            strike(limits)
+            return false
+        }
+
+        // knit-spool's `StrikeWindow`: a fixed window from its first strike, reset only once more than [RecordLimits.windowMs]
+        // has passed since (inclusive at the edge), and its count.
+        private var strikeWindowStart = Long.MIN_VALUE
+        private var strikeCount = 0
+
+        /** One token from [RecordLimits]' bucket: 0 when taken, else the wait until one would be. */
+        private fun token(limits: RecordLimits): Long {
+            val now = limits.clock()
+            tokens = (tokens + (now - refilledAt) * limits.perSecond / 1_000.0).coerceAtMost(limits.burst)
+            refilledAt = now
+            if (tokens >= 1.0) {
+                tokens -= 1.0
+                return 0L
+            }
+            return ((1.0 - tokens) * 1_000.0 / limits.perSecond).toLong() + 1
+        }
+
+        /**
+         * Whether a record may be handled: one token from the bucket. A dry bucket refuses it `rate` before decoding, so with
+         * no `q` and no scope, as the daemon does, and strikes.
+         */
+        private fun recordAdmitted(
+            limits: RecordLimits,
+            type: String?,
+        ): Boolean {
+            val wait = token(limits)
+            if (wait == 0L) return true
+            refusedByType.merge(type.orEmpty(), 1, Int::plus)
+            emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.RATE, retryMs = wait)))
+            strike(limits)
+            return false
+        }
+
+        /** One strike; true when it closed the connection. */
+        private fun strike(limits: RecordLimits): Boolean {
+            rateRefusedRecords++
+            val now = limits.clock()
+            if (strikeWindowStart == Long.MIN_VALUE || now - strikeWindowStart > limits.windowMs) {
+                strikeWindowStart = now
+                strikeCount = 0
+            }
+            strikeCount++
+            if (strikeCount < limits.strikes) return false
+            abuseCloses++
+            close(4003, "rate abuse")
+            return true
+        }
+
+        /** The entries of [sub] the record bucket lets through, refusing the rest as the daemon does. */
+        private fun admitted(sub: SpoolSub): List<ScopeSub> {
+            val limits = recordLimits ?: return sub.subs
+            if (!recordAdmitted(limits, SpoolRecordType.SUB)) {
+                refusedSubEntries += sub.subs.size
+                return emptyList()
+            }
+            for (index in 1 until sub.subs.size) {
+                val entryWait = token(limits)
+                if (entryWait > 0) {
+                    refusedSubEntries += sub.subs.size - index
+                    sub.subs.subList(index, sub.subs.size).forEach {
+                        val err =
+                            SpoolErr(t = SpoolRecordType.ERR, q = sub.q, code = SpoolErrCode.RATE, scope = it.scope, retryMs = entryWait)
+                        emit(SpoolCodec.encode(err))
+                    }
+                    if (strike(limits)) return emptyList()
+                    return sub.subs.subList(0, index)
+                }
+            }
+            return sub.subs
+        }
+
         private fun onSub(sub: SpoolSub) {
-            sub.subs.forEach { entry ->
+            subRecordSizes += sub.subs.size
+            subTimes += subClock()
+            refuseSubRecords?.let { (code, retryMs) ->
+                val q = if (code == SpoolErrCode.RATE) null else sub.q
+                emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = code, q = q, retryMs = retryMs)))
+                return
+            }
+            admitted(sub).forEach { entry ->
                 val scopeHex = hex(entry.scope)
                 subAttempts.merge(scopeHex, 1, Int::plus)
-                // The daemon's store rule: a scope it does not yet hold, past the cap, is refused `quota`
+                subStamped.add(scopeHex to (entry.pow != null))
+                if (powRefused(entry.scope, entry.pow)) {
+                    val err = SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.POW, scope = entry.scope))
+                    if (!subPow.held(scopeHex, err, ::emit)) emit(err)
+                    return@forEach
+                }
+                // The daemon's store rule, after the stamp's: a scope it does not yet hold, past the cap, is refused `quota`
                 // with the SUB's `q` and the scope — the un-correlated, scoped `err` of §7.2.
-                val quota = scopeQuota
-                if (quota != null && !scopes.containsKey(scopeHex) && scopes.size >= quota) {
+                if (refusesNewScope(scopeHex)) {
                     emit(
                         SpoolCodec.encode(
                             SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.QUOTA, scope = entry.scope, retryMs = quotaRetryMs),
                         ),
                     )
-                    return@forEach
-                }
-                subStamped.add(scopeHex to (entry.pow != null))
-                if (powRefused(entry.scope, entry.pow)) {
-                    emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.POW, scope = entry.scope)))
                     return@forEach
                 }
                 entry.pow?.let { stamps[scopeHex] = it }
@@ -764,16 +1371,20 @@ class FakeSpool(
             val scopeHex = hex(scope)
             subscribed.add(scopeHex)
             subscribedScopes.add(scopeHex)
+            lostSubscriptions.remove(scopeHex)
             val _ = scopes.getOrPut(scopeHex) { ScopeState() }
             emit(SpoolCodec.encode(digestFor(scope)))
         }
 
         private fun onList(list: SpoolList) {
             val scopeHex = hex(list.scope)
-            listCounts.merge(scopeHex, 1, Int::plus)
+            val listed = listCounts.merge(scopeHex, 1, Int::plus) ?: 0
+            // Past [answersListsUpTo] a LIST goes unanswered: a client that lists without end then waits on its request
+            // timeout instead of spinning a virtual-time test forever.
+            if (answersListsUpTo?.let { listed > it } == true) return
             val state = scopes[scopeHex] ?: ScopeState()
             val live = state.live.keys.map(::unhex)
-            val tombstones = state.tombstones.map(::unhex)
+            val tombstones = state.tombstones.keys.map(::unhex)
             if (scopeHex in heldListScopes) {
                 parkedLists.add(HeldList(this, list, live, tombstones))
                 return
@@ -813,6 +1424,7 @@ class FakeSpool(
             // the blobs nor `missing`, so a client that overshoots must re-pull the remainder.
             pull.blobIds.take(maxPull).forEach { id ->
                 pulled.add(hex(id))
+                pulledBy.add(tag.orEmpty() to hex(id))
                 val data = state.live[hex(id)]
                 if (data == null) {
                     missing.add(id)
@@ -823,43 +1435,99 @@ class FakeSpool(
             emit(SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = pull.q, missing = missing.ifEmpty { null })))
         }
 
+        // [keepsNothing]: true when [push] was answered, `ok` or [keptRefusal], then a digest naming a new anchor, empty.
+        private fun answeredKeepingNothing(push: SpoolPush): Boolean {
+            if (!keepsNothing) return false
+            val answer =
+                keptRefusal?.let { code ->
+                    val wait = if (code == SpoolErrCode.RATE) 0L else null
+                    SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = code, q = push.q, scope = push.scope, retryMs = wait))
+                } ?: SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = push.q))
+            emit(answer)
+            val empty = digestRecord(push.scope)
+            val moved = ScopeCrypto.digestBytes(keptNothing.incrementAndGet())
+            emit(SpoolCodec.encode(SpoolDigest(empty.t, empty.scope, moved, 0, empty.full, empty.bounds)))
+            return true
+        }
+
+        // [demandsStamps], [refuseNextPushWith] and [unsubscribesNextPush]: true when [push] was answered with the refusal they ask for.
+        private fun refusedAsTold(
+            push: SpoolPush,
+            scopeHex: String,
+        ): Boolean {
+            if (unsubscribesNextPush) {
+                unsubscribesNextPush = false
+                lostSubscriptions += scopeHex
+            }
+            val forced =
+                SpoolErrCode.POW.takeIf { (demandsStamps && push.pow == null) || staleDay(push.pow, stampDay) }
+                    ?: refuseNextPushWith?.also { refuseNextPushWith = null }
+                    ?: SpoolErrCode.NOT_SUBSCRIBED.takeIf { scopeHex in lostSubscriptions }
+                    ?: return false
+            val wait = if (forced == SpoolErrCode.RATE) 0L else null
+            emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = forced, q = push.q, scope = push.scope, retryMs = wait)))
+            return true
+        }
+
         private fun onPush(push: SpoolPush) {
             val scopeHex = hex(push.scope)
-            if (powRefused(push.scope, push.pow)) {
-                emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.POW, q = push.q, scope = push.scope)))
-                return
-            }
-            val state = scopes.getOrPut(scopeHex) { ScopeState() }
+            pushAttempts.merge(scopeHex, 1, Int::plus)
+            pushesOf.merge(hex(push.blobId), 1, Int::plus)
+            pushSeen?.invoke(scopeHex)
+            if (push.pow == null) unstampedPushes.merge(scopeHex, 1, Int::plus)
+            if (refusedAsTold(push, scopeHex) || answeredKeepingNothing(push) || !pushAdmitted(push.q, push.scope)) return
             val idHex = hex(push.blobId)
-            val refusal =
-                when {
-                    !sha256(push.data).contentEquals(push.blobId) -> SpoolErrCode.BAD_ID
-                    push.data.size > maxBlob -> SpoolErrCode.TOO_LARGE
-                    idHex in state.tombstones -> SpoolErrCode.TOMBSTONED
-                    else -> null
-                }
+            val refusal = pushRefusal(push, scopeHex, idHex)
             if (refusal != null) {
+                pushRefusals.add("$scopeHex/$idHex:$refusal")
                 emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = refusal, q = push.q, scope = push.scope)))
                 return
             }
-            val fresh = state.live.put(idHex, push.data) == null
-            if (fresh) {
-                pushed.add(idHex)
-                pushedInto.add(scopeHex to idHex)
-                pushedData[idHex] = push.data
+            // A dropped scope's push, or a held client's, is answered and kept from the scope ([dropPushes], [holdPushes]).
+            if (keptAside(push, scopeHex, idHex)) {
+                emit(SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = push.q)))
+                return
             }
-            while (state.live.size > maxFramesFor(scopeHex)) {
-                val eldest = state.live.keys.first()
-                state.live.remove(eldest)
-                state.tombstones.add(eldest)
+            val fresh = admitLive(push.scope, idHex, push.data)
+            val ok = SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = push.q))
+            if (repliesHeld(tag, scopeHex)) heldReplies += tag to { emit(ok) } else emit(ok)
+            if (fresh) fanOut(push.scope, idHex, push.data, from = this, tag = null)
+        }
+
+        /** Why the spool refuses [push]: a refused scope ([pushQuota]) or stamp, a bad id, too large, tombstoned; or null. */
+        private fun pushRefusal(
+            push: SpoolPush,
+            scopeHex: String,
+            idHex: String,
+        ): String? =
+            when {
+                scopeHex in pushQuota -> SpoolErrCode.QUOTA
+                powRefused(push.scope, push.pow) -> SpoolErrCode.POW
+                refusesNewScope(scopeHex) -> SpoolErrCode.QUOTA
+                !sha256(push.data).contentEquals(push.blobId) -> SpoolErrCode.BAD_ID
+                push.data.size > maxBlob -> SpoolErrCode.TOO_LARGE
+                idHex in scopes.getOrPut(scopeHex) { ScopeState() }.tombstones -> SpoolErrCode.TOMBSTONED
+                else -> null
             }
-            emit(SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = push.q)))
-            // Live fan-out to every *other* subscriber; a duplicate push never re-fans.
-            if (fresh) {
-                synchronized(sockets) { sockets.toList() }
-                    .filterNot { it === this }
-                    .forEach { it.deliverEvent(push.scope, idHex, push.data) }
+
+        /**
+         * Whether [push] is taken and answered but kept from its scope: a dropped scope's ([dropPushes]) is kept nowhere, a
+         * held client's ([holdPushes]) until its release.
+         */
+        private fun keptAside(
+            push: SpoolPush,
+            scopeHex: String,
+            idHex: String,
+        ): Boolean {
+            if (tag == null) return false
+            if (dropInto[tag]?.invoke(scopeHex) == true) {
+                dropped += scopeHex to idHex
+                droppedData[idHex] = push.data
+                return true
             }
+            if (tag !in heldTags) return false
+            if (heldPushes.none { it.tag == tag && it.idHex == idHex }) heldPushes += HeldPush(tag, push.scope, idHex, push.data)
+            return true
         }
 
         private fun onEnt(record: SpoolEnt) {
@@ -973,6 +1641,18 @@ class FakeSpool(
             val aidHex = hex(ahave.aid)
             presenceAsks.add(aidHex)
             if (refusesRoomAttachment(ahave.scope, ahave.q)) return
+            // Answered at the release, with what the store holds then ([holdAhaves]).
+            if (ahavesHeld) {
+                heldAhaves += { synchronized(this@FakeSpool) { answerAhave(ahave, aidHex) } }
+                return
+            }
+            answerAhave(ahave, aidHex)
+        }
+
+        private fun answerAhave(
+            ahave: SpoolAhave,
+            aidHex: String,
+        ) {
             val state = scopes.getOrPut(hex(ahave.scope)) { ScopeState() }
             val held = state.attachments[aidHex]
             val dead = aidHex in state.attachTombstones
@@ -1058,7 +1738,19 @@ class FakeSpool(
         @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // one guard per §6.5 rejection reason
         private fun onAput(aput: SpoolAput) {
             aputs.add("${hex(aput.aid)}:${aput.idx}")
+            aputsInto.add(hex(aput.scope) to "${hex(aput.aid)}:${aput.idx}")
+            if (aput.pow == null) unstampedAputs.merge(hex(aput.scope), 1, Int::plus)
             if (refusesRoomAttachment(aput.scope, aput.q)) return
+            aputRefusal(this, aput)?.let { (code, word) ->
+                val wait = if (code == SpoolErrCode.RATE) 0L else null
+                val err = SpoolErr(t = SpoolRecordType.ERR, code = code, q = aput.q, scope = aput.scope, msg = word, retryMs = wait)
+                emit(SpoolCodec.encode(err))
+                return
+            }
+            if (keepsNothing) {
+                emit(SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = aput.q)))
+                return
+            }
             // The daemon's order: `not_subscribed` before the files gate, the gate before PoW and the store.
             if (hex(aput.scope) !in subscribed) {
                 emit(
@@ -1069,6 +1761,7 @@ class FakeSpool(
                 return
             }
             val payer = filesAdmitted(aput) ?: return
+            if (!pushAdmitted(aput.q, aput.scope)) return
             if (powRefused(aput.scope, aput.pow)) {
                 emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = SpoolErrCode.POW, q = aput.q, scope = aput.scope)))
                 return
@@ -1097,7 +1790,11 @@ class FakeSpool(
                 emit(SpoolCodec.encode(SpoolErr(t = SpoolRecordType.ERR, code = refusal, q = aput.q, scope = aput.scope)))
                 return
             }
-            val held = state.attachments.getOrPut(aidHex) { Attachment(aput.total, state.attachments.size) }
+            val held =
+                state.attachments.getOrPut(aidHex) {
+                    if (lifeMs != null) attachedAt["${hex(aput.scope)}/$aidHex"] = lifeClock()
+                    Attachment(aput.total, state.attachments.size)
+                }
             val fresh = held.chunks.put(aput.idx, aput.data) == null
             if (fresh) chunksPut.add("$aidHex:${aput.idx}")
             held.cids[aput.idx] = cidHex
@@ -1113,11 +1810,18 @@ class FakeSpool(
                     return
                 }
                 state.attachments.remove(victim.key)
-                state.attachTombstones.add(victim.key)
+                attachedAt.remove("${hex(aput.scope)}/${victim.key}")
+                attachTombstone(hex(aput.scope), state, victim.key)
             }
             // Charged only once held: a duplicate or a refused chunk costs its uploader nothing.
             if (fresh && payer.isNotEmpty()) uploadBudgets.merge(payer, chunkCharge(aput.data.size), Long::plus)
             emit(SpoolCodec.encode(SpoolOk(t = SpoolRecordType.OK, q = aput.q)))
+            dropSocketsAfterAputs?.let { n ->
+                if (storedAputs.incrementAndGet() >= n) {
+                    dropSocketsAfterAputs = null
+                    dropSockets()
+                }
+            }
         }
 
         private fun digestFor(scope: ByteArray): SpoolDigest = digestRecord(scope)
@@ -1164,7 +1868,8 @@ class FakeCustody(
     ): Boolean {
         if (frame.envelope.id in swept) return false
         if (frame.envelope.sentAt + ttlMs < now) return false
-        rows.putIfAbsent(frame.envelope.id, frame)
+        // Keep-first over a live row only: an expired one the sweep has not reached is replaced (#400).
+        rows.compute(frame.envelope.id) { _, held -> held?.takeIf { it.envelope.sentAt + ttlMs >= now } ?: frame }
         return true
     }
 
@@ -1181,7 +1886,14 @@ class FakeCustody(
 
     override suspend fun recipientOf(id: String): String? = rows[id]?.envelope?.recipientId
 
-    override suspend fun has(id: String): Boolean = rows.containsKey(id)
+    // A live row only, as the repository reads it (#400).
+    override suspend fun has(
+        id: String,
+        now: Long,
+    ): Boolean = frame(id, now) != null
+
+    /** Whether any row sits under [id], live or not: the cases' read of what was written, before any sweep. */
+    fun has(id: String): Boolean = rows.containsKey(id)
 
     // The real repository's live-row read: an expired row the sweep has not reclaimed is not held. Not a table read.
     override suspend fun frame(
@@ -1453,8 +2165,64 @@ private fun carried(
 /** How long a black-holed socket stays silent before the fake dialer gives up on it. */
 private const val BLACKHOLE_MS = 500L
 
+// knit-spool's `ScopeStore.TOMBSTONE_FLOOR`: the least a scope's tombstone set holds before its oldest is dropped.
+private const val TOMBSTONE_FLOOR = 1024
+
 /**
  * What a muted spool still handles: the handshake and the SUB (so it reads as connected), and casts and sigs, which
  * are never answered, so a silent spool has nothing to swallow there.
  */
 private val UNSWALLOWED = setOf(SpoolRecordType.HELLO, SpoolRecordType.SUB, SpoolRecordType.CAST, SpoolRecordType.SIG)
+
+/** Sheds [scopeHex] and says so: an empty digest goes out, and the next request for it meets the creation gates. */
+fun FakeSpool.shed(scopeHex: String) {
+    forget(scopeHex)
+    announce(scopeHex)
+    forget(scopeHex)
+}
+
+// The refusal an `aput` on [socket] meets before the store's own checks, as (code, word): the knobs, in this order.
+internal fun FakeSpool.aputRefusal(
+    socket: Any,
+    aput: SpoolAput,
+): Pair<String, String?>? {
+    ticketFirstAputWith?.takeIf { firstAputAnswered.add(socket) }?.let { return SpoolErrCode.TICKET to it }
+    val once = refuseNextAputWith?.also { refuseNextAputWith = null }
+    val chunk = refuseChunkWith.takeIf { aput.idx == refuseChunk }?.also { if (refuseChunkOnce) refuseChunk = null }
+    val asked =
+        SpoolErrCode.POW.takeIf { ((demandsStamps || aputsDemandStamps) && aput.pow == null) || staleDay(aput.pow, aputStampDay) }
+    return (asked ?: refuseAputsWith ?: once ?: chunk)?.let { it to null }
+}
+
+// Whether [pow] is a stamp for another day than [day], when one is set ([FakeSpool.stampDay]).
+internal fun staleDay(
+    pow: PowStamp?,
+    day: Long?,
+): Boolean = pow != null && day != null && pow.d != day
+
+/** [FakeSpool.subPow]: the `pow` answers held back for SUBs into the scopes [hold] named, until [release]. */
+class SubPowHold {
+    private val scopes: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val held = mutableListOf<Pair<(ByteArray) -> Unit, ByteArray>>()
+
+    /** Holds the `pow` a SUB into [scopeHex] draws from now on. */
+    fun hold(scopeHex: String) {
+        scopes += scopeHex
+    }
+
+    /** Sends every `pow` held, and stops holding. */
+    @Synchronized
+    fun release() {
+        scopes.clear()
+        held.forEach { (emit, err) -> emit(err) }
+        held.clear()
+    }
+
+    /** Holds [err], a SUB's `pow` for [scopeHex], to be sent by [emit] at [release]: true when held. */
+    @Synchronized
+    fun held(
+        scopeHex: String,
+        err: ByteArray,
+        emit: (ByteArray) -> Unit,
+    ): Boolean = (scopeHex in scopes).also { if (it) held += emit to err }
+}

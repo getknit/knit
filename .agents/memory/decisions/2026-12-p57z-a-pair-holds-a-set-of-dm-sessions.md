@@ -8,10 +8,13 @@ topics: [crypto, pfs, recovery, wire, interop]
 
 # ADR 2026-12.p57z — a pair holds a set of DM sessions, and adding one never destroys another
 
-Status: Proposed (2026-12-07). Nothing is built, no wire byte moves, and no rule below is law until a model shows it
-holds (see "What must be shown first") and a knit-pair contract carries it to both platforms. It would replace, for
-the pairs that run it, the race, replacement and reset rules of `docs/FORWARD_SECRECY_RATCHET.md` (FSR) §7 and the
-re-root rules of the pqxdh contract. Until it is accepted those stay the law, and fixes to them go on as before.
+Status: Accepted (2026-12-08, the session-set contract's gate 1). Proposed 2026-12-07; the rest of this paragraph is
+the proposal as written then. The amendments below record the contract's revisions from 175 on; gate 1's answers and
+the earlier revisions land with stage 5's amendment. Nothing is built, no wire byte moves, and no rule below is law
+until a model shows it holds (see "What must be shown first") and a knit-pair contract carries it to both platforms.
+It would replace, for the pairs that run it, the race, replacement and reset rules of
+`docs/FORWARD_SECRECY_RATCHET.md` (FSR) §7 and the re-root rules of the pqxdh contract. Until it is accepted those
+stay the law, and fixes to them go on as before.
 
 **What was observed.** Fixing one session-recovery defect keeps surfacing two more. On 2026-12-07 the tracker held
 45 issues labelled `crypto`, and about 27 of them, sorted by title, belong to three families: which root a pair is on
@@ -174,3 +177,201 @@ No guard exists yet. These are the ones the decision waits for and then names:
 4. Is the gate a profile bit alone, or also a bit on the init?
 5. Can a pair with a fielded build be run as a set of two with §7's send rule, so that one engine remains?
 6. Does the group form's seed transport need anything beyond "flush on a declared loss"?
+
+## Amendment 2026-12-17 — a standing declaration is the only send session (contract revision 175)
+
+Draft, built in `4ef2296a1`, `33cdf677d` and `9f15a6e33`. **Decision:** while this phone's declaration stands it
+starts no init but one that replaces it: the 48 h retry, the heuristic past its 6 h floor, the user's on-demand reset
+a minute or more after the mint, or the upgrade of a classical declaration toward a peer in the keep set. A prekey
+move mints nothing. An on-demand reset inside that minute folds into the standing as one ctl-1 frame under the
+declared session (the maintainer, 2026-12-18), and a seal reads the peer's prekeys under the ratchet lock. **Why:**
+two declarations from one standing, meeting a crossing one, settled by id order, and the pair could stay split past
+the 48 h retry. Measured on both ports' soaks and models, with the fold's window chosen from four variants. Kept true
+by `RatchetSessionsStandingTest`, `SessionSetLossTest`, `StandingDeclarationLabTest` and `RatchetSoakSetTest`.
+
+## Amendment 2026-12-17 — a lost database key applies the answered-init record (contract revision 176)
+
+Draft, Android only. **Decision:** after a lost database key, the inits this phone answered within 48 h before the
+loss are marked at the first start, before the transport, as a restore marks them (`DatabaseLossMark`,
+`MeshManager.markLostKeyIfPending`, `LostDatabaseKey.marks`). **Why:** without the marks, a re-served copy of an
+answered init added a session the peer had moved past, and the pair's frames failed until the peer's heuristic
+declared. Built with revision 183 in `058d9b5e6`; kept true by `LostDatabaseKeyTest`, `RatchetSessionsSetTest`'s
+`revision176…` cases, `MeshManagerTest`'s `aLostDatabaseKey…` cases and `LostDatabaseKeyLabTest`.
+
+## Amendment 2026-12-17 — held receipts persist and are bounded (contract revision 177)
+
+Draft, built in `bf0209285`. **Decision:** a held ✓✓ toward a set peer survives a restart; held ✓✓ are bounded per
+author, for authors outside the keep set, and in all; no periodic pass attempts a seal that could be declined toward
+an author outside the keep set. A blocked peer receives nothing held. **Why:** both ports kept held ✓✓ in memory only,
+so a restart lost them, and an unbounded hold let a peer minting identities grow the heap and the work of every pass.
+Kept true by `HeldReceipts`' bounds and `HeldReceiptRepository` (`held_receipts`).
+
+## Amendment 2026-12-18 — the 48 h retry restarts after a clock step back (contract revision 178)
+
+Draft, built in `00084a0ee`. **Decision:** a standing declaration whose stamp is more than the skew bound ahead
+restarts its 48 h retry from this phone's corrected clock (`LossRules.retryDue`, `PeerSessions.retryAt`). The retry
+never falls due at the step, nor before this phone's clock passes the declared stamp, and the 6 h floor stamped with
+the declaration still holds it. **Why:** a phone whose clock ran far ahead when it declared held its retry for as long
+as the step; minting at the step instead lost DMs in the model, since the new init was older than the one the peer
+held.
+
+## Amendment 2026-12-18 — an on-demand reset outside the keep set is declined (contract revision 179)
+
+Draft, built in `b1343df6d`. **Decision:** the user's on-demand reset toward a peer outside the keep set, or one with
+no prekey pinned, is declined: nothing goes and nothing waits. One toward a kept peer this phone isn't ready for is
+held, one per peer, and goes once ready; a heard loss, the 48 h retry or the peer's removal drops it
+(`HeldOnDemandResets`). **Why:** iOS's build of the one-minute fold (revision 175) asked what such a reset does; the
+contract now says, for both ports, instead of leaving it to each caller.
+
+## Amendment 2026-12-18 — what a block hides stays hidden (contract revision 180)
+
+Draft, built in `302a5c6db`. **Decision:** what a block hides stays hidden (`blocked_frames`). ADR 2026-09.bts9's
+amendment of the same day carries the detail. **Why:** the maintainer's ruling on both ports' read-only traces.
+
+## Amendment 2026-12-21 — a heard loss leaves owed declarations owed (contract revisions 181 and 182)
+
+Draft, built in `866b1f433` (`LossRules.retireLive` keeps `PeerSessions.owedDeclaration`; `SessionSetLossTest`'s
+revision 181 and 182 cases). **Decision:** a heard loss leaves every owed declaration owed, whatever its cause,
+including one made while a minted state-loss standing stood; the debt keeps its cause and its stamps and is minted
+once this phone is ready. Revision 182 adds, from Android's code, that a lock declaration made while this phone isn't
+ready is owed like any other, so it stays owed too. Together they replace revision 7's clearing
+(`LossRules.retireLive`). **Why:** a re-served declaration the peer had already ended cleared a debt and left its 6 h
+floor with nothing under it, and the pair stranded. The maintainer chose this over keeping the debt by the peer's
+stamps: it saves the same DMs on the soak and the model, deletes a rule, and adds no state, at about 5% more
+declarations.
+
+## Amendment 2026-12-21 — a lost database key is a state loss toward each answered peer (contract revision 183)
+
+Draft, Android only, built with revision 176 in `058d9b5e6`. **Decision:** it replaces revision 176's "with no
+state-loss mark": a lost database key marks a state loss toward each peer its answered record names, save a peer
+toward which this phone started a classical session after the loss and the peer confirmed it. Under that loss this
+phone's own unconfirmed classical session, a reset the lock refused included, never becomes the declared session; the
+loss stays owed and is minted as v4 once the peer is kept and its `pqkeys` are held, never before the accept. A peer
+the record doesn't name still declares by the heuristic. **Why:** 176 alone left one order dark, where the peer's ✓✓
+arrive before its answered init: the lock refused this phone's classical reset, and that reset's 6 h floor held the
+heuristic. A lost key does lose everything toward each record peer, and a state loss skips the floor. Measured on a
+scratch build, this rule opened every DM within 21 minutes in every shape; the mark alone, and dropping our own
+reset's floor at entry, each left a shape dark; reverting 176 was not chosen, since it lost a DM for good in the
+one-DM shape, failed 176's lab and brought back the soak's re-adds. The cost is at most one declaration per record
+peer per lost key. Kept true by `RatchetSessionsSetTest`'s `revision183…` cases, `LostDatabaseKeyOrderLabTest`,
+`LostDatabaseKeyLabTest` and `SessionSetRepositoryTest`; the v48 schema, unreleased, gains
+`SessionSetRestoredEntity.lostKey`.
+
+## Amendment 2026-12-22 — an answered entry stamped ahead ranks as now at the caps (contract revision 184)
+
+Draft. Revision 184 binds both ports: Android built it with 176 and 183 in `058d9b5e6`, and iOS builds it after the
+Android handoff. **Decision:** for the answered record's caps (8 per peer, and the total), an entry stamped ahead of
+this phone's clock ranks as if stamped now, and of two that rank alike the one written last is kept
+(`IdentityKeyStore.boundAnswered`, the record kept in write order). Reading is unchanged: an entry stamped ahead is
+kept until the clock passes it by 48 h (§8, revisions 63 and 65). Under a lost key this is §8's one exception to
+"never adds one": an entry kept longer can add one declaration, after the accept, toward a peer this phone really
+answered. **Why:** both ports kept the newest stamps at the caps, so after this phone's clock ran fast and was
+corrected, entries stamped ahead could evict every real answer recorded later, until the clock passed those stamps by
+48 h, and cost §13's missing record. What's left: with 7 entries stamped ahead for one peer, only the newest real
+answer is sure to be kept until the clock passes them, never weaker than ranking by the stamp alone. Kept true by
+`IdentityKeyStoreAnsweredTest`'s `revision184…` cases.
+
+## Amendment 2026-12-27 — stage 5: gate 1, the deletions and the recorded count
+
+Draft. **Gate 1's answers** are recorded in the knit-pair order (`orders/session-set/gate1.md`, "The runs"), and the
+contract carries the rules they settled. **The gate predicate** is the contract's §1: a phone runs the set toward a
+peer when its own post-quantum is on and the peer's ML-DSA key is pinned here or a v4 init from it has opened here;
+membership then outlives the predicate (revision 24). **The dropped `kct`:** a session's id is root-derived
+(`SessionId.ofRootTag`, revision 5), and its alias hashes the init's ephemeral alone (`SessionId.ofEphemeral`), so
+`kct` enters neither, unlike "A session is one init" above. **What was deleted** is the contract's §9 list: the
+pqxdh §8 and §9 arms only a pair in the set reaches (the kind rule, F1 to F4, the owed downgrade reset, the held
+restore reset, the re-ask, the race and kind-loss re-seals, the `CTL_PQ_ROOT` re-root), relay-reroot's rules 1 and 2,
+and FSR §7's own rules for pairs in the set. An arm a classical pair can reach stays in the frozen §7 engine
+(revision 57). **The retired vectors** (revision 186): `vectors/ratchet-v1.json` drops `dmV4.reRoot` and
+`dmV4.reRootOverOwnReset`, the `CTL_PQ_ROOT` re-root's transcripts, and the `reRoot` op from `transcriptFormat.pq.ops`;
+every other entry is unmoved, `dmV4.v4Opening`, `dmV4.resetTowardPqPeerKeepsEras` (F1's classical case, revision 61)
+and the classical `dm.reRootReset` included. `vectors/session-set-v1.json` doesn't move.
+
+**The recorded figures.** The trace vectors are `b1b0db8466bd0060…` (248 traces, 12,917 steps; the 16 traces of
+eight new named schedules for a restore's refused classical reset added, none moved), and its 12,765 event and migrate steps replay through the core with 0 mismatches (the file's 152
+state-loss markers carry no expectation); committed in `8b0b4fa95`. The 10k sweep was measured at `4f78d1069`: 1,069 failing seeds aged
+and 898 with carriers on true time. `8b0b4fa95` changes only named-schedule checks, which seeded runs never read, so
+the 10k can't move there. The move from 1,077 and 899 (recorded 2026-12-11) lies in revisions 152 to 184 and was not
+bisected; the per-seed churn and the family review of the newly failing seeds are in the build handoff. Every count
+here is point-in-time.
+
+**The count,** in gate 1's shape beside its row A (10,000 seeds of 300 actions, non-relay; the relay-only reinstall
+class apart):
+
+| Run | P1 | P2 | P3 | P4 | P5 | Relay-only P2 / P3 / P5 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gate 1, row A | 3 | 20 | 119 | 8 | 624 | apart |
+| Aged, `4f78d1069` | 0 | 13 | 118 | 0 | 319 | 446 / 537 / 169 |
+| Control (carriers on true time) | 0 | 15 | 120 | 0 | 137 | 446 / 539 / 173 |
+
+The 300-seed guard fails 28 seeds (P3 3, P5 7; relay-only P2 12, P3 14, P5 4), at its recorded baseline, and the 72
+named schedules hold. Kept true by `SessionSetModelTest` (the guard and the named schedules) and
+`SessionSetVectorTest` (the file against a regeneration). The model doesn't yet run revision 167's armed re-seal
+(`SessionEffect.ArmedReseal`); that follow-up moves these figures.
+
+## Amendment 2026-12-27 — entry by durable evidence, and the §7 arms it makes dead (contract revisions 57, 58, 60, 187 and 189 to 191)
+
+**Draft, for the maintainer.** A peer §1 admits with no set rows (its ML-DSA key pinned here, kept or not, or its §7 row
+holding a v4 root the peer started; our own v4 root and a draining previous root don't count; `pqOn()` isn't read)
+enters the set at its first signed frame carrying an init of any kind, in that frame's unit and before §3 judges it,
+and at its first signed v1 DM dated at or after the pin less the skew allowance. Entry commits with the frame's verdict:
+an open's step, or a failure's (the lock's refusal, the heuristic's miss); only a `DUPLICATE` trial blocks it. A
+locked peer's signed classical init enters and steps the lock whatever its date (revision 191, which withdrew revision
+188's pin-time bound: that bound dropped a genuine classical DM sealed before the pin and first arriving after it, and
+declared nothing, so nothing brought it back; a frame already opened is `DUPLICATE`, and the 6 h floor and the 48 h
+per-init-id record allow one declaration per kept peer). A pinned stranger's classical init
+adds and its v1 DM opens and is delivered, entering it too. An unsigned frame never enters; from an admitted peer its
+init reaches FSR §7 only to open under the roots held (`RatchetEngine.OpenContext.heldRootsOnly`: the anchor or the
+init that derived the draining previous root), never racing or replacing one, and a classical pair's unsigned path is
+unchanged. So no classical init from a peer with a pin or a peer-started v4 root meets §7, and §7's lock, kind rule,
+F4 read, owed downgrade reset and one-off `pqkeys` wants are deleted (§9's revision 57: only a set pair reached them).
+F1's `CAP_PQ` term, the race re-seal and remnant, F3, sfms, qerd, j67x, rule C, the era gates, `PqRefusedFrames`, the
+group-only budget, the restore hold and revision 77's count stay. No wire, vector or schema moves (`dmV4.v4Opening`
+stays: it still describes how a v4 session opens, now in the set).
+
+**The group-only budget is drawn at the mint** (revisions 189 and 190, a merge blocker). The lock's step records the owed
+declaration and its 6 h floor stamp and takes no token, so a swarm of locked peers this phone can never mint toward (no
+`pqkeys` held) no longer drains the budget with declarations that never go out. The token is checked inside the unit of
+whichever set seal carries the declaration (a DM, a tick, a seed DM, a re-send's declare-first or the ctl-1 mint),
+reserved there under the mutex when that seal mints the lock's debt, and spent once the unit commits or released if it
+rolls back, so a rolled-back unit spends nothing and, the reservation counting from the mint on, two units racing the
+last token mint once (stricter than revision 190's allowed overshoot, whose bound stands). A unit nested in a caller's
+own transaction commits its reservation when it returns, even if the outer transaction later rolls back: accepted, as
+it errs to the cap's safe side. Two rules are paired (revision 192): only a lock declaration's mint draws a token, and
+a standing's, a state loss's or an on-demand mint draws none, even one that covers a lock's debt; and the periodic pass
+mints owed declarations of every kind oldest first, by floor stamp, then by peer id, a debt with no stamp (an unstamped
+state loss) first, so in that pass a fork's new debt queues behind an older legitimate one. A trigger (a link coming up,
+a fresh pin, a group accept) may mint at once, out of that order (revision 193): a fork with many roster-only identities
+can time its link-ups to take each hour's tokens ahead of an older honest lock debt, a known limit no worse than before
+revision 189. With the budget empty that seal
+goes out unflagged, as with no debt, and the debt stays owed: no DM waits on the budget. The ctl-1 mint's retry is the
+existing one (the 60 s pass once a token is free; a restore hold's bounded back-off as for a missing prekey). No refund,
+no new clock or timer. A lock's debt is dropped when its peer leaves the keep set. The re-ask (`InboundPipeline`'s ask
+again under an adopted root, and the engine flag that fed it) is deleted as unreachable (revision 187: every v4 init
+enters the set), so a restore hold's wait ends only at the peer's `pqkeys`, minted in the set;
+`pqDowngradeResetDeclined` and `pqGroupOnlyResetRefunded` stay in `metricsJson`, always 0. Kept true by
+`RatchetSessionsSetTest`'s entry and budget cases (`ourV4SealAlwaysEntersTheSet` pins the invariant a race by id alone
+relies on), `RatchetEnginePqTest`'s held-roots-only cases, `SetEntryByEvidenceLabTest`, `MaliciousForkLabTest`'s
+budget cases and
+`SetRestoreAnchorLabTest.aRestoredPhonesFirstFrameFromALockedPeerIsAClassicalInit`.
+
+## Amendment 2026-12-29 — a run inside the refund floor owes its session's re-seals a place and one push (contract revisions 196 to 198, 201 and 208)
+
+**Draft, for the maintainer.** A §6 run whose cause would refund but falls inside the peer's 6 h refund floor takes no
+refund; it opens a floor debt naming its owed session (`SpoolCopies.openDebt`), with no run stamp; a later floored run
+owing the same session keeps the debt and its records, and one owing another session replaces them. While the floor runs,
+every re-seal toward the peer sealed under that session is recorded at seal time with its id and signature, whatever
+path sealed it (`recordReseals`; at most 100 DMs, each with its newest 4 signatures: once 100 are recorded a new DM is
+refused and none is evicted, revision 208), and those entries alone take the session's scope as their freed
+place; a recorded copy, held or carried by custody, never an original, may take one push past the 8 there, once per
+owed session, until the floor ends, and the place lasts the entry's life. A floor grants an entry at most 4 times, each
+a place and one push, so `pushes` reads 12 at most within it (revisions 204 and 205). Each floored run whose debt names
+a session counts one of the 4, whether its scope was new to the entry or already an ordinary place, and past 4 a floored
+run grants neither a place nor a push (revision 208); a refund clears the count. A refund's grant skips only an entry whose
+bonus a floor grant set in the same floor, so a recorded entry no floor grant has reached takes the refund's place
+(revisions 206 and 208). While the floor runs that place is
+kept for a recorded copy, since the original, served into every scope by custody, otherwise took it first and left the
+re-seal refused at 8 pushes (a reading of revision 197's "while the place is unspent", raised with the coordinator). The
+record is written right after the seal returns, not inside the seal's own transaction. No refund, clock, timer or
+schema change: the debt is a `spool_copies` row under a non-hex relay key. Kept true by `SpoolCopiesTest`'s floor-debt
+cases and `ResealCopyCountLabTest`. The radio half stays a known limit (#434, ADR 2026-10.dmgw's 2026-12-29 note).

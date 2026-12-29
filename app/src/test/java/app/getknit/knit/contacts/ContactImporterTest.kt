@@ -213,4 +213,18 @@ class ContactImporterTest {
             importer().import(ready, unblock = true)
             coVerify { settings.unblock(bob.nodeId, null) }
         }
+
+    /** `SettingsStore.unblock` answering false imports nothing (revision 180): no peer, no acceptance, no intro. */
+    @Test
+    fun anImportWhoseSettingsStoreUnblockAnswersFalseWritesNothing() =
+        runTest {
+            blocked.value = setOf(bob.nodeId)
+            val ready = importer().preview(bob.card()) as ContactImporter.Preview.Ready
+            coEvery { settings.unblock(any(), any()) } returns false
+
+            assertFalse(importer().import(ready, unblock = true))
+            coVerify(exactly = 0) { peers.upsert(any()) }
+            coVerify(exactly = 0) { settings.accept(any()) }
+            coVerify(exactly = 0) { mesh.importContact(any()) }
+        }
 }

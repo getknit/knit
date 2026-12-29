@@ -190,6 +190,15 @@ interface MeshController {
      */
     suspend fun dropScopeAnchor(peerId: String) {}
 
+    /**
+     * The user declined [peerId]'s request — a DM request's Delete, or Dismiss on a request to add them back: what this
+     * phone keeps of the peer's inits for a restore (the session set's answered-init record, contract §3) goes with it,
+     * as `BlockListWatch` or a contact's removal takes it. Local only, no frame; cheap on the caller's thread, the file
+     * rewrite
+     * runs off it. Idempotent; never throws.
+     */
+    fun forgetDeclinedRequest(peerId: String) {}
+
     /** Where the contact-card intro with [peerId] stands, or null when none is pending or recently confirmed. */
     fun introState(peerId: String): Flow<IntroState?> = flowOf(null)
 
@@ -327,6 +336,13 @@ interface MeshController {
     suspend fun sendGroupLeave(groupId: String)
 
     /**
+     * Leaves [groupId] whole: [sendGroupLeave], then the local tombstone (`GroupRepository.leave`), which purges the
+     * group's root and ratchet state. Not cancellable once begun, so a caller that goes away mid-leave can't leave the
+     * group told but kept.
+     */
+    suspend fun leaveGroup(groupId: String)
+
+    /**
      * Toggles this device's emoji reaction on [messageId] and floods the change — sealed when the
      * target conversation can carry it ([recipientId] for a DM thread, [group] for a group thread;
      * both null = broadcast room, always cleartext). The caller passes the thread context it already
@@ -414,6 +430,12 @@ class RatchetPeerState(
     val prevRootOwnInitAt: Long? = null,
     /** Our surviving local epoch privs for this peer, most recently minted first, as (epoch, createdAt). */
     val localEpochs: List<Pair<Int, Long>> = emptyList(),
+    /**
+     * The session set's view of this peer (ADR 2026-12.p57z, `RatchetSessions.debugSet`): each session's short id, kind,
+     * state and side, the send session first, the dropped count, the standing and the owed declaration. Null outside the
+     * set; for a peer in it the fields above are its send session's (the bridge's classical row).
+     */
+    val sessionSet: String? = null,
 )
 
 /** [MeshController.linkSecurity]'s default: no live link to anyone. */

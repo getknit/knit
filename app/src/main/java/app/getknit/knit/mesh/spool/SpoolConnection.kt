@@ -72,6 +72,12 @@ sealed interface SpoolReply {
 
     /** The connection closed before the response arrived. */
     data object Closed : SpoolReply
+
+    /**
+     * Nothing was sent: the caller's guard, read at the send itself (after the pacer's wait), said the record may not go —
+     * its scope has left the published table (the session-set contract §11). A local refusal: no `q`, no answer.
+     */
+    data object Withheld : SpoolReply
 }
 
 /**
@@ -207,7 +213,16 @@ class SpoolConnection(
     private val onCast: suspend (SpoolCast) -> Unit = {},
     // A sig another member sent (§7.8). Never answered, never a request, no `q`, as for a cast.
     private val onSig: suspend (SpoolSig) -> Unit = {},
+    // A whole `sub` record refused (an `err` with no scope, carrying the record's `q` or, for a `rate`, none): every scope it
+    // still had unanswered has already been reported through [onScopeError] and un-marked here; this says the refusal was
+    // the record's, not one entry's, and names them.
+    private val onSubRecordRefused: suspend (code: String, scopes: List<String>, retryMs: Long?) -> Unit = { _, _, _ -> },
+    // The monotonic clock the push pacer ([PushPacer]) refills on, never the wall clock a phone may step.
+    pace: () -> Long = { System.nanoTime() / NANOS_PER_MS },
 ) {
+    // Every `push` and `aput` on this connection waits its turn here (S-6.4-4): the spool's bucket is per connection too.
+    private val pushPacer = PushPacer(pace)
+
     /**
      * One outstanding `q`. For the two requests answered by un-`q`'d records (`pull` → `blob`*,
      * `aget` → `achunk`*, spec B-7.1-8) it also carries **what the request named**, and that is the only
@@ -387,6 +402,9 @@ class SpoolConnection(
     @Volatile
     private var closed = false
 
+    // Completed when the connection ends ([onClosed]): what a wait on this connection ([list]'s) races.
+    private val ended = CompletableDeferred<Unit>()
+
     /**
      * Why *we* dropped this connection, or null while it is open or the spool ended it: [UNRESPONSIVE],
      * or a [SpoolErrCode] the caller aborted on. The worker reads it after the session to (a) report it
@@ -421,8 +439,18 @@ class SpoolConnection(
     var answered: Boolean = false
         private set
 
-    /** How many scopes are SUBbed on this connection — what a `maxScopes` cap is measured against. */
+    /** How many scopes are SUBbed on this connection, for the status. A spool keeps no count of its own (revision 110). */
     val subscribedCount: Int get() = subscriptions.size
+
+    // The scopes of each recent `sub` record, by its `q`, that no `digest` or scoped `err` has answered yet: what a
+    // whole-record refusal un-marks. Bounded, oldest out; a record leaves once every scope in it is answered.
+    private val subRecords = LinkedHashMap<Long, SubRecord>()
+
+    /** One `sub` record awaiting answers: how many scopes it named, and which of them are still unanswered. */
+    private class SubRecord(
+        val size: Int,
+        val unanswered: MutableSet<String>,
+    )
 
     /** Suspends until the hello exchange settles: true when the connection is usable. */
     suspend fun awaitReady(): Boolean = handshake.await()
@@ -447,6 +475,10 @@ class SpoolConnection(
         if (subs.isEmpty()) return true
         val q = nextQ.getAndIncrement()
         subs.forEach { subscriptions[hex(it.scope)] = it.bounds }
+        synchronized(subRecords) {
+            subRecords[q] = SubRecord(subs.size, subs.mapTo(LinkedHashSet()) { hex(it.scope) })
+            while (subRecords.size > SUB_RECORDS_KEPT) subRecords.remove(subRecords.keys.first())
+        }
         val sent = send(SpoolCodec.encode(SpoolSub(t = SpoolRecordType.SUB, q = q, subs = subs)))
         if (!sent) subs.forEach { subscriptions.remove(hex(it.scope)) }
         return sent
@@ -456,6 +488,12 @@ class SpoolConnection(
     suspend fun list(scope: ByteArray): SpoolReply.Listing? {
         val reply =
             request(Pending(hex(scope))) { q -> SpoolCodec.encode(SpoolList(t = SpoolRecordType.LIST, q = q, scope = scope)) }
+        // A LIST the spool's record bucket refused: the `sub` hold's floor is waited out here (the hint inside it), so a caller
+        // that asks again at once doesn't spend strikes against a dry bucket.
+        if (reply is SpoolReply.Failed && reply.code == SpoolErrCode.RATE) {
+            // Ended early by the connection's end: a closed connection's LIST has nothing left to wait for.
+            withTimeoutOrNull((reply.retryMs ?: LIST_RATE_WAIT_MS).coerceIn(LIST_RATE_WAIT_MS, SubPacer.RATE_HOLD_MAX_MS)) { ended.await() }
+        }
         return reply as? SpoolReply.Listing
     }
 
@@ -481,11 +519,18 @@ class SpoolConnection(
         blobId: ByteArray,
         data: ByteArray,
         pow: PowStamp? = null,
+        // Read at the send itself, after the pacer's wait and right before the record is written: false sends nothing and
+        // answers [SpoolReply.Withheld]. The one place a push is held to the published table. It may suspend (a ledger
+        // write); nothing between its answer and the write does ([request] sends before its first suspension).
+        guard: suspend () -> Boolean = { true },
     ): SpoolReply =
-        request(Pending(hex(scope))) { q ->
-            SpoolCodec.encode(
-                SpoolPush(t = SpoolRecordType.PUSH, q = q, scope = scope, blobId = blobId, data = data, pow = pow),
-            )
+        pushPacer.paced {
+            if (!guard()) return@paced SpoolReply.Withheld
+            request(Pending(hex(scope))) { q ->
+                SpoolCodec.encode(
+                    SpoolPush(t = SpoolRecordType.PUSH, q = q, scope = scope, blobId = blobId, data = data, pow = pow),
+                )
+            }
         }
 
     /**
@@ -720,46 +765,92 @@ class SpoolConnection(
         cid: ByteArray,
         data: ByteArray,
         pow: PowStamp? = null,
+        // As [push]'s.
+        guard: suspend () -> Boolean = { true },
     ): SpoolReply =
-        request(Pending(hex(scope))) { q ->
-            SpoolCodec.encode(
-                SpoolAput(
-                    t = SpoolRecordType.APUT,
-                    q = q,
-                    scope = scope,
-                    aid = aid,
-                    idx = idx,
-                    total = total,
-                    cid = cid,
-                    data = data,
-                    pow = pow,
-                ),
-            )
+        pushPacer.paced {
+            if (!guard()) return@paced SpoolReply.Withheld
+            request(Pending(hex(scope))) { q ->
+                SpoolCodec.encode(
+                    SpoolAput(
+                        t = SpoolRecordType.APUT,
+                        q = q,
+                        scope = scope,
+                        aid = aid,
+                        idx = idx,
+                        total = total,
+                        cid = cid,
+                        data = data,
+                        pow = pow,
+                    ),
+                )
+            }
         }
 
     /** Consumes one inbound record. Malformed bytes are dropped — a client never closes on them. */
     @Suppress("ReturnCount", "CyclomaticComplexMethod") // a flat dispatch over the record registry; nesting it would read worse
     suspend fun onMessage(bytes: ByteArray) {
         when (SpoolCodec.peekType(bytes)) {
-            SpoolRecordType.HELLO -> onHello(bytes)
-            SpoolRecordType.DIGEST -> SpoolCodec.decode<SpoolDigest>(bytes)?.let { onDigest(it) }
-            SpoolRecordType.EVENT -> SpoolCodec.decode<SpoolEvent>(bytes)?.let { onEvent(it) }
-            SpoolRecordType.BLOB -> SpoolCodec.decode<SpoolBlob>(bytes)?.let(::onBlob)
-            SpoolRecordType.LIST -> SpoolCodec.decode<SpoolList>(bytes)?.let(::onListing)
-            SpoolRecordType.OK -> SpoolCodec.decode<SpoolOk>(bytes)?.let { onOk(it) }
-            SpoolRecordType.AHAS -> SpoolCodec.decode<SpoolAhas>(bytes)?.let(::onAhas)
-            SpoolRecordType.ACHUNK -> SpoolCodec.decode<SpoolAchunk>(bytes)?.let(::onAchunk)
-            SpoolRecordType.TURNCRED -> SpoolCodec.decode<SpoolTurnCred>(bytes)?.let(::onTurnCred)
-            SpoolRecordType.CAST -> SpoolCodec.decode<SpoolCast>(bytes)?.let { onCast(it) }
-            SpoolRecordType.SIG -> SpoolCodec.decode<SpoolSig>(bytes)?.let { onSig(it) }
-            SpoolRecordType.ERR -> SpoolCodec.decode<SpoolErr>(bytes)?.let { onErr(it) }
-            else -> Unit // unknown `t`: additive evolution — ignore, never close
+            SpoolRecordType.HELLO -> {
+                onHello(bytes)
+            }
+
+            SpoolRecordType.DIGEST -> {
+                SpoolCodec.decode<SpoolDigest>(bytes)?.let {
+                    subAnswered(hex(it.scope))
+                    onDigest(it)
+                }
+            }
+
+            SpoolRecordType.EVENT -> {
+                SpoolCodec.decode<SpoolEvent>(bytes)?.let { onEvent(it) }
+            }
+
+            SpoolRecordType.BLOB -> {
+                SpoolCodec.decode<SpoolBlob>(bytes)?.let(::onBlob)
+            }
+
+            SpoolRecordType.LIST -> {
+                SpoolCodec.decode<SpoolList>(bytes)?.let(::onListing)
+            }
+
+            SpoolRecordType.OK -> {
+                SpoolCodec.decode<SpoolOk>(bytes)?.let { onOk(it) }
+            }
+
+            SpoolRecordType.AHAS -> {
+                SpoolCodec.decode<SpoolAhas>(bytes)?.let(::onAhas)
+            }
+
+            SpoolRecordType.ACHUNK -> {
+                SpoolCodec.decode<SpoolAchunk>(bytes)?.let(::onAchunk)
+            }
+
+            SpoolRecordType.TURNCRED -> {
+                SpoolCodec.decode<SpoolTurnCred>(bytes)?.let(::onTurnCred)
+            }
+
+            SpoolRecordType.CAST -> {
+                SpoolCodec.decode<SpoolCast>(bytes)?.let { onCast(it) }
+            }
+
+            SpoolRecordType.SIG -> {
+                SpoolCodec.decode<SpoolSig>(bytes)?.let { onSig(it) }
+            }
+
+            SpoolRecordType.ERR -> {
+                SpoolCodec.decode<SpoolErr>(bytes)?.let { onErr(it) }
+            }
+
+            // unknown `t`: additive evolution — ignore, never close
+            else -> {}
         }
     }
 
     /** The socket is gone: fail every outstanding request and forget the per-connection subscriptions. */
     fun onClosed() {
         closed = true
+        ended.complete(Unit)
         if (!handshake.isCompleted) handshake.complete(false)
         subscriptions.clear()
         // The map's own weakly consistent iterator, never `toList()`: that reads the size, then the iterator, and a reply
@@ -943,7 +1034,10 @@ class SpoolConnection(
     }
 
     private suspend fun onErr(err: SpoolErr) {
-        val entry = err.q?.let { pending.remove(it) }
+        // A `rate` with no `q` and no scope is the spool's record bucket refusing a record before decoding it: the oldest
+        // record this client still awaits an answer for, a request or a `sub` none of whose scopes was answered ([cutRecord]).
+        val q = err.q ?: cutRecord(err)
+        val entry = q?.let { pending.remove(it) }
         if (entry != null) {
             replied()
             val reply = SpoolReply.Failed(err.code.take(SPOOL_ERR_CODE_MAX), err.retryMs, err.msg?.take(SPOOL_ERR_CODE_MAX))
@@ -960,8 +1054,50 @@ class SpoolConnection(
         // No correlation: a scoped SUB refusal (pow/quota) or a connection-scoped fault. A refused
         // scope is not subscribed, whatever we optimistically recorded when the SUB went out.
         val scopeHex = err.scope?.let(::hex)
-        if (scopeHex != null) subscriptions.remove(scopeHex)
-        onScopeError(scopeHex, err.code.take(SPOOL_ERR_CODE_MAX), err.retryMs)
+        val code = err.code.take(SPOOL_ERR_CODE_MAX)
+        val refused = if (scopeHex == null) refusedRecords(q) else emptyList()
+        if (refused.isNotEmpty()) {
+            // A whole `sub` record refused: none of its unanswered scopes is subscribed, and each is reported as refused.
+            for (scopes in refused) {
+                scopes.forEach { hex ->
+                    subscriptions.remove(hex)
+                    onScopeError(hex, code, err.retryMs)
+                }
+                onSubRecordRefused(code, scopes.toList(), err.retryMs)
+            }
+            return
+        }
+        if (scopeHex != null) {
+            subAnswered(scopeHex)
+            subscriptions.remove(scopeHex)
+        }
+        onScopeError(scopeHex, code, err.retryMs)
+    }
+
+    /**
+     * The `q` of the record a `rate` with no `q` and no scope refused (a spool's record bucket refuses before it decodes,
+     * whatever the record), or null for any other `err`. A spool takes records in order, so it is the oldest record this
+     * client still awaits an answer for: a pending request, or a `sub` none of whose scopes was answered yet. A `sub` that had
+     * any answer was taken, and one sent after the cut record stays marked.
+     */
+    private fun cutRecord(err: SpoolErr): Long? {
+        if (err.scope != null || err.code != SpoolErrCode.RATE) return null
+        val oldestRequest = pending.keys.minOrNull()
+        val oldestSub =
+            synchronized(subRecords) { subRecords.entries.firstOrNull { (_, record) -> record.unanswered.size == record.size }?.key }
+        return listOfNotNull(oldestRequest, oldestSub).minOrNull()
+    }
+
+    /** The `sub` record [q] names, refused whole, as the scopes it still has unanswered; none when [q] is no `sub` record. */
+    private fun refusedRecords(q: Long?): List<Set<String>> =
+        synchronized(subRecords) { listOfNotNull(q?.let { subRecords.remove(it)?.unanswered }) }
+
+    /** [scopeHex] was answered (a `digest` or a scoped `err`): no record refusal un-marks it now. */
+    private fun subAnswered(scopeHex: String) {
+        synchronized(subRecords) {
+            val done = subRecords.filterValues { it.unanswered.remove(scopeHex) && it.unanswered.isEmpty() }.keys
+            done.forEach(subRecords::remove)
+        }
     }
 
     private suspend fun request(
@@ -1010,11 +1146,19 @@ class SpoolConnection(
     }
 
     companion object {
+        private const val NANOS_PER_MS = 1_000_000L
+
         /** [fault] when the spool stopped answering requests it had accepted (see [MAX_SILENT_REQUESTS]). */
         const val UNRESPONSIVE = "unresponsive"
 
         /** Consecutive unanswered requests before the connection is dropped as [UNRESPONSIVE]. */
         const val MAX_SILENT_REQUESTS = 3
+
+        // `sub` records remembered for a whole-record refusal: far more than a pass sends before its answers arrive.
+        private const val SUB_RECORDS_KEPT = 64
+
+        // The least a LIST refused `rate` waits before it returns ([list]): the `sub` hold's floor.
+        private const val LIST_RATE_WAIT_MS = SubPacer.RATE_HOLD_MIN_MS
 
         /** How long a `q`-correlated request waits for its terminal `ok`/`err`/`list` before giving up. */
         const val REQUEST_TIMEOUT_MS = 30_000L

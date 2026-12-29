@@ -289,6 +289,7 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   reading's age), beside the board's `boardAirUtilTxPercent` / `boardChannelUtilPercent`; the bucket keys (`liveMs`,
   `liveBudgetMs`, `publicMs`, `publicBudgetMs`, `totalMs`) and `loraAirtimeHeldByBucket` are gone, and `loraBandBraked`
   counts the Knit room posts the brake held.
+  <!-- doc-lint: allow liveMs — a dump key ADR 2026-10.ug4a removed, named so an old trial log can be read -->
   <!-- doc-lint: allow liveBudgetMs — a dump key ADR 2026-10.ug4a removed, named so an old trial log can be read -->
   <!-- doc-lint: allow publicBudgetMs — a dump key ADR 2026-10.ug4a removed, named so an old trial log can be read -->
   <!-- doc-lint: allow loraAirtimeHeldByBucket — a dump key ADR 2026-10.ug4a removed, named so an old trial log can be read -->
@@ -724,9 +725,14 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   message, contact or custody row; it runs before `reset` in the same call. The peer's next `pqkeys` frame pins again, but a re-served copy
   whose id the router saw in the last 10 minutes is dropped as seen, so the re-pin can wait that long (2 minutes on the
   lab, 2026-12-12). A forget also reopens the first pin to any authentic frame still in custody, an older one included. The post-quantum counters are `metricsJson`'s `pqRoots` / `pqKeysPinned` /
-  `pqPinRefused` / `pqDowngradeRefused` / `pqDowngradeResetDeclined` / `pqGroupOnlyResetRefunded` (a group-only reset's
-  budget slot handed back because it sealed nothing, counted once per refused frame like `pqDowngradeResetDeclined`:
-  an owed reset's later retries refund uncounted); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
+  `pqPinRefused` / `pqDowngradeRefused`, then `pqDowngradeResetDeclined` and `pqGroupOnlyResetRefunded`, **always 0**
+  (the session-set contract's revisions 186 and 187: their arms went with §9, and the group-only budget, now drawn at a lock
+  declaration's mint, revisions 189 and 190, counts its refusal nowhere new; kept so a reader's keys don't move, as
+  `RATCHET_CLASSICAL_REFUSED` is), and the session set's §12 counters `dmSessionsAdded` /
+  `dmSessionsDropped` / `dmLossesDeclared` / `dmLossesHeard` (ADR 2026-12.p57z: sessions added and dropped, losses this
+  phone declared and the peer's it applied; the dump's `sessionSet` line shows each session), and `setEffectsDropped` (a
+  seal's re-seal or declaration the effects buffer was full for, run instead by the 60 s pass; logcat `a seal's effects
+  toward <id> were dropped`); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
   `published post-quantum keys at version <v>` (MeshManager) are the oracle lines. Exists because every gate in the recovery path returns
   *silently*: a peer we hold no prekey for (`peerPrekeyPinned:false` — a reset from this side is impossible
   until their profile lands), one inside its 6 h floor (`lastResetSentAt` recent), and one whose heuristic

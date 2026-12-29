@@ -3,7 +3,9 @@
 package app.getknit.knit.mesh
 
 import androidx.room3.Room
+import androidx.room3.withWriteTransaction
 import androidx.test.core.app.ApplicationProvider
+import app.getknit.knit.TempFiles
 import app.getknit.knit.TextLimits
 import app.getknit.knit.call.GroupBeacon
 import app.getknit.knit.call.GroupCallManager
@@ -29,6 +31,7 @@ import app.getknit.knit.data.group.GroupMembersStore
 import app.getknit.knit.data.group.toGroupInfo
 import app.getknit.knit.data.image.PreviewThumbs
 import app.getknit.knit.data.message.AttachmentFetchRow
+import app.getknit.knit.data.message.BlockedFrame
 import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
@@ -78,14 +81,26 @@ import app.getknit.knit.mesh.crypto.SealBytes
 import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.XeddsaVerify
 import app.getknit.knit.mesh.crypto.b64
+import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
-import app.getknit.knit.mesh.crypto.pq.PqOwedResets
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.SessionKeys
+import app.getknit.knit.mesh.crypto.ratchet.SessionSetRecord
+import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.ratchet.frameKey
+import app.getknit.knit.mesh.crypto.ratchet.set.Kind
+import app.getknit.knit.mesh.crypto.ratchet.set.LossCause
+import app.getknit.knit.mesh.crypto.ratchet.set.PeerSessions
+import app.getknit.knit.mesh.crypto.ratchet.set.Prekeys
+import app.getknit.knit.mesh.crypto.ratchet.set.ResealRefund
+import app.getknit.knit.mesh.crypto.ratchet.set.Session
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionId
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionState
 import app.getknit.knit.mesh.crypto.sealBytes
 import app.getknit.knit.mesh.link.FileIntake
 import app.getknit.knit.mesh.link.LinkClaims
@@ -170,10 +185,15 @@ import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.TestScope
@@ -181,7 +201,9 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -203,12 +225,14 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 
 /**
  * The keystone integration test the review's finding #4 called for: it drives the **real**
@@ -226,6 +250,10 @@ import java.util.concurrent.ConcurrentHashMap
 @Suppress("LargeClass", "TooManyFunctions") // cohesive single-SUT suite over one shared Rig; splitting would scatter it
 @RunWith(RobolectricTestRunner::class)
 class InboundPipelineTest {
+    // Every temp dir a rig makes is deleted after its test, failed or not (they had gathered in /tmp by the thousand).
+    @get:Rule
+    val temps = TempFiles()
+
     /** A device identity: its cipher (private keys), its public bundle, and the nodeId it derives to. */
     private class Party(
         val crypto: MessageCrypto,
@@ -315,10 +343,17 @@ class InboundPipelineTest {
 
         override suspend fun recipientOf(id: String): String? = frames[id]?.envelope?.recipientId
 
-        override suspend fun has(id: String): Boolean = frames.containsKey(id)
+        // A live row only, as the repository reads it (#400).
+        override suspend fun has(
+            id: String,
+            now: Long,
+        ): Boolean = frame(id, now) != null
 
-        // As `ForwardDao.liveRow` reads it (`expiresAt >= now`): a row past its frame-global expiry is not served though
-        // `has` still counts it unswept. DM-form rows only; the room's shorter TTL is not modelled.
+        /** Whether any row sits under [id], live or not: the cases' read of what was written, before any sweep. */
+        fun has(id: String): Boolean = frames.containsKey(id)
+
+        // As `ForwardDao.liveRow` reads it (`expiresAt >= now`): a row past its frame-global expiry is not served, though it
+        // stays a row until a sweep. DM-form rows only; the room's shorter TTL is not modelled.
         override suspend fun frame(
             id: String,
             now: Long,
@@ -328,7 +363,7 @@ class InboundPipelineTest {
             frames.remove(id)
         }
 
-        /** Re-dates the held row [id] [byMs] earlier, so its frame-global expiry passes while it stays unswept (`has` true). */
+        /** Re-dates the held row [id] [byMs] earlier, so its frame-global expiry passes while it stays an unswept row. */
         fun age(
             id: String,
             byMs: Long,
@@ -352,17 +387,25 @@ class InboundPipelineTest {
         // The facade's engine — a vector replay injects the recorded draws for the party's own seals.
         ratchetEngine: RatchetEngine = RatchetEngine(),
         // False wires no DM ✓✓ coalescer, as a pipeline with no LoRa plane runs: a LoRa DM's ✓✓ is sealed at once.
-        withDmAcks: Boolean = true,
+        private val withDmAcks: Boolean = true,
         // Whether the build takes direct links (ADR 2026-10.a5yj); only the `link` frames read it.
-        linksWired: Boolean = true,
+        private val linksWired: Boolean = true,
         // The re-ack ledger's bound, so a test can evict an entry at the cap.
         reAckCap: Int = ForwardRepository.DEFAULT_MAX_ROWS,
         // Whether the build runs the group walkie (`GROUP_WALKIE_WIRED`); only the `gcall` and `gtalk` frames read it.
-        groupWalkie: Boolean = true,
+        private val groupWalkie: Boolean = true,
+        // Spies the tick scheduler, so a test can count what the pipeline owes it.
+        spyAckSync: Boolean = false,
         // Whether post-quantum is on (ADR 2026-11.d97g): off, as in every build before the flip, unless a test says.
         pq: Boolean = false,
         /** Our KEM prekey 1 (ADR 2026-11.d97g): what a v4 init to us encapsulates to. A vector replay passes the file's. */
         val selfKemSeed: ByteArray = PqCrypto.mlKemNewSeed(),
+        // Whether a kept peer's v4 init enters the session set (ADR 2026-12.p57z). Off by default: the pqxdh and relay-reroot
+        // cases here pin FSR §7's post-quantum rules, which the session-set change deletes with them (stage 2, step 4).
+        sessionSet: Boolean = false,
+        // Whether a seal's stamp and the open path read [nowMs], as production's one clock and a lab node's do; the wall clock
+        // otherwise.
+        private val stampOnRigClock: Boolean = false,
     ) {
         /** The post-quantum switch the pipeline reads, live; and the keep set ([PqKeepSet]) it reads. */
         @Volatile
@@ -380,6 +423,9 @@ class InboundPipelineTest {
 
         /** The ids the pipeline reopened at the router (`MeshRouter.reopen`): (frame id, sender). */
         val reopened = mutableListOf<Pair<String, String>>()
+
+        /** Every peer init a commit newly anchored, as the pipeline's `onInitAnchored` reported it: (sender, ephemeral, except). */
+        val anchored = mutableListOf<Triple<String, ByteArray, String>>()
 
         /**
          * The facade's one-minute reset floor, read on every use. The open path stamps the floor on the wall clock, so a
@@ -402,6 +448,14 @@ class InboundPipelineTest {
         /** `nodeId -> (frame, stamp)` the pin store keeps, newest stamp winning as `PeerDao.recordProfile` does. */
         val heldProfiles = ConcurrentHashMap<String, Pair<WireEnvelope, Long>>()
         val msgMap = ConcurrentHashMap<String, MessageEntity>()
+
+        /** The deleted record the rig's repository answers from: (sender, id). */
+        val deleted: MutableSet<Pair<String, String>> = ConcurrentHashMap.newKeySet()
+
+        /** The `blocked_frames` the rig's repository answers from, by (sender, id); [failBlockRecord] makes its write throw. */
+        val blockRecord = ConcurrentHashMap<Pair<String, String>, BlockedFrame>()
+
+        @Volatile var failBlockRecord = false
         val groupMap = ConcurrentHashMap<String, GroupEntity>()
 
         // (groupId, memberId) -> the member's leave clock, as `group_member_clocks` holds it (ADR 2026-09.v6fu).
@@ -434,6 +488,9 @@ class InboundPipelineTest {
         val notifier = mockk<Notifier>(relaxed = true)
         val settings = FakeSettings()
         val blockList = MemoryBlockListState()
+
+        /** What the pipeline reads as `BlockListWatch.actingOnBlock`. */
+        var actingOnBlock: (String) -> Boolean = { false }
 
         // The requests to add someone back a marked intro records (ADR 2026-11.sc3w).
         val contactRequests = FakeContactRequests()
@@ -492,7 +549,7 @@ class InboundPipelineTest {
                     blobStore,
                     selfId = { self.nodeId },
                     onObtained = { _, _ -> },
-                    partials = PartialBlobs(Files.createTempDirectory("pipeline-parts").toFile()),
+                    partials = PartialBlobs(temps.dir("pipeline-parts")),
                 ),
             )
         val keyExchange = KeyExchange(transport, selfId = { self.nodeId }, signRaw = self.crypto::signRaw, metrics = metrics)
@@ -512,7 +569,7 @@ class InboundPipelineTest {
                 now = { ackNowMs },
                 canSeal = { canSealTick(it) },
                 originateTick = { authorId, ids -> originateTickHook(authorId, ids) },
-            )
+            ).let { if (spyAckSync) spyk(it) else it }
         val pendingInbound = PendingInbound(metrics = metrics)
         val typingTracker = TypingTracker(scope)
 
@@ -522,6 +579,19 @@ class InboundPipelineTest {
         val ratchetMutex = Mutex()
         val ratchetStore = RatchetRepository(db.ratchetDao(), clock = { 5L })
 
+        /** The signed-prekey id the facade reads as pinned for a peer (`di/MeshModule` reads the peer row); none unless set. */
+        val peerSpkIds = mutableMapOf<String, Int>()
+
+        /** The clock a seal's stamp and the open path read: [nowMs] when [stampOnRigClock], else the wall clock. */
+        val stampAndOpenClock: () -> Long = { if (stampOnRigClock) nowMs else System.currentTimeMillis() }
+
+        /** Whether a seal enters a pinned peer into the set (§1's `pqOn` at a seal); off unless a test says. */
+        var sealEntersSet = false
+
+        /** When set, hears each ratchet critical section's result and the coroutine it ran on (a latch on a refused run). */
+        @Volatile
+        var onRatchetSection: ((result: Any?, context: CoroutineContext) -> Unit)? = null
+
         val ratchet =
             RatchetSessions(
                 store = ratchetStore,
@@ -529,26 +599,35 @@ class InboundPipelineTest {
                 spkPrivFor = { id -> if (holdsSpk && id == SPK_ID) selfSpk.priv else null },
                 engine = ratchetEngine,
                 mutex = ratchetMutex,
+                // The production order (`di/MeshModule`): the rig's real database's transaction, then the facade's mutex, so
+                // the set-effects collector's sections can't take the mutex before the connection while the decrypt path's
+                // `db.withWriteTransaction` holds the connection and waits for the mutex (`SessionTransactor`'s M4
+                // deadlock; a pass-through here hung this class one run in a few). Heard outside the transaction, on the
+                // caller's context: [onRatchetSection].
+                transact =
+                    object : SessionTransactor {
+                        override suspend fun <T> transact(block: suspend () -> T): T =
+                            db.withWriteTransaction { block() }.also { onRatchetSection?.invoke(it, currentCoroutineContext()) }
+                    },
                 resetFloorMs = { floorMs },
                 // As `di/MeshModule` wires it: our KEM seeds, and the lock and readiness off the rig's real pin table.
                 kemSeedFor = { if (it == 1) selfKemSeed.copyOf() else null },
                 pqKept = { it in pqKept || it in pqRostered },
+                setStore = ratchetStore.takeIf { sessionSet },
+                peerSpkId = { peerSpkIds[it] },
+                pqOn = { sealEntersSet },
+                stampClock = stampAndOpenClock,
                 pqPeer = { id ->
                     val locked = pqKeys.locked(id)
                     PqReadiness.ratchetPeer(pqOn, locked, if (locked) pqKeys.keys(id) else null, nowMs)
                 },
             ).let { if (spyRatchet) spyk(it) else it }
 
-        /** The peers a refused downgrade raised a one-off post-quantum want for, and the kind rule's re-seals (peer, since). */
-        val downgradeWants = mutableListOf<String>()
+        /** The kind rule's re-seals (peer, since). */
         val resealedSince = mutableListOf<Pair<String, Long>>()
 
-        /** Whether each raised want's debt was already written when the want was raised (revision 42's order). */
-        val downgradeWantOwed = mutableListOf<Boolean>()
-
-        /** The peers whose one-off want the pipeline ended with their debt, and those our reset's ask went to again. */
-        val downgradeWantsEnded = mutableListOf<String>()
-        val resetAskedAgain = mutableListOf<String>()
+        /** Every sealed ✓✓ the pipeline noted to the set's re-seal runs (D8), as (peer, id). */
+        val sealedTicks: MutableList<Pair<String, String>> = java.util.Collections.synchronizedList(mutableListOf())
 
         /** The KEM prekey our [self] publishes, as a peer's [RatchetEngine.initiate] takes it. */
         fun selfKem() = RatchetEngine.PeerKemPrekey(1, PqCrypto.mlKemPublicKey(selfKemSeed))
@@ -586,7 +665,16 @@ class InboundPipelineTest {
         // The group-ratchet facade over the REAL Room-backed store, sharing the DM facade's mutex exactly
         // as production wiring does (seed adoption runs inside a DM commit under that one lock).
         val groupRatchetStore = GroupRatchetRepository(db.groupRatchetDao())
-        val groupRatchet = GroupRatchetSessions(store = groupRatchetStore, mutex = ratchetMutex)
+        val groupRatchet =
+            GroupRatchetSessions(
+                store = groupRatchetStore,
+                mutex = ratchetMutex,
+                // The production order, as the DM facade's above: the shared mutex is taken only inside the transaction.
+                transact =
+                    object : SessionTransactor {
+                        override suspend fun <T> transact(block: suspend () -> T): T = db.withWriteTransaction { block() }
+                    },
+            )
         val originated = mutableListOf<RelayEnvelope>()
         val dmFlushes = mutableListOf<Pair<String, List<String>>>()
         val dmAcks = DmAckCoalescer(now = { nowMs }, flush = { a, ids -> dmFlushes += a to ids })
@@ -615,6 +703,12 @@ class InboundPipelineTest {
         /** `(authorId, ackIds)` of every ✓✓ sealed and sent, for MeshManager to let go of a held copy. */
         val releasedTicks = mutableListOf<Pair<String, List<String>>>()
 
+        /** `(authorId, ids)` of every sealed-again ✓✓ frame the pipeline asked MeshManager to seal (revision 66). */
+        val answeredAgain = mutableListOf<Pair<String, List<String>>>()
+
+        // When set, a sealed-again ✓✓ send throws, as a seal that failed mid-way does.
+        var failAnswerAgain = false
+
         /** Every author whose hold a claim's end asked MeshManager to flush. */
         val contestedFlushes = mutableListOf<String>()
 
@@ -631,8 +725,83 @@ class InboundPipelineTest {
         val pendingGroupKeys = PendingGroupKeys(now = { nowMs }, metrics = metrics)
         val flushed = mutableListOf<String>()
         val resealed = mutableListOf<String>()
+
+        // The copy count's refunds, as (peer, the heard loss's new session tag or null), in call order.
+        val refunds = mutableListOf<Pair<String, Long?>>()
+
+        // When each refund was recorded, beside [refunds].
+        val refundTimes = mutableListOf<Long>()
+
+        // Whether the spool plane's refund outcome is final (`ScopeSync.onResealRun`'s answer): false leaves it pending.
+        var refundFinal = true
+
+        // Whether the spool plane finds a pending refund cause due at its floor's end (`ScopeSync.floorEndRefundDue`, revision 207).
+        var floorEnded = false
+
+        // When set, the run is cancelled while its refund waits on the spool plane, as a pause would find it.
+        var refundCancels = false
+
+        // Run once inside the next refund, after the run took the refund and before it is settled.
+        var duringRefund: (suspend () -> Unit)? = null
+
+        /** The spool plane's refund as the rig sees it: recorded, then cancelled when [refundCancels], else [refundFinal]. */
+        private suspend fun refundRun(
+            peer: String,
+            tag: Long?,
+            recordedAt: Long,
+        ): Boolean {
+            refunds += peer to tag
+            refundTimes += recordedAt
+            duringRefund?.let { during ->
+                duringRefund = null
+                during()
+            }
+            if (refundCancels) {
+                // A pause landing while the refund waits: the coroutine running the run is cancelled there.
+                currentCoroutineContext().job.cancel()
+                yield()
+            }
+            return refundFinal
+        }
+
+        /** Makes the DM re-seal throw, as a failed run would: the run backs off. */
+        @Volatile
+        var failReseal = false
+
+        /** Whether a set re-seal run finds a DM to seal (revision 167: an armed run flushes the seeds only then). */
+        var resealHasDm = true
+
+        // Run once inside the next re-seal run, while it holds the peer: a frame that lands with a run in flight.
+        var duringReseal: (suspend () -> Unit)? = null
+
+        /** True while [duringReseal] runs, inside the run that holds the peer: when a refused run's latch may complete. */
+        @Volatile
+        var inHeldRun = false
+
+        /** A re-seal run toward [peer], classical or the set's: recorded, failed on [failReseal], [duringReseal] run inside. */
+        suspend fun reseal(peer: String) {
+            resealed += peer
+            check(!failReseal) { "the re-seal failed" }
+            duringReseal?.let { during ->
+                duringReseal = null
+                inHeldRun = true
+                try {
+                    during()
+                } finally {
+                    inHeldRun = false
+                }
+            }
+        }
+
         val redistributed = mutableListOf<Pair<String, String>>()
         val groupKeysFlushed = mutableListOf<Pair<String, Boolean>>()
+
+        /** Makes the seed flush throw, as a failed flush would (the session set's owed flush). */
+        @Volatile
+        var failSeedFlush = false
+
+        /** Every call of the seed flush, a failed one's included. */
+        var seedFlushAttempts = 0
         val custodyReplays = mutableListOf<Pair<String?, String?>>()
 
         /** `(groupId, except)` for every first-sight seed-custody replay the pipeline asked for. */
@@ -716,7 +885,7 @@ class InboundPipelineTest {
                             msg.attachmentSize,
                             msg.attachmentFetchApproved,
                             msg.senderId == me,
-                            sentAt = msg.sentAt,
+                            frameSentAt = msg.frameSentAt ?: msg.sentAt,
                             dm = msg.recipientId != null,
                             conversationId = msg.conversationId,
                         )
@@ -740,6 +909,22 @@ class InboundPipelineTest {
                 }
             }
             coEvery { messages.conversationOf(any()) } answers { msgMap[firstArg<String>()]?.conversationId }
+            // The deleted record (the session-set contract §4, revision 80), by (sender, id).
+            coEvery { messages.isDeleted(any(), any()) } answers { (firstArg<String>() to secondArg<String>()) in deleted }
+            coEvery { messages.recordBlocked(any()) } answers {
+                check(!failBlockRecord) { "the record's write failed" }
+                firstArg<Collection<BlockedFrame>>().forEach { frame -> blockRecord[frame.peerId to frame.frameId] = frame }
+            }
+            coEvery { messages.heldByBlockRecord(any(), any()) } answers
+                { blockRecord.containsKey(firstArg<String>() to secondArg<String>()) }
+            coEvery { messages.isBlockRecorded(any(), any()) } answers
+                { blockRecord.containsKey(firstArg<String>() to secondArg<String>()) }
+            coEvery { messages.raiseFrameSentAt(any(), any(), any()) } answers {
+                val row = msgMap[firstArg<String>()]
+                if (row != null && row.senderId == secondArg<String>() && (row.frameSentAt ?: row.sentAt) < thirdArg<Long>()) {
+                    msgMap[row.id] = row.copy(frameSentAt = thirdArg())
+                }
+            }
             coEvery { groups.leftAt(any(), any()) } answers { leftAtMap[firstArg<String>() to secondArg<String>()] ?: 0L }
             // The real repository writes the tick and the acker row in one transaction; the fake keeps that
             // pairing so the existing markReceived verifications still describe what the pipeline did.
@@ -786,150 +971,181 @@ class InboundPipelineTest {
             // pull's ingest did before `onObtained`). A test's own `blobStore.has(x)` stub, declared later, wins over this.
             coEvery { blobs.insertArrived(any(), any(), any()) } answers { heldBlobs += firstArg<String>() }
             coEvery { blobStore.has(any()) } answers { firstArg<String>() in heldBlobs }
-            pipeline =
-                InboundPipeline(
-                    transport = transport,
-                    messages = messages,
-                    receipts = receipts,
-                    groups = groups,
-                    reactions = reactions,
-                    peers = peers,
-                    blobs = blobs,
-                    imageScreening = imageScreening,
-                    blobStore = blobStore,
-                    db = db,
-                    identity = FakeIdentity(self),
-                    settings = settings,
-                    blockList = blockList,
-                    messageCrypto = self.crypto,
-                    notifier = notifier,
-                    metrics = metrics,
-                    forwardSync = forwardSync,
-                    blobExchange = blobExchange,
-                    keyExchange = keyExchange,
-                    ackSync = ackSync,
-                    pendingInbound = pendingInbound,
-                    pendingGroupKeys = pendingGroupKeys,
-                    typingTracker = typingTracker,
-                    ratchet = ratchet,
-                    groupRatchet = groupRatchet,
-                    clock = { nowMs },
-                    downgradeClock = { wallMs ?: System.currentTimeMillis() },
-                    originate = { originated += it },
-                    // Our own receipt is custodied before it floods, as MeshManager.originateSigned does, so the re-ack
-                    // ledger's custody read (ADR 2026-10.8hn6) sees what production sees.
-                    originateTick = { tick ->
-                        originated += tick
-                        val wire = self.sign(tick)
-                        forwardStore.store(CarriedFrame(tick, wire.sig, wire.signed), ForwardStore.ORIGIN_SELF, nowMs)
-                    },
-                    dmAcks = dmAcks.takeIf { withDmAcks },
-                    dmReAcks = dmReAcks,
-                    seedAcks = seedAcks,
-                    holdsLive = forwardStore::holdsLiveReceipt,
-                    offerLoraReceipt = { author, frameId, _, content ->
-                        heldAtLoraOffer += heldTicks.size
-                        duringLoraReceiptOffer()
-                        loraReceipts += Triple(author, frameId, content)
-                    },
-                    holdDeclinedTick = { author, ackId ->
-                        heldTicks += author to ackId
-                        duringDeclinedHold()
-                    },
-                    releaseHeldTicks = { author, ackIds -> releasedTicks += author to ackIds },
-                    flushContestedTicks = { contestedFlushes += it },
-                    flushPending = { flushed += it },
-                    classifyText = { text, _, isRoom ->
-                        if (failClassify) error("moderation boom")
-                        onClassifyText?.invoke(text)
-                        onClassifyScope?.invoke(isRoom)
-                        flagWhen?.invoke(text) ?: flagText
-                    },
-                    resealUnacked = { resealed += it },
-                    redistributeGroupKey = { groupId, requester -> redistributed += groupId to requester },
-                    flushGroupKeys = { member, force -> groupKeysFlushed += member to force },
-                    replayGroupCustody = { groupId, senderId -> custodyReplays += groupId to senderId },
-                    replaySeedCustody = { groupId, except ->
-                        seedCustodyReplayFailure?.let { throw it }
-                        seedCustodyReplays += groupId to except
-                    },
-                    adoptGroupRoot = { sender, gk, _ ->
-                        rootAdoptions += sender to gk
-                        adoptRoot(gk)
-                    },
-                    onGroupRootCtl = { sender, gk, adopted -> rootCtls += Triple(sender, gk, adopted) },
-                    onTransferCtl = { sender, xf, at ->
-                        transferSignals += Triple(sender, xf, at)
-                        transferNotice(xf)
-                    },
-                    onCallCtl = { sender, cl, at -> callSignals += Triple(sender, cl, at) },
-                    onCallTalk = { sender, _, _, _, hop, kind -> talkHops += Triple(sender, hop, kind) },
-                    groupWalkieWired = groupWalkie,
-                    onGroupBeacon = { sender, groupId, beacon, stamp, cast ->
-                        groupBeacons += listOf(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
-                        beaconCasts += cast
-                        talkKeyStamps += stamp
-                        val k = beacon.k
-                        if (beacon.phase == GroupBeacon.HERE && k != null) {
-                            groupTalkKeyCalls += listOf(sender, groupId, beacon.sid, beacon.kid)
-                            takesTalkKey(sender, groupId, beacon.sid).also {
-                                if (it) heldTalkKeys[sender to beacon.kid] = SessionKey(beacon.sid, k.copyOf())
-                            }
-                        } else {
-                            false
-                        }
-                    },
-                    onGroupRejoin = { groupId, member, floored -> groupRejoins += Triple(groupId, member, floored) },
-                    groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
-                    groupLaneKey = { sender, kid ->
-                        when (val found = laneKeyOf(sender, kid)) {
-                            is LaneKeyLookup.Newest -> {
-                                LaneKeyLookup.Newest(found.groupId, found.sid, found.k.copyOf()).also {
-                                    handedLaneKeys +=
-                                        it
-                                }
-                            }
+            pipeline = newPipeline()
+            // As MeshManager runs it from its start: what a seal toward a set peer fired is applied (contract §8, revision 142).
+            scope.launch(CoroutineName(SET_EFFECTS_COLLECTOR)) { pipeline.applySealedSetEffects() }
+        }
 
-                            else -> {
-                                found
+        /** A pipeline over this rig's stores; [restartPipeline] builds a second one, as a process restart does. */
+        @Suppress("LongMethod") // one constructor call naming every seam the rig wires
+        fun newPipeline(): InboundPipeline =
+            InboundPipeline(
+                transport = transport,
+                messages = messages,
+                receipts = receipts,
+                groups = groups,
+                reactions = reactions,
+                peers = peers,
+                blobs = blobs,
+                imageScreening = imageScreening,
+                blobStore = blobStore,
+                db = db,
+                identity = FakeIdentity(self),
+                settings = settings,
+                blockList = blockList,
+                actingOnBlock = { actingOnBlock(it) },
+                messageCrypto = self.crypto,
+                notifier = notifier,
+                metrics = metrics,
+                forwardSync = forwardSync,
+                blobExchange = blobExchange,
+                keyExchange = keyExchange,
+                ackSync = ackSync,
+                pendingInbound = pendingInbound,
+                pendingGroupKeys = pendingGroupKeys,
+                typingTracker = typingTracker,
+                ratchet = ratchet,
+                groupRatchet = groupRatchet,
+                clock = { nowMs },
+                openClock = stampAndOpenClock,
+                downgradeClock = { wallMs ?: System.currentTimeMillis() },
+                originate = { originated += it },
+                // Our own receipt is custodied before it floods, as MeshManager.originateSigned does, so the re-ack
+                // ledger's custody read (ADR 2026-10.8hn6) sees what production sees.
+                originateTick = { tick ->
+                    originated += tick
+                    val wire = self.sign(tick)
+                    forwardStore.store(CarriedFrame(tick, wire.sig, wire.signed), ForwardStore.ORIGIN_SELF, nowMs)
+                },
+                dmAcks = dmAcks.takeIf { withDmAcks },
+                dmReAcks = dmReAcks,
+                seedAcks = seedAcks,
+                holdsLive = forwardStore::holdsLiveReceipt,
+                offerLoraReceipt = { author, frameId, _, content ->
+                    heldAtLoraOffer += heldTicks.size
+                    duringLoraReceiptOffer()
+                    loraReceipts += Triple(author, frameId, content)
+                },
+                holdDeclinedTick = { author, ackId ->
+                    heldTicks += author to ackId
+                    duringDeclinedHold()
+                },
+                releaseHeldTicks = { author, ackIds -> releasedTicks += author to ackIds },
+                answerAgain = { author, ids ->
+                    check(!failAnswerAgain) { "send failed" }
+                    answeredAgain += author to ids
+                },
+                flushContestedTicks = { contestedFlushes += it },
+                flushPending = { flushed += it },
+                classifyText = { text, _, isRoom ->
+                    if (failClassify) error("moderation boom")
+                    onClassifyText?.invoke(text)
+                    onClassifyScope?.invoke(isRoom)
+                    flagWhen?.invoke(text) ?: flagText
+                },
+                resealUnacked = { reseal(it) },
+                resealSet = {
+                    reseal(it)
+                    resealHasDm
+                },
+                redistributeGroupKey = { groupId, requester -> redistributed += groupId to requester },
+                flushGroupKeys = { member, force ->
+                    seedFlushAttempts++
+                    check(!failSeedFlush) { "the seed flush failed" }
+                    groupKeysFlushed += member to force
+                },
+                replayGroupCustody = { groupId, senderId -> custodyReplays += groupId to senderId },
+                replaySeedCustody = { groupId, except ->
+                    seedCustodyReplayFailure?.let { throw it }
+                    seedCustodyReplays += groupId to except
+                },
+                adoptGroupRoot = { sender, gk, _ ->
+                    rootAdoptions += sender to gk
+                    adoptRoot(gk)
+                },
+                onGroupRootCtl = { sender, gk, adopted -> rootCtls += Triple(sender, gk, adopted) },
+                onTransferCtl = { sender, xf, at ->
+                    transferSignals += Triple(sender, xf, at)
+                    transferNotice(xf)
+                },
+                onCallCtl = { sender, cl, at -> callSignals += Triple(sender, cl, at) },
+                onCallTalk = { sender, _, _, _, hop, kind -> talkHops += Triple(sender, hop, kind) },
+                groupWalkieWired = groupWalkie,
+                onGroupBeacon = { sender, groupId, beacon, stamp, cast ->
+                    groupBeacons += listOf(sender, groupId, beacon.sid, beacon.phase, beacon.kid)
+                    beaconCasts += cast
+                    talkKeyStamps += stamp
+                    val k = beacon.k
+                    if (beacon.phase == GroupBeacon.HERE && k != null) {
+                        groupTalkKeyCalls += listOf(sender, groupId, beacon.sid, beacon.kid)
+                        takesTalkKey(sender, groupId, beacon.sid).also {
+                            if (it) heldTalkKeys[sender to beacon.kid] = SessionKey(beacon.sid, k.copyOf())
+                        }
+                    } else {
+                        false
+                    }
+                },
+                onGroupRejoin = { groupId, member, floored -> groupRejoins += Triple(groupId, member, floored) },
+                groupTalkKey = { sender, kid -> heldTalkKeys[sender to kid]?.let { SessionKey(it.sid, it.k.copyOf()) } },
+                groupLaneKey = { sender, kid ->
+                    when (val found = laneKeyOf(sender, kid)) {
+                        is LaneKeyLookup.Newest -> {
+                            LaneKeyLookup.Newest(found.groupId, found.sid, found.k.copyOf()).also {
+                                handedLaneKeys +=
+                                    it
                             }
                         }
-                    },
-                    onGroupLaneInvite = { sender, groupId, sid, kid, invite ->
-                        laneInvites += listOf(sender, groupId, sid, kid, invite.s)
-                        laneInviteObjects += invite
-                        check(invite.k.any { it != 0.toByte() }) { "the secret must reach the hook whole" }
-                    },
-                    onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
-                    linksWired = linksWired,
-                    onLinkSignal = { sender, signal, at, viaRadio ->
-                        linkSignals += Triple(sender, signal, at)
-                        linkViaRadio += viaRadio
-                    },
-                    onSelfProfile = { selfProfileStamps += it },
-                    linkClaims = linkClaims,
-                    contactRequests = contactRequests,
-                    previewThumbs = previewThumbs,
-                    pqKeys = pqKeys,
-                    pqOn = { pqOn },
-                    pqKeepSet = {
-                        keepSetsBuilt++
-                        object : PqKeepSet {
-                            override suspend fun keeps(nodeId: String) = nodeId in pqKept || nodeId in pqRostered
 
-                            override suspend fun direct(nodeId: String) = nodeId in pqKept
+                        else -> {
+                            found
                         }
-                    },
-                    onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
-                    reopenFrame = { id, sender -> reopened += id to sender },
-                    onDowngradeWant = {
-                        downgradeWants += it
-                        downgradeWantOwed += pipeline.owesDowngradeReset(it)
-                    },
-                    onDowngradeWantEnded = { downgradeWantsEnded += it },
-                    onResetAskedAgain = { resetAskedAgain += it },
-                    resealSince = { peer, since -> resealedSince += peer to since },
-                )
+                    }
+                },
+                onGroupLaneInvite = { sender, groupId, sid, kid, invite ->
+                    laneInvites += listOf(sender, groupId, sid, kid, invite.s)
+                    laneInviteObjects += invite
+                    check(invite.k.any { it != 0.toByte() }) { "the secret must reach the hook whole" }
+                },
+                onGroupCallTalk = { sender, _, chunk, _, _, _, _ -> groupChunks += sender to chunk },
+                linksWired = linksWired,
+                onLinkSignal = { sender, signal, at, viaRadio ->
+                    linkSignals += Triple(sender, signal, at)
+                    linkViaRadio += viaRadio
+                },
+                onSelfProfile = { selfProfileStamps += it },
+                linkClaims = linkClaims,
+                contactRequests = contactRequests,
+                previewThumbs = previewThumbs,
+                pqKeys = pqKeys,
+                pqOn = { pqOn },
+                pqKeepSet = {
+                    keepSetsBuilt++
+                    object : PqKeepSet {
+                        override suspend fun keeps(nodeId: String) = nodeId in pqKept || nodeId in pqRostered
+
+                        override suspend fun direct(nodeId: String) = nodeId in pqKept
+                    }
+                },
+                onPqKeysPinned = { nodeId, version, first -> pqPinned += Triple(nodeId, version, first) },
+                reopenFrame = { id, sender -> reopened += id to sender },
+                onInitAnchored = { sender, eph, except -> anchored += Triple(sender, eph, except) },
+                resealSince = { peer, since -> resealedSince += peer to since },
+                onSealedTick = { peer, id -> sealedTicks.add(peer to id) },
+                onResealRun = ::refundRun,
+                floorEndRefundDue = { floorEnded },
+            )
+
+        /** A new pipeline over the same stores: what a process restart leaves (in-memory pacers and memos empty). */
+        fun restartPipeline(): InboundPipeline = newPipeline()
+
+        /** A DM from [party] under a fresh id, delivered and held: its id. */
+        suspend fun deliverHeld(
+            party: Party,
+            author: V2Author,
+        ): String {
+            val id = FrameId.new()
+            deliver(party, author.dm(id, "second", sentAt = 30 * 60_000L + 2))
+            return id
         }
 
         /** Pins [p]'s real key under its nodeId, as [handleProfile] would after receiving its profile. */
@@ -1979,6 +2195,437 @@ class InboundPipelineTest {
             rig.pipeline.onDeliver(alice.sign(env), env, alice.nodeId)
 
             coVerify(exactly = 0) { rig.reactions.apply(any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenOne() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            val hidden = author.dm("hidden-1", "hidden")
+            rig.deliver(alice, hidden)
+            assertEquals(BlockedFrame(alice.nodeId, "hidden-1", alice.nodeId, group = false), rig.blockRecord[alice.nodeId to "hidden-1"])
+            assertTrue("custody keeps it", rig.forwardStore.has("hidden-1"))
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, hidden)
+
+            assertNull("no row", rig.msgMap["hidden-1"])
+            assertEquals("no ✓✓", emptyMap<DmReceiptPath, Long>(), rig.sealedBy())
+            assertNotNull("the step took the init it carried", rig.ratchet.sessionFor(alice.nodeId))
+            assertEquals(1L, rig.drops(DropReason.BLOCK_RECORDED))
+            coVerify(exactly = 0) { rig.notifier.notify(any(), any(), any(), any(), any()) }
+
+            // A DM `blocked_frames` doesn't name shows as usual, with its ✓✓.
+            rig.deliver(alice, author.dm("after-1", "after"))
+            assertNotNull(rig.msgMap["after-1"])
+            assertEquals(mapOf(DmReceiptPath.FIRST_DELIVERY to 1L), rig.sealedBy())
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenTwo() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.ownDm("dm-out", alice, sealedConfirmed = true)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            val tick = V2Author(alice, rig).dm("tick-1", "", ctl = MessageContent.CTL_RECEIPT, ack = "dm-out")
+            rig.deliver(alice, tick)
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to "tick-1"))
+            coVerify(exactly = 0) { rig.receipts.record("dm-out", alice.nodeId, any(), any()) }
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, tick)
+
+            coVerify(exactly = 1) { rig.receipts.record("dm-out", alice.nodeId, any(), any()) }
+            assertEquals(0L, rig.drops(DropReason.BLOCK_RECORDED))
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenThree() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.failBlockRecord = true
+
+            rig.deliver(alice, V2Author(alice, rig).dm("hidden-2", "hidden"))
+
+            assertTrue(rig.blockRecord.isEmpty())
+            assertNull("no row", rig.msgMap["hidden-2"])
+            assertEquals("no ✓✓", emptyMap<DmReceiptPath, Long>(), rig.sealedBy())
+            assertTrue("custody keeps it for a later pass", rig.forwardStore.has("hidden-2"))
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenFour() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.group(listOf(alice.nodeId, rig.self.nodeId), createdBy = alice.nodeId)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            val hidden = rig.groupChat(alice, group, "g-hidden", "hidden")
+            rig.deliver(alice, hidden)
+            assertEquals(BlockedFrame(alice.nodeId, "g-hidden", alice.nodeId, group = true), rig.blockRecord[alice.nodeId to "g-hidden"])
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, hidden)
+            assertNull("no group from the hidden post", rig.groupMap[group.id])
+            assertNull(rig.msgMap["g-hidden"])
+            assertEquals(1L, rig.drops(DropReason.BLOCK_RECORDED))
+
+            rig.deliver(alice, rig.groupChat(alice, group, "g-after", "after"))
+            assertNotNull(rig.groupMap[group.id])
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenFive() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val members = listOf(alice.nodeId, bob.nodeId, rig.self.nodeId)
+            val held = rig.group(members, createdBy = bob.nodeId, name = "Old")
+            rig.groupMap[held.id] =
+                GroupEntity(
+                    groupId = held.id,
+                    name = "Old",
+                    members = GroupMembersStore.encode(members),
+                    createdBy = bob.nodeId,
+                    createdAt = 1L,
+                    nameUpdatedAt = 1L,
+                    photoHash = "old-photo",
+                    photoUpdatedAt = 1L,
+                    photoShownHash = "old-photo",
+                )
+            rig.settings.accepted.value = setOf(held.id, alice.nodeId, bob.nodeId)
+            val renamed =
+                rig.group(members, createdBy = alice.nodeId, id = held.id, name = "New", photoHash = "new-photo", photoUpdatedAt = 50L)
+            val post = rig.groupChat(alice, renamed, "g-renamed", "hidden", sentAt = 40L)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, post)
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to "g-renamed"))
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, post)
+
+            val row = checkNotNull(rig.groupMap[held.id])
+            assertEquals("the recorded post's rename stands", "New", row.name)
+            assertEquals("with its own stamp", 40L, row.nameUpdatedAt)
+            assertEquals("the recorded post's photo stands", "new-photo", row.photoHash)
+            assertEquals("with its own stamp", 50L, row.photoUpdatedAt)
+            assertTrue("no line written, and the post stays hidden", rig.msgMap.values.none { it.conversationId == held.id })
+            coVerify(
+                exactly = 0,
+            ) { rig.blobExchange.want("new-photo", any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+
+            // Another member's post naming the same photo fetches it.
+            rig.deliver(bob, rig.groupChat(bob, renamed.copy(createdBy = bob.nodeId), "g-bob-after", "after", sentAt = 60L))
+            coVerify { rig.blobExchange.want("new-photo", any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenSix() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val early = rig.reaction(alice, messageId = "lands-later", emoji = "👍")
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, early)
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to early.id))
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, early)
+            coVerify(exactly = 0) { rig.reactions.apply(any()) }
+
+            val unjudged = rig.reaction(alice, messageId = "lands-later", emoji = "❤️")
+            coEvery { rig.messages.heldByBlockRecord(any(), any()) } throws IllegalStateException("the record's read failed")
+            rig.deliver(alice, unjudged)
+            coVerify(exactly = 0) { rig.reactions.apply(any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenSeven() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val members = listOf(alice.nodeId, bob.nodeId, rig.self.nodeId)
+            val group = rig.group(members, createdBy = alice.nodeId)
+            // A group this phone holds, made by Alice: Bob's posts in it go in no bucket.
+            rig.groupMap[group.id] =
+                GroupEntity(
+                    groupId = group.id,
+                    name = "",
+                    members = GroupMembersStore.encode(members),
+                    createdBy = alice.nodeId,
+                    createdAt = 1L,
+                )
+            rig.settings.blocked.value = setOf(alice.nodeId)
+
+            coEvery { rig.groups.find(group.id) } throws IllegalStateException("the group read failed")
+            val post = rig.groupChat(bob, group, "g-unread", "while the read fails")
+            rig.deliver(bob, post)
+            assertTrue("no entry", rig.blockRecord.isEmpty())
+            assertNull("not shown", rig.msgMap["g-unread"])
+
+            coEvery { rig.groups.find(any()) } answers { rig.groupMap[firstArg()] }
+            rig.deliver(bob, post)
+            assertTrue(rig.blockRecord.isEmpty())
+            assertNotNull("judged as usual once the read works", rig.msgMap["g-unread"])
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenEight() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val group = rig.group(listOf(alice.nodeId, bob.nodeId, rig.self.nodeId), createdBy = alice.nodeId)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            val post = rig.groupChat(bob, group, "g-bob", "from bob")
+            rig.deliver(bob, post)
+            assertEquals(
+                BlockedFrame(bob.nodeId, "g-bob", alice.nodeId, group = true, foreign = true),
+                rig.blockRecord[
+                    bob.nodeId to
+                        "g-bob",
+                ],
+            )
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(bob, post)
+            assertNull(rig.groupMap[group.id])
+            assertNull(rig.msgMap["g-bob"])
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenNine() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val author = V2Author(alice, rig)
+            val offer =
+                author.dm(
+                    "cl-hidden",
+                    "",
+                    ctl = MessageContent.CTL_CALL,
+                    cl = CallPayload(id = "c9", ph = CallPayload.PHASE_OFFER, sdp = "v=0"),
+                )
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, offer)
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to "cl-hidden"))
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, offer)
+
+            assertTrue("no call reached the call layer", rig.callSignals.isEmpty())
+            assertNotNull("the step took the init it carried", rig.ratchet.sessionFor(alice.nodeId))
+            assertEquals(1L, rig.drops(DropReason.BLOCK_RECORDED))
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenTen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val offer = V2Author(alice, rig).dm("xf-hidden", "", ctl = MessageContent.CTL_TRANSFER, xf = offerPayload("t9"))
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, offer)
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, offer)
+
+            assertTrue("no offer reached the transfer layer", rig.transferSignals.isEmpty())
+            coVerify(exactly = 0) { rig.notifier.notifyTransferOffer(any(), any(), any(), any(), any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenEleven() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val dm = V2Author(alice, rig).dm("unread-1", "hello")
+            coEvery { rig.messages.heldByBlockRecord(any(), any()) } throws IllegalStateException("the record's read failed")
+
+            rig.deliver(alice, dm)
+            assertNull("no row", rig.msgMap["unread-1"])
+            assertNull("no step was spent", rig.ratchet.sessionFor(alice.nodeId))
+
+            coEvery { rig.messages.heldByBlockRecord(any(), any()) } returns false
+            rig.deliver(alice, dm)
+            assertNotNull("the later copy opens", rig.msgMap["unread-1"])
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenTwelve() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val sealed = V2Author(alice, rig).dm("bad-1", "hello")
+            val content = checkNotNull(WireCodec.decodePayload<ChatContent>(sealed.payload))
+            val enc = checkNotNull(content.enc)
+            val ct = enc.ct.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+            val broken = EncEnvelope(v = enc.v, nonce = enc.nonce, ct = ct, keys = enc.keys, r = enc.r)
+            val bad =
+                RelayEnvelope(
+                    type = sealed.type,
+                    id = sealed.id,
+                    senderId = sealed.senderId,
+                    sentAt = sealed.sentAt,
+                    recipientId = sealed.recipientId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = broken)),
+                )
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, bad)
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to "bad-1"))
+
+            rig.settings.blocked.value = emptySet()
+            val before = rig.ratchetDrops()
+            rig.deliver(alice, bad)
+
+            assertEquals(0L, rig.drops(DropReason.BLOCK_RECORDED))
+            assertTrue("the ratchet's own failure path ran", rig.ratchetDrops() > before)
+            assertNull(rig.msgMap["bad-1"])
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenThirteen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinLoraPeer(alice)
+            val id = FrameId.new()
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.pipeline.deliverLoraDirect(openedFrom(alice, id, MessageContent(body = "over the air")))
+            assertEquals(BlockedFrame(alice.nodeId, id, alice.nodeId, group = false), rig.blockRecord[alice.nodeId to id])
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, V2Author(alice, rig).dm(id, "over the air", v3 = true))
+
+            assertNull("no row", rig.msgMap[id])
+            assertEquals("no ✓✓", emptyMap<DmReceiptPath, Long>(), rig.sealedBy())
+            coVerify(exactly = 0) { rig.notifier.notify(any(), any(), any(), any(), any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenFourteen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            // With a picture from an accepted contact, so the no-want assert below has something it could have wanted.
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val header = MessageCrypto.header("parked-1", alice.nodeId, 5L, rig.self.nodeId)
+            val content = MessageContent(body = "hidden", attachmentHash = "parked-pic", attachmentMime = "image/jpeg")
+            val sealed = checkNotNull(alice.crypto.seal(content.encode(), header, mapOf(rig.self.nodeId to rig.self.bundle)))
+            val dm =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "parked-1",
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    recipientId = rig.self.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                )
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.deliver(alice, dm)
+            assertNull("parked: no key yet", rig.msgMap["parked-1"])
+
+            rig.settings.blocked.value = emptySet()
+            rig.deliver(alice, rig.profile(alice))
+
+            assertTrue(rig.blockRecord.containsKey(alice.nodeId to "parked-1"))
+            assertNull("hidden on release", rig.msgMap["parked-1"])
+            assertTrue("custody still holds it", rig.forwardStore.has("parked-1"))
+            coVerify(exactly = 0) { rig.blobExchange.want(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenFifteen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            rig.ownDm("dm-out", alice, sealedConfirmed = true)
+            coEvery { rig.reactions.apply(any()) } returns true
+            val author = V2Author(alice, rig)
+            val reaction = author.dm("rx-hidden", "", ctl = MessageContent.CTL_REACTION, rp = ReactionPayload("dm-out", "👍"))
+            val call =
+                author.dm(
+                    "cl-past",
+                    "",
+                    ctl = MessageContent.CTL_CALL,
+                    cl = CallPayload(id = "c8", ph = CallPayload.PHASE_OFFER, sdp = "v=0"),
+                )
+            for (id in listOf("rx-hidden", "cl-past")) {
+                rig.blockRecord[alice.nodeId to id] = BlockedFrame(alice.nodeId, id, alice.nodeId, group = false)
+            }
+            coEvery { rig.messages.heldByBlockRecord(any(), any()) } returns false
+
+            rig.deliver(alice, reaction)
+            rig.deliver(alice, call)
+
+            coVerify(exactly = 0) { rig.reactions.apply(any()) }
+            assertTrue("no call reached the call layer", rig.callSignals.isEmpty())
+            assertNotNull("the step committed", rig.ratchet.sessionFor(alice.nodeId))
+        }
+
+    /** What a block hides stays hidden ([InboundPipeline.heldByBlockRecord], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenSixteen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val carol = party()
+            rig.pin(alice)
+            rig.pin(carol)
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            val shown = author.dm("shown-1", "before")
+            rig.deliver(alice, shown)
+            assertNotNull(rig.msgMap["shown-1"])
+            rig.settings.blocked.value = setOf(alice.nodeId)
+
+            rig.deliver(alice, rig.broadcastChat(alice, "room-1", "in the room"))
+            rig.deliver(alice, rig.dmChat(alice, carol, "relayed-1", "to carol"))
+            rig.deliver(alice, shown)
+
+            assertTrue(rig.blockRecord.isEmpty())
         }
 
     @Test
@@ -3864,6 +4511,7 @@ class InboundPipelineTest {
             val alice = party()
             rig.peerMap[alice.nodeId] =
                 PeerEntity(nodeId = alice.nodeId, pubKey = alice.bundle.encoded, name = "Ann", avatarHash = "face", updatedAt = 1L)
+            rig.settings.blocked.value = setOf(alice.nodeId)
 
             rig.pipeline.onBlocked(alice.nodeId)
 
@@ -3871,6 +4519,167 @@ class InboundPipelineTest {
             assertEquals("the name stays", "Ann", rig.peerMap.getValue(alice.nodeId).name)
             coVerify(exactly = 1) { rig.blobs.deleteIfUnreferenced("face") }
         }
+
+    /**
+     * [InboundPipeline.onBlocked] run late, once the list no longer holds the person, leaves the face shown since (ADR
+     * 2026-11.nsbf): their profile shows its photo while the watch's hook is held. The face stays, its bytes stay, and
+     * nothing is wanted again.
+     */
+    @Test
+    fun aLateHookKeepsTheFaceShownSince() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profile(alice, name = "Ann", sentAt = 5L))
+            val hook = CompletableDeferred<Unit>()
+            heldBlockHookWatch(rig, hook).start(backgroundScope)
+            runCurrent()
+
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            runCurrent()
+            rig.settings.blocked.value = emptySet()
+            runCurrent()
+            rig.heldBlobs += "faceN"
+            coEvery { rig.blobs.deleteIfUnreferenced("faceN") } answers { rig.heldBlobs -= "faceN" }
+            rig.deliver(alice, rig.profile(alice, name = "Ann", avatarHash = "faceN", sentAt = 10L))
+            assertEquals("the face shows", "faceN", rig.peerMap.getValue(alice.nodeId).avatarHash)
+
+            assertEquals(setOf(alice.nodeId), rig.blockList.actedOn.value)
+            hook.complete(Unit)
+            awaitActedOn(rig, emptySet())
+
+            assertEquals("the face stays", "faceN", rig.peerMap.getValue(alice.nodeId).avatarHash)
+            assertTrue("its bytes stay", "faceN" in rig.heldBlobs)
+            coVerify(exactly = 0) { rig.blobs.deleteIfUnreferenced("faceN") }
+            assertFalse("nothing wanted again", rig.wants("faceN"))
+        }
+
+    /** The list moving inside [InboundPipeline.onBlocked]'s write puts the face back with its bytes (ADR 2026-11.nsbf). */
+    @Test
+    fun aListMoveInsideTheHooksWritePutsTheFaceBack() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.peerMap[alice.nodeId] =
+                PeerEntity(
+                    nodeId = alice.nodeId,
+                    pubKey = alice.bundle.encoded,
+                    name = "Ann",
+                    avatarHash = "face",
+                    updatedAt = 1L,
+                    advertisedAvatar = "face",
+                    advertisedKnown = true,
+                )
+            rig.heldBlobs += "face"
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            var unblockedMidWrite = false
+            coEvery { rig.peers.find(alice.nodeId) } coAnswers {
+                if (!unblockedMidWrite) {
+                    unblockedMidWrite = true
+                    rig.settings.blocked.value = emptySet()
+                }
+                rig.peerMap[firstArg()]
+            }
+
+            rig.pipeline.onBlocked(alice.nodeId)
+
+            assertTrue("the list moved inside the write", unblockedMidWrite)
+            assertEquals("face", rig.peerMap.getValue(alice.nodeId).avatarHash)
+            coVerify(exactly = 0) { rig.blobs.deleteIfUnreferenced("face") }
+        }
+
+    /**
+     * The list moving inside [InboundPipeline.onBlocked]'s write, then a profile advertising no photo before the face
+     * would go back: the row stays without a face (ADR 2026-11.nsbf).
+     */
+    @Test
+    fun aListMoveInsideTheHooksWriteLeavesNoFaceOnceThePhotoIsRemoved() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.heldBlobs += "face"
+            rig.deliver(alice, rig.profile(alice, name = "Ann", avatarHash = "face", sentAt = 5L))
+            assertEquals("the face shows", "face", rig.peerMap.getValue(alice.nodeId).avatarHash)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            var finds = 0
+            coEvery { rig.peers.find(alice.nodeId) } coAnswers {
+                when (++finds) {
+                    // onBlocked's write reads the row: the list moves.
+                    1 -> rig.settings.blocked.value = emptySet()
+
+                    // The next read is the face's way back: the profile with no photo has landed first.
+                    2 -> rig.deliver(alice, rig.profile(alice, name = "Ann", avatarHash = null, sentAt = 10L))
+                }
+                rig.peerMap[firstArg()]
+            }
+
+            rig.pipeline.onBlocked(alice.nodeId)
+
+            assertTrue("the profile landed", finds > 2)
+            assertNull("the photo was removed", rig.peerMap.getValue(alice.nodeId).advertisedAvatar)
+            assertNull("no face comes back", rig.peerMap.getValue(alice.nodeId).avatarHash)
+        }
+
+    /**
+     * A list change made while the watch's hook still runs is acted on after it (ADR 2026-11.nsbf): a profile in
+     * between meets no re-apply of the held one, and the watch's own run makes it once the hook is done.
+     */
+    @Test
+    fun aListMoveWhileTheWatchsHookRunsWaitsForIt() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profile(alice, name = "Ann", avatarHash = "faceM", sentAt = 5L))
+            val hook = CompletableDeferred<Unit>()
+            heldBlockHookWatch(rig, hook).start(backgroundScope)
+            runCurrent()
+
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            runCurrent()
+            rig.settings.blocked.value = emptySet()
+            runCurrent()
+            rig.deliver(alice, rig.profile(alice, name = "Ann", avatarHash = "faceM", sentAt = 10L))
+            assertEquals("no re-apply while the hook runs", emptySet<String>(), rig.blockList.owedFaces.value)
+
+            assertEquals(setOf(alice.nodeId), rig.blockList.actedOn.value)
+            hook.complete(Unit)
+            awaitActedOn(rig, emptySet())
+
+            assertEquals("the watch's re-apply, after it", setOf("${alice.nodeId} faceM"), rig.blockList.owedFaces.value)
+        }
+
+    /**
+     * Until the watch has recorded [ids] as acted on: its hooks write through the rig's database, off the test scheduler,
+     * so the scheduler is run between real-time polls.
+     */
+    private suspend fun TestScope.awaitActedOn(
+        rig: Rig,
+        ids: Set<String>,
+    ) {
+        // Counted in real-time polls: a timeout here would run on the test's virtual clock, which nothing advances.
+        var polls = 0L
+        while (rig.blockList.actedOn.value != ids && polls++ < AWAIT_MS) {
+            runCurrent()
+            withContext(Dispatchers.Default) { delay(1) }
+        }
+        assertEquals("the watch's record", ids, rig.blockList.actedOn.value)
+    }
+
+    /** A [BlockListWatch] over [rig]'s list and record whose hook waits on [hook], wired to the pipeline as the app's. */
+    private fun heldBlockHookWatch(
+        rig: Rig,
+        hook: CompletableDeferred<Unit>,
+    ): BlockListWatch =
+        BlockListWatch(
+            blocked = rig.settings.blocked,
+            actedOn = { rig.blockList.actedOn.value },
+            recordActed = { rig.blockList.setActedOn(it) },
+            onBlocked = {
+                hook.await()
+                rig.pipeline.onBlocked(it)
+            },
+            onUnblocked = { rig.pipeline.reapplyHeldProfile(it) },
+        ).also { watch -> rig.actingOnBlock = watch::actingOnBlock }
 
     @Test
     fun aBlockedPeersSealedProfileDiesAtTheBlockedGate() =
@@ -3905,6 +4714,42 @@ class InboundPipelineTest {
         assertEquals("Old", peerMap.getValue(alice.nodeId).name)
         settings.blocked.value = emptySet()
     }
+
+    /** What a block hides stays hidden ([InboundPipeline.reapplyHeldProfile], revision 180). */
+    @Test
+    fun whatABlockHidesStaysHiddenSeventeen() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.blockList.actedOn.value = setOf(alice.nodeId)
+            rig.blockedRename(alice)
+
+            rig.deliver(
+                alice,
+                rig.profile(alice, name = "New", status = "away", avatarHash = "newFace", sentAt = 10L),
+                from = "relay-node-2",
+            )
+
+            assertEquals("New", rig.peerMap.getValue(alice.nodeId).name)
+            assertTrue("no status line", rig.msgMap.values.none { it.isStatusNotice })
+        }
+
+    /** After the re-apply, a profile that changes the name again writes its line as usual (revision 180). */
+    @Test
+    fun aRenameAfterTheReApplyWritesItsLine() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.blockList.actedOn.value = setOf(alice.nodeId)
+            rig.blockedRename(alice)
+            rig.pipeline.reapplyHeldProfile(alice.nodeId)
+            rig.blockList.actedOn.value = emptySet()
+
+            rig.deliver(alice, rig.profile(alice, name = "Newer", status = "away", avatarHash = "newFace", sentAt = 20L))
+
+            assertEquals("Newer", rig.peerMap.getValue(alice.nodeId).name)
+            assertTrue(rig.msgMap.values.any { it.kind == MessageEntity.KIND_PEER_RENAMED })
+        }
 
     @Test
     fun anUnblockReappliesTheHeldProfileWithNoNoticeAndWantsItsPhoto() =
@@ -8857,6 +9702,102 @@ class InboundPipelineTest {
                 ),
         )
 
+    /**
+     * A recorded intro raises no contact request and posts nothing (revision 180); the next intro, a frame the record
+     * doesn't hold, raises it.
+     */
+    @Test
+    fun aRecordedIntroRaisesNoRequestAndAFreshOneDoes() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            val author = V2Author(alice, rig)
+            rig.blockRecord[alice.nodeId to "intro-recorded"] = BlockedFrame(alice.nodeId, "intro-recorded", alice.nodeId, group = false)
+
+            rig.deliver(alice, author.intro("intro-recorded"))
+            assertTrue("no request", rig.contactRequests.requesters.isEmpty())
+            coVerify(exactly = 0) { rig.notifier.notifyMessageRequests(any()) }
+
+            rig.deliver(alice, author.intro("intro-fresh", version = 21L))
+            assertEquals(setOf(alice.nodeId), rig.contactRequests.requesters)
+        }
+
+    /**
+     * An introduction the record can't judge is held unspent (revision 180); once the record can judge it, a later copy
+     * opens it, raises the request and merges the name.
+     */
+    @Test
+    fun anIntroTheRecordCantJudgeIsHeldUnspentAndOpensLater() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            val intro = V2Author(alice, rig).intro("intro-unjudged")
+            coEvery { rig.messages.isBlockRecorded(any(), any()) } throws IllegalStateException("the record's read failed")
+
+            rig.deliver(alice, intro)
+            assertTrue("no request yet", rig.contactRequests.requesters.isEmpty())
+            assertNull("unspent: no session stepped", rig.ratchet.sessionFor(alice.nodeId))
+
+            coEvery { rig.messages.isBlockRecorded(any(), any()) } answers
+                { rig.blockRecord.containsKey(firstArg<String>() to secondArg<String>()) }
+            rig.deliver(alice, intro)
+            assertEquals(setOf(alice.nodeId), rig.contactRequests.requesters)
+            assertEquals("the name merged too", "Ann", rig.peerMap.getValue(alice.nodeId).name)
+        }
+
+    /** A recorded profile with no photo over a held face lets that face go, as any profile does, and wants nothing (revision 180). */
+    @Test
+    fun aRecordedProfileWithNoPhotoReleasesTheFaceAndWantsNothing() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            // An accepted contact: a stranger's sealed profile keeps the row's photo as it stands (ADR 2026-11.sc3w).
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            rig.peerMap[alice.nodeId] =
+                rig.peerMap.getValue(alice.nodeId).copy(avatarHash = "face-f", advertisedAvatar = "face-f", advertisedKnown = true)
+            rig.heldBlobs += "face-f"
+            rig.blockRecord[alice.nodeId to "p-none"] = BlockedFrame(alice.nodeId, "p-none", alice.nodeId, group = false)
+
+            rig.deliver(alice, V2Author(alice, rig).intro("p-none", request = false, avatarHash = null))
+
+            assertNull(rig.peerMap.getValue(alice.nodeId).avatarHash)
+            coVerify(exactly = 1) { rig.blobs.deleteIfUnreferenced("face-f") }
+            coVerify(exactly = 0) { rig.blobExchange.want(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        }
+
+    /**
+     * A recorded profile advertising a photo this phone lacks merges the advertised hash and wants nothing; when the photo
+     * lands it becomes the face, and the old one goes once (revision 180).
+     */
+    @Test
+    fun aRecordedProfileAdvertisingAnUnheldPhotoWantsNothingAndTheLandingSwapsTheFace() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.deliver(alice, rig.profileWithPrekey(alice, sentAt = 10L, prekey = null, version = 10L))
+            // An accepted contact: a stranger's sealed profile keeps the row's photo as it stands (ADR 2026-11.sc3w).
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            rig.peerMap[alice.nodeId] =
+                rig.peerMap.getValue(alice.nodeId).copy(avatarHash = "face-f", advertisedAvatar = "face-f", advertisedKnown = true)
+            rig.heldBlobs += "face-f"
+            rig.blockRecord[alice.nodeId to "p-new"] = BlockedFrame(alice.nodeId, "p-new", alice.nodeId, group = false)
+
+            rig.deliver(alice, V2Author(alice, rig).intro("p-new", request = false, avatarHash = "face-n"))
+
+            val row = rig.peerMap.getValue(alice.nodeId)
+            assertEquals("face-n", row.advertisedAvatar)
+            assertEquals("face-f", row.avatarHash)
+            coVerify(exactly = 0) { rig.blobExchange.want("face-n", any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+
+            rig.heldBlobs += "face-n"
+            rig.pipeline.onObtained("face-n")
+            assertEquals("face-n", rig.peerMap.getValue(alice.nodeId).avatarHash)
+            coVerify(exactly = 1) { rig.blobs.deleteIfUnreferenced("face-f") }
+        }
+
     @Test
     fun aMarkedIntroFromAStrangerRaisesOneRequestAndItsResendNeverNotifiesAgain() =
         runTest {
@@ -9781,84 +10722,10 @@ class InboundPipelineTest {
         }
 
     /**
-     * The lock (contract §8, revision 1): a classical init from a peer whose post-quantum key is pinned is refused, counted,
-     * and — signed, in era, ready toward it — answered at once by our post-quantum reset (threshold one): v4, `FLAG_RESET`,
-     * `CTL_SESSION_RESET`. A second refusal inside the 6 h floor sends nothing more.
+     * The lock's v1 half (contract §8, revision 1): a v1 DM to us from a locked peer is refused; a group frame never is. With
+     * no session set (this rig), the refusal is counted and nothing more goes: the lock's declaration is the set's alone
+     * (the session-set contract §9, revision 57).
      */
-    @Test
-    fun aClassicalInitFromALockedPeerIsRefusedAndAnsweredByOnePostQuantumReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            rig.deliver(alice, V2Author(alice, rig).dm("classical-1", "downgraded"))
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertFalse(rig.msgMap.containsKey("classical-1"))
-            val reset = rig.sentTo(alice).single()
-            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
-            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            assertTrue("the frame's re-seal under the same id is let through", rig.reopened.contains("classical-1" to alice.nodeId))
-
-            // Flagged: a refused reset's opener. Its unflagged follow-ups are read read-only (F4, revision 22).
-            rig.deliver(alice, V2Author(alice, rig, at = 6L).dm("classical-2", "again", flags = RatchetHeader.FLAG_RESET))
-            assertEquals(2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertEquals("our own v4 init now answers the second refusal (meetsOwnInit): nothing more goes", 1, rig.sentTo(alice).size)
-        }
-
-    /**
-     * Revision 8: refusing a classical init from a locked peer we are not ready toward (its prekey aged past 28 days)
-     * raises one post-quantum want for it, and no classical reset ever goes to it.
-     */
-    @Test
-    fun aRefusalWeAreNotReadyForRaisesAWantAndSendsNoReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.deliver(alice, V2Author(alice, rig).dm("classical-1", "downgraded"))
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
-            assertTrue(rig.sentTo(alice).isEmpty())
-        }
-
-    /**
-     * Counted only in era (contract §8, pz9g): a classical init sealed before the session we initiated began is refused but
-     * never answered by a reset — custody's re-serve of the peer's past is no evidence. And an unsigned v4 frame is refused at
-     * the door, before any open, and never counted (contract §6).
-     */
-    @Test
-    fun aPreEraRefusalOrAnUnsignedV4NeverSendsAReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            val now = System.currentTimeMillis()
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, now))
-            rig.pinPq(alice)
-            rig.deliver(alice, V2Author(alice, rig).dm("old-1", "from before our init", sentAt = 5L, flags = RatchetHeader.FLAG_RESET))
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertTrue("pre-era: no reset", rig.sentTo(alice).isEmpty())
-            assertTrue("and no want", rig.downgradeWants.isEmpty())
-
-            val unsigned =
-                V2Author(
-                    alice,
-                    rig,
-                    kem = rig.selfKem(),
-                ).dm("unsigned-1", "", ctl = MessageContent.CTL_RECEIPT, ack = FrameId.new())
-            rig.pipeline.onDeliver(
-                WireEnvelope(relay = false, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(unsigned)),
-                unsigned,
-                alice.nodeId,
-            )
-            assertEquals(1L, rig.drops(DropReason.UNSIGNED_REFUSED))
-            assertEquals("never counted", 1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-        }
-
-    /** The lock's v1 half (contract §8, revision 1): a v1 DM to us from a locked peer is refused; a group frame never is. */
     @Test
     fun aV1DmFromALockedPeerIsRefusedAndAGroupFrameIsNot() =
         runTest {
@@ -9869,7 +10736,7 @@ class InboundPipelineTest {
             rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-dm", body = "v1"))
             assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
             assertFalse(rig.msgMap.containsKey("v1-dm"))
-            assertEquals("counted after the pin: the post-quantum reset goes", 1, rig.sentTo(alice).size)
+            assertTrue("no FSR §7 reset goes", rig.sentTo(alice).isEmpty())
 
             val group = rig.group(members = listOf(rig.self.nodeId, alice.nodeId), createdBy = alice.nodeId)
             val header = MessageCrypto.header("v1-group", alice.nodeId, 5L, group.id)
@@ -9896,11 +10763,12 @@ class InboundPipelineTest {
         }
 
     /**
-     * The re-root (contract §9): a v4 init with `FLAG_RESET` and `CTL_PQ_ROOT` replaces the classical session through the
-     * ordinary path, and nothing else happens — no re-seal, no forced seed flush, no row, and no echo.
+     * The retired `CTL_PQ_ROOT` (the session-set contract §9, revision 186): a pqxdh-era peer's ctl 14 is a no-op on receipt.
+     * Whatever its frame's session did (here, on a rig with no session set, its flagged v4 init replaced the classical
+     * session through the ordinary path), nothing else happens: no re-seal, no forced seed flush, no row, and no echo.
      */
     @Test
-    fun aPostQuantumReRootReplacesTheSessionAndDoesNothingElse() =
+    fun aRetiredCtl14IsANoOpOnReceipt() =
         runTest {
             val rig = Rig(backgroundScope, pq = true)
             val alice = party()
@@ -9915,6 +10783,7 @@ class InboundPipelineTest {
                 V2Author(alice, rig, at = 2 * 60_000L, kem = rig.selfKem())
                     .dm("re-root", "", ctl = MessageContent.CTL_PQ_ROOT, sentAt = 2 * 60_000L, flags = RatchetHeader.FLAG_RESET)
             rig.deliver(alice, reRoot)
+            assertTrue("nothing sealed or sent: ${rig.originated.map { it.type }}", rig.originated.isEmpty())
             val session = checkNotNull(rig.ratchetStore.session(alice.nodeId))
             assertTrue("replaced under the post-quantum init", session.rootIsPq)
             assertFalse(session.prevRootIsPq)
@@ -9925,47 +10794,2644 @@ class InboundPipelineTest {
             assertTrue("no echo", rig.sentTo(alice).none { it.v == EncEnvelope.VERSION_DM_PQ })
         }
 
+    /** The rig with a confirmed post-quantum root of our own toward [p], ready toward it and locked. */
+    private suspend fun Rig.ownConfirmedPqRootWith(p: Party): RatchetEngine.SessionState {
+        val spk = pinRatchetPeer(p)
+        pinPq(p)
+        confirmedOwnV4Root(this, p, spk.pub, established = 20 * 60_000L)
+        originated.clear()
+        return checkNotNull(ratchetStore.session(p.nodeId))
+    }
+
     /**
-     * The kind rule's re-seal (contract §8, revision 1): our own classical first contact crosses the peer's post-quantum
-     * init; we adopt theirs whatever the ids, and the DMs we sealed under ours are handed to the re-seal from its stamp.
+     * The session set (knit-pair contract `session-set` §6, §10): a kept peer's v4 flagged reset enters the set with the
+     * frame that carries it, and the heard loss runs the re-seal and the forced seed flush once, from the core's step. The
+     * `CTL_SESSION_RESET` arm doesn't run them a second time for a set peer.
      */
     @Test
-    fun adoptingAPostQuantumInitOverOurClassicalOneReSealsWhatWeSentUnderIt() =
+    fun aSetPeersLossReSealsOnceAndTheResetArmNotAgain() =
         runTest {
-            val rig = Rig(backgroundScope, pq = true)
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
             val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            val ours = 1_000L
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, ours))
-            rig.deliver(alice, V2Author(alice, rig, at = 2_000L, kem = rig.selfKem()).dm("theirs", "hello", sentAt = 2_000L))
-            assertEquals("hello", rig.msgMap["theirs"]?.body)
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            assertEquals("the whole window (revision 17)", listOf(alice.nodeId to 0L), rig.resealedSince)
+            rig.ownConfirmedPqRootWith(alice)
+            val reset =
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET)
+            rig.deliver(alice, reset)
+            assertTrue("entered with the v4 init that opened", rig.ratchet.isInSet(alice.nodeId))
+            assertEquals("once, from the core's step", listOf(alice.nodeId), rig.resealed)
+            assertEquals(listOf(alice.nodeId to true), rig.groupKeysFlushed)
+            assertEquals("its init replayed once (rule 4 by session)", listOf("reset"), rig.anchored.map { it.third })
+        }
+
+    /** The root tag of the session [p]'s heard loss added, read off the stored set. */
+    private suspend fun Rig.lossTagOf(p: Party): Long {
+        val record = checkNotNull(ratchetStore.loadSet(p.nodeId))
+        val lost = record.set.sessions.single { it.heardLoss }
+        return RatchetCrypto.rootTag(record.keys.getValue(lost.id).root)
+    }
+
+    /**
+     * Revision 127: the run a heard loss starts refunds the spool plane's copy count once, with the loss's new session tag,
+     * as the run starts. Later runs, and frames that start none, refund nothing.
+     */
+    @Test
+    fun aHeardLossRefundsWithItsSessionTagWhenTheRunStarts() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals(listOf(alice.nodeId), rig.resealed)
+            assertEquals(listOf<Pair<String, Long?>>(alice.nodeId to rig.lossTagOf(alice)), rig.refunds)
+            assertNull("settled once final", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+
+            // A frame the lock refuses starts no refunding run.
+            rig.deliver(alice, V2Author(alice, rig, at = 40 * 60_000L).dm("refused", "downgraded", sentAt = 40 * 60_000L))
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            rig.pipeline.stepSetTimers(rig.nowMs + 61_000L, restarted = false)
+            assertEquals("once", 1, rig.refunds.size)
         }
 
     /**
-     * The stage 3 lab (F2): a ✓✓ we sealed while our own classical init was pending rode that init, and a locked peer
-     * refused it unread. When the kind rule takes the peer's post-quantum init over ours, the ticks sealed under the
-     * abandoned root are held again and flushed, so they go out under the root we now hold. Selected by the root, never by
-     * the stamp (the stage 3 crypto review): a tick whose seal read the clock before our init was minted still goes, and
-     * one under an older root does not.
+     * A run cancelled while its refund waits on the spool plane (a pause) still ends: the peer isn't left held, so the next run
+     * starts.
      */
     @Test
-    fun adoptingAPostQuantumInitOverOurClassicalOneReAcksTheTicksThatRodeIt() =
+    fun aRunCancelledAtItsRefundStillEnds() =
         runTest {
-            val rig = Rig(backgroundScope, pq = true)
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
             val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.refundCancels = true
+            val delivery =
+                launch {
+                    rig.deliver(
+                        alice,
+                        V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                            .dm(
+                                "reset",
+                                "",
+                                ctl = MessageContent.CTL_SESSION_RESET,
+                                sentAt = 30 * 60_000L,
+                                flags = RatchetHeader.FLAG_RESET,
+                            ),
+                    )
+                }
+            delivery.join()
+            assertTrue("the delivery was cancelled", delivery.isCancelled)
+            assertEquals("cancelled at its refund", 1, rig.refunds.size)
+            assertTrue("before its re-seal ran", rig.resealed.isEmpty())
+            rig.refundCancels = false
+            assertNotNull("the peer is free: a run starts", rig.ratchet.beginResealRun(alice.nodeId))
+        }
+
+    /**
+     * Revision 127's compare-and-clear: a second loss that lands after a run took the first loss's refund and before it
+     * settled it leaves its own refund pending, and the next run takes it.
+     */
+    @Test
+    fun aLossBetweenARunsStartAndItsSettleStaysPendingForTheNextRun() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            val second =
+                V2Author(alice, rig, at = 31 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 31 * 60_000L, flags = RatchetHeader.FLAG_RESET)
+            rig.duringRefund = { rig.deliver(alice, second) }
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-1", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            val firstTag = rig.refunds.first().second
+            val pending = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund
+            assertNotNull("the second loss's refund is still pending after the first run", pending)
+            assertNotEquals(firstTag, pending?.lossSessionTag)
+            var minute = 1
+            while (rig.refunds.size < 2 && minute <= 30) rig.pipeline.stepSetTimers(base + minute++ * 60_000L, restarted = false)
+            assertEquals("the next run took it", pending?.lossSessionTag, rig.refunds.getOrNull(1)?.second)
+            assertNull("and settled it", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /**
+     * Revision 127: the run's refund is settled in the set record only once the spool plane says its outcome is final; until
+     * then it stays pending for the next run to take again.
+     */
+    @Test
+    fun aRefundIsSettledOnlyOnceTheSpoolPlaneOutcomeIsFinal() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.refundFinal = false
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals(1, rig.refunds.size)
+            val pending = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund
+            assertEquals("still pending, for the next run to take", rig.lossTagOf(alice), pending?.lossSessionTag)
+            assertEquals("the run passed the refund's own record time", listOf(pending?.recordedAt), rig.refundTimes)
+        }
+
+    /**
+     * Revision 207: a refund cause a capped floored run left pending (revision 206, the spool plane's answer not final) is
+     * left alone while the floor runs; once the floor has ended, one 60 s pass takes it as a refund itself and settles it,
+     * with no run and no re-seal. Once.
+     */
+    @Test
+    fun aPendingRefundCauseIsTakenWithinOnePassOfTheFloorsEnd() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.refundFinal = false
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals(1, rig.refunds.size)
+            val pending = checkNotNull(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+            val runs = rig.resealed.size
+            // The cause's stamp is the ratchet's clock, which the pass's `now` is read against (revision 133's lapse).
+            val at = pending.recordedAt
+            rig.pipeline.stepSetTimers(at + 60_000L, restarted = false)
+            assertEquals("inside the floor, the pass starts nothing", 1, rig.refunds.size)
+            rig.floorEnded = true
+            rig.refundFinal = true
+            rig.pipeline.stepSetTimers(at + 2 * 60_000L, restarted = false)
+            assertEquals("one pass after the floor's end, the run took the cause", 2, rig.refunds.size)
+            assertEquals(pending.lossSessionTag, rig.refunds[1].second)
+            assertEquals("with no run and no re-seal", runs, rig.resealed.size)
+            assertNull("settled", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+            rig.pipeline.stepSetTimers(at + 3 * 60_000L, restarted = false)
+            assertEquals("once", 2, rig.refunds.size)
+        }
+
+    /**
+     * Revision 207: the floored run still stands at the floor's end. Nothing more starts; the pass takes the pending cause as
+     * a refund, with no re-seal of its own, and settles it, once.
+     */
+    @Test
+    fun aPendingRefundCauseIsTakenAtTheFloorsEndWhileTheRunStillStands() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.refundFinal = false
+            var runsDuring = -1
+            rig.duringReseal = {
+                // The run holds the peer, its cause judged pending at its start; the floor ends and the 60 s pass comes.
+                val pending = checkNotNull(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+                rig.floorEnded = true
+                rig.refundFinal = true
+                val before = rig.resealed.size
+                rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false)
+                runsDuring = rig.resealed.size - before
+            }
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals("the pass took the cause while the run stood", 2, rig.refunds.size)
+            assertEquals("and started no run of its own", 0, runsDuring)
+            assertNull("settled", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /** A set peer whose loss's refund the spool plane left pending, as a capped floored run leaves it: the rig and its cause. */
+    private suspend fun pendingCauseRig(scope: CoroutineScope): Triple<Rig, Party, ResealRefund> {
+        val rig = Rig(scope, pq = true, sessionSet = true)
+        val alice = party()
+        rig.ownConfirmedPqRootWith(alice)
+        rig.refundFinal = false
+        rig.deliver(
+            alice,
+            V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+        )
+        val pending = checkNotNull(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        rig.floorEnded = true
+        rig.refundFinal = true
+        return Triple(rig, alice, pending)
+    }
+
+    /**
+     * Q2 (revision 207's take): a run started after the pass settles finds no cause, and still runs. The pass takes the cause
+     * at the floor's end; a run launched during its judge reaches its own take and judges nothing. That a run waits for a
+     * held claim is [aRunStartedWhileThePassJudgesWaitsAndJudgesTheNewerCause]'s.
+     */
+    @Test
+    fun aRunStartedAfterThePassSettlesFindsNoCauseAndStillRuns() =
+        runTest {
+            val (rig, alice, pending) = pendingCauseRig(backgroundScope)
+            val runs = rig.resealed.size
+            var run: Job? = null
+            rig.duringRefund = {
+                // A run owed and started while the pass's judge runs.
+                val record = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+                rig.ratchetStore.storeSet(
+                    alice.nodeId,
+                    SessionSetRecord(
+                        record.set,
+                        record.keys,
+                        record.enteredAt,
+                        record.resealGeneration + 1,
+                    ),
+                )
+                run = backgroundScope.launch { rig.pipeline.runOwedReseal(alice.nodeId) }
+            }
+            rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false)
+            checkNotNull(run).join()
+            assertEquals("the run went", runs + 1, rig.resealed.size)
+            assertEquals("taken once, by the pass", 2, rig.refunds.size)
+            assertNull("settled", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /**
+     * Q2, the reviewer's case: while the 60 s pass judges cause C1, a heard loss records C2 and starts a run. The run waits
+     * for the claim rather than skip its judge; the pass's settle of C1 leaves C2, and the run then judges C2 (inside the
+     * floor the pass's refund just stamped, which opens the floor debt that records the run's re-seals).
+     */
+    @Test
+    fun aRunStartedWhileThePassJudgesWaitsAndJudgesTheNewerCause() =
+        runTest {
+            val (rig, alice, pending) = pendingCauseRig(backgroundScope)
+            val newer = ResealRefund(checkNotNull(pending.lossSessionTag) xor 1L, pending.recordedAt + 60_000L)
+            var run: Job? = null
+            rig.duringRefund = {
+                // The pass holds the claim, judging C1: a heard loss records C2 and its run is owed and starts.
+                val record = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+                rig.ratchetStore.storeSet(
+                    alice.nodeId,
+                    SessionSetRecord(record.set.copy(pendingRefund = newer), record.keys, record.enteredAt, record.resealGeneration + 1),
+                )
+                run = backgroundScope.launch { rig.pipeline.runOwedReseal(alice.nodeId) }
+                // Pin the run on the claim while the pass still holds it: the hook fires once `beginResealRun` commits, on the
+                // run's coroutine, which then goes straight into the take's `lock()`. A yield no longer reaches it: the
+                // transactor hands off to Room's threads, and the pass could settle and release first.
+                val begun = CompletableDeferred<Unit>()
+                rig.onRatchetSection = { result, _ -> if (result is RatchetSessions.ResealRun) begun.complete(Unit) }
+                begun.awaitOnTheWallClock("the run began")
+            }
+            rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false)
+            checkNotNull(run).join()
+            assertEquals("the pass judged C1, then the run judged C2", 3, rig.refunds.size)
+            assertEquals("the run's judge took the newer cause", newer.lossSessionTag, rig.refunds[2].second)
+            assertNull("settled", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /**
+     * Q2's kill safety: the cause stays stored while it is judged. A kill between the judge and the settle leaves it
+     * pending, the claim is released, and the next pass judges it again (the spool plane's refund floor making that refund a
+     * no-op, `SpoolCopiesTest`) and settles it.
+     */
+    @Test
+    fun aKillBetweenTheJudgeAndTheSettleLeavesTheCausePending() =
+        runTest {
+            val (rig, alice, pending) = pendingCauseRig(backgroundScope)
+            rig.refundCancels = true
+            backgroundScope.launch { rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false) }.join()
+            assertEquals("judged", 2, rig.refunds.size)
+            assertEquals("still pending", pending, checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+            rig.refundCancels = false
+            rig.pipeline.stepSetTimers(pending.recordedAt + 3 * 60_000L, restarted = false)
+            assertEquals("judged again", 3, rig.refunds.size)
+            assertNull("settled", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /** Revision 207: at the floor's end, a peer outside the keep set has its pending cause cleared with no refund, as a run's. */
+    @Test
+    fun theFloorsEndClearsAPendingCauseOfAPeerOutsideTheKeepSetWithNoRefund() =
+        runTest {
+            val (rig, alice, pending) = pendingCauseRig(backgroundScope)
+            rig.pqKept -= alice.nodeId
+            rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false)
+            assertEquals("no refund", 1, rig.refunds.size)
+            assertNull("cleared", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /** Revision 207: at the floor's end, a blocked peer receives nothing held. */
+    @Test
+    fun theFloorsEndLeavesABlockedPeersPendingCauseAlone() =
+        runTest {
+            val (rig, alice, pending) = pendingCauseRig(backgroundScope)
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            rig.pipeline.stepSetTimers(pending.recordedAt + 2 * 60_000L, restarted = false)
+            assertEquals("no refund", 1, rig.refunds.size)
+            assertEquals("untouched", pending, checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund)
+        }
+
+    /**
+     * Revision 127: a heard loss that arrives while a run already holds the peer starts no run then; its refund waits in the
+     * set record, and the next run that starts takes it, once, with that loss's tag.
+     */
+    @Test
+    fun aLossDuringARunInFlightRefundsWhenTheNextRunStarts() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            val first =
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-1", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET)
+            val second =
+                V2Author(alice, rig, at = 31 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 31 * 60_000L, flags = RatchetHeader.FLAG_RESET)
+            // The second loss lands inside the first loss's run.
+            rig.duringReseal = { rig.deliver(alice, second) }
+            rig.deliver(alice, first)
+            assertEquals("the first run's refund alone so far", 1, rig.refunds.size)
+            val pending = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.pendingRefund
+            var minute = 1
+            while (rig.refunds.size < 2 && minute <= 30) rig.pipeline.stepSetTimers(base + minute++ * 60_000L, restarted = false)
+            assertEquals("the next run took the second loss's refund", 2, rig.refunds.size)
+            // Minutes after the loss: the run passes the refund's own record time, not its own `now`.
+            assertEquals(pending?.recordedAt, rig.refundTimes[1])
+            val tags = rig.refunds.map { it.second }
+            assertTrue("each with its own loss's tag", tags.all { it != null } && tags.distinct().size == 2)
+            repeat(10) { rig.pipeline.stepSetTimers(base + (minute + it) * 60_000L, restarted = false) }
+            assertEquals("taken once", 2, rig.refunds.size)
+        }
+
+    /**
+     * Revision 167 (§6): the run a session becoming live armed is an ordinary re-seal run, and it flushes the seeds only when
+     * it has a DM to seal. With none, the run goes and no seed is flushed; with one, the flush goes beside it.
+     */
+    @Test
+    fun anArmedRunFlushesTheSeedsOnlyWithADmToSeal() =
+        runTest {
+            // The open path on the rig clock, so the loss's minute is the one the test names and each armed run falls due
+            // because that minute has passed, not through the skew rule a wall-clock stamp far ahead of the rig would meet.
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            // A heard loss enters the peer into the set; its own run and flush go first.
+            val at = 30 * 60_000L
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = at, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = at, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertFalse(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+            rig.resealed.clear()
+            rig.groupKeysFlushed.clear()
+            assertEquals("the loss's run stamped its minute", base, checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.resealAt)
+            rig.resealHasDm = false
+            // Past the loss's minute: the armed run falls due at the pass after it.
+            armRunAt(rig, alice, base + SET_MINUTE + 1)
+            rig.pipeline.stepSetTimers(base + 2 * SET_MINUTE, restarted = false)
+            assertEquals("the armed run went", listOf(alice.nodeId), rig.resealed)
+            assertTrue("with no DM to seal, no seed flush", rig.groupKeysFlushed.isEmpty())
+            assertFalse(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+
+            rig.resealHasDm = true
+            armRunAt(rig, alice, base + 2 * SET_MINUTE + 1)
+            rig.pipeline.stepSetTimers(base + 3 * SET_MINUTE, restarted = false)
+            assertEquals(listOf(alice.nodeId, alice.nodeId), rig.resealed)
+            assertEquals("with a DM to seal, the flush goes", listOf(alice.nodeId to true), rig.groupKeysFlushed)
+        }
+
+    /**
+     * Revision 167's seed-flush mark belongs to the request the arm made, never to the peer: an armed run's request written
+     * over a loss's that still stood (its run failed) is the loss's too, so its run flushes the seeds with no DM to seal.
+     */
+    @Test
+    fun anArmedRunOverALossRequestStillOwedFlushesTheSeeds() =
+        runTest {
+            // On the rig clock, as above: the armed run falls due past the loss's minute, not through the skew rule.
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.groupKeysFlushed.clear()
+            rig.failReseal = true
+            val at = 30 * 60_000L
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = at, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = at, flags = RatchetHeader.FLAG_RESET),
+            )
+            val owed = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+            assertTrue("the loss's run failed and stays owed", owed.resealOwed)
+            assertEquals("the loss's run stamped its minute", base, owed.set.resealAt)
+            assertTrue("its flush never ran", rig.groupKeysFlushed.isEmpty())
+            rig.failReseal = false
+            rig.resealHasDm = false
+            rig.resealed.clear()
+            armRunAt(rig, alice, base + SET_MINUTE + 1)
+            rig.pipeline.stepSetTimers(base + 2 * SET_MINUTE, restarted = false)
+            // The arm made this run: its due time is spent. The failed loss's owed retry, due since `base + RESEAL_RETRY_MS`,
+            // would run and flush the same way if the armed run never fell due, so the flush alone can't show it.
+            assertNull("the armed run went", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.resealDueAt)
+            assertEquals(listOf(alice.nodeId), rig.resealed)
+            assertEquals("the loss's flush goes with the run that serves it", listOf(alice.nodeId to true), rig.groupKeysFlushed)
+        }
+
+    /**
+     * Revision 167, the supervisor's ruling on revision 170: a step that holds both kinds of run (an armed run fallen due in
+     * its sweep, then a heard loss's run that goes at once) made a loss's request, so its run flushes the seeds even with no
+     * DM to seal.
+     */
+    @Test
+    fun aStepWithAnArmedRunAndALossRunFlushesTheSeedsWithNoDmToSeal() =
+        runTest {
+            // The open path on the rig clock, so each loss's step runs at the minute the test names.
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-1", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals("the first loss's run stamped its minute", base, checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.resealAt)
+            rig.resealed.clear()
+            rig.groupKeysFlushed.clear()
+            rig.resealHasDm = false
+            armRunAt(rig, alice, base + SET_MINUTE + 1)
+            // Past both the armed run's due time and the first loss's minute: the second loss's step runs the armed run in
+            // its sweep, then its own run at once.
+            rig.nowMs = base + 2 * SET_MINUTE
+            rig.wallMs = base + 2 * SET_MINUTE
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 31 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 31 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            val set = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set
+            assertEquals("the second loss's run went at once", base + 2 * SET_MINUTE, set.resealAt)
+            assertNull("the armed run went with it", set.resealDueAt)
+            assertTrue("the run went", alice.nodeId in rig.resealed)
+            assertEquals("a loss's run flushes with no DM to seal", listOf(alice.nodeId to true), rig.groupKeysFlushed.distinct())
+        }
+
+    /**
+     * Revision 167 (§6): a loss heard while an armed run is in flight goes at once. Its step asks for a run of its own, which
+     * finds the peer held by the armed run; when the armed run ends, the loss's run follows it at once, flushing the seeds as
+     * a loss's run does, rather than waiting up to a minute for the next timer pass.
+     */
+    @Test
+    fun aLossHeardDuringAnArmedRunRunsWhenTheArmedRunEnds() =
+        runTest {
+            // The open path on the rig clock, so the loss's step runs at the minute the test names.
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("loss-1", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertFalse(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+            rig.resealed.clear()
+            rig.groupKeysFlushed.clear()
+            rig.resealHasDm = false
+            armRunAt(rig, alice, base + SET_MINUTE + 1)
+            // Past the first loss's minute, so the second loss's run goes at once; it lands inside the armed run.
+            val now = base + 2 * SET_MINUTE
+            rig.nowMs = now
+            rig.wallMs = now
+            rig.duringReseal = {
+                rig.deliver(
+                    alice,
+                    V2Author(alice, rig, at = 31 * 60_000L, kem = rig.selfKem())
+                        .dm("loss-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 31 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+                )
+            }
+            rig.pipeline.stepSetTimers(now, restarted = false)
+            assertNull("the loss landed inside the armed run", rig.duringReseal)
+            assertEquals("the loss's step went at once", now, checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.resealAt)
+            // One timer pass: the armed run, then the loss's run straight after it, not on a later pass.
+            assertEquals("the loss's run followed the armed run", listOf(alice.nodeId, alice.nodeId), rig.resealed)
+            assertEquals("a loss's run flushes with no DM to seal", listOf(alice.nodeId to true), rig.groupKeysFlushed)
+            assertFalse("nothing is left owed", checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+        }
+
+    /**
+     * Revision 171 (§8): a seal inside a run is an input. A deferred loss's run that falls due at a seal made while another
+     * run holds the peer finds it held; it starts as soon as the run underway ends, with its own flush and its own stamp,
+     * not at the next timer pass.
+     */
+    @Test
+    fun aDeferredRunFallingDueAtASealInsideARunStartsWhenThatRunEnds() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            val refused = rig.latchARefusedRun()
+            rig.duringReseal = {
+                // Inside the first loss's run: a second loss inside its minute defers to the minute's end...
+                rig.nowMs = base + 1_000L
+                rig.wallMs = base + 1_000L
+                rig.deliver(alice, lossFrom(rig, alice, "loss-2", 31 * 60_000L))
+                assertTrue("the second loss deferred", setOf(rig, alice).resealDeferred)
+                // ...and a seal at that end releases its run, which finds the peer held by the run underway.
+                rig.nowMs = base + SET_MINUTE
+                rig.wallMs = base + SET_MINUTE
+                rig.sendTo(alice)
+                refused.awaitOnTheWallClock("the deferred run, refused while the loss's run holds the peer")
+            }
+            rig.deliver(alice, lossFrom(rig, alice, "loss-1", 30 * 60_000L))
+            assertNull("the seal ran inside the first run", rig.duringReseal)
+            assertEquals("the deferred run followed the run underway", listOf(alice.nodeId, alice.nodeId), rig.resealed)
+            assertEquals("each loss's run flushed", listOf(alice.nodeId to true, alice.nodeId to true), rig.groupKeysFlushed)
+            val record = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+            assertEquals("the deferred run stamped its own minute", base + SET_MINUTE, record.set.resealAt)
+            assertNull(record.set.resealDueAt)
+            assertFalse("nothing is left owed", record.resealOwed)
+        }
+
+    /**
+     * Revision 171 (§8): the same for an armed run fallen due at a seal inside a run. Here the run underway is an armed run
+     * too, so the request the seal's step writes is an armed run's alone (revision 167's mark): it starts as soon as the
+     * run underway ends, stamps no minute, and with no DM to seal flushes no seeds.
+     */
+    @Test
+    fun anArmedRunFallingDueAtASealInsideARunStartsWhenThatRunEnds() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            // A heard loss enters the peer into the set; its own run and flush go first, and stamp its minute.
+            rig.deliver(alice, lossFrom(rig, alice, "loss-1", 30 * 60_000L))
+            assertFalse(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+            rig.resealed.clear()
+            rig.groupKeysFlushed.clear()
+            rig.resealHasDm = false
+            armRunAt(rig, alice, base + SET_MINUTE + 1)
+            val refused = rig.latchARefusedRun()
+            rig.duringReseal = {
+                // Inside the armed run: a second arm falls due, and a seal releases its run, which finds the peer held.
+                armRunAt(rig, alice, base + 2 * SET_MINUTE + 1)
+                rig.nowMs = base + 3 * SET_MINUTE
+                rig.wallMs = base + 3 * SET_MINUTE
+                rig.sendTo(alice)
+                refused.awaitOnTheWallClock("the second armed run, refused while the first holds the peer")
+            }
+            rig.pipeline.stepSetTimers(base + 2 * SET_MINUTE, restarted = false)
+            assertNull("the seal ran inside the armed run", rig.duringReseal)
+            assertEquals("the second armed run followed the run underway", listOf(alice.nodeId, alice.nodeId), rig.resealed)
+            assertTrue("with no DM to seal, neither armed run flushed", rig.groupKeysFlushed.isEmpty())
+            val record = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+            assertEquals("no armed run stamped a minute", base, record.set.resealAt)
+            assertNull(record.set.resealDueAt)
+            assertFalse("nothing is left owed", record.resealOwed)
+        }
+
+    /** A flagged ctl-1 frame of [p]'s with id [id], its v4 start made and sent at [at]: a loss heard. */
+    private fun lossFrom(
+        rig: Rig,
+        p: Party,
+        id: String,
+        at: Long,
+    ) = V2Author(p, rig, at = at, kem = rig.selfKem())
+        .dm(id, "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = at, flags = RatchetHeader.FLAG_RESET)
+
+    /**
+     * Revision 171 (§6), the supervisor's ruling: a request stands until a run settles it, its own run underway included. An
+     * armed run fallen due at a seal inside a loss's run writes its request over the loss's, still standing, so it is left
+     * unmarked: its run follows the loss's at once and flushes the seeds even with no DM to seal, one flush right after the
+     * loss's own.
+     */
+    @Test
+    fun anArmedRunFallingDueAtASealInsideALossRunFlushesTheSeedsWithNoDmToSeal() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            val refused = rig.latchARefusedRun()
+            rig.duringReseal = {
+                // Inside the loss's run, its DMs sealed: the armed run has none to seal.
+                rig.resealHasDm = false
+                armRunAt(rig, alice, base + SET_MINUTE + 1)
+                rig.nowMs = base + 2 * SET_MINUTE
+                rig.wallMs = base + 2 * SET_MINUTE
+                rig.sendTo(alice)
+                refused.awaitOnTheWallClock("the armed run, refused while the loss's run holds the peer")
+            }
+            rig.deliver(alice, lossFrom(rig, alice, "loss-1", 30 * 60_000L))
+            assertNull("the seal ran inside the loss's run", rig.duringReseal)
+            assertEquals("the armed run followed the loss's", listOf(alice.nodeId, alice.nodeId), rig.resealed)
+            assertEquals(
+                "each run flushed: the armed one's request is unmarked",
+                listOf(alice.nodeId to true, alice.nodeId to true),
+                rig.groupKeysFlushed,
+            )
+            val record = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+            assertEquals("the armed run stamped no minute", base, record.set.resealAt)
+            assertNull(record.set.resealDueAt)
+            assertFalse("nothing is left owed", record.resealOwed)
+        }
+
+    /**
+     * Completes when a re-seal run is refused on the effects collector ([InboundPipeline.applySealedSetEffects]): a seal's
+     * step fired a run while another holds the peer, and [RatchetSessions.beginResealRun]'s critical section answered null
+     * there. Only a null answered on the collector while the held run is in flight counts ([Rig.inHeldRun]), which is
+     * exactly when that refusal can happen; a null answered there before the run or after it ends is no refusal. In the
+     * cases that use it, the collector's only critical section that can answer null in that window is that one (the rig's
+     * re-seal and flush are stubs, and no seal here carries a loss to declare), so the test knows the collector took the
+     * effects inside the held run, with no wall-time guess, and the old code's missing follow-on is red every time. A case
+     * whose seals could mint a declaration reaches other null-answering sections and would need a narrower latch.
+     */
+    private fun Rig.latchARefusedRun(): CompletableDeferred<Unit> {
+        val refused = CompletableDeferred<Unit>()
+        onRatchetSection = { result, context ->
+            if (result == null && inHeldRun && context[CoroutineName]?.name == SET_EFFECTS_COLLECTOR) refused.complete(Unit)
+        }
+        return refused
+    }
+
+    /** Waits on the wall clock (the collector runs off the test scheduler) for [this] latch, failing with [stage]. */
+    private suspend fun CompletableDeferred<Unit>.awaitOnTheWallClock(stage: String) =
+        withContext(Dispatchers.Default) { withTimeoutOrNull(AWAIT_MS) { await() } ?: fail("$stage: never seen") }
+
+    /** [p]'s set record on [rig] with an armed run due at [dueAt] (revision 167): a due time no loss's minute names. */
+    private suspend fun armRunAt(
+        rig: Rig,
+        p: Party,
+        dueAt: Long,
+    ) {
+        val record = checkNotNull(rig.ratchetStore.loadSet(p.nodeId))
+        val set = record.set.copy(resealDueAt = dueAt)
+        check(!set.resealDeferred) { "an armed due time, not a loss's" }
+        rig.ratchetStore.storeSet(p.nodeId, SessionSetRecord(set, record.keys, record.enteredAt, record.resealGeneration))
+    }
+
+    /**
+     * The crypto review on revision 43: a set re-seal whose DM half ran and whose forced seed flush threw re-seals nothing
+     * again. The owed mark covers the DM re-seal alone, which finished; the flush is retried apart, under its own back-off,
+     * and the timer pass never repeats the re-seal every 60 s past the core's burst bound.
+     */
+    @Test
+    fun aFailedSeedFlushNeverRepeatsTheReSeal() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            // One clock for the pipeline, the downgrade clock and the ticks.
+            val base = 100 * 60 * 60_000L
+            rig.nowMs = base
+            rig.wallMs = base
+            rig.failSeedFlush = true
+            val at = 30 * 60_000L
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = at, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = at, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals(listOf(alice.nodeId), rig.resealed)
+            assertTrue("the flush threw", rig.groupKeysFlushed.isEmpty())
+            assertEquals(1, rig.seedFlushAttempts)
+            val retried = mutableListOf<Int>()
+            for (minute in 1..14) {
+                val attempts = rig.seedFlushAttempts
+                rig.pipeline.stepSetTimers(base + minute * 60_000L, restarted = false)
+                if (rig.seedFlushAttempts > attempts) retried += minute
+            }
+            assertEquals("the flush backs off from 60 s, doubling", listOf(1, 3, 7), retried)
+            assertEquals("re-sealed once, never per tick", listOf(alice.nodeId), rig.resealed)
+            assertFalse(checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).resealOwed)
+
+            rig.failSeedFlush = false
+            rig.pipeline.stepSetTimers(base + 15 * 60_000L, restarted = false)
+            assertEquals("the flush retried apart", listOf(alice.nodeId to true), rig.groupKeysFlushed)
+            assertEquals(listOf(alice.nodeId), rig.resealed)
+        }
+
+    /**
+     * Revision 46: a stranger's v4 init that opens enters the set (entry doesn't wait for consent), and consent still gates
+     * what goes back: exactly what FSR §7 sends today for the same frame (the rig's reply to a DM, one chat frame on
+     * both), and no reset.
+     */
+    @Test
+    fun aStrangersV4InitEntersAndSendsNoMoreThanToday() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            rig.deliver(alice, V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem()).dm("hello", "hi", sentAt = 30 * 60_000L))
+            assertTrue("entered with the v4 init that opened", rig.ratchet.isInSet(alice.nodeId))
+
+            val today = Rig(backgroundScope, pq = true)
+            val bob = party()
+            today.pinRatchetPeer(bob)
+            today.deliver(bob, V2Author(bob, today, at = 30 * 60_000L, kem = today.selfKem()).dm("hello", "hi", sentAt = 30 * 60_000L))
+            assertFalse(today.ratchet.isInSet(bob.nodeId))
+            assertEquals("today sends the DM's sealed ✓✓, one frame", 1, today.sentTo(bob).size)
+            assertEquals("no more than today", today.sentTo(bob).size, rig.sentTo(alice).size)
+            assertTrue("no reset", rig.resetFramesTo(alice).isEmpty())
+        }
+
+    /**
+     * A set peer's frames that open under nothing go to the core, never FSR §7's heuristic (§4, §6): three distinct
+     * signed frames whose inits name a prekey we no longer hold make the core declare, and the declaration is minted at
+     * once in a frame of its own (revision 30): one flagged v4 init carrying `CTL_SESSION_RESET`, standing, no debt left,
+     * and no classical reset.
+     */
+    @Test
+    fun aSetPeersUndecryptableFramesFeedTheCoreNotTheClassicalHeuristic() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            rig.originated.clear()
+            (1..3).forEach { i ->
+                val frame =
+                    V2Author(alice, rig, at = 40 * 60_000L + i, kem = rig.selfKem())
+                        .dm("gone-$i", "x", sentAt = 40 * 60_000L + i) { h ->
+                            val init = checkNotNull(h.init)
+                            RatchetHeader(h.se, h.ek, h.pe, h.n, RatchetInit(init.eph, SPK_ID + 9, init.at, init.pq), h.flags)
+                        }
+                rig.deliver(alice, frame)
+            }
+            assertEquals(3L, rig.drops(DropReason.RATCHET_EPOCH_GONE))
+            rig.assertDeclaredOnceTo(alice)
+        }
+
+    /**
+     * §6's 6 h floor on one clock: a set peer's old undecryptable frames inside the floor of a declaration mint nothing more,
+     * with the rig's injected clock two days ahead of the wall clock (as a lab node's runs after a jump). The pipeline reads
+     * the clock it was given, the one the declaration's mint stamped the floor on.
+     */
+    @Test
+    fun oldUndecryptableFramesInsideTheFloorMintNothingMoreWithTheClockAheadOfTheWall() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            rig.nowMs = System.currentTimeMillis() + 49 * HOUR_MS
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            rig.originated.clear()
+
+            fun gone(i: Int) =
+                V2Author(alice, rig, at = 40 * 60_000L + i, kem = rig.selfKem())
+                    .dm("gone-$i", "x", sentAt = 40 * 60_000L + i) { h ->
+                        val init = checkNotNull(h.init)
+                        RatchetHeader(h.se, h.ek, h.pe, h.n, RatchetInit(init.eph, SPK_ID + 9, init.at, init.pq), h.flags)
+                    }
+            (1..3).forEach { rig.deliver(alice, gone(it)) }
+            rig.assertDeclaredOnceTo(alice)
+
+            rig.nowMs += 10 * 60_000L
+            (4..9).forEach { rig.deliver(alice, gone(it)) }
+            assertEquals(9L, rig.drops(DropReason.RATCHET_EPOCH_GONE))
+            assertEquals("nothing more minted inside the floor", 1, rig.resetFramesTo(alice).size)
+        }
+
+    /**
+     * The session set's declaration toward [p], minted at once (revision 30): no debt left, our own flagged session
+     * standing, and exactly one flagged frame to [p], a v4 init (§1: never a classical reset).
+     */
+    private suspend fun Rig.assertDeclaredOnceTo(p: Party) {
+        val set = checkNotNull(ratchetStore.loadSet(p.nodeId)).set
+        assertNull("minted at once: nothing owed", set.owedDeclaration)
+        val declared = checkNotNull(set.declared?.let(set::session)) { "no declaration stands" }
+        assertTrue("our own flagged session", declared.ours && declared.flagged)
+        val frames = resetFramesTo(p)
+        assertEquals("one declaration frame", 1, frames.size)
+        val init =
+            WireCodec
+                .decodePayload<ChatContent>(frames.single().payload)
+                ?.enc
+                ?.r
+                ?.init
+        assertNotNull("a v4 init, never a classical reset", init?.pq)
+    }
+
+    /**
+     * Revision 58 (§4): a frame id is seen only once its frame opened. A set member's classical init the lock refuses has
+     * its id reopened at the router (`rig.reopened`), and the core opens the peer's re-seal of that id after its declared
+     * loss. The rig delivers past the router, so the router's own path for the re-seal is the lab's to show.
+     */
+    @Test
+    fun aSetMembersLockRefusedIdIsReopenedAndItsReSealAfterALossOpens() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(rig.ratchet.isInSet(alice.nodeId))
+            rig.reopened.clear()
+
+            rig.deliver(alice, V2Author(alice, rig, at = 40 * 60_000L).dm("refused", "downgraded", sentAt = 40 * 60_000L))
+            assertEquals("the lock refused it", 1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertFalse(rig.msgMap.containsKey("refused"))
+            assertEquals("its id is reopened", listOf("refused" to alice.nodeId), rig.reopened)
+
+            val loss = V2Author(alice, rig, at = 50 * 60_000L, kem = rig.selfKem())
+            rig.deliver(
+                alice,
+                loss.dm("loss", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 50 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            rig.deliver(alice, loss.dm("refused", "downgraded", sentAt = 50 * 60_000L + 1))
+            assertTrue("the re-seal under the same id opens", rig.msgMap.containsKey("refused"))
+            assertEquals("refused once", 1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+        }
+
+    /**
+     * Revision 79 (revision 43's rule): a copy of a held id that passes the pre-check but opens under no held session counts
+     * toward §6's heuristic like any signed frame, once per id. One held session; the author's next seal of the held id
+     * after our ✓✓ confirmed it carries no init (`se = 2`), its ciphertext corrupted, so the peek is AEAD_FAIL. The first
+     * copy counts one; the same copy again and a second corrupted copy of the id count nothing more; all three reach the
+     * ratchet and draw no ✓✓; the honest seal still opens fresh afterwards.
+     */
+    @Test
+    fun aHeldIdsCopyThatOpensUnderNoHeldSessionCountsOncePerId() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            val id = FrameId.new()
+            rig.deliver(alice, author.dm(id, "hello", sentAt = 30 * 60_000L))
+            assertTrue(rig.ratchet.isInSet(alice.nodeId))
+            // Our ✓✓ teaches the author its confirmation: its next seal carries no init.
+            val tick = rig.originated.last { it.recipientId == alice.nodeId }
+            author.confirmFrom(
+                checkNotNull(WireCodec.decodePayload<ChatContent>(tick.payload)?.enc),
+                MessageCrypto.header(tick.id, tick.senderId, tick.sentAt, tick.recipientId.orEmpty()),
+            )
+            val honest = author.dm(id, "hello", sentAt = 30 * 60_000L + 1)
+            assertNull(
+                "no init on the next seal",
+                WireCodec
+                    .decodePayload<ChatContent>(honest.payload)
+                    ?.enc
+                    ?.r
+                    ?.init,
+            )
+
+            fun corrupted(flip: Int): RelayEnvelope {
+                val content = checkNotNull(WireCodec.decodePayload<ChatContent>(honest.payload))
+                val enc = checkNotNull(content.enc)
+                val ct = enc.ct.copyOf().also { it[flip] = (it[flip] + 1).toByte() }
+                return RelayEnvelope(
+                    type = honest.type,
+                    id = honest.id,
+                    senderId = honest.senderId,
+                    sentAt = honest.sentAt,
+                    recipientId = honest.recipientId,
+                    payload =
+                        WireCodec.encodePayload(
+                            content.copy(enc = EncEnvelope(v = enc.v, nonce = enc.nonce, ct = ct, keys = enc.keys, r = enc.r, g = enc.g)),
+                        ),
+                )
+            }
+
+            suspend fun counted() = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.undecryptable.size
+            val before = counted()
+            val steps = rig.pipeline.sealedAgainSteps
+            val first = corrupted(0)
+            rig.pipeline.checkSeenCopy(alice.sign(first), first)
+            assertEquals("the first copy counts one", before + 1, counted())
+            rig.pipeline.checkSeenCopy(alice.sign(first), first)
+            val second = corrupted(1)
+            rig.pipeline.checkSeenCopy(alice.sign(second), second)
+            assertEquals("the same id counts once", before + 1, counted())
+            assertEquals("all three reached the ratchet", steps + 3, rig.pipeline.sealedAgainSteps)
+            assertTrue("no ✓✓ drawn", rig.answeredAgain.isEmpty())
+
+            rig.pipeline.checkSeenCopy(alice.sign(honest), honest)
+            assertEquals("the honest seal still opens fresh", id, rig.pipeline.lastFreshAnswerId)
+        }
+
+    /** A set pair whose peer [Party] holds a v4 session the rig is in the set on, and a DM of the peer's the rig opened. */
+    private class SealedAgainRig(
+        val rig: Rig,
+        val alice: Party,
+        val author: V2Author,
+        val id: String,
+        val dm: RelayEnvelope,
+    )
+
+    private suspend fun sealedAgainRig(
+        scope: CoroutineScope,
+        spyAckSync: Boolean = false,
+        spyRatchet: Boolean = false,
+    ): SealedAgainRig {
+        val rig = Rig(scope, pq = true, sessionSet = true, spyAckSync = spyAckSync, spyRatchet = spyRatchet)
+        val alice = party()
+        rig.ownConfirmedPqRootWith(alice)
+        val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+        rig.deliver(
+            alice,
+            author.dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+        )
+        assertTrue(rig.ratchet.isInSet(alice.nodeId))
+        val id = FrameId.new()
+        val dm = author.dm(id, "hello", sentAt = 30 * 60_000L + 1)
+        rig.deliver(alice, dm)
+        assertEquals("hello", rig.msgMap[id]?.body)
+        return SealedAgainRig(rig, alice, author, id, dm)
+    }
+
+    /**
+     * [sealedAgainRig] on a later minute, its burst re-seal deferred since a minute ago: the run is due now, at
+     * [Rig.nowMs]. No run is recorded yet ([Rig.resealed] cleared).
+     */
+    private suspend fun dueReSealRig(scope: CoroutineScope): SealedAgainRig {
+        val t = sealedAgainRig(scope)
+        // A DM's open steps on the wall clock, the facade's other inputs on [Rig.nowMs]: due now on both.
+        val due = System.currentTimeMillis()
+        t.rig.nowMs = due
+        // Her post-quantum keys as fresh as the clock, so we stay ready toward her.
+        val held = checkNotNull(t.rig.pqKeys.keys(t.alice.nodeId))
+        t.rig.pinPq(t.alice, kemPub = held.kemPub, version = due)
+        deferResealSince(t.rig, t.alice, due - SET_MINUTE)
+        t.rig.resealed.clear()
+        return t
+    }
+
+    /** [p]'s set record on [rig] with its burst re-seal deferred since [stampedAt] (due once that minute has ended). */
+    private suspend fun deferResealSince(
+        rig: Rig,
+        p: Party,
+        stampedAt: Long,
+    ) {
+        val record = checkNotNull(rig.ratchetStore.loadSet(p.nodeId))
+        val set = record.set.copy(resealAt = stampedAt, resealDueAt = stampedAt + 60_000L)
+        rig.ratchetStore.storeSet(p.nodeId, SessionSetRecord(set, record.keys, record.enteredAt, record.resealGeneration))
+    }
+
+    /** Waits, on the wall clock, until [Rig.resealed] holds [n] runs: a seal's effects are applied by their collector. */
+    private suspend fun Rig.awaitResealed(
+        n: Int,
+        stage: String,
+    ) = withContext(Dispatchers.Default) {
+        withTimeoutOrNull(AWAIT_MS) { while (resealed.size < n) delay(AWAIT_STEP_MS) } ?: fail("$stage: runs $resealed")
+    }.also { assertEquals(stage, n, resealed.size) }
+
+    /** Waits, on the wall clock, until [p]'s owed re-seal on this rig is cleared: the run a collector started has ended. */
+    private suspend fun Rig.awaitRunEnded(
+        p: Party,
+        stage: String,
+    ) = withContext(Dispatchers.Default) {
+        withTimeoutOrNull(AWAIT_MS) {
+            while (checkNotNull(ratchetStore.loadSet(p.nodeId)).resealGeneration != 0L) delay(AWAIT_STEP_MS)
+        } ?: fail("$stage: still owed")
+    }
+
+    /** Our signed prekey pinned for [p], as a seal toward it reads it. */
+    private fun Rig.prekeyOf(p: Party): RatchetEngine.PeerPrekey {
+        val row = peerMap.getValue(p.nodeId)
+        return RatchetEngine.PeerPrekey(id = checkNotNull(row.prekeyId), pub = b64d(checkNotNull(row.prekeyPub)))
+    }
+
+    /** A DM sealed toward [p] by the facade at the rig's clock: a send. */
+    private suspend fun Rig.sendTo(p: Party) =
+        checkNotNull(ratchet.sealDm(p.nodeId, p.bundle.dhPublicKey(), prekeyOf(p), "out".toByteArray(), ByteArray(0), nowMs))
+
+    /** [p]'s set record on [rig]. */
+    private suspend fun setOf(
+        rig: Rig,
+        p: Party,
+    ) = checkNotNull(rig.ratchetStore.loadSet(p.nodeId)).set
+
+    /**
+     * Revisions 142 and 143 §8, iOS's collision on a flagged open: the peer's new declaration arrives on the minute a deferred
+     * re-seal is due. The open's step releases the due run, which starts on this input, and the new loss defers to the end
+     * of the minute it stamped; the minute pass then runs it.
+     */
+    @Test
+    fun aFlaggedOpenOnTheDueMinuteStartsTheDueRunAndDefersTheNewLoss() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val due = t.rig.nowMs
+            val again = V2Author(t.alice, t.rig, at = due - SET_MINUTE / 2, kem = t.rig.selfKem())
+            t.rig.deliver(
+                t.alice,
+                again.dm("reset-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = due - 1, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals("the due run started on the open", listOf(t.alice.nodeId), t.rig.resealed)
+            val set = setOf(t.rig, t.alice)
+            assertTrue("the new loss heard", set.sessions.any { it.heardLoss && it.initAt == due - SET_MINUTE / 2 })
+            val stamped = checkNotNull(set.resealAt)
+            assertTrue("the minute stamped at the open", stamped in due..System.currentTimeMillis())
+            assertTrue("the new loss deferred", set.resealDeferred)
+            t.rig.pipeline.stepSetTimers(stamped + SET_MINUTE, restarted = false)
+            assertEquals("the new loss runs at the minute's end", 2, t.rig.resealed.size)
+        }
+
+    /** Revisions 142 and 143 §8 on a plain open: the peer's next DM on the due minute starts the due run. */
+    @Test
+    fun aPlainOpenOnTheDueMinuteStartsTheDueRun() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            t.rig.deliver(t.alice, t.author.dm(FrameId.new(), "on the minute", sentAt = 30 * 60_000L + 2))
+            assertEquals("the due run started on the open", listOf(t.alice.nodeId), t.rig.resealed)
+            assertFalse(setOf(t.rig, t.alice).resealDeferred)
+        }
+
+    /**
+     * Revisions 142 and 143 §8 on a send: our DM on the due minute releases the run, which starts on the send, not at the
+     * minute pass. A loss heard on a later open inside the minute the send stamped defers to that minute's end (the
+     * same-input collision is the flagged open's).
+     */
+    @Test
+    fun aSendOnTheDueMinuteStartsTheDueRunAndALaterLossDefers() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val due = t.rig.nowMs
+            t.rig.sendTo(t.alice)
+            t.rig.awaitResealed(1, "the due run started on the send")
+            t.rig.awaitRunEnded(t.alice, "the due run ended")
+            assertEquals("the minute stamped at the send", due, setOf(t.rig, t.alice).resealAt)
+            t.rig.nowMs = due + 1_000L
+            val again = V2Author(t.alice, t.rig, at = due - SET_MINUTE / 2, kem = t.rig.selfKem())
+            t.rig.deliver(
+                t.alice,
+                again.dm("reset-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = due, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals("no second run inside the minute", 1, t.rig.resealed.size)
+            assertTrue("the new loss deferred", setOf(t.rig, t.alice).resealDeferred)
+            t.rig.pipeline.stepSetTimers(due + SET_MINUTE, restarted = false)
+            assertEquals("the new loss runs at the minute's end", 2, t.rig.resealed.size)
+        }
+
+    /** Revisions 142 and 143 §8 on the minute pass: the pass on the due minute starts the due run. */
+    @Test
+    fun theMinutePassOnTheDueMinuteStartsTheDueRun() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val due = t.rig.nowMs
+            t.rig.pipeline.stepSetTimers(due, restarted = false)
+            assertEquals(listOf(t.alice.nodeId), t.rig.resealed)
+            assertFalse(setOf(t.rig, t.alice).resealDeferred)
+        }
+
+    /** Revisions 142 and 143 §8 on the reset button: our declaration on the due minute starts the due run on that input. */
+    @Test
+    fun theResetButtonOnTheDueMinuteStartsTheDueRun() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val due = t.rig.nowMs
+            assertNull(t.rig.pipeline.sendSessionReset(t.alice.nodeId, t.rig.self.nodeId, due))
+            t.rig.awaitResealed(1, "the due run started on the reset")
+            assertEquals("the minute stamped at the reset", due, setOf(t.rig, t.alice).resealAt)
+        }
+
+    /**
+     * Revision 143 §6: an accept is an input. A declaration owed toward a peer outside the keep set waits; the accept mints
+     * it at once, and its seal on the due minute starts the due run too.
+     */
+    @Test
+    fun anAcceptMintsTheOwedDeclarationAtOnceAndStartsTheDueRun() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val record = checkNotNull(t.rig.ratchetStore.loadSet(t.alice.nodeId))
+            t.rig.ratchetStore.storeSet(
+                t.alice.nodeId,
+                SessionSetRecord(
+                    record.set.copy(owedDeclaration = LossCause.RETRY),
+                    record.keys,
+                    record.enteredAt,
+                    record.resealGeneration,
+                ),
+            )
+            t.rig.pqKept -= t.alice.nodeId
+            assertFalse("the setup: not kept, nothing due", t.rig.ratchet.declarationDue(t.alice.nodeId))
+            t.rig.pqKept += t.alice.nodeId
+            val before = t.rig.originated.size
+            t.rig.pipeline.onPeerAccepted(t.alice.nodeId)
+            assertEquals("the declaration went", before + 1, t.rig.originated.size)
+            assertNull("nothing owed", setOf(t.rig, t.alice).owedDeclaration)
+            t.rig.awaitResealed(1, "the due run started on the accept")
+        }
+
+    /**
+     * The minute pass mints each owed declaration on its own: one peer's mint that throws ends nothing for the next peer's
+     * in the same pass, and its own debt stays owed for the next pass.
+     */
+    @Test
+    fun aMintThatThrowsForOnePeerLeavesTheNextPeersDeclarationMintedInTheSamePass() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope, spyRatchet = true)
+            val rig = t.rig
+            val carol = party()
+            rig.ownConfirmedPqRootWith(carol)
+            val author = V2Author(carol, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            rig.deliver(
+                carol,
+                author.dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue("the setup: carol entered the set", rig.ratchet.isInSet(carol.nodeId))
+            val now = System.currentTimeMillis()
+            rig.nowMs = now
+            for (p in listOf(t.alice, carol)) {
+                rig.pinPq(p, kemPub = checkNotNull(rig.pqKeys.keys(p.nodeId)).kemPub, version = now)
+                rig.pqKept += p.nodeId
+                val record = checkNotNull(rig.ratchetStore.loadSet(p.nodeId))
+                rig.ratchetStore.storeSet(
+                    p.nodeId,
+                    SessionSetRecord(
+                        record.set.copy(owedDeclaration = LossCause.RETRY),
+                        record.keys,
+                        record.enteredAt,
+                        record.resealGeneration,
+                    ),
+                )
+            }
+            // Alice's mint first in the pass, and its seal throws (a failed read under her lock), before anything commits.
+            coEvery { rig.ratchet.declarationsDue() } returns listOf(t.alice.nodeId, carol.nodeId)
+            coEvery {
+                rig.ratchet.sealResetDm(t.alice.nodeId, any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any())
+            } throws IllegalStateException("seal failed")
+            val before = rig.originated.size
+            rig.pipeline.stepSetTimers(now, restarted = false)
+            assertEquals("carol's declaration went", 1, rig.originated.drop(before).count { it.recipientId == carol.nodeId })
+            assertNull("carol owes nothing", setOf(rig, carol).owedDeclaration)
+            assertEquals("alice's stays owed for the next pass", LossCause.RETRY, setOf(rig, t.alice).owedDeclaration)
+        }
+
+    /**
+     * Revision 143 §8: a run the core fires fresh starts on its input whatever back-off a failed run left; the back-off holds
+     * only the minute pass's retry of an owed run.
+     */
+    @Test
+    fun aRunASendFiresAfterAFailedRunStartsAtOnce() =
+        runTest {
+            val t = dueReSealRig(backgroundScope)
+            val due = t.rig.nowMs
+            t.rig.failReseal = true
+            t.rig.pipeline.stepSetTimers(due, restarted = false)
+            assertEquals("the run failed and backs off", 1, t.rig.resealed.size)
+            t.rig.failReseal = false
+            // Due again a second later, inside the failed run's back-off.
+            val soon = due + 1_000L
+            deferResealSince(t.rig, t.alice, soon - SET_MINUTE)
+            t.rig.nowMs = soon
+            t.rig.sendTo(t.alice)
+            t.rig.awaitResealed(2, "the fresh run started on the send, inside the back-off")
+        }
+
+    /** [STRANGERS] strangers that each started v4 with [rig] and drew a ✓✓: set peers, each with a last-✓✓ session. */
+    private suspend fun strangersInTheSet(rig: Rig): List<Party> {
+        val strangers =
+            List(STRANGERS) { i ->
+                party().also { p ->
+                    rig.pinRatchetCapable(p, RatchetCrypto.generateKeyPair().pub)
+                    val author = V2Author(p, rig, kem = rig.selfKem())
+                    rig.deliver(p, author.dm("v4-stranger-$i", "hello"), kind = TransportKind.Bluetooth)
+                }
+            }
+        assertTrue("the setup: they entered the set", strangers.all { rig.ratchet.isInSet(it.nodeId) })
+        assertEquals("the setup: an entry for each", STRANGERS, rig.pipeline.answerTagPeerCount())
+        return strangers
+    }
+
+    /**
+     * Revision 79's last-✓✓ session leaves with its peer's set record (the security review): strangers that started v4 with
+     * us enter the set, and once their records go, the minute pass drops their entries.
+     */
+    @Test
+    fun theLastAnswerSessionLeavesWithThePeersSetRecord() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val strangers = strangersInTheSet(rig)
+            strangers.forEach { rig.ratchetStore.deletePeer(it.nodeId) }
+            rig.pipeline.stepSetTimers(rig.nowMs, restarted = false)
+            assertEquals("none left", 0, rig.pipeline.answerTagPeerCount())
+        }
+
+    /** A blocked peer receives nothing held (the security review). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldThree() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val strangers = strangersInTheSet(rig)
+            rig.settings.blocked.value = strangers.mapTo(HashSet()) { it.nodeId }
+            rig.pipeline.stepSetTimers(rig.nowMs, restarted = false)
+            assertTrue("still in the set", strangers.all { rig.ratchet.isInSet(it.nodeId) })
+            assertEquals("none left", 0, rig.pipeline.answerTagPeerCount())
+        }
+
+    /** The security review: a set peer whose peer row went loses its last-✓✓ session at the minute pass, its set record kept. */
+    @Test
+    fun theLastAnswerSessionLeavesWithThePeerRow() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val strangers = strangersInTheSet(rig)
+            strangers.forEach { rig.peerMap.remove(it.nodeId) }
+            rig.pipeline.stepSetTimers(rig.nowMs, restarted = false)
+            assertTrue("still in the set", strangers.all { rig.ratchet.isInSet(it.nodeId) })
+            assertEquals("none left", 0, rig.pipeline.answerTagPeerCount())
+        }
+
+    /**
+     * Revision 69 §4 with the DM's claim: a set peer's first delivery holds the claim from before its row commits until its
+     * ✓✓'s ledger record lands. A copy the seen-copy worker opens in between finds it held: it is not counted and owes
+     * nothing, and the first delivery's ✓✓ goes once.
+     */
+    @Test
+    fun aCopyOpenedWhileTheFirstDeliveryIsSealingItsTickDrawsNothing() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            rig.deliver(
+                alice,
+                author.dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            val id = FrameId.new()
+            val dm = author.dm(id, "hello", sentAt = 30 * 60_000L + 1)
+            var copied = false
+            // A read every first delivery makes after its row commits and before its ✓✓: the copy lands there.
+            coEvery { rig.messages.distinctConversations() } coAnswers {
+                if (!copied && rig.msgMap.containsKey(id)) {
+                    copied = true
+                    rig.pipeline.checkSeenCopy(alice.sign(dm), dm)
+                }
+                emptyList()
+            }
+            val before = rig.originated.size
+            rig.deliver(alice, dm)
+            assertTrue("the copy landed in between", copied)
+            assertEquals("not counted", 0, rig.pipeline.exactAnswers)
+            assertTrue("nothing owed", rig.answeredAgain.isEmpty() && rig.pipeline.reAnswersOwedTo(alice.nodeId).isEmpty())
+            assertEquals("the first delivery's ✓✓, once", 1, rig.originated.size - before)
+        }
+
+    /**
+     * Our own upgrade beside a classical session [alice] started (revision 79's state): her first DM opens the classical
+     * session, her post-quantum keys are pinned so we are ready, and our next seal starts a pending post-quantum session,
+     * a candidate and so the view, while an era read now is the live classical session. Returns the pending session's tag.
+     */
+    private suspend fun Rig.upgradeBesideAClassicalSession(
+        alice: Party,
+        author: V2Author,
+    ): Long {
+        val alicePrekey = RatchetCrypto.generateKeyPair().pub
+        pinRatchetCapable(alice, alicePrekey)
+        // A classical session alice started, then her post-quantum keys pinned: we are ready, and our next seal upgrades.
+        deliver(alice, author.dm("v2-classical", "before", sentAt = 5L), kind = TransportKind.Bluetooth)
+        pinPq(alice)
+        peerSpkIds[alice.nodeId] = 2
+        sealEntersSet = true
+        val live = checkNotNull(ratchet.rootTagFor(alice.nodeId))
+        assertNotNull(
+            "our upgrade starts",
+            ratchet.sealDm(
+                alice.nodeId,
+                alice.bundle.dhPublicKey(),
+                RatchetEngine.PeerPrekey(id = 2, pub = alicePrekey),
+                "upgrade".toByteArray(),
+                ByteArray(0),
+                nowMs,
+            ),
+        )
+        val pending = checkNotNull(ratchet.rootTagFor(alice.nodeId))
+        assertNotEquals("the setup: our pending session is the view", live, pending)
+        assertEquals("the setup: an era read before the ✓✓ is the live session", live, ratchet.answerEra(alice.nodeId, null))
+        return pending
+    }
+
+    /**
+     * Revision 79 §4 during our own upgrade: the first delivery's ✓✓ rides our pending post-quantum init, so the era an exact
+     * copy reads before that ✓✓'s record (the live classical session) differs from the one after it (our pending session).
+     * A copy that lands while the first delivery is still sealing, in a coroutine of its own whose era read is held until
+     * the first delivery has recorded and let go, draws nothing: its era is read under the DM's claim, which the first
+     * delivery holds. Read before the claim, it would be the live session, the ✓✓ recorded under our pending one would read
+     * as `ROOT_CHANGED`, and the copy would answer again. The first delivery's ✓✓ also becomes the last ✓✓'s session.
+     */
+    @Test
+    fun anExactCopyDuringTheFirstDeliverysSealDrawsNothingWhenTheTickMovesTheEra() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, spyRatchet = true)
+            val alice = party()
+            val author = V2Author(alice, rig)
+            val pending = rig.upgradeBesideAClassicalSession(alice, author)
+
+            val id = FrameId.new()
+            val dm = author.dm(id, "hello", sentAt = 6L)
+            // The facade's own answer era, read past the spy (a spied suspend call can't run the original from a stub).
+            val plain =
+                RatchetSessions(
+                    store = rig.ratchetStore,
+                    dhIdentityPriv = { ByteArray(32) },
+                    spkPrivFor = { null },
+                    setStore = rig.ratchetStore,
+                )
+            val gate = CompletableDeferred<Unit>()
+            // The copy has either let go or read its era: the first delivery goes on from there, still holding the claim.
+            val copyAt = CompletableDeferred<Unit>()
+            val copyName = CoroutineName("exact-copy")
+            coEvery { rig.ratchet.answerEra(alice.nodeId, any()) } coAnswers {
+                val era = plain.answerEra(alice.nodeId, secondArg())
+                if (currentCoroutineContext()[CoroutineName] == copyName) {
+                    copyAt.complete(Unit)
+                    gate.await()
+                }
+                era
+            }
+            var copy: Job? = null
+            // A read every first delivery makes after its row commits and before its ✓✓: the copy starts there, in a coroutine
+            // of its own, and the first delivery waits until it has let go or read its era.
+            coEvery { rig.messages.distinctConversations() } coAnswers {
+                if (copy == null && rig.msgMap.containsKey(id)) {
+                    copy =
+                        backgroundScope
+                            .launch(copyName) { rig.pipeline.checkSeenCopy(alice.sign(dm), dm) }
+                            .also { job -> job.invokeOnCompletion { copyAt.complete(Unit) } }
+                    withContext(Dispatchers.Default) {
+                        withTimeoutOrNull(AWAIT_MS) { copyAt.await() } ?: error("the copy neither let go nor read its era")
+                    }
+                }
+                emptyList()
+            }
+            val before = rig.originated.size
+            rig.deliver(alice, dm, kind = TransportKind.Bluetooth)
+            gate.complete(Unit)
+            checkNotNull(copy) { "the copy never started" }.join()
+            assertEquals(
+                "the setup: the copy found the claim held",
+                listOf("$id: claim not taken, no era read"),
+                rig.pipeline.exactCopyReads.toList(),
+            )
+            assertEquals(
+                "the setup: the first ✓✓ rode our pending session",
+                pending,
+                checkNotNull(rig.dmReAcks.entry(alice.nodeId, id)).rootTag,
+            )
+            assertEquals("the first ✓✓ is the last ✓✓'s session", pending, rig.pipeline.lastAnswerTagOf(alice.nodeId))
+            assertEquals("not counted", 0, rig.pipeline.exactAnswers)
+            assertTrue("nothing owed", rig.answeredAgain.isEmpty() && rig.pipeline.reAnswersOwedTo(alice.nodeId).isEmpty())
+            assertEquals("the first delivery's ✓✓, once", 1, rig.originated.size - before)
+        }
+
+    /**
+     * Revision 69 §4, at the router's dedup: the first exact copy of a held DM (DUPLICATE to the ratchet) draws its ✓✓
+     * again, at once; the next exact copy in the same send session of ours draws none. A fresh seal of the held DM still
+     * draws one, owed to the minute's end, and its own repeat nothing more.
+     */
+    @Test
+    fun theFirstExactCopyDrawsOneTickAndTheNextInTheSameSendSessionNone() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            // Revision 72: inside 8hn6's floor our own ✓✓ is live, so the flood's duplicate draws and records nothing.
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertTrue("our ✓✓ live: nothing", t.rig.answeredAgain.isEmpty())
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertEquals("the first exact copy draws one, at once", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertEquals("the next in the same send session none", 1, t.rig.answeredAgain.size)
+
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals("the fresh seal is owed, inside the minute", setOf(t.id), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals(
+                "one more frame at the minute's end",
+                listOf(t.id),
+                t.rig.answeredAgain
+                    .last()
+                    .second,
+            )
+            assertEquals(2, t.rig.answeredAgain.size)
+        }
+
+    /** A blocked peer receives nothing held ([InboundPipeline.checkSeenCopy], revisions 68 and 177). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldOne() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.settings.blocked.value = setOf(t.alice.nodeId)
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertTrue("no ✓✓ drawn", t.rig.answeredAgain.isEmpty())
+            assertTrue(
+                "nothing owed",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+
+            t.rig.settings.blocked.value = emptySet()
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertTrue("no ✓✓ drawn", t.rig.answeredAgain.isEmpty())
+        }
+
+    /** A blocked peer receives nothing held ([InboundPipeline.checkSeenCopy], revision 177). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldTwo() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.settings.blocked.value = setOf(t.alice.nodeId)
+            val declaredAt = 50 * 60_000L
+            val again =
+                V2Author(t.alice, t.rig, at = declaredAt, kem = t.rig.selfKem())
+                    .dm(t.id, "hello", sentAt = declaredAt, flags = RatchetHeader.FLAG_RESET)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            val set = checkNotNull(t.rig.ratchetStore.loadSet(t.alice.nodeId)).set
+            assertTrue(
+                "her declared session held: ${set.sessions.map { it.initAt }}",
+                set.sessions.any {
+                    it.initAt ==
+                        declaredAt
+                },
+            )
+            assertTrue(
+                "nothing owed",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+            assertTrue(
+                "nothing owed on disk",
+                t.rig.ratchet
+                    .reAnswersOwed()[t.alice.nodeId]
+                    .isNullOrEmpty(),
+            )
+            assertTrue("no ✓✓ drawn", t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * Revision 79 §4 with the crypto review: the session our last ✓✓ went under counts as current only while it is LIVE
+     * (or our own PENDING). Once the peer's declared loss retires it, an exact copy of a DM answered under it draws its ✓✓
+     * at once, without waiting out 8hn6's floor.
+     */
+    @Test
+    fun anExactCopyAfterThePeerRetiredOurLastAnswersSessionDrawsItsTickAtOnce() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            // Our last ✓✓ names the session held now, so `lastTag` names the session Alice is about to retire.
+            val receipt = checkNotNull(t.rig.dmReAcks.entry(t.alice.nodeId, t.id)).receiptId
+            t.rig.pipeline.recordDmReceipts(
+                t.alice.nodeId,
+                listOf(t.id),
+                checkNotNull(t.rig.ratchet.rootTagFor(t.alice.nodeId)),
+                receipt,
+                t.rig.nowMs,
+            )
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertTrue("our ✓✓ live under its session: nothing", t.rig.answeredAgain.isEmpty())
+            // Alice declares a loss again: the session our ✓✓ went under is retired.
+            t.rig.deliver(
+                t.alice,
+                V2Author(t.alice, t.rig, at = 50 * 60_000L, kem = t.rig.selfKem())
+                    .dm("reset-2", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 50 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            val set = checkNotNull(t.rig.ratchetStore.loadSet(t.alice.nodeId)).set
+            assertTrue(
+                "a session retired: ${set.sessions.map { it.state }}",
+                set.sessions.any {
+                    it.state ==
+                        app.getknit.knit.mesh.crypto.ratchet.set.SessionState.RECEIVE_ONLY
+                },
+            )
+            val again = t.alice.sign(t.dm)
+            t.rig.pipeline.checkSeenCopy(again, t.dm)
+            assertEquals("the copy draws its ✓✓ at once", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * The exact-copy re-answer reads 8hn6's ledger under the DM's claim (step 3a's diagnosis): while a first delivery's
+     * seal holds the claim, a copy draws nothing (that seal is its answer); once it is let go, the copy answers.
+     */
+    @Test
+    fun anExactCopyDrawsNothingWhileTheDmsClaimIsHeld() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1
+            assertTrue("a seal in flight holds the claim", t.rig.dmReAcks.claim(t.alice.nodeId, t.id))
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertTrue("nothing while it is held", t.rig.answeredAgain.isEmpty())
+            t.rig.pipeline.releaseDmAcks(t.alice.nodeId, listOf(t.id))
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(t.dm), t.dm)
+            assertEquals("answered once it is let go", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * Revisions 69 and 72: the answered record is per peer and refuses that peer alone when full, never evicting; a new
+     * send session of the peer's clears its ids.
+     */
+    @Test
+    fun theAnsweredRecordRefusesAFullPeerAloneAndClearsOnANewSendSession() {
+        val record = AnsweredCopies(capPerPeer = 2)
+        assertTrue(record.record("p", "a", "s1", 0))
+        assertFalse("answered already in this session", record.record("p", "a", "s1", 0))
+        assertTrue(record.record("p", "b", "s1", 0))
+        assertFalse("full: refused", record.record("p", "c", "s1", 0))
+        assertTrue("another peer is not refused", record.record("q", "c", "s1", 0))
+        assertTrue("a new send session clears the peer's ids", record.record("p", "a", "s2", 0))
+        record.forget("p", listOf("a"))
+        assertTrue("a deleted message's id goes", record.record("p", "a", "s2", 0))
+    }
+
+    /**
+     * Revision 79: expired entries leave before the full check. A peer's record filled to the cap with entries that then
+     * expire takes a new one, rather than staying full for the life of the session.
+     */
+    @Test
+    fun anAnsweredRecordFilledWithExpiredEntriesTakesANewOne() {
+        val record = AnsweredCopies(capPerPeer = 2, ttlMs = 1_000L)
+        assertTrue(record.record("p", "a", "s1", 0))
+        assertTrue(record.record("p", "b", "s1", 0))
+        assertFalse("full", record.record("p", "c", "s1", 999))
+        assertTrue("the expired ones left first", record.record("p", "c", "s1", 1_000))
+    }
+
+    /**
+     * Revision 66 §4's minute: three held DMs sealed again inside one minute give one ✓✓ frame at once and one more, carrying
+     * the other two, when the minute ends (the 60 s pass), and nothing is owed after it.
+     */
+    @Test
+    fun threeSealedAgainDmsInAMinuteGiveOneFrameAtOnceAndOneAtTheMinutesEnd() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val ids = listOf(t.id, FrameId.new(), FrameId.new())
+            ids.drop(1).forEachIndexed { i, id -> t.rig.deliver(t.alice, t.author.dm(id, "more $i", sentAt = 30 * 60_000L + 2 + i)) }
+            ids.forEachIndexed { i, id ->
+                val again = t.author.dm(id, "x", sentAt = 30 * 60_000L + 10 + i)
+                t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            }
+            assertEquals("one frame at once", listOf(t.alice.nodeId to listOf(ids[0])), t.rig.answeredAgain)
+            assertEquals(ids.drop(1).toSet(), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals("one more at the minute's end", listOf(t.alice.nodeId to ids.drop(1)), t.rig.answeredAgain.drop(1))
+            assertTrue(
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+        }
+
+    /**
+     * Revision 66 §4's minute without the pass: ✓✓s owed inside a minute go with the next DM sealed again once that minute
+     * has ended, the owed ones first, before any 60 s pass runs.
+     */
+    @Test
+    fun anOwedReAnswerGoesWithTheNextCopySealedAgainPastTheMinute() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val ids = listOf(t.id, FrameId.new(), FrameId.new(), FrameId.new())
+            ids.drop(1).forEachIndexed { i, id -> t.rig.deliver(t.alice, t.author.dm(id, "more $i", sentAt = 30 * 60_000L + 2 + i)) }
+            ids.take(2).forEachIndexed { i, id ->
+                val again = t.author.dm(id, "x", sentAt = 30 * 60_000L + 10 + i)
+                t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            }
+            assertEquals("one frame at once", listOf(t.alice.nodeId to listOf(ids[0])), t.rig.answeredAgain)
+            assertEquals("the second owed", setOf(ids[1]), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+
+            t.rig.nowMs += 61_000L
+            val later = t.author.dm(ids[2], "x", sentAt = 30 * 60_000L + 20)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(later), later)
+            assertEquals(
+                "the owed one goes with the next copy",
+                listOf(t.alice.nodeId to listOf(ids[1], ids[2])),
+                t.rig.answeredAgain.drop(1),
+            )
+            assertTrue(
+                "nothing owed",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+        }
+
+    /** A copy whose signature isn't its sender's, repeated, is verified once and draws nothing. */
+    @Test
+    fun aCopyRepeatedUnderAForeignSignatureIsVerifiedOnce() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val mallory = party()
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            val foreign = mallory.sign(again)
+            val before = t.rig.pipeline.copyVerifies
+            repeat(5) { t.rig.pipeline.checkSeenCopy(foreign, again) }
+            assertEquals("verified once", before + 1, t.rig.pipeline.copyVerifies)
+            assertTrue(t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * The forged-copy memo full (revision 66): more distinct forged copies of a held DM than [InboundPipeline]'s memo
+     * holds (1,024) draw no ✓✓ and never reach the ratchet. Each distinct one costs one signature check; past the cap the
+     * oldest is forgotten, so its repeat costs one check more, and a remembered one costs none.
+     */
+    @Test
+    fun moreDistinctForgedCopiesThanTheMemoHoldsDrawNothingAndNeverReachTheRatchet() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val mallory = party()
+            val forged =
+                (0..FORGED_COPIES).map { i ->
+                    RelayEnvelope(
+                        type = t.dm.type,
+                        id = t.dm.id,
+                        senderId = t.dm.senderId,
+                        sentAt = t.dm.sentAt + i,
+                        recipientId = t.dm.recipientId,
+                        payload = t.dm.payload,
+                    )
+                }
+            val verifiesBefore = t.rig.pipeline.copyVerifies
+            val stepsBefore = t.rig.pipeline.sealedAgainSteps
+            forged.forEach { t.rig.pipeline.checkSeenCopy(mallory.sign(it), it) }
+            assertEquals("one check per distinct copy", verifiesBefore + forged.size, t.rig.pipeline.copyVerifies)
+            t.rig.pipeline.checkSeenCopy(mallory.sign(forged.last()), forged.last())
+            assertEquals("a remembered one costs none", verifiesBefore + forged.size, t.rig.pipeline.copyVerifies)
+            t.rig.pipeline.checkSeenCopy(mallory.sign(forged[1]), forged[1])
+            assertEquals("the second oldest is still remembered", verifiesBefore + forged.size, t.rig.pipeline.copyVerifies)
+            t.rig.pipeline.checkSeenCopy(mallory.sign(forged.first()), forged.first())
+            assertEquals("the forgotten oldest costs one more", verifiesBefore + forged.size + 1, t.rig.pipeline.copyVerifies)
+            assertEquals("no forged copy reached the ratchet", stepsBefore, t.rig.pipeline.sealedAgainSteps)
+            assertTrue("no ✓✓", t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * The settled-copy memo keys on the whole signature (security review, revision 66): a forged copy whose signature has
+     * the same 32-bit `contentHashCode` as the real fresh seal's, checked first, settles only itself. The real copy is
+     * still verified, opens fresh and draws exactly one ✓✓.
+     */
+    @Test
+    fun aForgedSignatureSharingTheRealOnesHashDoesNotSettleTheRealCopy() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            val real = t.alice.sign(again)
+            val forgedSig = sameHashOtherBytes(real.sig)
+            assertEquals("the forgery collides", real.sig.contentHashCode(), forgedSig.contentHashCode())
+            assertFalse(real.sig.contentEquals(forgedSig))
+            t.rig.pipeline.checkSeenCopy(WireEnvelope(sig = forgedSig, signed = real.signed), again)
+            assertTrue("the forgery drew nothing", t.rig.answeredAgain.isEmpty())
+            t.rig.pipeline.checkSeenCopy(real, again)
+            assertEquals("the real fresh seal draws one ✓✓", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * The settled-copy memo keys on the signature and the signed bytes together (security review, step 3a): a copy that
+     * carries the real signature over altered bytes fails its check and is remembered under its own key, never the honest
+     * copy's. The real copy, checked after it, is still stepped and draws its ✓✓.
+     */
+    @Test
+    fun theRealSignatureOverAlteredBytesDoesNotSettleTheRealCopy() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            val real = t.alice.sign(again)
+            val tampered = real.signed.copyOf().also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+            t.rig.pipeline.checkSeenCopy(WireEnvelope(sig = real.sig, signed = tampered), again)
+            assertTrue("the altered copy drew nothing", t.rig.answeredAgain.isEmpty())
+            val steps = t.rig.pipeline.sealedAgainSteps
+            t.rig.pipeline.checkSeenCopy(real, again)
+            assertEquals("the real copy is stepped", steps + 1, t.rig.pipeline.sealedAgainSteps)
+            assertEquals("and draws one ✓✓", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * A settled copy costs nothing again (security review, revision 66): Alice's valid stored copy of a DM this phone
+     * opened, repeated, reaches the ratchet's peek once and is verified once; DUPLICATE draws no ✓✓.
+     */
+    @Test
+    fun aValidCopyRepeatedReachesTheRatchetOnce() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1 // past 8hn6's floor: our ✓✓ no longer live (revision 72)
+            val copy = t.alice.sign(t.dm)
+            val steps = t.rig.pipeline.sealedAgainSteps
+            val verifies = t.rig.pipeline.copyVerifies
+            repeat(VALID_REPEATS) { t.rig.pipeline.checkSeenCopy(copy, t.dm) }
+            assertEquals("one peek", steps + 1, t.rig.pipeline.sealedAgainSteps)
+            assertEquals("one check", verifies + 1, t.rig.pipeline.copyVerifies)
+            assertEquals("one ✓✓ for the exact copy, once per send session", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * A sealed-again ✓✓ batch whose send threw is owed again (crypto review, revision 66: owed, never dropped), and the
+     * next pass past the minute sends it.
+     */
+    @Test
+    fun aReAnswerWhoseSendThrewIsOwedAgainAndSentNextMinute() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.failAnswerAgain = true
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals("owed again", setOf(t.id), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            t.rig.failAnswerAgain = false
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals(listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+            assertTrue(
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+        }
+
+    /**
+     * §4's binding, the thread (revision 68): a fresh seal under an id whose row this sender holds in another thread than
+     * our one-to-one thread with them is not that DM, and draws no ✓✓.
+     */
+    @Test
+    fun aFreshSealUnderAnIdHeldInAnotherThreadDrawsNothing() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.msgMap[t.id] = checkNotNull(t.rig.msgMap[t.id]).copy(conversationId = "group-1")
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertTrue("not this thread's DM: no ✓✓", t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * The session-set contract §6 (revisions 68 and 80): a DM to us carrying the time it was written (`ot`) files and
+     * notifies at that time, clamped to at most the frame's `sentAt` plus the skew; the row keeps the frame's own stamp
+     * apart (`frameSentAt`, revision 81). One without it, or with a negative one, files at the frame's stamp as before.
+     */
+    @Test
+    fun aDmToUsCarryingItsWrittenTimeFilesAndNotifiesAtItClampedToTheFrameStampPlusTheSkew() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 10_000_000L
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val shown = mutableListOf<Long>()
+            coEvery { rig.notifier.notify(any(), any(), any(), any(), any()) } answers { shown += firstArg<NotifMessage>().sentAt }
+            val author = V2Author(alice, rig)
+            val frameAt = 9_000_000L
+            val skew = Protocol.MAX_FUTURE_SKEW_MS
+
+            rig.deliver(alice, author.dm("written-earlier", "a", sentAt = frameAt, ot = 1_000L))
+            rig.deliver(alice, author.dm("written-later", "b", sentAt = frameAt + 1, ot = frameAt + 1 + skew + 60_000L))
+            rig.deliver(alice, author.dm("plain", "c", sentAt = frameAt + 2))
+            rig.deliver(alice, author.dm("negative", "d", sentAt = frameAt + 3, ot = -5L))
+
+            assertEquals(listOf(1_000L, frameAt + 1 + skew, frameAt + 2, frameAt + 3), shown)
+            assertEquals(
+                "filed at the written time, at most the frame's stamp plus the skew",
+                listOf(1_000L, frameAt + 1 + skew, frameAt + 2, frameAt + 3),
+                listOf("written-earlier", "written-later", "plain", "negative").map { rig.msgMap.getValue(it).sentAt },
+            )
+            assertEquals(
+                "the frame's own stamp, apart",
+                listOf(frameAt, frameAt + 1, frameAt + 2, frameAt + 3),
+                listOf("written-earlier", "written-later", "plain", "negative").map { rig.msgMap.getValue(it).frameSentAt },
+            )
+        }
+
+    /**
+     * Revision 80: a set peer's reaction carrying `ot` files no row under its id, is stamped by the frame's own `sentAt`,
+     * and moves nothing of the message it reacts to. (A room post has no sealed content, so no `ot` to carry.)
+     */
+    @Test
+    fun aSetPeersReactionCarryingAWrittenTimeIsStampedByItsFrame() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val before = t.rig.msgMap.getValue(t.id)
+            val stamped = mutableListOf<Long>()
+            coEvery { t.rig.reactions.apply(any()) } answers {
+                stamped += firstArg<ReactionEntity>().updatedAt
+                true
+            }
+            val ctlId = FrameId.new()
+            val frameAt = 30 * 60_000L + 7
+            t.rig.deliver(
+                t.alice,
+                t.author.dm(
+                    ctlId,
+                    "",
+                    ctl = MessageContent.CTL_REACTION,
+                    rp = ReactionPayload(messageId = t.id, emoji = "👍"),
+                    sentAt = frameAt,
+                    ot = 1L,
+                ),
+            )
+            assertNull("a ctl files no row", t.rig.msgMap[ctlId])
+            assertEquals(
+                "the reaction is stamped by its frame",
+                listOf(minOf(frameAt, t.rig.nowMs + Protocol.MAX_FUTURE_SKEW_MS)),
+                stamped,
+            )
+            assertEquals("the message it reacts to is untouched", before, t.rig.msgMap.getValue(t.id))
+        }
+
+    /** Revision 80: a written time is read only in our one-to-one thread with the sender; a group message files at its frame's stamp. */
+    @Test
+    fun aGroupMessageCarryingAWrittenTimeFilesAtItsFrameStamp() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.group(members = listOf(rig.self.nodeId, alice.nodeId), createdBy = alice.nodeId)
+            val header = MessageCrypto.header("group-written", alice.nodeId, 7L, group.id)
+            val enc =
+                checkNotNull(
+                    alice.crypto.seal(MessageContent(body = "group", ot = 3L).encode(), header, mapOf(rig.self.nodeId to rig.self.bundle)),
+                )
+            rig.deliver(
+                alice,
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "group-written",
+                    senderId = alice.nodeId,
+                    sentAt = 7L,
+                    group = group,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                ),
+            )
+            assertEquals(7L, rig.msgMap.getValue("group-written").sentAt)
+        }
+
+    /**
+     * Revisions 68 and 81: a fresh seal of a DM this phone holds, sent later with its written time, files nothing new (the
+     * row keeps its time and body) and raises the row's latest-copy stamp to the copy's, which carriers now age it by.
+     */
+    @Test
+    fun aFreshSealOfAHeldDmRaisesItsLatestCopyStampAndFilesNothingNew() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val before = t.rig.msgMap.getValue(t.id)
+            val later = 30 * 60_000L + 1 + Protocol.MAX_FUTURE_SKEW_MS + 1
+            t.rig.nowMs = later
+            val again = t.author.dm(t.id, "hello", sentAt = later, ot = before.sentAt)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            val after = t.rig.msgMap.getValue(t.id)
+            assertEquals("the row keeps its written time", before.sentAt, after.sentAt)
+            assertEquals("and the copy's stamp is the latest", later, after.frameSentAt)
+            assertEquals("its ✓✓ drawn", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * The deleted record (the session-set contract §4, revisions 68 and 80): the user deleted a set peer's DM; a later
+     * fresh seal of it, arriving by the ordinary delivery path, files nothing, and still draws its ✓✓ as a held DM's copy does.
+     */
+    @Test
+    fun aDeletedDmsFreshSealFilesNothingAndDrawsItsTick() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.msgMap.remove(t.id)
+            t.rig.deleted += t.alice.nodeId to t.id
+            val again = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.deliver(t.alice, again)
+            assertNull("filed nothing", t.rig.msgMap[t.id])
+            assertEquals("its ✓✓ drawn", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+        }
+
+    /**
+     * The deleted record past the compact-copy mark (revision 80): with no mark left under the id, a deleted DM's fresh seal
+     * still files nothing and draws its ✓✓; the same frame with the record empty would file it again.
+     */
+    @Test
+    fun aDeletedDmsFreshSealWithNoMarkLeftFilesNothingAndDrawsItsTick() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.msgMap.remove(t.id)
+            LoraDirectSeenRepository(t.rig.db).sweep(Long.MAX_VALUE / 2)
+            assertNull(
+                "no mark left",
+                t.rig.db
+                    .loraDirectSeenDao()
+                    .find(t.id),
+            )
+            t.rig.deleted += t.alice.nodeId to t.id
+            t.rig.deliver(t.alice, t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1))
+            assertNull("filed nothing", t.rig.msgMap[t.id])
+            assertEquals("its ✓✓ drawn", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+
+            t.rig.deleted.clear()
+            val other = FrameId.new()
+            t.rig.deliver(t.alice, t.author.dm(other, "not deleted", sentAt = 30 * 60_000L + 2))
+            assertEquals("a DM not in the record files as ever", "not deleted", t.rig.msgMap[other]?.body)
+        }
+
+    /**
+     * Revisions 82 and 85: the deleted record is read for set peers only. A classical sender's v1 DM under an id the record
+     * holds for that sender files as ever, and draws nothing through the sealed-again path.
+     */
+    @Test
+    fun aClassicalSendersDmUnderARecordedIdFilesAsEver() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pin(alice)
+            val id = FrameId.new()
+            rig.deleted += alice.nodeId to id
+            val header = MessageCrypto.header(id, alice.nodeId, 5L, rig.self.nodeId)
+            val enc =
+                checkNotNull(alice.crypto.seal(MessageContent(body = "hello").encode(), header, mapOf(rig.self.nodeId to rig.self.bundle)))
+            rig.deliver(
+                alice,
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = id,
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    recipientId = rig.self.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                ),
+            )
+            assertFalse("classical: outside the set", rig.ratchet.isInSet(alice.nodeId))
+            assertEquals("it files", "hello", rig.msgMap[id]?.body)
+            assertTrue("nothing answered again", rig.answeredAgain.isEmpty())
+        }
+
+    /** Revision 80: the record matches by sender and id; another sender's DM under a deleted id gets nothing from it and files. */
+    @Test
+    fun aDmUnderADeletedIdFromAnotherSenderFilesAsEver() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val bob = party()
+            t.rig.pin(bob)
+            val shared = FrameId.new()
+            t.rig.deleted += t.alice.nodeId to shared
+            t.rig.deliver(bob, V2Author(bob, t.rig).dm(shared, "bob's own"))
+            assertEquals(bob.nodeId, t.rig.msgMap[shared]?.senderId)
+            assertTrue("nothing answered again", t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * §13's known edge (revision 85 §4): the deleted record is written and read for set peers only. Alice is classical when
+     * her v1 DM files and the user deletes it, so nothing is recorded. Alice then enters the set with a v4 declaration, and
+     * a re-send of that DM arrives on a fresh stamp with its written time: it files once, at its written time. A second
+     * fresh seal of it is then a held DM's copy, which files nothing more and draws its ✓✓.
+     */
+    @Test
+    fun aDmDeletedWhileItsSenderWasClassicalFilesOnceWhenSentAgainAfterItEntersTheSet() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pin(alice)
+            val id = FrameId.new()
+            val header = MessageCrypto.header(id, alice.nodeId, 5L, rig.self.nodeId)
+            val enc =
+                checkNotNull(alice.crypto.seal(MessageContent(body = "hello").encode(), header, mapOf(rig.self.nodeId to rig.self.bundle)))
+            rig.deliver(
+                alice,
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = id,
+                    senderId = alice.nodeId,
+                    sentAt = 5L,
+                    recipientId = rig.self.nodeId,
+                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
+                ),
+            )
+            assertEquals("hello", rig.msgMap[id]?.body)
+            assertFalse("classical: outside the set", rig.ratchet.isInSet(alice.nodeId))
+            // The user's delete, outside the set: no record (revision 85).
+            rig.msgMap.remove(id)
+
+            rig.ownConfirmedPqRootWith(alice)
+            val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            rig.deliver(
+                alice,
+                author.dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue("alice entered the set", rig.ratchet.isInSet(alice.nodeId))
+            rig.deliver(alice, author.dm(id, "hello", sentAt = 30 * 60_000L + 1, ot = 5L))
+            assertEquals("it files once more, at its written time", 5L, rig.msgMap[id]?.sentAt)
+            assertTrue("its first copy is a delivery, not a re-answer", rig.answeredAgain.isEmpty())
+            val row = rig.msgMap.getValue(id)
+
+            rig.deliver(alice, author.dm(id, "hello", sentAt = 30 * 60_000L + 2, ot = 5L))
+            assertEquals("the next copy files nothing", row.copy(frameSentAt = rig.msgMap[id]?.frameSentAt), rig.msgMap[id])
+            assertEquals("and draws its ✓✓ as a held DM's", listOf(alice.nodeId to listOf(id)), rig.answeredAgain)
+        }
+
+    /**
+     * §4's binding, a DM only (revision 68): a set peer's group message delivered again keeps its ordinary group re-ack;
+     * the sealed-again path is a DM's and never takes a group frame.
+     */
+    @Test
+    fun aSetPeersGroupMessageDeliveredAgainKeepsItsGroupReAck() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope, spyAckSync = true)
+            val group = t.rig.seedRatchetGroup(t.alice)
+            val member = GroupRatchetAuthor(t.alice, group.id)
+            val seed = GroupKeyPayload(group.id, keys = listOf(member.seed()))
+            t.rig.deliver(t.alice, t.author.dm("seed-g", "", ctl = MessageContent.CTL_GROUP_KEY, gk = seed, sentAt = 30 * 60_000L + 2))
+            val frame = member.groupFrame(group, "g-again", "hello group")
+            t.rig.deliver(t.alice, frame)
+            assertEquals("hello group", t.rig.msgMap["g-again"]?.body)
+            coVerify(exactly = 1) { t.rig.ackSync.owe("g-again", t.alice.nodeId, any()) }
+            t.rig.deliver(t.alice, frame)
+            coVerify(exactly = 2) { t.rig.ackSync.owe("g-again", t.alice.nodeId, any()) }
+            assertTrue(t.rig.answeredAgain.isEmpty())
+        }
+
+    /**
+     * Revision 72: an owed re-answer follows its message in memory. A second fresh seal inside the minute is owed; its
+     * thread is then deleted. At the minute's end no ✓✓ goes for it, and the persisted list is empty.
+     */
+    @Test
+    fun aDeletedThreadsOwedReAnswerNeverGoesAndLeavesNothingPersisted() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals(setOf(second), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            assertEquals(mapOf(t.alice.nodeId to listOf(second)), t.rig.ratchet.reAnswersOwed())
+
+            // The thread goes through a real `MessageRepository.deleteByConversation`, wired to the pipeline as the pipeline
+            // wires its own repository: its word reaches the pacer at once.
+            val installed = slot<(String, Collection<String>?) -> Unit>()
+            verify { t.rig.messages.owedReAnswersDropped = capture(installed) }
+            val repository = MessageRepository(t.rig.db.messageDao()).also { it.owedReAnswersDropped = installed.captured }
+            t.rig.msgMap.values
+                .removeIf { it.conversationId == t.alice.nodeId }
+            repository.deleteByConversation(t.alice.nodeId)
+            assertTrue(
+                "forgotten at the delete",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals("only the first, sent before the delete", 1, t.rig.answeredAgain.size)
+            assertTrue(
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+        }
+
+    /**
+     * The held flush's ids leave the pacer, not the answered record (unit-test review, step 3a): flushed, they were
+     * answered, so an exact copy of one past 8hn6's floor draws nothing more in the same send session.
+     */
+    @Test
+    fun theHeldFlushTakesItsIdsOutOfThePacerButKeepsThemAnswered() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals(setOf(second), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+
+            t.rig.pipeline.forgetOwedReAnswers(t.alice.nodeId, listOf(second))
+            assertTrue(
+                "out of the pacer",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals("still answered: nothing more for it", 1, t.rig.answeredAgain.size)
+        }
+
+    /**
+     * Crypto review of step 3a: the held flush takes an id from the pacer before its chunk seals; a kill or a throw then
+     * must leave it owed on disk (revision 68 §4), and the restart sends it. Sealed, it leaves the disk.
+     */
+    @Test
+    fun anIdTheFlushTookButNeverSealedIsStillOwedAfterARestart() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals(mapOf(t.alice.nodeId to listOf(second)), t.rig.ratchet.reAnswersOwed())
+
+            // The flush took it from the pacer and died before its chunk sealed.
+            t.rig.pipeline.forgetOwedReAnswers(t.alice.nodeId, listOf(second))
+            assertTrue(
+                "out of the pacer",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+            assertEquals("still owed on disk", mapOf(t.alice.nodeId to listOf(second)), t.rig.ratchet.reAnswersOwed())
+            val after = t.rig.restartPipeline()
+            after.stepSetTimers(t.rig.nowMs + 61_000L, restarted = true)
+            assertEquals("sent after the restart", 2, t.rig.answeredAgain.size)
+            assertEquals(
+                listOf(second),
+                t.rig.answeredAgain
+                    .last()
+                    .second,
+            )
+        }
+
+    /**
+     * Unit-test review of step 3a: while the flush holds an id in flight, another writer of the owed list (a third id
+     * sealed again inside the minute) keeps it on disk beside its own, and the restart sends both in one frame.
+     */
+    @Test
+    fun aWriteWhileTheFlushHoldsAnIdInFlightKeepsItOnDisk() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            t.rig.pipeline.forgetOwedReAnswers(t.alice.nodeId, listOf(second))
+
+            val third = t.rig.deliverHeld(t.alice, t.author)
+            val thirdAgain = t.author.dm(third, "second", sentAt = 30 * 60_000L + 4)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(thirdAgain), thirdAgain)
+            assertEquals("the third is owed in the minute", setOf(third), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            assertEquals(
+                "both on disk",
+                setOf(second, third),
+                t.rig.ratchet
+                    .reAnswersOwed()[t.alice.nodeId]
+                    .orEmpty()
+                    .toSet(),
+            )
+            val after = t.rig.restartPipeline()
+            after.stepSetTimers(t.rig.nowMs + 61_000L, restarted = true)
+            assertEquals("one frame after the restart", 2, t.rig.answeredAgain.size)
+            assertEquals(
+                "carrying both",
+                setOf(second, third),
+                t.rig.answeredAgain
+                    .last()
+                    .second
+                    .toSet(),
+            )
+        }
+
+    /** The flush's chunk that threw gives its ids back to the pacer and keeps them on disk; one that sealed drops them. */
+    @Test
+    fun aFlushChunkGivesBackWhatItCouldNotSealAndDropsWhatItSealed() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+
+            t.rig.pipeline.forgetOwedReAnswers(t.alice.nodeId, listOf(second))
+            t.rig.pipeline.unsettledOwedReAnswers(t.alice.nodeId, listOf(second))
+            assertEquals("given back", setOf(second), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            assertEquals(mapOf(t.alice.nodeId to listOf(second)), t.rig.ratchet.reAnswersOwed())
+
+            t.rig.pipeline.forgetOwedReAnswers(t.alice.nodeId, listOf(second))
+            t.rig.pipeline.sealedOwedReAnswers(t.alice.nodeId, listOf(second))
+            assertTrue(
+                "sealed: off the pacer",
+                t.rig.pipeline
+                    .reAnswersOwedTo(t.alice.nodeId)
+                    .isEmpty(),
+            )
+            assertTrue(
+                "and off the disk",
+                t.rig.ratchet
+                    .reAnswersOwed()
+                    .isEmpty(),
+            )
+        }
+
+    /** Revision 72: a batch keeps only ids whose rows are still held, so a row gone without word is never answered. */
+    @Test
+    fun aReAnswerWhoseRowWentIsDroppedFromTheBatchAndFromDisk() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            t.rig.msgMap.remove(second)
+            t.rig.pipeline.stepSetTimers(t.rig.nowMs + 61_000L, restarted = false)
+            assertEquals("no ✓✓ for the gone row", 1, t.rig.answeredAgain.size)
+            assertTrue(
+                "and nothing persisted",
+                t.rig.ratchet
+                    .reAnswersOwed()
+                    .isEmpty(),
+            )
+        }
+
+    /** A sealed-again ✓✓ owed when the process died is sent after the restart (revision 68 §4: owed ids persist). */
+    @Test
+    fun aReAnswerOwedBeforeARestartIsSentAfterIt() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val first = t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(first), first)
+            val second = t.rig.deliverHeld(t.alice, t.author)
+            val again = t.author.dm(second, "second", sentAt = 30 * 60_000L + 3)
+            t.rig.pipeline.checkSeenCopy(t.alice.sign(again), again)
+            assertEquals("owed inside the minute", setOf(second), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+
+            val after = t.rig.restartPipeline()
+            assertTrue("a fresh pacer owes nothing", after.reAnswersOwedTo(t.alice.nodeId).isEmpty())
+            after.stepSetTimers(t.rig.nowMs, restarted = true)
+            assertEquals(listOf(t.alice.nodeId to listOf(second)), t.rig.answeredAgain.drop(1))
+            assertTrue(after.reAnswersOwedTo(t.alice.nodeId).isEmpty())
+        }
+
+    /**
+     * Every route reaches the fresh-seal test (revision 68), here the exists gate's unmarked row past the router's window
+     * (a row from before the marks): a repeated copy draws nothing, a fresh seal one ✓✓, never through 8hn6's ledger.
+     */
+    @Test
+    fun anUnmarkedRowsCopyPastTheWindowTakesTheSameTest() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.db
+                .loraDirectSeenDao()
+                .deleteArrivedBefore(Long.MAX_VALUE)
+            val sentBefore = t.rig.sentTo(t.alice).size
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1 // past 8hn6's floor: our ✓✓ no longer live (revision 72)
+            t.rig.deliver(t.alice, t.dm)
+            assertEquals("the exact copy draws one ✓✓ (revision 69)", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+            assertEquals("and none by the ledger", sentBefore, t.rig.sentTo(t.alice).size)
+            t.rig.deliver(t.alice, t.dm)
+            assertEquals("its repeat in the same send session none", 1, t.rig.answeredAgain.size)
+            t.rig.deliver(t.alice, t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1))
+            assertEquals("the fresh seal owed to the minute's end", setOf(t.id), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+        }
+
+    /** Other bytes with [sig]'s `contentHashCode`: one byte up by one, the next down by 31 (the hash is linear in 31). */
+    private fun sameHashOtherBytes(sig: ByteArray): ByteArray {
+        val i = (0 until sig.size - 1).first { sig[it] < Byte.MAX_VALUE && sig[it + 1] >= Byte.MIN_VALUE + HASH_BASE }
+        return sig.copyOf().also {
+            it[i] = (it[i] + 1).toByte()
+            it[i + 1] = (it[i + 1] - HASH_BASE).toByte()
+        }
+    }
+
+    /**
+     * The exists gate's marked row, past the router's window: a set peer's copy of a DM whose row is marked takes the same
+     * test (revision 66). Its repeat draws nothing; its fresh seal draws one ✓✓ frame, never through 8hn6's ledger.
+     */
+    @Test
+    fun aMarkedRowsCopyPastTheWindowTakesTheSameTest() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            val sentBefore = t.rig.sentTo(t.alice).size
+            t.rig.nowMs += DmReAckLedger.FLOOR_MS + 1 // past 8hn6's floor: our ✓✓ no longer live (revision 72)
+            t.rig.deliver(t.alice, t.dm)
+            assertEquals("the exact copy draws one ✓✓ (revision 69)", listOf(t.alice.nodeId to listOf(t.id)), t.rig.answeredAgain)
+            assertEquals("and none by the ledger", sentBefore, t.rig.sentTo(t.alice).size)
+            t.rig.deliver(t.alice, t.dm)
+            assertEquals("its repeat in the same send session none", 1, t.rig.answeredAgain.size)
+            t.rig.deliver(t.alice, t.author.dm(t.id, "hello", sentAt = 30 * 60_000L + 1))
+            assertEquals("the fresh seal owed to the minute's end", setOf(t.id), t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+            assertEquals("hello", t.rig.msgMap[t.id]?.body)
+        }
+
+    /**
+     * A set peer's flagged DM under an id another sender's row holds (security review, step 3a): every frame under the
+     * peer's declared session carries `FLAG_RESET`, DMs included, so for a set peer the flag no longer sends the frame down
+     * the ordinary path. It takes the held-id step: the other row stays, nothing is written, it is counted, and its key is
+     * consumed (the next DM leaves no skipped key). The same flagged frame carrying ctl 1 writes no row, so it still takes
+     * the ordinary path: not counted as held, the other row untouched, its key consumed there.
+     */
+    @Test
+    fun aSetPeersFlaggedDmUnderAnotherSendersRowTakesTheHeldIdStepAndItsCtl1TheOrdinaryPath() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            val carol = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.pin(carol)
+            val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            rig.deliver(
+                alice,
+                author.dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(rig.ratchet.isInSet(alice.nodeId))
+
+            val held = FrameId.new()
+            rig.rowFrom(carol, held, body = "carol's")
+            val sentBefore = rig.sentTo(alice).size
+            val stepsBefore = rig.pipeline.heldIdSteps
+            rig.deliver(alice, author.dm(held, "hello", sentAt = 30 * 60_000L + 1, flags = RatchetHeader.FLAG_RESET))
+            assertEquals("the held-id step ran, not the ordinary path", stepsBefore + 1, rig.pipeline.heldIdSteps)
+            assertEquals("and acknowledged nothing", sentBefore, rig.sentTo(alice).size)
+            assertEquals("the row stays carol's", "carol's", rig.msgMap.getValue(held).body)
+            assertEquals(carol.nodeId, rig.msgMap.getValue(held).senderId)
+            assertEquals("counted as held by another sender", 1L, rig.drops(DropReason.ROW_HELD_BY_OTHER_SENDER))
+
+            val ctlHeld = FrameId.new()
+            rig.rowFrom(carol, ctlHeld, body = "carol's too")
+            rig.deliver(
+                alice,
+                author.dm(ctlHeld, "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L + 2, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertEquals("the ctl took the ordinary path: not counted as held", 1L, rig.drops(DropReason.ROW_HELD_BY_OTHER_SENDER))
+            assertEquals("carol's too", rig.msgMap.getValue(ctlHeld).body)
+
+            val next = FrameId.new()
+            rig.deliver(alice, author.dm(next, "next", sentAt = 30 * 60_000L + 3, flags = RatchetHeader.FLAG_RESET))
+            assertEquals("next", rig.msgMap[next]?.body)
+            assertEquals("both steps consumed their keys: none skipped", 0, rig.db.ratchetDao().countSkippedKeys())
+        }
+
+    /**
+     * Revision 58 (§4) on revision 48's entry: a peer's v4 init this phone answered before a wipe enters the peer and is
+     * not delivered. It opened under no held session, so its id is reopened at the router, for the peer's re-seal of its
+     * message after the restore's declared loss.
+     */
+    @Test
+    fun anAnsweredInitsEntryReopensItsId() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pinRatchetPeer(alice)
+            val author = V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+            val preWipe = author.dm("pre-wipe", "answered before the snapshot", sentAt = 30 * 60_000L)
+            val init =
+                checkNotNull(
+                    WireCodec
+                        .decodePayload<ChatContent>(preWipe.payload)
+                        ?.enc
+                        ?.r
+                        ?.init,
+                )
+            rig.ratchetStore.markRestored(
+                listOf(alice.nodeId),
+                System.currentTimeMillis(),
+                mapOf(alice.nodeId to listOf(SessionId.ofEphemeral(init.eph))),
+            )
+
+            rig.deliver(alice, preWipe)
+            assertTrue("entered on the answered init", rig.ratchet.isInSet(alice.nodeId))
+            assertFalse("not delivered", rig.msgMap.containsKey("pre-wipe"))
+            assertEquals(listOf("pre-wipe" to alice.nodeId), rig.reopened)
+        }
+
+    /**
+     * Revision 60 (§4), the lock's v1 half for a set member: a v1 DM dated before the pin, less the skew allowance, is
+     * dropped and counted once, never delivered, and never reaches the core's lock, so nothing is owed. One at or after
+     * the bound is the core's refusal, keyed by its frame id, and the lock's declaration is minted at once (revision 30).
+     * Both ids are reopened.
+     */
+    @Test
+    fun aSetMembersV1DmDeclaresOnlyFromThePinLessTheSkew() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            val pinnedAt = 20 * 60_000L
             val spk = rig.pinRatchetPeer(alice)
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
-            val ours = checkNotNull(rig.ratchet.rootTagFor(alice.nodeId))
-            // Stamped before the init it rode: a seal reads its clock outside the lock.
-            rig.dmReAcks.record(alice.nodeId, "read-under-ours", ours, "tick-1", rig.nowMs - 1)
-            rig.dmReAcks.record(alice.nodeId, "read-long-ago", ours + 1, "tick-0", rig.nowMs - 1)
-            rig.deliver(alice, V2Author(alice, rig, at = 2_000L, kem = rig.selfKem()).dm("theirs", "hello", sentAt = 2_000L))
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            assertTrue("held again", alice.nodeId to "read-under-ours" in rig.heldTicks)
-            assertFalse("an older root's tick stays answered", alice.nodeId to "read-long-ago" in rig.heldTicks)
-            assertTrue("and flushed now", alice.nodeId in rig.contestedFlushes)
+            rig.pinPq(alice, pinnedAt = pinnedAt)
+            confirmedOwnV4Root(rig, alice, spk.pub, established = pinnedAt)
+            rig.originated.clear()
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(rig.ratchet.isInSet(alice.nodeId))
+            rig.reopened.clear()
+            val bound = pinnedAt - Protocol.MAX_FUTURE_SKEW_MS
+
+            val before = rig.dmChat(alice, rig.self, id = "v1-before", body = "before the pin", sentAt = bound - 1)
+            rig.deliver(alice, before)
+            rig.deliver(alice, before)
+            assertEquals("both copies are drops", 2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
+            assertEquals("counted once per id", 1L, rig.metrics.keys().pqDowngradeRefused)
+            assertFalse(rig.msgMap.containsKey("v1-before"))
+            val quiet = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set
+            assertEquals("nothing owed", null, quiet.owedDeclaration)
+            assertTrue("never the core's refusal", quiet.lockRefusals.isEmpty())
+
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-at", body = "at the bound", sentAt = bound))
+            assertEquals(2L, rig.metrics.keys().pqDowngradeRefused)
+            assertFalse(rig.msgMap.containsKey("v1-at"))
+            val declared = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set
+            assertEquals("keyed by its frame id", listOf(frameKey("v1-at")), declared.lockRefusals.map { it.frameId })
+            assertEquals(listOf("v1-before" to alice.nodeId, "v1-before" to alice.nodeId, "v1-at" to alice.nodeId), rig.reopened)
+            rig.assertDeclaredOnceTo(alice)
+        }
+
+    /**
+     * The lock's refusal of a set member's v1 DM is stamped on the clock the session set's floors read (the open path's), not
+     * the downgrade gates': with the rig's clock two days ahead of the wall clock, the refusal carries the rig's time.
+     */
+    @Test
+    fun aSetMembersV1RefusalIsStampedOnTheFloorsClock() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, stampOnRigClock = true)
+            rig.nowMs = System.currentTimeMillis() + 49 * HOUR_MS
+            val alice = party()
+            val pinnedAt = 20 * 60_000L
+            val spk = rig.pinRatchetPeer(alice)
+            rig.pinPq(alice, pinnedAt = pinnedAt)
+            confirmedOwnV4Root(rig, alice, spk.pub, established = pinnedAt)
+            rig.deliver(
+                alice,
+                V2Author(alice, rig, at = 30 * 60_000L, kem = rig.selfKem())
+                    .dm("reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 30 * 60_000L, flags = RatchetHeader.FLAG_RESET),
+            )
+            assertTrue(rig.ratchet.isInSet(alice.nodeId))
+
+            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-at", body = "after the pin", sentAt = pinnedAt))
+            val refusal = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId)).set.lockRefusals.single()
+            assertEquals("on the rig's clock", rig.nowMs, refusal.at)
+        }
+
+    /** The heuristic's evidence set, by name: the undecryptable ones (relay-reroot's rule 1, which added a fourth, is deleted). */
+    @Test
+    fun theResetTriggeringDropsAreTheUndecryptableOnes() {
+        assertEquals(
+            setOf(
+                DropReason.RATCHET_NO_SESSION,
+                DropReason.RATCHET_EPOCH_GONE,
+                DropReason.RATCHET_AEAD_FAIL,
+            ),
+            InboundPipeline.RESET_TRIGGERING_DROPS,
+        )
+    }
+
+    // --- the relay-reroot contract's rule 4: adopting a peer's init replays what it carried ---
+
+    /**
+     * Case F: Alice's DM rides an init of hers, unflagged, and reaches us inside our incidental floor (60 minutes from the
+     * reset we adopted): it fails — here as a duplicate, since her numbering restarted and its `se = 1 n = 0` meets the row
+     * her first reset left (#251's shape, unflagged) — and since the floor alone refused it, it may open later (its spool
+     * copy stays re-pullable). Her flagged re-root of that init then lands past the one-minute reset floor and is adopted: the commit
+     * reports the new anchor, naming the adopting frame to skip, which is what MeshManager's replay reads. The replayed DM
+     * opens, and no anchor is reported for it.
+     */
+    @Test
+    fun aDmRefusedOnlyByOurFloorMayOpenLaterAndItsInitsAdoptionIsReported() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val second = rig.adoptedOneResetFrom(alice)
+            rig.anchored.clear()
+            val dm = second.dm("case-f", "the first DM", sentAt = 2_000L)
+            rig.deliver(alice, dm)
+            assertEquals(1L, rig.drops(DropReason.RATCHET_DUPLICATE))
+            assertFalse(rig.msgMap.containsKey("case-f"))
+            assertTrue("refused by the floor alone", rig.pipeline.mayOpenLater("case-f"))
+            assertTrue("the floor has not ended", rig.pipeline.dueFloorWaits().isEmpty())
+
+            rig.floorMs = 0L
+            rig.deliver(alice, second.dm("re-root", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_001L, mutateHeader = ::flagged))
+            val anchor = rig.anchored.single()
+            assertEquals(alice.nodeId, anchor.first)
+            assertEquals("the adopting frame is skipped", "re-root", anchor.third)
+            assertArrayEquals(checkNotNull(rig.ratchetStore.session(alice.nodeId)).peerInitEphPub, anchor.second)
+
+            // What MeshManager's replay does with our own custody's copy.
+            rig.pipeline.onDeliver(alice.sign(dm, relay = false), dm, alice.nodeId)
+            assertEquals("the first DM", rig.msgMap["case-f"]?.body)
+            assertFalse(rig.pipeline.mayOpenLater("case-f"))
+            assertEquals("a replayed frame anchors nothing", 1, rig.anchored.size)
+        }
+
+    /**
+     * C-9.6-5's gate is matched on sender and id: once Alice's DM and her ctl DM open here, each reads opened for Alice, and
+     * a copy from another sender under either id does not.
+     */
+    @Test
+    fun aCopyFromAnotherSenderUnderAnOpenedIdIsStillHeldBack() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm("shared-dm", "hello"))
+            rig.deliver(alice, author.dm("shared-ctl", "", ctl = MessageContent.CTL_REACTION, rp = ReactionPayload("m1", "🔥")))
+
+            assertTrue(rig.pipeline.openedHere(alice.nodeId, "shared-dm"))
+            assertTrue("a ctl writes no row: the step's mark answers", rig.pipeline.openedHere(alice.nodeId, "shared-ctl"))
+            assertFalse(rig.pipeline.openedHere(bob.nodeId, "shared-dm"))
+            assertFalse(rig.pipeline.openedHere(bob.nodeId, "shared-ctl"))
+        }
+
+    /**
+     * The opened record is bounded ([OpenableLater.MAX_IDS] pairs): once another sender commits more DM steps than that, an
+     * honest ctl DM that opened earlier reads as not opened here, so its spool copy is held back for one more pull. That
+     * copy, delivered again, meets its spent key: nothing applies twice. A DM with a row still reads opened.
+     */
+    @Test
+    fun anOpenedCtlEvictedFromTheBoundCostsOneMorePullAndAppliesOnce() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val fork = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.pinRatchetCapable(fork, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm("alice-dm", "hello"))
+            val reaction = author.dm("alice-ctl", "", ctl = MessageContent.CTL_REACTION, rp = ReactionPayload("m1", "🔥"))
+            rig.deliver(alice, reaction)
+            coVerify(exactly = 1) { rig.reactions.apply(match { it.messageId == "m1" }) }
+            assertTrue(rig.pipeline.openedHere(alice.nodeId, "alice-ctl"))
+
+            val forkAuthor = V2Author(fork, rig)
+            repeat(OpenableLater.MAX_IDS + 1) { rig.deliver(fork, forkAuthor.dm("fork-$it", "x$it")) }
+            assertFalse("evicted: one more pull of its copy", rig.pipeline.openedHere(alice.nodeId, "alice-ctl"))
+            assertTrue("a row still answers", rig.pipeline.openedHere(alice.nodeId, "alice-dm"))
+
+            val duplicates = rig.drops(DropReason.RATCHET_DUPLICATE)
+            rig.pipeline.onDeliver(alice.sign(reaction, relay = false), reaction, alice.nodeId)
+            assertEquals("its spent key", duplicates + 1, rig.drops(DropReason.RATCHET_DUPLICATE))
+            coVerify(exactly = 1) { rig.reactions.apply(match { it.messageId == "m1" }) }
+        }
+
+    /**
+     * Revision 18: a reaction an iOS sender sealed on its new init (Android's own reactions wait for the answer), refused by
+     * our incidental floor ahead of its reset. Once the reset is adopted, the replay's copy applies it, once; a second run
+     * meets its spent key and applies nothing.
+     */
+    @Test
+    fun aReactionOnAFlooredInitAppliesOnceWhenItsReplayOpensIt() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val second = rig.adoptedOneResetFrom(alice)
+            val reaction = second.dm("react", "", ctl = MessageContent.CTL_REACTION, rp = ReactionPayload("m1", "🔥"), sentAt = 2_000L)
+            rig.deliver(alice, reaction)
+            coVerify(exactly = 0) { rig.reactions.apply(match { it.messageId == "m1" }) }
+            assertTrue("refused by the floor alone", rig.pipeline.mayOpenLater("react"))
+
+            rig.floorMs = 0L
+            rig.deliver(alice, second.dm("re-root", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_001L, mutateHeader = ::flagged))
+            assertEquals("re-root", rig.anchored.last().third)
+
+            rig.pipeline.onDeliver(alice.sign(reaction, relay = false), reaction, alice.nodeId)
+            coVerify(exactly = 1) { rig.reactions.apply(match { it.messageId == "m1" && it.emoji == "🔥" }) }
+            val duplicates = rig.drops(DropReason.RATCHET_DUPLICATE)
+            rig.pipeline.onDeliver(alice.sign(reaction, relay = false), reaction, alice.nodeId)
+            coVerify(exactly = 1) { rig.reactions.apply(match { it.messageId == "m1" }) }
+            assertEquals("its second run met its spent key", duplicates + 1, rig.drops(DropReason.RATCHET_DUPLICATE))
+        }
+
+    /** A frame on an init we already anchored, and an undecryptable one with no init, are never kept openable by the floor rule. */
+    @Test
+    fun onlyAnInitTheFloorRefusedIsKeptOpenable() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm("first", "hello"))
+            assertEquals("an establish anchors", listOf("first"), rig.anchored.map { it.third })
+            rig.deliver(alice, author.dm("second", "again"))
+            assertEquals("an anchored init anchors nothing new", 1, rig.anchored.size)
+            rig.deliver(
+                alice,
+                author.dm("no-init", "x") { h -> RatchetHeader(se = h.se + 1, ek = h.ek, pe = 7, n = h.n, init = null, flags = h.flags) },
+            )
+            assertFalse(rig.pipeline.mayOpenLater("no-init"))
         }
 
     /**
@@ -10003,6 +13469,88 @@ class InboundPipelineTest {
         }
 
     /**
+     * Revision 79 §4 mid-upgrade: our PENDING post-quantum session, a candidate, is the view, while an answer-form ✓✓ goes
+     * under the peer's LIVE classical session. A ✓✓ recorded under the live session is where it goes: not held again, no
+     * flush asked, and the era the next flush reads is that session, so its ledger entry still holds.
+     */
+    @Test
+    fun anAnswerFormTickBesideOurPendingCandidateIsNotHeldAgain() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.pinPq(alice)
+            rig.peerSpkIds[alice.nodeId] = 2
+
+            fun session(
+                fill: Int,
+                kind: Kind,
+                ours: Boolean,
+                state: SessionState,
+                prekeys: Prekeys?,
+            ) = Session(
+                id = SessionId.of(ByteArray(SessionId.SIZE) { fill.toByte() }),
+                kind = kind,
+                ours = ours,
+                state = state,
+                flagged = false,
+                initAt = 1L,
+                arrivedAt = 1L,
+                addedAt = 1L,
+                lastActivityAt = 1L + fill,
+                agingSince = null,
+                prekeys = prekeys,
+                rootTag = null,
+                migrated = false,
+            )
+            val live = session(1, Kind.CLASSICAL, ours = false, state = SessionState.LIVE, prekeys = null)
+            val pending = session(3, Kind.POST_QUANTUM, ours = true, state = SessionState.PENDING, prekeys = Prekeys(spk = 2, kem = 1))
+            val roots = mapOf(live.id to ByteArray(32) { 11 }, pending.id to ByteArray(32) { 33 })
+            val keys =
+                mapOf(
+                    live.id to SessionKeys(root = roots.getValue(live.id), confirmed = true),
+                    pending.id to SessionKeys(root = roots.getValue(pending.id), confirmed = false, initEphPub = ByteArray(32) { 9 }),
+                )
+            rig.ratchetStore.storeSet(alice.nodeId, SessionSetRecord(PeerSessions(sessions = listOf(live, pending)), keys, enteredAt = 1L))
+            val liveTag = RatchetCrypto.rootTag(roots.getValue(live.id))
+            assertEquals(
+                "the setup: the view is our pending session",
+                RatchetCrypto.rootTag(roots.getValue(pending.id)),
+                rig.ratchet.rootTagFor(alice.nodeId),
+            )
+
+            val ids = listOf("v2-answered-under-the-live-session")
+            rig.contestedFlushes.clear()
+            assertEquals(ids, rig.pipeline.claimUnansweredDmAcks(alice.nodeId, ids))
+            rig.pipeline.recordDmReceipts(alice.nodeId, ids, liveTag, "tick-live", rig.nowMs)
+            rig.pipeline.reHoldIfRootMoved(alice.nodeId, ids, liveTag)
+            rig.pipeline.releaseDmAcks(alice.nodeId, ids)
+            assertFalse("not held again", alice.nodeId to ids.single() in rig.heldTicks)
+            assertTrue("no flush asked", rig.contestedFlushes.isEmpty())
+            val era = rig.ratchet.answerEra(alice.nodeId, rig.pipeline.lastAnswerTagOf(alice.nodeId))
+            assertEquals("the next flush reads the live session", liveTag, era)
+            assertTrue(
+                "its entry holds there",
+                rig.dmReAcks.read(alice.nodeId, ids.single(), era, rig.nowMs) is DmReAckLedger.Read.Held,
+            )
+        }
+
+    /** Revision 79's last-✓✓ session is kept for set peers alone: a first-delivery ✓✓ to each of many strangers adds none. */
+    @Test
+    fun aFirstDeliveryTickToAPeerOutsideTheSetKeepsNoAnswerSession() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val before = rig.originated.size
+            repeat(STRANGERS) { i ->
+                val p = party()
+                rig.pinRatchetCapable(p, RatchetCrypto.generateKeyPair().pub)
+                rig.deliver(p, V2Author(p, rig).dm("v2-stranger-$i", "hello"), kind = TransportKind.Bluetooth)
+            }
+            assertEquals("each drew its ✓✓", STRANGERS, rig.originated.size - before)
+            assertEquals("no answer session kept", 0, rig.pipeline.answerTagPeerCount())
+        }
+
+    /**
      * The stage 3 security review (#377, ADR 2026-12.ajfq): toward a peer we are quiet toward — our row its responder,
      * never sealed on, and the peer unaccepted — the ticks an abandoned init carried are dropped: nothing sealed, held,
      * flooded or custodied. Unreachable today (a side whose own init was abandoned has sealed); this pins the guard.
@@ -10032,38 +13580,15 @@ class InboundPipelineTest {
         }
 
     /**
-     * The stage 3 crypto review's era test: a classical init from a locked peer that meets our own post-quantum init still
-     * unanswered (the race branch) is refused and counted, but answered by nothing more — the kind rule makes the peer adopt
-     * ours, and a reset on top would only re-root past it. No reset, no want.
-     */
-    @Test
-    fun aRefusalThatMeetsOurOwnPostQuantumInitSendsNoReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-
-            // Flagged: a reset's opener is refused; an unflagged follow-up would be read (F4, revision 22).
-            val late = V2Author(alice, rig, at = 2_000L).dm("classical-late", "x", sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, late)
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertTrue("no reset", rig.sentTo(alice).isEmpty())
-            assertTrue("no want", rig.downgradeWants.isEmpty())
-            assertTrue("our own init stands", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-        }
-
-    /**
      * The stage 3 reviews: an unsigned v3 tick carrying a classical init from a locked peer is anyone's bytes — counted
-     * `UNSIGNED_REFUSED` and nothing else: no `pqDowngradeRefused`, no reset, no want. A signed v1 DM older than the pin is
-     * counted as a downgrade but answered by nothing.
+     * evidence of nothing: it opens under the roots held only, and enters nothing (the session-set contract §1, revision 58):
+     * no `pqDowngradeRefused`, no reset. A signed v1 DM older than the pin is counted as a downgrade but answered by nothing,
+     * and enters nothing.
      */
     @Test
     fun anUnsignedOrPrePinRefusalIsNeverEvidence() =
         runTest {
-            val rig = Rig(backgroundScope, pq = true)
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true)
             val alice = party()
             rig.pinRatchetPeer(alice)
             rig.pinPq(alice, pinnedAt = 20 * 60_000L)
@@ -10077,1191 +13602,16 @@ class InboundPipelineTest {
                     ?.init,
             )
             rig.pipeline.onDeliver(unsigned(tick), tick, alice.nodeId)
-            assertEquals(1L, rig.drops(DropReason.UNSIGNED_REFUSED))
+            // The session-set contract §1, revision 58: an unsigned init from a peer §1 admits opens under the roots held only.
             assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
             assertEquals(0L, rig.metrics.keys().pqDowngradeRefused)
+            assertNull("and enters nothing", rig.ratchet.debugSet(alice.nodeId))
 
             rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-old", body = "before the pin"))
             assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
             assertEquals(1L, rig.metrics.keys().pqDowngradeRefused)
             assertTrue("nothing sent", rig.sentTo(alice).isEmpty())
-            assertTrue("nothing asked", rig.downgradeWants.isEmpty())
-        }
-
-    /**
-     * The stage 3 crypto review: a peer's post-quantum reset that wins over our own classical init by kind re-seals our
-     * unacked DMs once — the reset's own recovery — never a second time through the kind rule's re-seal.
-     */
-    @Test
-    fun aPostQuantumResetOverOurClassicalInitReSealsOnce() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
-            rig.resealed.clear()
-            rig.deliver(
-                alice,
-                V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
-                    .dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
-            )
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            assertEquals("the reset's own re-seal", listOf(alice.nodeId), rig.resealed)
-            assertTrue("and not the kind rule's too", rig.resealedSince.isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §8, revision 10: a pinned peer outside the keep set isn't locked. Its classical first contact and
-     * its v1 DM open as before, uncounted; but a classical init that would replace a post-quantum root with it is dropped
-     * (`RATCHET_CLASSICAL_REFUSED`), with no count, no reset and no want.
-     */
-    @Test
-    fun aPinnedStrangerIsNotLockedButNeverReplacesAPostQuantumRoot() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, kept = false)
-            rig.deliver(alice, V2Author(alice, rig).dm("first", "hello"))
-            assertEquals("hello", rig.msgMap["first"]?.body)
-            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1", body = "v1"))
-            assertEquals("v1", rig.msgMap["v1"]?.body)
-            assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-
-            val bob = party()
-            rig.pinRatchetPeer(bob)
-            rig.pinPq(bob, kept = false)
-            rig.deliver(bob, V2Author(bob, rig, kem = rig.selfKem()).dm("pq", "post-quantum"))
-            assertTrue(checkNotNull(rig.ratchetStore.session(bob.nodeId)).rootIsPq)
-            rig.originated.clear() // the DM's own receipt
-            rig.deliver(
-                bob,
-                V2Author(bob, rig, at = 2 * 60_000L).dm("classical-reset", "", sentAt = 2 * 60_000L, flags = RatchetHeader.FLAG_RESET),
-            )
-            assertEquals(1L, rig.drops(DropReason.RATCHET_CLASSICAL_REFUSED))
-            assertEquals(0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertEquals(0L, rig.metrics.keys().pqDowngradeRefused)
-            assertTrue("the post-quantum root stands", checkNotNull(rig.ratchetStore.session(bob.nodeId)).rootIsPq)
-            assertTrue(rig.sentTo(bob).isEmpty())
-            assertTrue(rig.downgradeWants.isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §8, revision 10: a restored phone's classical reset (its backup predates `CAP_PQ`) meets a peer
-     * that has it locked; the peer refuses it unread and answers with its own v4 reset. Adopting that by kind, the restored
-     * phone asks again: a `CTL_SESSION_RESET` sealed under the adopted root as its responder — no init, no flag — so the
-     * peer's ordinary ctl arm re-seals its downtime DMs and force-flushes its seeds.
-     */
-    @Test
-    fun adoptingAPostQuantumResetOverOurOwnClassicalResetAsksAgainUnderTheNewRoot() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            rig.pqKept += alice.nodeId
-            val ours =
-                rig.ratchet.sealResetDm(
-                    alice.nodeId,
-                    alice.bundle.dhPublicKey(),
-                    spk,
-                    MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
-                    AAD_PQ,
-                    1_000L,
-                    RatchetSessions.ResetCause.AFTER_WIPE,
-                )
-            assertTrue((ours as RatchetSessions.ResetSeal.Sealed).reRooted)
-            rig.originated.clear()
-            rig.resealed.clear()
-
-            val author = V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
-            rig.deliver(
-                alice,
-                author.dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
-            )
-            val held = checkNotNull(rig.ratchetStore.session(alice.nodeId))
-            assertTrue(held.rootIsPq)
-            assertFalse("we are the adopted root's responder", held.weAreInitiator)
-            assertEquals("the peer's own reset re-seals our side once", listOf(alice.nodeId), rig.resealed)
-
-            val ask = rig.originated.single { it.recipientId == alice.nodeId }
-            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(ask.payload)?.enc)
-            assertNull("as responder: no init", enc.r?.init)
-            assertEquals(0, checkNotNull(enc.r).flags)
-            assertEquals("and the peer reads our reset's ask", MessageContent.CTL_SESSION_RESET, author.openFrom(ask).ctl)
-            assertEquals("a held restore reset for her ends (revision 42)", listOf(alice.nodeId), rig.resetAskedAgain)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 42: a re-ask that fails to seal keeps MeshManager's restore hold. As above, but the
-     * seal under the adopted root answers null: nothing goes, and the hold is not ended.
-     */
-    @Test
-    fun aReAskThatFailsToSealKeepsTheRestoreHold() =
-        runTest {
-            // The seal answers null, or throws (the ask's `onFailure` path): either way the hold is kept.
-            for (throws in listOf(false, true)) reAskFails(Rig(backgroundScope, pq = true, spyRatchet = true), throws)
-        }
-
-    /** [aReAskThatFailsToSealKeepsTheRestoreHold] on [rig], whose re-ask seal answers null or, with [throws], throws. */
-    private suspend fun reAskFails(
-        rig: Rig,
-        throws: Boolean,
-    ) {
-        val alice = party()
-        val spk = rig.pinRatchetPeer(alice)
-        rig.pqKept += alice.nodeId
-        val ours =
-            rig.ratchet.sealResetDm(
-                alice.nodeId,
-                alice.bundle.dhPublicKey(),
-                spk,
-                MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
-                AAD_PQ,
-                1_000L,
-                RatchetSessions.ResetCause.AFTER_WIPE,
-            )
-        assertTrue((ours as RatchetSessions.ResetSeal.Sealed).reRooted)
-        rig.originated.clear()
-        val stub = coEvery { rig.ratchet.sealDm(alice.nodeId, any(), any(), any(), any(), any(), any(), true, any(), any(), any()) }
-        if (throws) stub throws IllegalStateException("seal failed") else stub returns null
-
-        val author = V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
-        rig.deliver(
-            alice,
-            author.dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
-        )
-        assertTrue("adopted", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-        // The re-ask was attempted, and its seal is what failed: without this the test would pass with no re-ask at all.
-        coVerify { rig.ratchet.sealDm(alice.nodeId, any(), any(), any(), any(), any(), any(), true, any(), any(), any()) }
-        assertTrue("no ask went (throws=$throws)", rig.originated.none { it.recipientId == alice.nodeId && it.type == FrameType.CHAT })
-        assertTrue("the hold is kept (throws=$throws)", rig.resetAskedAgain.isEmpty())
-    }
-
-    /**
-     * Security (revision 10): no reset goes to a stranger. A stranger that draws our classical reset and answers with a v4
-     * init wins by kind, as anyone's does, but is never asked again: no `CTL_SESSION_RESET` follows.
-     */
-    @Test
-    fun aStrangerThatWinsOverOurClassicalResetIsNeverAskedAgain() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            val ours =
-                rig.ratchet.sealResetDm(
-                    alice.nodeId,
-                    alice.bundle.dhPublicKey(),
-                    spk,
-                    MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
-                    AAD_PQ,
-                    1_000L,
-                    RatchetSessions.ResetCause.UNREADABLE,
-                )
-            assertTrue("our classical reset went", ours is RatchetSessions.ResetSeal.Sealed)
-            rig.originated.clear()
-            rig.deliver(
-                alice,
-                V2Author(alice, rig, at = 2_000L, kem = rig.selfKem())
-                    .dm("pq-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET),
-            )
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            assertTrue("no ask to a stranger", rig.originated.none { it.recipientId == alice.nodeId })
-        }
-
-    /**
-     * Revision 11's Q5: only our own *post-quantum* init exempts a refusal. Our own classical init unanswered is refused by
-     * the locked peer too, so its in-era classical init is answered by our v4 reset at once.
-     */
-    @Test
-    fun aRefusalOverOurOwnClassicalInitIsAnsweredByThePostQuantumReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
-            assertFalse(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.pinPq(alice)
-
-            rig.deliver(alice, V2Author(alice, rig, at = 2_000L).dm("classical", "x", sentAt = 2_000L, flags = RatchetHeader.FLAG_RESET))
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            val reset = rig.sentTo(alice).single()
-            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
-            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 16: threshold-one resets to peers kept only through a group share one budget of 4 an
-     * hour; the fifth is declined (counted, left to the 3-frame heuristic), while a direct contact is never capped. Every
-     * signed refusal still counts `pqDowngradeRefused`.
-     */
-    @Test
-    fun groupOnlyPeersShareAnHourlyResetBudgetAndADirectContactIsNeverCapped() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val peers = (1..5).map { party() }
-            peers.forEachIndexed { i, p ->
-                rig.pinRatchetPeer(p)
-                rig.pinPq(p)
-                rig.deliver(p, V2Author(p, rig).dm("classical-$i", "x"))
-            }
-            assertEquals(listOf(1, 1, 1, 1, 0), peers.map { rig.sentTo(it).size })
-            assertEquals(1L, rig.metrics.keys().pqDowngradeResetDeclined)
-            assertEquals(5L, rig.metrics.keys().pqDowngradeRefused)
-
-            val direct = party()
-            rig.pinRatchetPeer(direct)
-            rig.pinPq(direct)
-            rig.settings.accepted.value = setOf(direct.nodeId)
-            rig.deliver(direct, V2Author(direct, rig).dm("classical-direct", "x"))
-            assertEquals("a direct contact is never capped", 1, rig.sentTo(direct).size)
-            assertEquals(1L, rig.metrics.keys().pqDowngradeResetDeclined)
-        }
-
-    /**
-     * The stage 3 crypto review: a threshold-one reset that seals nothing (here no prekey pinned for the peer) hands its
-     * slot back, so four more group-only peers still get theirs within the hour.
-     */
-    @Test
-    fun aDeclinedResetSpendsNothingOfTheGroupOnlyBudget() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val noPrekey = party()
-            rig.pin(noPrekey)
-            rig.pinPq(noPrekey)
-            rig.deliver(noPrekey, V2Author(noPrekey, rig).dm("declined", "x"))
-            assertTrue("declined: nothing sent", rig.sentTo(noPrekey).isEmpty())
-            assertEquals(0L, rig.metrics.keys().pqDowngradeResetDeclined)
-            assertEquals("its slot went back, counted", 1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-
-            val peers = (1..4).map { party() }
-            peers.forEachIndexed { i, p ->
-                rig.pinRatchetPeer(p)
-                rig.pinPq(p)
-                rig.deliver(p, V2Author(p, rig).dm("classical-$i", "x"))
-            }
-            assertEquals("the declined reset spent no slot", listOf(1, 1, 1, 1), peers.map { rig.sentTo(it).size })
-            assertEquals(0L, rig.metrics.keys().pqDowngradeResetDeclined)
-        }
-
-    /**
-     * The stage 3 lab: a second path's copy of one signed refusal from a group-only peer runs no gate again. The first
-     * copy's reset sealed nothing (no prekey pinned) and its slot went back; the second takes and refunds nothing, so
-     * `pqGroupOnlyResetRefunded` moves once per frame, not once per copy.
-     */
-    @Test
-    fun aSecondCopyOfOneRefusalTakesAndRefundsTheBudgetAtMostOnce() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val noPrekey = party()
-            rig.pin(noPrekey)
-            rig.pinPq(noPrekey)
-            val frame = V2Author(noPrekey, rig).dm("refused-twice", "x")
-            rig.deliver(noPrekey, frame)
-            rig.deliver(noPrekey, frame)
-            assertEquals("both copies are drops", 2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertEquals("one refund", 1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-            assertTrue("nothing sent", rig.sentTo(noPrekey).isEmpty())
-        }
-
-    /**
-     * The stage 3 crypto review, case 1: a refusal while we are not ready raises the want and is owed. Once the peer's
-     * `pqkeys` pin makes us ready, the pin's retry (`MeshManager.afterPqPin`, forced) sends the one v4 reset with no
-     * further copy of the frame — whichever id is smaller, since nothing here reads the ids.
-     */
-    @Test
-    fun aRefusalWhileNotReadySendsItsResetAtThePinWithNoFurtherCopy() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
-            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
-            assertEquals("the want is raised after its debt is written", listOf(true), rig.downgradeWantOwed)
-            assertTrue("not ready: nothing sent", rig.sentTo(alice).isEmpty())
-
-            rig.pinPq(alice)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            val reset = rig.sentTo(alice).single()
-            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
-            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(reset.r).flags)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertEquals("settled: never a second", 1, rig.sentTo(alice).size)
-        }
-
-    /**
-     * The pqxdh contract §5, revision 42: the one-off want lives with its debt. A refusal while not ready raises the want
-     * and owes the reset; each not-ready retry raises it again; once the pin's retry seals the reset, the debt settles and
-     * the want ends ([InboundPipeline]'s `onDowngradeWantEnded`).
-     */
-    @Test
-    fun theOneOffWantEndsWhenItsDebtSettles() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val wall = System.currentTimeMillis()
-            rig.wallMs = wall
-            rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
-            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
-            assertTrue(rig.pipeline.owesDowngradeReset(alice.nodeId))
-
-            rig.pipeline.retryOwedDowngrades(now = wall + InboundPipeline.DOWNGRADE_RETRY_MS + 1)
-            assertEquals("a not-ready retry raises it again", 2, rig.downgradeWants.size)
-            assertTrue("still owed: the want lives", rig.downgradeWantsEnded.isEmpty())
-
-            rig.pinPq(alice)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = wall + 2 * InboundPipeline.DOWNGRADE_RETRY_MS)
-            assertEquals("the reset", 1, rig.sentTo(alice).size)
-            assertFalse(rig.pipeline.owesDowngradeReset(alice.nodeId))
-            assertEquals("settled: the want ends", listOf(alice.nodeId), rig.downgradeWantsEnded)
-        }
-
-    /**
-     * The pqxdh contract §5, revision 42: a debt that expires ends its want too. Owed while not ready, never ready within
-     * the day: past it the entry reads as owed no more at once, and the next retry settles it and ends the want.
-     */
-    @Test
-    fun theOneOffWantEndsWhenItsDebtExpires() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val wall = System.currentTimeMillis()
-            rig.wallMs = wall
-            rig.deliver(alice, V2Author(alice, rig).dm("refused-unready", "downgraded"))
-            assertEquals(listOf(alice.nodeId), rig.downgradeWants)
-
-            val past = wall + PqOwedResets.DEFAULT_TTL_MS
-            rig.wallMs = past
-            assertFalse("past its day: owed no more", rig.pipeline.owesDowngradeReset(alice.nodeId))
-            rig.pipeline.retryOwedDowngrades(now = past)
-            assertEquals("expired: the want ends", listOf(alice.nodeId), rig.downgradeWantsEnded)
-            assertEquals("and no retry raised it again", 1, rig.downgradeWants.size)
-            assertTrue("nothing sent", rig.sentTo(alice).isEmpty())
-        }
-
-    /**
-     * The stage 3 crypto review, case 3: a refusal first seen inside our 6 h floor is owed until the floor ends, and the
-     * tick after it sends the reset with no new frame from the peer. Before then the tick runs nothing. The floor here is a
-     * classical reset of ours from before we were ready (the heuristic's), so our own post-quantum init does not meet it.
-     */
-    @Test
-    fun aRefusalInsideTheFloorSendsItsResetOnceTheFloorEnds() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            val wall = System.currentTimeMillis()
-            val classical =
-                rig.ratchet.sealResetDm(
-                    alice.nodeId,
-                    alice.bundle.dhPublicKey(),
-                    spk,
-                    "reset".toByteArray(),
-                    AAD_PQ,
-                    wall,
-                    RatchetSessions.ResetCause.UNREADABLE,
-                )
-            assertTrue(classical is RatchetSessions.ResetSeal.Sealed)
-            assertFalse(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.pinPq(alice)
-            // Sealed after our reset began (its era, so live evidence), on a classical session of the peer's own.
-            rig.deliver(alice, V2Author(alice, rig).dm("refused-in-floor", "y", sentAt = wall + 1, flags = RatchetHeader.FLAG_RESET))
-            assertEquals(1L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertTrue("inside the floor: nothing sent", rig.sentTo(alice).isEmpty())
-
-            rig.pipeline.retryOwedDowngrades(now = wall + 60 * 60_000L)
-            assertTrue("the floor still runs", rig.sentTo(alice).isEmpty())
-            rig.pipeline.retryOwedDowngrades(now = wall + RatchetSessions.RESET_MIN_INTERVAL_MS + 60_000L)
-            assertEquals("past the floor: the owed reset", EncEnvelope.VERSION_DM_PQ, rig.sentTo(alice).single().v)
-        }
-
-    /**
-     * The stage 3 crypto review, cases 2 and 4: a reset qerd declined (here no prekey pinned yet) leaves the frame owed for
-     * a minute. A second copy inside that minute takes and refunds nothing; once the minute has passed, the retry sends the
-     * reset the decline held back.
-     */
-    @Test
-    fun aDeclinedResetIsRetriedAfterTheMinuteAndNotByACopyInsideIt() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pin(alice)
-            rig.pinPq(alice)
-            val frame = V2Author(alice, rig).dm("declined-then-due", "x")
-            rig.deliver(alice, frame)
-            assertTrue("declined: nothing sent", rig.sentTo(alice).isEmpty())
-            assertEquals(1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-
-            rig.pinRatchetPeer(alice)
-            rig.deliver(alice, frame)
-            assertTrue("a copy inside the minute runs nothing", rig.sentTo(alice).isEmpty())
-            assertEquals("no second take or refund", 1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-
-            rig.pipeline.retryOwedDowngrades(now = System.currentTimeMillis() + InboundPipeline.DOWNGRADE_RETRY_MS)
-            assertEquals("past the minute: the reset", 1, rig.sentTo(alice).size)
-        }
-
-    /**
-     * The stage 3 security review (#329's shape): a refusal owed while not ready, from a peer that is then no longer locked
-     * (dropped from the keep set: blocked, out of every shared group, its request ended), is never answered by a reset —
-     * not at the pin, not on the tick past the minute, not past the floor. The retry reads the lock again.
-     */
-    @Test
-    fun anOwedResetToAPeerNoLongerLockedIsNeverSent() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.deliver(alice, V2Author(alice, rig).dm("owed-then-unlocked", "downgraded"))
-            assertTrue(rig.sentTo(alice).isEmpty())
-
-            rig.pqKept -= alice.nodeId
-            rig.pinPq(alice, kept = false)
-            val wall = System.currentTimeMillis()
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = wall)
-            rig.pipeline.retryOwedDowngrades(now = wall + 2 * 60_000L)
-            rig.pipeline.retryOwedDowngrades(now = wall + RatchetSessions.RESET_MIN_INTERVAL_MS + 60_000L)
-            assertTrue("nothing sealed or sent", rig.sentTo(alice).isEmpty())
-            assertEquals(0L, rig.ratchetStore.session(alice.nodeId)?.lastResetSentAt ?: 0L)
-        }
-
-    /** A block clears what is owed to the peer at once (`onBlocked`): the pin sends nothing, even while it is still kept. */
-    @Test
-    fun aBlockClearsTheOwedReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.deliver(alice, V2Author(alice, rig).dm("owed-then-blocked", "downgraded"))
-            rig.pipeline.onBlocked(alice.nodeId)
-            rig.pinPq(alice)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("nothing sent", rig.sentTo(alice).isEmpty())
-        }
-
-    /**
-     * The stage 3 crypto review: an owed reset backs off on repeated declines (a minute, then two) and expires a day after
-     * its first refusal; and a retry's refund is not counted again, so `pqGroupOnlyResetRefunded` stays per frame.
-     */
-    @Test
-    fun anOwedResetBacksOffCountsItsRefundOnceAndExpiresAfterADay() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pin(alice)
-            rig.pinPq(alice)
-            val wall = System.currentTimeMillis()
-            // The refusal is stamped on this staged wall, so the retries below are timed from it, however long the seal took.
-            rig.wallMs = wall
-            rig.deliver(alice, V2Author(alice, rig).dm("declined-twice", "x"))
-            assertEquals(1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-            val second = wall + 61_000L
-            rig.pipeline.retryOwedDowngrades(now = second)
-            assertEquals("a retry's refund is not counted again", 1L, rig.metrics.keys().pqGroupOnlyResetRefunded)
-
-            rig.pinRatchetPeer(alice)
-            rig.pipeline.retryOwedDowngrades(now = second + 90_000L)
-            assertTrue("backed off to two minutes", rig.sentTo(alice).isEmpty())
-            rig.pipeline.retryOwedDowngrades(now = second + 121_000L)
-            assertEquals("past the backoff: the reset", 1, rig.sentTo(alice).size)
-
-            val bob = party()
-            rig.pin(bob)
-            rig.pinPq(bob)
-            rig.deliver(bob, V2Author(bob, rig).dm("owed-a-day", "y"))
-            rig.pinRatchetPeer(bob)
-            rig.pipeline.retryOwedDowngrades(now = System.currentTimeMillis() + PqOwedResets.DEFAULT_TTL_MS + 60_000L)
-            assertTrue("expired: nothing sent", rig.sentTo(bob).isEmpty())
-        }
-
-    /**
-     * The stage 3 reviews: an owed reset's expiry is anchored on the newest refused frame, not the first. A locked peer
-     * refused at T (not ready) writes again at T + 23 h; at the pin at T + 25 h the one v4 reset goes — its last day is
-     * still owed — where an anchor at T would have expired it.
-     */
-    @Test
-    fun anOwedResetTakenOverByANewerFrameIsStillSentAfterADay() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-at-t", body = "first", sentAt = t))
-            rig.wallMs = t + 23 * HOUR_MS
-            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-at-23h", body = "a day on", sentAt = t + 23 * HOUR_MS))
-            assertTrue("not ready: nothing sent", rig.sentTo(alice).isEmpty())
-
-            rig.pinPq(alice)
-            rig.wallMs = t + 25 * HOUR_MS
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            val reset = rig.sentTo(alice).single()
-            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
-        }
-
-    /**
-     * The stage 3 security review: a frame deferred before our reset sealed (here not ready) is settled with every other
-     * frame of the sender's when that reset seals, so a replay of it 49 h later — past `STRANDED_TAIL_MS`, where the era
-     * gate reads it as live again — fires no second reset. Our own post-quantum root's own-init gate also settles such a
-     * replay, so the settle is asserted on the frame itself too: without `settleAll` the frame would still be deferred.
-     */
-    @Test
-    fun aFrameDeferredBeforeOurResetFiresNoSecondResetWhenReplayed() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            val deferred = rig.dmChat(alice, rig.self, id = "v1-deferred", body = "before the reset", sentAt = t)
-            rig.deliver(alice, deferred)
-            rig.pinPq(alice)
-            rig.wallMs = t + 2 * 60_000L
-            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-fires", body = "the reset's", sentAt = t + 2 * 60_000L))
-            assertEquals("one reset", 1, rig.sentTo(alice).size)
-            assertTrue("the deferred frame is settled with the reset", rig.pipeline.refusedFrameSettled(alice.nodeId, "v1-deferred"))
-
-            rig.wallMs = t + 49 * HOUR_MS
-            rig.deliver(alice, deferred)
-            rig.pipeline.retryOwedDowngrades()
-            assertEquals("no second reset", 1, rig.sentTo(alice).size)
-        }
-
-    /**
-     * F4's owed reset (the pqxdh contract §8, revision 28), the replacement site: our session is post-quantum (Alice's v4
-     * init, which we answered); Alice wipes her state and follows up classically, unflagged, and her flagged opener never
-     * reaches us. The follow-up is read read-only and delivered, never refused or counted, and our own v4 reset is owed:
-     * deferred while we are not ready toward her (one want for her `pqkeys`), sealed once at the readiness retry. The
-     * post-wipe Alice — the follow-up's own author — opens it and adopts it over her pending classical init by the kind
-     * rule, reading the reset's `CTL_SESSION_RESET`. A second frame of the same remnant init, and another init inside the
-     * 6 h floor, make nothing further owed: no second gate run (no second want), and no second reset.
-     */
-    @Test
-    fun aLockedPeersClassicalFollowUpIsReadAndMakesOurResetOwedOnce() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val aliceSpk = RatchetCrypto.generateKeyPair()
-            rig.pinRatchetCapable(alice, aliceSpk.pub)
-            val aliceKem = PqCrypto.mlKemNewSeed()
-            val aliceKemPub = PqCrypto.mlKemPublicKey(aliceKem)
-            // Locked (pinned and kept), but not ready toward her: her KEM prekey is too old, so the owed reset waits.
-            rig.pinPq(alice, kemPub = aliceKemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.wallMs = System.currentTimeMillis()
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.originated.clear()
-
-            val postWipe = V2Author(alice, rig, at = 1_000L)
-            rig.deliver(alice, postWipe.dm("follow-1", "read me", sentAt = 1_000L))
-            assertEquals("read me", rig.msgMap["follow-1"]?.body)
-            assertEquals("not refused", 0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertEquals("our reset is owed: not ready, so one want for her pqkeys", listOf(alice.nodeId), rig.downgradeWants)
-            assertTrue("nothing sealed while not ready", rig.resetFramesTo(alice).isEmpty())
-
-            rig.deliver(alice, postWipe.dm("follow-2", "and me", sentAt = 1_001L))
-            assertEquals("and me", rig.msgMap["follow-2"]?.body)
-            rig.deliver(alice, V2Author(alice, rig, at = 2_000L).dm("follow-3", "another init", sentAt = 2_000L))
-            assertEquals("another init", rig.msgMap["follow-3"]?.body)
-            assertEquals("nothing further owed: same ephemeral, then the 6 h floor", 1, rig.downgradeWants.size)
-
-            rig.pinPq(alice, kemPub = aliceKemPub)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            val reset = rig.resetFramesTo(alice).single()
-            val enc = checkNotNull(WireCodec.decodePayload<ChatContent>(reset.payload)?.enc)
-            assertEquals(EncEnvelope.VERSION_DM_PQ, enc.v)
-            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(enc.r).flags)
-            assertEquals("never counted as a refusal", 0L, rig.metrics.keys().pqDowngradeRefused)
-            assertEquals("the reset's ctl", MessageContent.CTL_SESSION_RESET, postWipe.adoptReset(reset, aliceSpk.priv, aliceKem).ctl)
-            assertTrue("the post-wipe Alice takes our post-quantum root", postWipe.rootIsPq)
-
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertEquals("settled: one reset", 1, rig.resetFramesTo(alice).size)
-        }
-
-    /**
-     * F4's owed reset where we initiated (the pqxdh contract §8, revisions 27 and 28): our v4 init, which Alice confirmed,
-     * then her classical follow-up after a wipe — the race-remnant read, since it loses to our root by kind. Our own
-     * post-quantum root does not settle it ([InboundPipeline]'s own-init gate is the counted refusal's only), and the
-     * newer rule reads our clock with the skew: an init stamped more than the skew before our session makes nothing owed,
-     * one inside it makes our v4 reset owed, sealed at once.
-     */
-    @Test
-    fun aRaceRemnantOverOurConfirmedV4InitMakesOurResetOwedByTheSkewRule() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            val established = 20 * 60_000L
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, established))
-            val ours = checkNotNull(rig.ratchetStore.session(alice.nodeId))
-            assertTrue(ours.rootIsPq && ours.weAreInitiator)
-            rig.ratchetStore.upsertSession(ours.copy(confirmed = true))
-            rig.originated.clear()
-
-            val stale = established - Protocol.MAX_FUTURE_SKEW_MS - 60_000L
-            rig.deliver(alice, V2Author(alice, rig, at = stale).dm("older", "from before", sentAt = stale))
-            assertEquals("read", "from before", rig.msgMap["older"]?.body)
-            assertTrue("older than our session past the skew: nothing owed", rig.resetFramesTo(alice).isEmpty())
-
-            val skewed = established - 60_000L
-            rig.deliver(alice, V2Author(alice, rig, at = skewed).dm("skewed", "after her wipe", sentAt = skewed))
-            assertEquals("after her wipe", rig.msgMap["skewed"]?.body)
-            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
-            assertEquals(EncEnvelope.VERSION_DM_PQ, reset.v)
-            assertEquals("never counted as a refusal", 0L, rig.metrics.keys().pqDowngradeRefused)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 29, rule 1: a remnant's owed reset past the group-only budget stays owed — deferred,
-     * never handed to the 3-frame heuristic, which would never count a frame we read — and is sealed by a retry once the
-     * hour frees a slot. The decline is the counted refusal's only: no `pqDowngradeResetDeclined` here.
-     */
-    @Test
-    fun aRemnantPastTheGroupOnlyBudgetStaysOwedUntilASlotFrees() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            repeat(PQ_RESET_BUDGET_FILL) {
-                val p = party()
-                rig.pinRatchetPeer(p)
-                rig.pinPq(p)
-                rig.deliver(p, V2Author(p, rig).dm("spend-$it", "x"))
-            }
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.originated.clear()
-
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow", "read me", sentAt = 1_000L))
-            assertEquals("read me", rig.msgMap["follow"]?.body)
-            assertTrue("the hour's resets are spent: nothing yet", rig.resetFramesTo(alice).isEmpty())
-            assertEquals("never a counted decline", 0L, rig.metrics.keys().pqDowngradeResetDeclined)
-
-            rig.pipeline.retryOwedDowngrades(now = t + 2 * 60_000L)
-            assertTrue("still inside the hour", rig.resetFramesTo(alice).isEmpty())
-            rig.pipeline.retryOwedDowngrades(now = t + HOUR_MS + 60_000L)
-            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
-            assertEquals("still owed: sealed once a slot frees", EncEnvelope.VERSION_DM_PQ, reset.v)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 29, rule 2: every retry of a remnant's owed reset re-runs the remnant gate. Owed while
-     * we are not ready toward Alice; then her v4 reset replaces our session (a newer post-quantum root, ours as responder),
-     * so the remnant is no longer newer than our session: at the readiness retry nothing is sealed, and nothing stays owed.
-     */
-    @Test
-    fun aRemnantsOwedResetSettlesOnRetryWhenOurSessionHasMoved() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.wallMs = System.currentTimeMillis()
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow", "read me", sentAt = 1_000L))
-            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
-
-            // Alice's own v4 reset lands: a newer post-quantum root, which we adopt as its responder.
-            val fresh = V2Author(alice, rig, at = 5_000L, kem = rig.selfKem())
-            val herReset =
-                fresh.dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 5_000L, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals(5_000L, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
-            rig.originated.clear()
-
-            rig.pinPq(alice, kemPub = kemPub)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("the session moved: settled, nothing sealed", rig.resetFramesTo(alice).isEmpty())
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("and nothing left owed", rig.resetFramesTo(alice).isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §8, revision 37: a refresh raises the owed entry's stored stamp to the newer remnant's. Owed at
-     * Alice's first remnant (init stamped 1 000) while we are not ready; her second remnant, a new init stamped 10 000, is
-     * floored (one raise per peer per 6 h) and only refreshes. Then her own v4 reset, stamped 5 000, between the two, moves
-     * our session. The newest remnant shows that reset is older than her last wipe, so the readiness retry still seals our
-     * v4 reset. Before the fix the entry kept the first stamp, read as older than the moved session, and settled the debt.
-     */
-    @Test
-    fun aRefreshRaisesTheOwedStampSoARootBetweenTwoRemnantsKeepsTheDebt() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            rig.wallMs = System.currentTimeMillis()
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow-1", "first", sentAt = 1_000L))
-            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
-            rig.deliver(alice, V2Author(alice, rig, at = 10_000L).dm("follow-2", "second", sentAt = 10_000L))
-            assertEquals("second", rig.msgMap["follow-2"]?.body)
-            assertEquals("floored: raised nothing", 1, rig.downgradeWants.size)
-
-            val herReset =
-                V2Author(alice, rig, at = 5_000L, kem = rig.selfKem())
-                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = 5_000L, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals(5_000L, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
-            rig.originated.clear()
-
-            rig.pinPq(alice, kemPub = kemPub)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
-            assertEquals("the debt is kept: our v4 reset goes", EncEnvelope.VERSION_DM_PQ, reset.v)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 30: Bob initiated the v4 root and Alice confirmed it; then Alice wiped and sends only
-     * a flagged classical reset, with no follow-up for F4 to read. The refusal counts, and — our root confirmed, so our own
-     * init no longer settles it — Bob seals exactly one v4 reset, which the post-wipe Alice adopts by the kind rule over her
-     * pending classical reset. A re-served copy of hers sends nothing more.
-     */
-    @Test
-    fun aWipedPeersFlaggedResetOverOurConfirmedV4RootGetsOneV4Reset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val aliceSpk = RatchetCrypto.generateKeyPair()
-            rig.pinRatchetCapable(alice, aliceSpk.pub)
-            val aliceKem = PqCrypto.mlKemNewSeed()
-            rig.pinPq(alice, kemPub = PqCrypto.mlKemPublicKey(aliceKem))
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            confirmedOwnV4Root(rig, alice, aliceSpk.pub, established = t)
-            rig.originated.clear()
-
-            val postWipe = V2Author(alice, rig, at = t + 60_000L)
-            val herReset =
-                postWipe.dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = t + 60_000L, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals("counted", 1L, rig.metrics.keys().pqDowngradeRefused)
-            val reset = rig.resetFramesTo(alice).single()
-            assertEquals(EncEnvelope.VERSION_DM_PQ, checkNotNull(WireCodec.decodePayload<ChatContent>(reset.payload)?.enc).v)
-            assertEquals(MessageContent.CTL_SESSION_RESET, postWipe.adoptReset(reset, aliceSpk.priv, aliceKem).ctl)
-            assertTrue("the post-wipe Alice takes our post-quantum root", postWipe.rootIsPq)
-
-            rig.deliver(alice, herReset)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertEquals("one reset", 1, rig.resetFramesTo(alice).size)
-        }
-
-    /**
-     * Revision 30's crossing bound: over our confirmed v4 root, Alice's flagged classical resets stamped inside the skew of
-     * our init — one just before it, one just after — and their re-served copies cost at most one v4 reset: once ours
-     * goes, our own unconfirmed init settles every later refusal.
-     */
-    @Test
-    fun flaggedResetsStampedInsideTheSkewOfOurInitCostAtMostOneReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val aliceSpk = RatchetCrypto.generateKeyPair()
-            rig.pinRatchetCapable(alice, aliceSpk.pub)
-            rig.pinPq(alice)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            confirmedOwnV4Root(rig, alice, aliceSpk.pub, established = t)
-            rig.originated.clear()
-
-            val before = t - 60_000L
-            val after = t + 60_000L
-            val reset = MessageContent.CTL_SESSION_RESET
-            val early = V2Author(alice, rig, at = before).dm("early", "", ctl = reset, sentAt = before, flags = RatchetHeader.FLAG_RESET)
-            val late = V2Author(alice, rig, at = after).dm("late", "", ctl = reset, sentAt = after, flags = RatchetHeader.FLAG_RESET)
-            repeat(2) {
-                rig.deliver(alice, early)
-                rig.deliver(alice, late)
-            }
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("at most one reset", rig.resetFramesTo(alice).size <= 1)
-        }
-
-    /**
-     * Revision 30 keeps revision 11 for a pending init: while our own v4 init toward Alice is unconfirmed, her flagged
-     * classical reset is refused and counted, and settled — she adopts our init by the kind rule — with no reset of ours.
-     */
-    @Test
-    fun aRefusalWhileOurOwnV4InitIsUnconfirmedSendsNoReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, t))
-            val ours = checkNotNull(rig.ratchetStore.session(alice.nodeId))
-            assertTrue(ours.rootIsPq && ours.weAreInitiator && !ours.confirmed)
-            rig.originated.clear()
-
-            val herReset =
-                V2Author(alice, rig, at = t + 60_000L)
-                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = t + 60_000L, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals("counted", 1L, rig.metrics.keys().pqDowngradeRefused)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("settled by our own pending init: no reset", rig.resetFramesTo(alice).isEmpty())
-        }
-
-    /**
-     * The far-future guard (revisions 30 and 31): a remnant whose init is stamped a month ahead is owed, but remembered
-     * clamped to `max(now, establishedAt)` plus the skew. Owed while we are not ready; then Alice's own v4 reset moves our
-     * session past that clamped stamp (her clock a little ahead), so the readiness retry settles it, where the raw stamp
-     * would still read as newer and send a reset.
-     */
-    @Test
-    fun aFarFutureRemnantStampIsClampedSoASessionMoveSettlesIt() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            val month = 30 * 24 * HOUR_MS
-            rig.deliver(alice, V2Author(alice, rig, at = t + month).dm("follow", "from the future", sentAt = t))
-            assertEquals("from the future", rig.msgMap["follow"]?.body)
-            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
-
-            val herAt = t + 2 * Protocol.MAX_FUTURE_SKEW_MS
-            val herReset =
-                V2Author(alice, rig, at = herAt, kem = rig.selfKem())
-                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = t, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals(herAt, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
-            rig.originated.clear()
-
-            rig.pinPq(alice, kemPub = kemPub)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("clamped below the moved session: settled, nothing sealed", rig.resetFramesTo(alice).isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §8, revision 31: as the responder to a peer whose clock runs an hour ahead (our `establishedAt` is
-     * her own stamp), her newer remnant is compared raw against it, so our reset is owed and sent — where revision 30's
-     * clamp to our clock plus the skew put her stamp below her own `establishedAt` and owed nothing.
-     */
-    @Test
-    fun aRemnantFromAPeerWhoseClockRunsAheadStillMakesOurResetOwed() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            val ahead = t + HOUR_MS
-            rig.deliver(alice, V2Author(alice, rig, at = ahead, kem = rig.selfKem()).dm("pq-open", "hello", sentAt = ahead))
-            assertEquals(ahead, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
-            rig.originated.clear()
-
-            val later = ahead + 60_000L
-            rig.deliver(alice, V2Author(alice, rig, at = later).dm("follow", "read me", sentAt = later))
-            assertEquals("read me", rig.msgMap["follow"]?.body)
-            assertEquals("owed and sent", 1, rig.resetFramesTo(alice).size)
-        }
-
-    /**
-     * Revision 31's refresh: a remnant that passes the gate but is floored (a second frame of the same remnant init)
-     * restarts the owed entry's day. Owed at T while we are not ready; the same init's next frame at T + 20 h is floored and
-     * raises nothing, yet keeps the debt; at T + 30 h, ready at last, the reset goes — where the entry anchored at T would
-     * have expired at T + 24 h and been settled.
-     */
-    @Test
-    fun aFlooredRemnantRefreshesTheOwedEntrysDay() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            val postWipe = V2Author(alice, rig, at = 1_000L)
-            rig.deliver(alice, postWipe.dm("follow-1", "first", sentAt = t))
-            assertEquals("owed: one want", 1, rig.downgradeWants.size)
-
-            rig.wallMs = t + 20 * HOUR_MS
-            rig.deliver(alice, postWipe.dm("follow-2", "still stuck", sentAt = t + 20 * HOUR_MS))
-            assertEquals("still stuck", rig.msgMap["follow-2"]?.body)
-            assertEquals("floored: raised nothing", 1, rig.downgradeWants.size)
-            rig.originated.clear()
-
-            rig.pinPq(alice, kemPub = kemPub)
-            val at30h = t + 30 * HOUR_MS
-            rig.wallMs = at30h
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = at30h)
-            assertEquals("the debt outlived the first day", 1, rig.resetFramesTo(alice).size)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 33's accepted cost, bounded: the owed entry settles by the clock rule alone. We
-     * answered Alice's v4 init, her clock an hour ahead (our `establishedAt` is her stamp); her classical remnant makes our
-     * reset owed while we are not ready. Then a reset of ours that is not the owed one (the heuristic's cause, driven
-     * directly) re-roots, and her answer confirms it: our root is now on our clock, an hour below the stored stamp, so the
-     * remnant still reads as newer. Once the 6 h floor opens the retry may seal one redundant v4 reset, at most one, and
-     * that seal ends the entry: a later retry seals nothing more.
-     */
-    @Test
-    fun anotherResetOfOursUnderAPeerRunningAheadCostsTheOwedEntryAtMostOneMoreReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val aliceSpk = RatchetCrypto.generateKeyPair()
-            rig.pinRatchetCapable(alice, aliceSpk.pub)
-            val aliceKem = PqCrypto.mlKemNewSeed()
-            val aliceKemPub = PqCrypto.mlKemPublicKey(aliceKem)
-            rig.pinPq(alice, kemPub = aliceKemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            val ahead = t + HOUR_MS
-            rig.deliver(alice, V2Author(alice, rig, at = ahead, kem = rig.selfKem()).dm("pq-open", "hello", sentAt = ahead))
-            val postWipe = V2Author(alice, rig, at = ahead + 60_000L)
-            rig.deliver(alice, postWipe.dm("follow", "read me", sentAt = ahead + 60_000L))
-            assertEquals("read me", rig.msgMap["follow"]?.body)
-            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
-
-            rig.pinPq(alice, kemPub = aliceKemPub)
-            val ours = t + 2 * 60_000L
-            rig.wallMs = ours
-            assertNull(rig.pipeline.sendSessionReset(alice.nodeId, rig.self.nodeId, ours, RatchetSessions.ResetCause.UNREADABLE))
-            val reset = rig.resetFramesTo(alice).single()
-            assertEquals(MessageContent.CTL_SESSION_RESET, postWipe.adoptReset(reset, aliceSpk.priv, aliceKem).ctl)
-            rig.deliver(alice, postWipe.dm("answer", "under your root", sentAt = ahead + 3 * 60_000L))
-            assertEquals("under your root", rig.msgMap["answer"]?.body)
-            val moved = checkNotNull(rig.ratchetStore.session(alice.nodeId))
-            assertTrue("our own root, confirmed", moved.rootIsPq && moved.weAreInitiator && moved.confirmed)
-            assertEquals(ours, moved.establishedAt)
-            assertTrue("still owed before the retry", rig.pipeline.owesDowngradeReset(alice.nodeId))
-            rig.originated.clear()
-
-            val pastFloor = ours + 6 * HOUR_MS + 60_000L
-            rig.wallMs = pastFloor
-            rig.pipeline.retryOwedDowngrades(now = pastFloor)
-            assertTrue("at most one further reset", rig.resetFramesTo(alice).size <= 1)
-            assertFalse("and the entry is gone after it", rig.pipeline.owesDowngradeReset(alice.nodeId))
-            val laterStill = pastFloor + 7 * HOUR_MS
-            rig.wallMs = laterStill
-            rig.pipeline.retryOwedDowngrades(now = laterStill)
-            assertTrue("nothing more past the next floor", rig.resetFramesTo(alice).size <= 1)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 33 (the crypto review's strand, which withdrew revision 32's root tag): Alice sends
-     * her own v4 reset H, wipes a minute later and follows up classically under R. R's follow-up reaches us first and makes
-     * our reset owed while we are not ready; H, delivered late, is adopted as responder and moves our root. The debt is
-     * kept — H predates her wipe, she can open nothing under it, and R's ephemeral is floored so nothing would raise it
-     * again — and our v4 reset is sealed at readiness. A settle on the root move would leave our direction dark.
-     */
-    @Test
-    fun thePeersOlderV4ResetLandingLateKeepsTheOwedReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.deliver(alice, V2Author(alice, rig, at = t).dm("follow", "read me", sentAt = t))
-            assertEquals("owed: one want", listOf(alice.nodeId), rig.downgradeWants)
-
-            val herAt = t - 60_000L
-            val herReset =
-                V2Author(alice, rig, at = herAt, kem = rig.selfKem())
-                    .dm("her-reset", "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = herAt, flags = RatchetHeader.FLAG_RESET)
-            rig.deliver(alice, herReset)
-            assertEquals(herAt, checkNotNull(rig.ratchetStore.session(alice.nodeId)).establishedAt)
-            rig.originated.clear()
-            assertTrue("the root moved to H: still owed", rig.pipeline.owesDowngradeReset(alice.nodeId))
-
-            rig.pinPq(alice, kemPub = kemPub)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(alice).single().payload)?.enc)
-            assertEquals("our v4 reset, at readiness", EncEnvelope.VERSION_DM_PQ, reset.v)
-            assertFalse("and the debt paid", rig.pipeline.owesDowngradeReset(alice.nodeId))
-        }
-
-    /**
-     * Revision 30's edge: a remnant signed earlier than a deferred refusal still takes the owed entry over. A locked Alice's
-     * v1 DM is refused while we are not ready (owed, signed at T + 1 min); 23 h on, her classical follow-up — signed at T —
-     * is read and makes our reset owed. At 25 h the refusal's entry would have expired and been settled, losing the
-     * remnant's reset, whose copies only read DUPLICATE; taken over, the entry is the remnant's and the reset goes.
-     */
-    @Test
-    fun aRemnantSignedBeforeAnOwedRefusalStillTakesTheEntryOver() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            val kemPub = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            rig.pinPq(alice, kemPub = kemPub, version = rig.nowMs - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            val t = System.currentTimeMillis()
-            rig.wallMs = t
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.deliver(alice, rig.dmChat(alice, rig.self, id = "v1-refused", body = "refused", sentAt = t + 60_000L))
-            assertEquals("the refusal counted", 1L, rig.metrics.keys().pqDowngradeRefused)
-
-            rig.wallMs = t + 23 * HOUR_MS
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow", "read me", sentAt = t))
-            assertEquals("read me", rig.msgMap["follow"]?.body)
-            rig.originated.clear()
-
-            rig.pinPq(alice, kemPub = kemPub)
-            val at25h = t + 25 * HOUR_MS
-            rig.wallMs = at25h
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true, now = at25h)
-            assertEquals("the remnant's reset still goes", 1, rig.resetFramesTo(alice).size)
-        }
-
-    /**
-     * A locked peer blocked after our post-quantum session: its classical follow-up is neither delivered nor makes a reset
-     * owed. The block drops the frame before any decrypt, and the keep set no longer holds the peer, so neither the remnant
-     * read nor a retry can owe it anything.
-     */
-    @Test
-    fun aBlockedPeersClassicalFollowUpIsNotReadAndOwesNothing() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.originated.clear()
-            rig.settings.blocked.value = setOf(alice.nodeId)
-            // As MeshManager's keep set reads the block list.
-            rig.pqKept -= alice.nodeId
-
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow", "hidden", sentAt = 1_000L))
-            assertNull("not delivered", rig.msgMap["follow"])
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("nothing sealed to her", rig.resetFramesTo(alice).isEmpty())
-            assertTrue("no want either", rig.downgradeWants.isEmpty())
-        }
-
-    /** F4's read is gated on the lock (revision 25, Q5): from a peer not locked, the classical follow-up is refused as before. */
-    @Test
-    fun anUnlockedPeersClassicalFollowUpIsStillRefused() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice, kept = false)
-            rig.deliver(alice, V2Author(alice, rig, at = 5L, kem = rig.selfKem()).dm("pq-open", "hello"))
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow-1", "refused", sentAt = 1_000L))
-            assertNull("not read", rig.msgMap["follow-1"])
-            assertEquals("never counted as a downgrade", 0L, rig.metrics.keys().pqDowngradeRefused)
-        }
-
-    /**
-     * F4 at the stale-replay site: a locked peer's classical init older than our post-quantum session is read too, but makes
-     * nothing owed — it is no newer than the session (on the peer's clock, as its responder). We are ready toward the peer,
-     * so an owed reset would be sealed at once: none is, whoever could open it.
-     */
-    @Test
-    fun aLockedPeersOlderClassicalRemnantIsReadAndOwesNothing() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            rig.deliver(alice, V2Author(alice, rig, at = 5_000L, kem = rig.selfKem()).dm("pq-open", "hello", sentAt = 5_000L))
-            rig.originated.clear()
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("older", "from before", sentAt = 1_000L))
-            assertEquals("from before", rig.msgMap["older"]?.body)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("nothing sealed to her", rig.resetFramesTo(alice).isEmpty())
-            assertTrue("nothing owed", rig.downgradeWants.isEmpty())
-        }
-
-    /**
-     * F4 at the race site: our own v4 init is unanswered when a locked Alice's classical first contact crosses it. Her frame
-     * is read read-only and delivered, where the lock used to refuse and count it; our init stands, and with no confirmed
-     * post-quantum session there is no ask.
-     */
-    @Test
-    fun aLockedPeersClassicalFrameCrossingOurV4InitIsRead() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            val spk = rig.pinRatchetPeer(alice)
-            rig.pinPq(alice)
-            assertNotNull(rig.ratchet.sealDm(alice.nodeId, alice.bundle.dhPublicKey(), spk, "ours".toByteArray(), AAD_PQ, 1_000L))
-            assertTrue(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.originated.clear()
-            rig.deliver(alice, V2Author(alice, rig, at = 2_000L).dm("crossing", "read me", sentAt = 2_000L))
-            assertEquals("read me", rig.msgMap["crossing"]?.body)
-            assertEquals("not refused", 0L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
-            assertTrue("our init stands", checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-        }
-
-    /**
-     * F4's owed reset needs our session post-quantum: a locked peer's classical follow-up over a classical session makes
-     * nothing owed. We are ready toward the peer, so an owed reset would be sealed at once: none is.
-     */
-    @Test
-    fun aClassicalSessionOwesNoResetOnARemnant() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            val alice = party()
-            rig.pinRatchetPeer(alice)
-            rig.deliver(alice, V2Author(alice, rig, at = 5L).dm("classical-open", "hello"))
-            assertFalse(checkNotNull(rig.ratchetStore.session(alice.nodeId)).rootIsPq)
-            rig.pinPq(alice)
-            rig.originated.clear()
-            rig.deliver(alice, V2Author(alice, rig, at = 1_000L).dm("follow", "read", sentAt = 1_000L))
-            assertEquals("read", rig.msgMap["follow"]?.body)
-            rig.pipeline.retryOwedDowngrades(alice.nodeId, force = true)
-            assertTrue("nothing sealed to her", rig.resetFramesTo(alice).isEmpty())
-            assertTrue("nothing owed", rig.downgradeWants.isEmpty())
-        }
-
-    /**
-     * The security follow-up: past the group-only budget, the 3-frame heuristic takes over — the third distinct refused
-     * frame of a declined peer fires its reset — and each declined frame is reopened at the router, so the sender's
-     * re-seal under the same id is not deduped.
-     */
-    @Test
-    fun pastTheBudgetTheThirdDistinctRefusalFiresTheHeuristicReset() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            repeat(PQ_RESET_BUDGET_FILL) {
-                val p = party()
-                rig.pinRatchetPeer(p)
-                rig.pinPq(p)
-                rig.deliver(p, V2Author(p, rig).dm("spend-$it", "x"))
-            }
-            val late = party()
-            rig.pinRatchetPeer(late)
-            rig.pinPq(late)
-            val author = V2Author(late, rig)
-            rig.deliver(late, author.dm("late-1", "x"))
-            rig.deliver(late, author.dm("late-2", "x"))
-            assertTrue("two distinct refusals: below the heuristic's three", rig.sentTo(late).isEmpty())
-            assertTrue(rig.reopened.contains("late-1" to late.nodeId))
-            rig.deliver(late, author.dm("late-3", "x"))
-            assertEquals("the third fires the heuristic's reset", 1, rig.sentTo(late).size)
-            assertEquals(3L, rig.metrics.keys().pqDowngradeResetDeclined)
+            assertNull("a v1 DM dated before the pin enters nothing (revision 60)", rig.ratchet.debugSet(alice.nodeId))
         }
 
     /**
@@ -11306,34 +13656,6 @@ class InboundPipelineTest {
             rig.deliver(alice, v1)
             assertEquals("both copies are drops", 2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED))
             assertEquals("one refusal", 1L, rig.metrics.keys().pqDowngradeRefused)
-        }
-
-    /**
-     * The stage 3 lab (F5): a refusal re-opens the frame's id at the router, so a second path's copy of the same signed
-     * frame reaches the pipeline again. It is a drop, but it counts nothing again: one `pqDowngradeRefused` and one
-     * `pqDowngradeResetDeclined` per frame id, however many copies arrive.
-     */
-    @Test
-    fun aSecondCopyOfOneRefusedFrameCountsOnce() =
-        runTest {
-            val rig = Rig(backgroundScope, pq = true)
-            repeat(PQ_RESET_BUDGET_FILL) {
-                val p = party()
-                rig.pinRatchetPeer(p)
-                rig.pinPq(p)
-                rig.deliver(p, V2Author(p, rig).dm("spend-$it", "x"))
-            }
-            val refused = rig.metrics.keys().pqDowngradeRefused
-            val declined = rig.metrics.keys().pqDowngradeResetDeclined
-            val late = party()
-            rig.pinRatchetPeer(late)
-            rig.pinPq(late)
-            val frame = V2Author(late, rig).dm("late", "x")
-            rig.deliver(late, frame)
-            rig.deliver(late, frame)
-            assertEquals("both copies are drops", 2L, rig.drops(DropReason.RATCHET_DOWNGRADE_REFUSED) - PQ_RESET_BUDGET_FILL)
-            assertEquals("one refusal", refused + 1, rig.metrics.keys().pqDowngradeRefused)
-            assertEquals("one decline", declined + 1, rig.metrics.keys().pqDowngradeResetDeclined)
         }
 
     // --- the v2 epoch-ratchet decrypt path ---
@@ -11499,6 +13821,8 @@ class InboundPipelineTest {
             album: AlbumTag? = null,
             /** An album tag put on the cleartext shell — what no honest sender does, and no receiver reads. */
             shellAlbum: AlbumTag? = null,
+            /** The written time a later copy carries (`MessageContent.ot`, the session-set contract §6). */
+            ot: Long? = null,
             /** Seals these bytes, in the layout [v3] names, in place of the content's: a hostile sender's plaintext. */
             plaintextOverride: ByteArray? = null,
             /** Overrides the envelope's nonce field after sealing — the malformed-shape tests. */
@@ -11533,6 +13857,7 @@ class InboundPipelineTest {
                     attachmentKey = attachmentKey,
                     thumb = thumb,
                     al = album,
+                    ot = ot,
                 ).let { content ->
                     if (RatchetEngine.sealsV4(session)) SealBytes(content.encode(), EncEnvelope.VERSION_DM_PQ) else content.sealBytes(v3)
                 }
@@ -12977,6 +15302,22 @@ class InboundPipelineTest {
             coVerify(exactly = 1) { rig.receipts.record("first-contact", alice.nodeId, any(), any()) }
             coVerify(exactly = 1) { rig.receipts.record("to-bob", bob.nodeId, any(), any()) }
             assertEquals(0L, rig.drops(DropReason.CLEARTEXT_ANSWER_FROM_SEALING_PEER))
+        }
+
+    /** D8: a sealed ✓✓ is noted to the set's re-seal runs whether or not its DM's row is still present. */
+    @Test
+    fun aSealedReceiptIsNotedToTheReSealRunsRowOrNone() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pinRatchetCapable(alice, RatchetCrypto.generateKeyPair().pub)
+            rig.ownDm("dm-out", alice, sealedConfirmed = true)
+
+            val author = V2Author(alice, rig)
+            rig.deliver(alice, author.dm(FrameId.new(), "", ctl = MessageContent.CTL_RECEIPT, ack = "dm-out"))
+            rig.deliver(alice, author.dm(FrameId.new(), "", ctl = MessageContent.CTL_RECEIPT, ack = "deleted-since"))
+
+            assertEquals(listOf(alice.nodeId to "dm-out", alice.nodeId to "deleted-since"), rig.sealedTicks.toList())
         }
 
     @Test
@@ -16496,7 +18837,7 @@ class InboundPipelineTest {
                     any(),
                     any(),
                     any(),
-                    any(),
+                    any<RatchetSessions.SealAad>(),
                     any(),
                     any(),
                     any(),
@@ -17021,7 +19362,7 @@ class InboundPipelineTest {
                     any(),
                     any(),
                     any(),
-                    any(),
+                    any<RatchetSessions.SealAad>(),
                     any(),
                     any(),
                     any(),
@@ -17038,8 +19379,23 @@ class InboundPipelineTest {
                 }
             // A gated ctl (a tick, a seed ack, a key request: ADR 2026-12.ajfq) seals without passing sealDmTagged. The
             // receiver has accepted the group, so each one seals.
-            coEvery { rig.ratchet.sealCtl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
-                if (arg<Any?>(10) != null) {
+            coEvery {
+                rig.ratchet.sealCtl(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any<RatchetSessions.SealAad>(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                )
+            } coAnswers {
+                if (arg<Any?>(11) != null) {
                     sealed += Triple(arg<String>(1), arg<ByteArray>(4), arg<Int>(7))
                     draws?.onSeal()
                 }
@@ -18356,7 +20712,7 @@ class InboundPipelineTest {
             assertEquals(0L, rig.metrics.receipts().receiptsReAckSkipped)
         }
 
-    /** An expired receipt the sweep has not reached yet still counts in `has`; it is not live, so it re-seals. */
+    /** An expired receipt the sweep has not reached yet is still a row; it is not live, so it re-seals. */
     @Test
     fun aReServedDmWhoseReceiptExpiredUnsweptReAcks() =
         runTest {
@@ -21304,6 +23660,72 @@ class InboundPipelineTest {
             assertEquals(0L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
         }
 
+    /** A recorded seed that rejoins its sender merges the roster quietly (revision 180): the rejoin lands, with no line. */
+    @Test
+    fun aRecordedRosterCarryingSeedRejoinsItsSenderWithNoLine() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            rig.depart(group, alice, leftAt = 10L)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.blockRecord[alice.nodeId to "seed-recorded"] = BlockedFrame(alice.nodeId, "seed-recorded", alice.nodeId, group = false)
+
+            rig.deliver(alice, rig.rosterSeed(author, group, "seed-recorded", sentAt = 20L))
+
+            assertEquals(setOf(rig.self.nodeId, alice.nodeId), rig.members(group.id))
+            coVerify(exactly = 1) { rig.groups.recordRejoin(group.id, alice.nodeId, 20L, rekey = true, notice = false) }
+            coVerify(exactly = 0) { rig.groups.recordRejoin(any(), any(), any(), any(), notice = true) }
+        }
+
+    /**
+     * A recorded seed for a group this phone doesn't hold makes no group (revision 180): the seed parks, and the group's
+     * first frame the record doesn't hold brings the group and the seed with it.
+     */
+    @Test
+    fun aRecordedSeedForAGroupNotHeldMakesNoGroup() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            val group = rig.unknownRatchetGroup(alice, bob)
+            val author = GroupRatchetAuthor(alice, group.id)
+            rig.blockRecord[alice.nodeId to "seed-unheld"] = BlockedFrame(alice.nodeId, "seed-unheld", alice.nodeId, group = false)
+
+            rig.deliver(alice, rig.rosterSeed(author, group, "seed-unheld"))
+
+            assertNull("no group row", rig.groupMap[group.id])
+            assertEquals("the seed parks", 1L, rig.metrics.groups().groupSeedsHeld)
+            assertTrue("no line", rig.msgMap.values.none { it.conversationId == group.id })
+
+            // Bob's post, which the record doesn't hold, brings the group, and the parked seed is adopted with it.
+            rig.deliver(bob, rig.groupChat(bob, group, "g-bob-first", "hello"))
+            assertNotNull(rig.groupMap[group.id])
+            assertEquals("alice's seed adopted", 1L, rig.metrics.groups().groupSeedsAdopted)
+        }
+
+    /** A seed whose record can't be read merges quietly (revision 180): never a line. */
+    @Test
+    fun aSeedWhoseRecordCantBeReadMergesQuietly() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            val group = rig.seedRatchetGroup(alice)
+            rig.depart(group, alice, leftAt = 10L)
+            val author = GroupRatchetAuthor(alice, group.id)
+            coEvery { rig.messages.isBlockRecorded(any(), any()) } throws IllegalStateException("the record's read failed")
+
+            rig.deliver(alice, rig.rosterSeed(author, group, "seed-unread", sentAt = 20L))
+
+            assertEquals(setOf(rig.self.nodeId, alice.nodeId), rig.members(group.id))
+            coVerify(exactly = 1) { rig.groups.recordRejoin(group.id, alice.nodeId, 20L, rekey = true, notice = false) }
+            coVerify(exactly = 0) { rig.groups.recordRejoin(any(), any(), any(), any(), notice = true) }
+        }
+
     @Test
     fun aReServedPreLeaveRosterCarryingSeedStaysParked() =
         runTest {
@@ -21946,6 +24368,37 @@ class InboundPipelineTest {
     ): Boolean = db.editSeenDao().seen(id, sender.nodeId)
 
     /**
+     * A set peer's edit, applied here with its ✓✓ lost on the way, re-sealed and re-delivered: `edit_seen` stands in for the
+     * row an edit never writes, so the copy is held for §4's binding and draws its ✓✓ (a fresh seal stepped and owed), and
+     * the author's re-seal of the edit can stop. Before, the copy stopped at NOT_HELD and drew nothing.
+     */
+    @Test
+    fun aSetPeersReSealedEditWeAppliedDrawsItsTick() =
+        runTest {
+            val t = sealedAgainRig(backgroundScope)
+            t.rig.stubEdits()
+            val editId = FrameId.new()
+            t.rig.deliver(t.alice, t.author.edit(editId, editOf(t.id, t.alice, "hello again", 1), sentAt = 30 * 60_000L + 2))
+            assertEquals(
+                "hello again",
+                t.rig.msgMap
+                    .getValue(t.id)
+                    .body,
+            )
+            assertTrue(t.rig.editSeen(editId, t.alice))
+            t.rig.pipeline.recordSealedAgain = true
+            // The author re-seals the edit under its own id: a fresh seal, as a set peer's re-seal pass sends it.
+            val again = t.author.edit(editId, editOf(t.id, t.alice, "hello again", 1), sentAt = 30 * 60_000L + 2)
+            t.rig.deliver(t.alice, again)
+            val note =
+                t.rig.pipeline.sealedAgainNotes
+                    .lastOrNull { it.frameId == editId }
+            assertTrue("the copy reached the step, not NOT_HELD: $note", note?.outcome in setOf("FRESH", "DUPLICATE"))
+            val drawn = t.rig.answeredAgain.any { (peer, ids) -> peer == t.alice.nodeId && editId in ids }
+            assertTrue("its ✓✓ went or is owed", drawn || editId in t.rig.pipeline.reAnswersOwedTo(t.alice.nodeId))
+        }
+
+    /**
      * An edit rewrites its original in place inside the DM commit: no row under its own id, no new notification, the line
      * that is showing revised, no reply's quote touched, and a receipt under the edit's own id. A re-served copy is taken
      * at the gate and never applied twice.
@@ -22394,8 +24847,27 @@ class InboundPipelineTest {
         }
 
     private companion object {
-        /** The group-only threshold-one resets one hour holds (`InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR`). */
-        const val PQ_RESET_BUDGET_FILL = InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR
+        /** How many strangers [aFirstDeliveryTickToAPeerOutsideTheSetKeepsNoAnswerSession] draws a ✓✓ from. */
+        const val STRANGERS = 12
+
+        /** The session set's burst minute (contract §6). */
+        const val SET_MINUTE = 60_000L
+
+        /** How long [awaitResealed] waits for a collector's run, and its poll step, on the wall clock. */
+        const val AWAIT_MS = 10_000L
+
+        /** The name of the rig's seal-effects collector, so a test can tell its critical sections apart. */
+        const val SET_EFFECTS_COLLECTOR = "set-effects-collector"
+        const val AWAIT_STEP_MS = 5L
+
+        /** How often the valid stored copy is repeated. */
+        const val VALID_REPEATS = 20
+
+        /** `contentHashCode`'s multiplier. */
+        const val HASH_BASE = 31
+
+        /** The forged-copy memo's cap: [moreDistinctForgedCopiesThanTheMemoHoldsDrawNothingAndNeverReachTheRatchet] sends one more. */
+        const val FORGED_COPIES = InboundPipeline.SETTLED_COPIES_MAX
 
         /** The AAD of a seal of ours a post-quantum test makes outside the pipeline: never opened, only its session counts. */
         val AAD_PQ = "pq|test".toByteArray()

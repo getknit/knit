@@ -79,10 +79,28 @@ class AddContactViewModelTest {
 
     private fun vm() = AddContactViewModel(inbox, importer, peers, identity, cards, relays)
 
+    /** [AddContactEvent.UnblockFailed] adds nothing, says so and keeps the preview (revision 180). */
+    @Test
+    fun unblockFailedSaysSoAndKeepsThePreview() =
+        runTest {
+            coEvery { importer.preview(any()) } returns ready
+            coEvery { importer.import(any(), any()) } returns false
+            inbox.offer(link)
+            val vm = vm()
+            val events = collect(vm)
+            advanceUntilIdle()
+
+            vm.confirm(unblock = true)
+            advanceUntilIdle()
+            assertEquals(listOf<AddContactEvent>(AddContactEvent.UnblockFailed), events)
+            assertEquals(AddContactUiState.Preview(ready), vm.state.value)
+        }
+
     @Test
     fun aLinkInTheInboxIsPreviewedAndConfirmImportsIt() =
         runTest {
             coEvery { importer.preview(any()) } returns ready
+            coEvery { importer.import(any(), any()) } returns true
             inbox.offer(link)
             val vm = vm()
             val events = collect(vm)

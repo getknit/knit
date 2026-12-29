@@ -13,6 +13,7 @@ import app.getknit.knit.data.settings.ContactRequestBook
 import app.getknit.knit.data.settings.FakeContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.ui.InMemoryMessages
 import app.getknit.knit.ui.directoryOf
 import app.getknit.knit.ui.group
@@ -22,6 +23,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -138,6 +140,30 @@ class MessageRequestsViewModelTest {
             vm.delete("b")
             advanceUntilIdle()
             assertTrue(contactRequests.requesters.isEmpty())
+        }
+
+    /**
+     * Declining a request — a DM thread's Delete, or Dismiss on a request to add someone back — tells the mesh, so what it
+     * keeps of the stranger's inits for a restore goes with it (the session set's answered-init record). A group's Delete
+     * names no peer and tells it nothing.
+     */
+    @Test
+    fun aDeclineTellsTheMeshToForgetThePeer() =
+        runTest {
+            val mesh = mockk<MeshController>(relaxed = true)
+            val vm = MessageRequestsViewModel(messages, settings, peers, groups, drafts, identity, context, contactRequests, { 500L }, mesh)
+            store.set(msg(senderId = "b", sentAt = 100, conversationId = "b", recipientId = "me", body = "hi there"))
+            contactRequests.record("c", init(1), now = 300L)
+            advanceUntilIdle()
+
+            vm.delete("b")
+            vm.dismiss("c")
+            vm.delete("g-strangers")
+            advanceUntilIdle()
+
+            verify(exactly = 1) { mesh.forgetDeclinedRequest("b") }
+            verify(exactly = 1) { mesh.forgetDeclinedRequest("c") }
+            verify(exactly = 2) { mesh.forgetDeclinedRequest(any()) }
         }
 
     /** An accepted or blocked sender's request shows nowhere, though the store may not have cleared it yet. */

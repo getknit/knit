@@ -53,6 +53,26 @@ class ForwardDaoTest : RoomDbTest() {
         }
 
     @Test
+    fun `isLive reads only a row not past its expiry`() =
+        runTest {
+            dao.insert(fwd("f1", expiresAt = 1_000L))
+            assertTrue("expiresAt == now is live", dao.isLive("f1", now = 1_000L))
+            assertFalse("past it, though the row stays", dao.isLive("f1", now = 1_001L))
+            assertTrue(dao.exists("f1"))
+            assertFalse(dao.isLive("missing", now = 0L))
+        }
+
+    @Test
+    fun `deleteIfExpired removes only that id's row, and only past its expiry`() =
+        runTest {
+            dao.insert(fwd("f1", expiresAt = 1_000L))
+            dao.insert(fwd("other", expiresAt = 999L))
+            assertEquals("live at its expiry", 0, dao.deleteIfExpired("f1", now = 1_000L))
+            assertEquals(1, dao.deleteIfExpired("f1", now = 1_001L))
+            assertEquals("another expired row is the sweep's", listOf("other"), dao.allIds())
+        }
+
+    @Test
     fun `deleteLongerThan removes only rows whose signed bytes are longer than the cap`() =
         runTest {
             // #227: the sweep's reclaim of rows a build without the byte cap stored. Exactly the cap stays.

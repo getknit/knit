@@ -233,6 +233,21 @@ class MessageRepositoryTest : RoomDbTest() {
             assertEquals(1, repo.depthOf("peer-1", "dm"))
         }
 
+    @Test
+    fun `ackedAmong and presentAmong match our DMs to the peer, never a foreign row under the same id`() =
+        runTest {
+            // Matched on sender and recipient, never the id alone.
+            val repo = repo()
+            repo.save(msg("ours", recipientId = "bob", received = true))
+            repo.save(msg("unticked", recipientId = "bob"))
+            repo.save(msg("toCarol", recipientId = "carol", received = true))
+            repo.save(msg("foreign", recipientId = "s", received = true).copy(senderId = "bob"))
+
+            val ids = setOf("ours", "unticked", "toCarol", "foreign", "gone")
+            assertEquals(setOf("ours"), repo.ackedAmong(ids, me = "s", peer = "bob"))
+            assertEquals(setOf("ours", "unticked"), repo.presentAmong(ids, me = "s", peer = "bob"))
+        }
+
     private fun msg(
         id: String,
         recipientId: String? = null,

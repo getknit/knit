@@ -29,6 +29,12 @@ lines.
   a restart for DM and pair scopes, per (spool, scope), ids only, written after the delivery that made them. A commons
   is never written (a leave deletes the posts, so a kept id would hide them on rejoin), and neither is a frame
   `mayOpenLater` names: in the 24–48 h band the spool holds its only copy and the restart re-pull is its second chance.
+  Such a copy is also kept apart (`waitingOpen`, 512 a scope) and re-pulled at the next connected round once the
+  pipeline adopts the init it rides or its floor ends, or at once when its sender's root moved while it was delivered
+  (`ScopeSync.repullOpenable`, `rootGeneration`, C-9.6-6, the relay-reroot contract's rule 4), unless it opened since; once
+  ever per (scope, blob) (`rePulled`), so a contact whose inits are adopted every minute buys one more pull per copy. C-9.6-5's
+  hold-back asks whether the frame was opened here, matched on sender and id (`InboundPipeline.openedHere`: that sender's
+  row, or that sender's committed DM step, since a ctl writes no row), never whether a row exists.
   Nor is a copy `MeshRouter.handleInbound` did not admit: a deduped copy cannot vouch for a frame whose id anyone can
   claim, or whose twin is still decrypting. A scope's rows go only when it leaves a table the worker adopted it in,
   never because a table lacks it yet.
@@ -98,7 +104,7 @@ lines.
   serve the published frame, never the wrapper. The crypto half is `crypto.md`'s post-quantum entries. Regression:
   `SpoolPqKeysTest`, `ScopeFramesTest`'s `…pqkeys…` cases, `ScopeSyncTest`'s wrapper cases.
 - **When touching the signal lane — `SpoolSig` / `SpoolSigInfo`, `SpoolHello.sig`, `SpoolConnection.canSig` / `sigOut`
-  / `SendBudget`, `ScopeSync.sig` / `sigScope` / `handleSig`, `ScopeCrypto.sealSig` / `openSig` / `SIG_SEAL_VERSION`,
+  / `SendBudget`, `ScopeSync.sig` / `sigScopes` / `handleSig`, `ScopeCrypto.sealSig` / `openSig` / `SIG_SEAL_VERSION`,
   `ScopeFrames.sigEligible` / `openSig` — or how a typing cue is sent or shown (`MeshManager.sendTyping`,
   `InboundPipeline.handleTyping`, `SettingsStore.typingIndicatorsEnabled`):** READ ADR 2026-10.97vs and spec §7.8
   (knit-spool ADR 2026-10.2q49 is the spool half). A sig is a cast's lane with no ticket (S-7.8-4), budgets and a
@@ -124,14 +130,193 @@ lines.
   our pending reset alone, so `ScopeFrames.mayRefill` is unchanged, and it leaves the table when the session confirms
   or the 30-day window ends; the reset is re-sent every 20 h until then (a `RESEND_OWN` marker under the same init).
   `restoredScopes` comes last before `distinctBy`, so an anchor from a file never shadows a scope this phone derives.
-  Over a relay alone the holder's re-seals of its outage DMs never reach a scope: custody keeps the first bytes under
-  an id and `ScopeSync` pushes from custody (ADR 2026-10.dmgw). The crypto half is `.agents/context/crypto.md`'s
-  `ownPendingResets` entry.
+  Over a relay alone the holder's re-seals of its outage DMs reach the new scope as held re-seals (`ScopeSync.onReseal`,
+  the next entry), since custody keeps the first bytes under an id (ADR 2026-10.dmgw). The crypto half is
+  `.agents/context/crypto.md`'s `ownPendingResets` entry.
+- **When touching how a re-sealed DM rides the spool — `ScopeSync.onReseal` / `takeStartReseals` / `endStartPass` / `resealsFor` /
+  `noteListedReseals` / `heldBack` / `holdBack`, `ResealHold`, `ResealBook`, `ResealMarks`, `Resealed`, `Held.accountOnPush`,
+  `SealCache`'s key, `settleBridged`, the `ackedAmong` / `existingAmong` / `dmScopeOf` / `hasMessage` / `resealMarks`
+  seams, or `MeshManager.reseal` / `resealAndFlood` / `currentDmScopeOf` / `startScopeSync` / `resealMarkedAtStart`:**
+  READ ADR 2026-10.dmgw (and its relay-reroot amendment), the relay-reroot contract §3 (revisions 3 to 8) and spec
+  C-4.4-19, C-9.6-1, C-9.6-5. Every re-seal (`reseal()`: the race-loss and keep re-seal, a reset's, dmgw's second pass;
+  never `flushPendingFor`'s first flight) hands its signed frame to `onReseal` with the DM scope its root derives, read
+  from the ratchet right after the seal and never from the table, which may lag the commit that moved the root. Nothing
+  is held while no relay is configured (relays off: those ids' marks go; revision 8) or for a null tag; one made while a
+  relay is configured but none connected (before the first reconcile, paused, unreachable) is held and pushed later. `ScopeSync` holds the
+  newest per (peer, id), never on a worker, so every relay of the placement folds it: only in that scope, once the table
+  lists it live (not retiring, pair or commons), until `sentAt + ttlMs`, the root moving on (`dmScopeOf`), or the DM's
+  row ticked (`ackedAmong`; a DM's sealed receipt never reaches custody's `onAck`) or deleted (`existingAmong`), each
+  read once per held peer per round and matched on sender and recipient, never the id alone; a failed read keeps the entries and folds none of that peer's that round. 400 per
+  peer and 1024 / 8 MiB overall, pushed ones evicted first. It folds and pushes as the `pqkeys` wrapper does, and each
+  push accounts it; one the spool already lists (another pusher's) counts as taken (`noteListedReseals`). The hold is in
+  memory, beside a persisted mark per message id (`SettingsKeys.SPOOL_RESEAL_MARKS`, transient), added with the put
+  under one lock, removed once the newest re-seal was taken at every place it is owed at, or the entry left the hold. A
+  place is a (relay, scope): at each relay, every live DM scope of the peer the plan admits and that isn't parked
+  (subscribed, in flight or rate-held; `Worker.markPlaces`), and a scope whose copy count is spent counts as taken
+  (the session-set contract §11, revision 137 item 1; `ResealHold.MarkPlace` / `markPushed` / `resettle`, which each
+  round's flush runs so a scope parked or spent since the push completes the mark). Before, one scope per relay
+  settled it. The
+  first start of a process (`takeStartReseals`: once per process, after the first reconcile, never an id it holds) hands
+  `resealMarkedAtStart` each mark no start re-sealed before (`SPOOL_RESEAL_RESTARTED`), which re-seals the rows still
+  ours, unacked and inside 48 h through `reseal()`; the record is written by `onReseal` once that re-seal is held, and
+  any other re-seal of the id clears it (a later reset is owed its own start re-seal); a mark a start already re-sealed
+  is cleared instead. So a mark costs
+  at most one start re-seal ever, a pause and resume none. `SealCache` keys by (scope, id, signature), or the re-seal
+  takes its original's blob and never leaves; `held()`'s `associate` by blob id folds a re-seal custody also holds once.
+  Receive side (`settleBridged`): a copy whose exact bytes and signature custody holds is `rememberCustodied`; a `chat`
+  to us the router did not admit, with no message row (custody holding other bytes under the id from the same sender,
+  or none) is released and pulled once more past
+  `SeenSet.DEFAULT_TTL_MS` and a tick (C-9.6-5, `spoolResealHeldBack`), then accounted in memory if still not admitted;
+  the held-back set evicts nothing, so one met while it is full is accounted at once (`spoolHeldBackFull`), and an id the
+  listing drops leaves it. Everything else is accounted. An original dropped while the router kept its id marked (a
+  settled downgrade refusal, among others) would otherwise strand its re-seal. Regression: `ResealHoldTest`,
+  `ScopeSyncTest`'s re-seal cases, `RestoreOverRelayLabTest`'s #325 case, `ResealOverRelayLabTest`.
+- **When touching a session-set peer's scopes or the copy count — `ScopeRoots.sessions` / `SetSessionRoot`, `Scope.set` /
+  `sessionTag` / `rank`, `RelayRank`, `ThreadActivity` / `MessageDao.threadHeads`, `ScopeFrames.mayRefill`'s set branch,
+  `ScopeSync`'s `castScopes` / `sigScopes` / `noteCounts` / `onResealRun` / `onUnitMoved` / `roundDelivered`,
+  `ScopeCopyCount`, `RelayRank.liveDmScopes` / `rerank`, `RatchetSessions.unitMoves`,
+  `SpoolCopies` / `SpoolCopyLedger` / `RoomSpoolCopyLedger`, the `spool_copies` and `spool_copy_refunds` tables,
+  `ResealHold.retainSessions` / `live(set = true)`, or `MeshMetrics.onSpoolCopyCapped`:** READ ADR 2026-12.p57z and the
+  session-set contract's §11 (`knit-pair/orders/session-set/contract.md`, revisions 100, 101, 107 to 109 and 112 to 120).
+  A set peer exports a scope per held session (only once accepted, revision 113), each live and never retiring; every own
+  frame, casts, sigs and held re-seals included, goes into every one of them, and `mayRefill` asks the set branch before
+  the reset gate (revision 108). The fan-out is bounded by the copy count, per relay and never by a clock: our frame at most
+  4 scopes and 8 pushes per frame id across signatures (per (frame id, scope's peer) for a frame naming no recipient), the
+  peer's own frame one copy into its unit anchor, an attachment 4 scopes per (peer, hash). Only an `ok` or a listing spends;
+  a re-push of a counted blob is free. A frame a scope can't count is held aside: never folded, pushed or pulled there, and
+  accounted if the listing holds it anyway, so the digests still meet; its attachment stays out of that scope too. A §6
+  re-seal run that a heard loss or our own confirmed declaration started (revision 127, `ResealRun.refund`, which
+  `beginResealRun` takes from the record only when it starts the run) refunds the peer's pushes once per 6 h, only for a peer the table holds a DM scope for; a
+  heard loss also owes one place, keyed on its new session's root tag, and so does our own confirmed declaration, keyed on
+  the declared session's (revision 163), granted once that session's scope is in the table and persisted beside the floor
+  until the floor ends; one floor covers both causes, and the debt lapses once the named session is no longer held. A run
+  inside the floor (revisions 196 to 198, 201 and 208, `SpoolCopies.openDebt` from `judgeRun`) refunds nothing but opens a floor
+  debt naming its owed session, with no run stamp (a later floored run owing the same session keeps it and its
+  records, one owing another session replaces them); while the floor runs, `ScopeSync.onReseal` records every re-seal toward
+  the peer sealed under that session, its id and signature (`recordReseals`, at seal time, whatever path sealed it: the
+  run, a quota-held or re-stamped batch, a second pass, the start pass after a restart; never a v1 fallback or another
+  session's seal; at most `MAX_DEBT_IDS` DMs, each keeping its newest `MAX_DEBT_SIGS` signatures: once 100 are recorded a
+  new DM is refused and none is evicted, revision 208, so a DM past the cap doesn't qualify), and `grantOwed` gives only their entries that session's scope as the freed
+  place, every other entry keeping revisions 139 and 165; a recorded copy, held or carried by custody (`mayPush`'s
+  `sigHex`; never an original), may take one push past `MAX_PUSHES` into it, and the
+  push lapses with the floor while the place stays. While the floor runs the granted place is kept for a recorded copy
+  (`keptForRecorded`, a floor grant's only): the original, which custody serves into every scope, took it first in `ResealCopyCountLabTest` and
+  left the re-seal a counted scope at 8 pushes. The push past the cap keys on the debt's granted scope, whether a granted
+  bonus or an ordinary place already counted (revision 203, `pastCapFor`), spends no extra place, and is once per entry
+  per owed session (revision 204): an earlier floored run's re-seal spent it in its own session's scope and left the
+  newest session's refused at 8. Floored runs grant an entry at most `MAX_FLOOR_GRANTS` (4) times per floor, one grant per
+  owed session, each a place and one push past the count (revision 205). Each floored run whose debt names a session counts
+  one, whether its scope was new to the entry or already an ordinary place (revision 208, `floorPlaceFor`; the grant names
+  the scope as the entry's bonus either way), and `pastCapFor` takes the push only into a scope a grant reached, so past
+  the 4 a floored run gets neither a place nor a push. The entry's `floorPlaces` are its grants and `floorPushes` those that
+  spent their push (a subset), persisted in its row's taken list marked `fp:` and `fx:`, clamped at 4; within a floor
+  `pushes` reads 12 at most, past that the DM waits for the floor's end, and a refund clears them. A push that would count
+  past 8 + 4 is refused (a hard bound in `mayPush`, revision 208; a free re-push or an uncounted copy counts nothing, so it
+  still goes). Revision 206: a floored
+  run that finds an entry's 4 grants taken (`floorCapped`) judges `PENDING`, so its cause is not settled and the floor's
+  end refunds it; `grantPlace` leaves alone a bonus a floor grant set, and skips only such an entry (revision 208: a
+  recorded entry no floor grant has reached takes the refund's place); and
+  `keptForRecorded` holds back only a floor grant's bonus (in `floorPlaces`), never a refund's place, so a profile or
+  `pqkeys` entry is never held back. Revision 207: the 60 s pass's `InboundPipeline.armFloorEndRefunds` (at the end of
+  `stepSetTimers`) takes a pending cause as a refund itself, with no run and no re-seal, for a peer whose floor has ended,
+  gated by `ScopeSync.floorEndRefundDue` (plane started, a relay carried, the table holds the peer,
+  `SpoolCopies.refundFloorEnded`): `InboundPipeline.takeRefund`, which a run's judge calls too, holds a per-peer
+  claim in memory (`refundClaims`, a `Mutex` per peer kept only while held or awaited; a run waits for it, only the 60 s
+  pass skips it when held, since a run that skipped would seal unrecorded inside the floor the holder just stamped), reads the stored cause (`RatchetSessions.pendingRefundOf`;
+  a run carries no snapshot of it), judges it (`onResealRun`) and on a final outcome settles it with compare-and-clear
+  (`settleResealRefund`), so it is taken once whichever comes first, and a kill before the settle leaves it pending, the
+  refund floor making the retaken refund a no-op; a cause past 48 h lapses in the judge, and a record that
+  can't be read is left out of `RatchetSessions.pendingRefunds`, never armed; a peer outside the keep set has its cause
+  cleared with no refund (as a run's judge settles it), and a blocked peer receives nothing held (`InboundPipelineTest`'s
+  floor's-end cases). The debt persists as a `spool_copies` row under
+  `RoomSpoolCopyLedger.DEBT_KEY`, no new column
+  (`SpoolCopiesTest`'s floor-debt cases, `RoomSpoolCopyLedgerTest`, `ResealCopyCountLabTest`). A count
+  ends 48 h after its newest counted copy's start (`ScopeCopyCount.startOf`), and at once when its end lies further ahead of this phone's clock than
+  48 h plus `MAX_FUTURE_SKEW_MS` (revision 164, a clock stepped back; `SpoolCopies.ENTRY_LIFE_BOUND_MS`); a copy's life starts
+  at its `sentAt` while that lies at most `MAX_FUTURE_SKEW_MS` ahead, and at now past that (`ScopeCopyCount.startOf`), so a
+  frame inside the skew stays counted as long as it is pushable, and one sealed before a step back and pushed again after it
+  starts one fresh count per step, never one per derivation. A refund's floor ends 6 h after its stamp or once the stamp lies more than
+  `MAX_FUTURE_SKEW_MS` ahead (`SpoolCopies.floorEnded`), one test for a new refund and an owed place alike. Two copies spend
+  no place, only a push: a declaration into its armed restore anchor (revision 155) and any copy into the pair scope, an
+  attachment's too (revision 166, `ScopeCopyCount.pairCopy`): a pair has one pair scope, so churn can't multiply it, and it is
+  the one scope a reinstalled peer with no live session reads. The count is bounded per peer (an eighth of the whole, the largest
+  bucket evicted first, ADR 2026-10.7mqm's shape), so one contact's flood can't evict another's counts. A frame one scope
+  delivered with a final outcome this round is held for the round's later scopes (revision 101). The seal cache keeps blob ids only (revision 109). The unit's
+  rank reads `ThreadActivity`: our own newest `sentAt`, or the peer's newest `arrivedAt` in an accepted thread, never a
+  peer stamp. A unit move alone (`unitMoves`) re-ranks only a peer already in the table, in place, and never re-derives it;
+  the dgj2 anchor watcher filters the same way. Regression: `SpoolCopiesTest`, `ThreadActivityTest`, `ScopeSyncTest`'s session-set cases,
+  `ScopeFramesTest.aSetScopeRefillsOurFlaggedInitsAheadOfTheResetGate`, `StrangerBacklogLabTest`'s set-peer case.
+- **When touching which scopes a spool is asked to subscribe and how fast — `SubscriptionPlan` / `RosterPeer` /
+  `rosterTie`, `SubPacer`, `ScopeSync`'s `subscribe` / `sendSub` / `scheduleSubPass` / `rateHeldUntil` / `park` /
+  `survivable` / `standing` seam, `PlanPeers`, `SpoolConnection`'s `onSubRecordRefused`, `RosterKey` / the
+  `spool_roster_key` table, or `MeshManager.planPeers`:** READ the session-set contract's §11
+  (`knit-pair/orders/session-set/contract.md`, revisions 104, 108, 110, 111, 115, 117, 119, 121, 124, 125, 128 and 132 to
+  135) and spec C-9.1-5. A spool keeps no per-connection count of subscriptions: `maxScopes` bounds one `sub` record, so
+  the client measures no room. The plan is the ranking: commons; the units tier, every peer accepted, verified or written
+  to on its own DM thread (read from the acceptance check itself), unit member by member (all anchors by activity, then
+  all second members; a restore's carried anchor leads its peer's unit); groups; the roster tier, peers whose one
+  acceptance is an accepted group's roster, ranked by their groups' activity, ties by an HMAC of the node id under a local
+  key (a key that can't be read keeps the table as it was), at most 32, room given in rounds (each voucher's share names
+  its top untaken peer, the named taken in rank until full); pair scopes; then the rest. A peer that passes neither tier
+  has no DM scope in the plan; a pair-only peer keeps its pair scope. Scope id breaks the last ties, and the order stays
+  by activity (revision 135). Records go out paced to the reference daemon's bucket (200 tokens at 50/s,
+  one per record and one per entry after the first, at most 7 records in 10 s); every `rate` drains the estimate, only a
+  whole record refused halves it, and a clean pass doubles it back. A `sub` entry refused `rate` is held for its `retryMs`
+  (5–60 s, 5 s when absent) while the scopes ahead of it stand; a `sub` or push refused `quota` or `pow` parks the scope
+  (C-9.1-5), its pushes included. A whole record refused (its `q`, or for a `rate` none: the daemon's bucket refuses
+  before decoding) un-marks every scope of each unanswered record; a code the client doesn't know parks them at the
+  floor. A pending refund lapses, spending nothing, past 48 h, ahead of the clock past the skew, or once its loss's
+  session is gone (revision 133, `SpoolCopies.lapsed`). The standing's inputs are `watchContactAcceptance`'s
+  (`AcceptanceInputs`: accepted and verified peers, `blocked`, groups not left, their senders, our first write), and each
+  move of them wakes the table (`onScopeTableChanged`), not only the 60 s round; so does a DM we write to a peer the
+  standing doesn't admit yet and whose DM scope the table holds (`ScopeSync.onDmAuthored`, the authored set being no
+  input of the watcher's). A derivation whose admitted scope set gains a member wakes every worker for a `sub` pass even
+  with the table unchanged; a reorder alone (a roster peer's group activity) wakes nobody. Regression: `SubscriptionPlanTest`,
+  `SubPacerTest`, `ScopeSyncTest`'s pacing, hold and park cases (`FakeSpool.RecordLimits` strikes like knit-spool),
+  `RosterTierLabTest` (its converge bounded under the round).
 - **When touching `ScopeSync.reconcile`, `Worker.stop`, or the worker coroutine that hands a pull to `deliver`:**
   READ ADR 2026-10.f82h. A reconcile that drops a relay cancels its worker mid-delivery as a matter of course; the
   delivery survives only because `MeshRouter.handleInbound` finishes what it admitted under `NonCancellable`. Don't
   move a delivery off that door, and don't bound it with a timeout that fires before custody, commit and receipt
   (`SpoolWorkerStopLabTest`).
+- **When touching how fast pushes go — `PushPacer` / `paced`, `SpoolConnection.push` / `aput`'s pacing, `ScopeSync`'s
+  `pushMissing` / `pushOne` / `PushOutcome` / `putOrRetry` / `ChunkPut.RATED`, or `FakeSpool.RecordLimits`' push bucket:**
+  READ spec S-6.4-4 and knit-spool's `SpoolServer` push bucket (`SPOOL_RATE_PUSHES`: 10 a second, burst 4×, per
+  connection, `push` and `aput` together; a refusal strikes the record window, 8 in 10 s close). Every `push` and
+  `aput` on a connection, the round's, the direct pushes and the group leave's, waits on that connection's `PushPacer`
+  (full on each connection, refilled on the plane's monotonic `pace`, drained by any `rate`), so a drain no longer
+  strikes on every second push past the burst. A `rate` still waits out its hint (`coerceIn(0, MAX_RATE_WAIT_MS)`),
+  then retries the refused blob or chunk once; a second `rate` ends the round (or that attachment). The group leave's
+  push keeps its bound and stays detached; one a parked scope kept out goes again when the park ends (`pushLeave`, at
+  most three tries). Each relay worker also keeps an `UploadMemo`, a `ChunkMemo` and `StampDemands`: an attachment the
+  relay drops alone, under its quota, goes again only after its hour, while a whole scope read as shed gets its uploads
+  again at once. A blob sent twice inside the hour waits the hour out, whatever the relay asks next; the memo lives in
+  memory, so after a shed that happens only when the stamp held is refused because the relay's UTC day rolled, or when
+  we never held a stamp for that scope (another member created it); never after a restart. Regression: `PushPacerTest`,
+  `UploadMemoTest`, `ChunkMemoTest`, `StampDemandsTest`, `ScopeSyncTest`'s paced 400-frame and cross-scope drains (at
+  most one strike, no close).
+- **When touching `ScopeSync`'s stamp mining (`stampFor`, `StampMiner`, `mineStamp`):** a search that runs its whole budget
+  and finds nothing is remembered per (scope, UTC day) at its bits, in memory and shared by every relay's worker
+  (`ExhaustedSearches`): an ask at those bits or more that day doesn't mine; fewer bits does. A search stopped by
+  `alive` records nothing. A stamp found is remembered the same way, with the bits its hash actually meets
+  (`FoundStamps`): an ask at those bits or fewer that day takes it without mining, so dropping a refused stamp costs no
+  search unless the relay raised its bits. Regression: `ExhaustedSearchesTest`, `FoundStampsTest`, `ScopeSyncTest`'s
+  search cases.
+- **When touching `MeshController.leaveGroup`, `MeshManager.sendGroupLeave`, `ScopeSync.pushGroupLeave` /
+  `firstWithin`, `SpoolPow.stamp`'s `alive`, or what leaving a group purges:** a leave purges the group's root
+  (`GroupRepository.leave`), so the next derivation drops the only scope our `groupleave` may ride
+  (`ScopeFrames.eligibleForGroup`), and an acceptance move re-derives at once. Before the tombstone the leave is pushed
+  into the group's scope on every connected spool, each push launched on the plane's own session (off the caller's
+  thread, one push's throw ending no other); the caller waits at most `GROUP_LEAVE_PUSH_MS` (5 s) for the first to land
+  and never cancels the rest, so a push queued behind a round or mining a stamp lands later (`Worker.leavePush` /
+  `LeavePush` pins the scope's subscription, its demanded stamp and the stamp itself until the push's job ends, since a
+  derivation forgets a dropped scope's, `forgetScopesNotIn`; a session already cancelled takes no pin). Mining happens there, never on the caller, and stops with its worker or the
+  session (`SpoolPow.stamp` asks `alive` every `ALIVE_EVERY` attempts). The custodied copy still goes by radio. A spool not
+  connected may never get it from us. `MeshController.leaveGroup` is the one entry point (the group screen, the lab, the
+  debug bridge), runs whole under `NonCancellable` on the session's dispatcher; the screen's draft and mute clears share
+  its `NonCancellable` section. Regression: `ScopeSyncTest`'s group-leave cases (slow relay, a stamp-demanding relay), `GroupLeaveLabTest`
+  (cancelled mid-leave; queued behind a busy round), `LeavePushTest`, `GroupDetailsViewModelTest`, `SpoolPowTest`, and
+  `InternetPlaneLabTest.twoIslandsShareAGroupThroughOneRelayAndADepartureRotatesTheScope` under chaos.
 - **When touching the heal round's anchor — `ScopeSync.reanchor`, `reconcileListing`, `handleDigest`, `spoolDigests` /
   `spoolCounts`:** READ ADR 2026-09.wa79 and its 2026-11-14 amendment (#322; `SpoolAnchorLabTest`). The pump writes
   the anchor off the `round` mutex, so a round's re-anchor is a compare-and-set against the anchor it listed against:

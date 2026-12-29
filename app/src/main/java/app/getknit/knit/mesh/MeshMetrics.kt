@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh
 
+import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -138,6 +139,13 @@ enum class DropReason {
      * never reset-triggering — a stranger's frames buy no reset and send nothing unprompted.
      */
     RATCHET_CLASSICAL_REFUSED,
+
+    /**
+     * Always 0: relay-reroot's rule 1 (a stale `CTL_PQ_ROOT` re-root refused) is deleted with the re-root it judged (the
+     * session-set contract §9, revision 186: every ctl 14 rode a v4 init, which enters the set, so no FSR §7 engine meets
+     * one). Nothing counts it; the entry stays so `metricsJson`'s `dropsByReason` keys don't move. Not reset-triggering.
+     */
+    RATCHET_STALE_RE_ROOT,
 
     /** A group frame CLAIMING US whose roster failed vetting (unverifiable founding set, smuggled
      *  member, non-founding sender, oversized roster) — see `InboundPipeline.vetRoster`. Frames for
@@ -483,6 +491,13 @@ enum class DropReason {
 
     /** A `pqkeys` frame whose `idk.sig` does not verify over the signed bytes rebuilt from the pinned bundle (step 8). */
     PQKEYS_IDK_SIG_INVALID,
+
+    /**
+     * A frame `blocked_frames` names (`BlockedFrames`, the session-set contract §4, revision 180): what a block hides
+     * stays hidden. Counted on each
+     * copy. Never reset-triggering: decided on the record alone, before any open could say anything about the session.
+     */
+    BLOCK_RECORDED,
 }
 
 /**
@@ -784,14 +799,19 @@ class MeshMetrics {
     private val introsAnswered = AtomicLong()
     private val introAnswersHeld = AtomicLong()
     private val acceptancePasses = AtomicLong()
+    private val heldRootPasses = AtomicLong()
+    private val rosterPasses = AtomicLong()
     private val contactRequestsRaised = AtomicLong()
     private val ratchetSwappedBack = AtomicLong()
     private val pqRoots = AtomicLong()
     private val pqKeysPinned = AtomicLong()
     private val pqPinRefused = AtomicLong()
     private val pqDowngradeRefused = AtomicLong()
-    private val pqDowngradeResetDeclined = AtomicLong()
-    private val pqGroupOnlyResetRefunded = AtomicLong()
+    private val dmSessionsAdded = AtomicLong()
+    private val dmSessionsDropped = AtomicLong()
+    private val dmLossesDeclared = AtomicLong()
+    private val dmLossesHeard = AtomicLong()
+    private val setEffectsDropped = AtomicLong()
     private val presenceKeysSent = AtomicLong()
     private val presenceKeysStored = AtomicLong()
     private val presenceKeysReplaced = AtomicLong()
@@ -952,6 +972,10 @@ class MeshMetrics {
     private val spoolAttachProved = AtomicLong()
     private val spoolAttachRefused = AtomicLong()
     private val spoolAttachLocked = AtomicLong()
+    private val spoolCopyCapped = AtomicLong()
+    private val spoolResealHeldBack = AtomicLong()
+    private val spoolResealStartPasses = AtomicLong()
+    private val spoolHeldBackFull = AtomicLong()
     private val loraSent = AtomicLong()
     private val loraFragSent = AtomicLong()
     private val loraTranscoded = AtomicLong()
@@ -1113,6 +1137,22 @@ class MeshMetrics {
         acceptancePasses.incrementAndGet()
     }
 
+    /**
+     * One root move's flush of what is held toward its peer (`MeshManager.watchReads`' `flushHeldReactions`) ran to its
+     * end: what a scenario awaits so a hold it makes next is not taken by a flush of an earlier move (revision 177).
+     */
+    fun onHeldRootPass() {
+        heldRootPasses.incrementAndGet()
+    }
+
+    /**
+     * One read of the group rosters (`MeshManager.watchGroupRosters`) was handled, the first included: what a scenario
+     * awaits before it edits a roster, so the edit is a diff and not the first read (revision 177).
+     */
+    fun onRosterPass() {
+        rosterPasses.incrementAndGet()
+    }
+
     /** A marked intro raised a request to add its sender back, or replaced one under an older init (ADR 2026-11.sc3w). */
     fun onContactRequestRaised() {
         contactRequestsRaised.incrementAndGet()
@@ -1147,20 +1187,18 @@ class MeshMetrics {
     }
 
     /**
-     * A counted downgrade refusal from a peer kept only through a group whose at-once v4 reset the shared hourly budget
-     * declined (the pqxdh contract §8, revision 16): the 3-frame heuristic takes it instead. Android-local.
+     * One of the session set's §12 counters (the knit-pair contract `session-set`, ADR 2026-12.p57z): a DM session added
+     * (the peer's init, or one we started), dropped (age, the cap, a migrated root's expiry), a loss we declared, or a
+     * peer's loss applied. One name on both ports; none logs a key or plaintext.
      */
-    fun onPqDowngradeResetDeclined() {
-        pqDowngradeResetDeclined.incrementAndGet()
-    }
-
-    /**
-     * A group-only peer's threshold-one reset that took a slot of the shared hourly budget and sealed nothing (a qerd
-     * decline, no prekey), so the slot went back (the stage 3 crypto review). Lets the lab tell a refunded slot from one
-     * never taken. Android-local.
-     */
-    fun onPqGroupOnlyResetRefunded() {
-        pqGroupOnlyResetRefunded.incrementAndGet()
+    fun onSessionSet(counter: RatchetSessions.SetCounter) {
+        when (counter) {
+            RatchetSessions.SetCounter.SESSION_ADDED -> dmSessionsAdded.incrementAndGet()
+            RatchetSessions.SetCounter.SESSION_DROPPED -> dmSessionsDropped.incrementAndGet()
+            RatchetSessions.SetCounter.LOSS_DECLARED -> dmLossesDeclared.incrementAndGet()
+            RatchetSessions.SetCounter.LOSS_HEARD -> dmLossesHeard.incrementAndGet()
+            RatchetSessions.SetCounter.SET_EFFECTS_DROPPED -> setEffectsDropped.incrementAndGet()
+        }
     }
 
     /** A `CTL_PRESENCE_KEY` sealed to a linked direct contact and handed to its link (ADR 2026-11.xp6d). */
@@ -2093,6 +2131,42 @@ class MeshMetrics {
         spoolAccounted.incrementAndGet()
     }
 
+    /**
+     * A push into a DM scope the copy count held back (the session-set contract §11): the frame or attachment has spent its
+     * places or pushes on that relay. A few per session change is the count working; climbing every round with no change
+     * in the scope table is a fold that never settles.
+     */
+    fun onSpoolCopyCapped() {
+        spoolCopyCapped.incrementAndGet()
+    }
+
+    /**
+     * A pulled re-seal of a DM whose original we dropped was held back for one later pull, because the router still dedups
+     * its id (spec C-9.6-5). A handful after a post-quantum re-root crossing is the case it exists for; one per pull, round
+     * after round, would mean the retry never comes due.
+     */
+    fun onSpoolResealHeldBack() {
+        spoolResealHeldBack.incrementAndGet()
+    }
+
+    /**
+     * A mesh start ran the held re-seals' start pass (`MeshManager.resealMarkedAtStart`, spec C-4.4-19), whether it found
+     * marks or not: once per start. The pass re-seals only at a process's first start, so every later start counts an empty
+     * one; a scenario awaits it to know the pass ran before it reads the marks.
+     */
+    fun onSpoolResealStartPass() {
+        spoolResealStartPasses.incrementAndGet()
+    }
+
+    /**
+     * A pulled copy C-9.6-5 would hold back was accounted at once because its scope's held-back set was full: the set
+     * evicts nothing, so a contact that floods it costs only these. Above zero means a scope met more such copies at once
+     * than any re-seal pass makes.
+     */
+    fun onSpoolHeldBackFull() {
+        spoolHeldBackFull.incrementAndGet()
+    }
+
     /** A spool answered `err`, or refused a scope at SUB. */
     fun onSpoolError() {
         spoolErrors.incrementAndGet()
@@ -2455,6 +2529,41 @@ class MeshMetrics {
         loraStaleAtSendByReason.getOrPut(reason) { AtomicLong() }.incrementAndGet()
     }
 
+    // The router's seen-copy queue (the session-set contract §4, revision 66): copies queued, checked by the worker, and
+    // dropped because the queue was full. Kept out of the snapshot (its JVM slots are spent); read by [seenCopyCounts].
+    private val seenCopiesQueued = AtomicLong()
+    private val seenCopiesChecked = AtomicLong()
+    private val seenCopiesDropped = AtomicLong()
+    private val seenCopiesNotSet = AtomicLong()
+
+    /** A copy the router's dedup took went to the seen-copy queue ([queued]) or was dropped there, the queue full. */
+    fun onSeenCopyQueued(queued: Boolean) {
+        seenCopiesQueued.incrementAndGet()
+        if (!queued) seenCopiesDropped.incrementAndGet()
+    }
+
+    /** A DM-form copy the router's dedup took from a sender outside the session set: not one to queue. */
+    fun onSeenCopyNotSet() {
+        seenCopiesNotSet.incrementAndGet()
+    }
+
+    /** The seen-copy worker finished checking one copy. */
+    fun onSeenCopyChecked() {
+        seenCopiesChecked.incrementAndGet()
+    }
+
+    /** The seen-copy queue's counts: offered, checked by the worker, dropped full. */
+    class SeenCopyCounts(
+        val queued: Long,
+        val checked: Long,
+        val dropped: Long,
+        // Copies from a sender outside the set, never queued.
+        val notSet: Long = 0,
+    )
+
+    fun seenCopyCounts(): SeenCopyCounts =
+        SeenCopyCounts(seenCopiesQueued.get(), seenCopiesChecked.get(), seenCopiesDropped.get(), seenCopiesNotSet.get())
+
     /** A DM arrived over the board and its ✓✓ was held for the coalescer instead of sealed at once (ADR 054). */
     fun onLoraTickDeferred() {
         loraTickDeferred.incrementAndGet()
@@ -2583,14 +2692,19 @@ class MeshMetrics {
             introsAnswered = introsAnswered.get(),
             introAnswersHeld = introAnswersHeld.get(),
             acceptancePasses = acceptancePasses.get(),
+            heldRootPasses = heldRootPasses.get(),
+            rosterPasses = rosterPasses.get(),
             contactRequestsRaised = contactRequestsRaised.get(),
             ratchetSwappedBack = ratchetSwappedBack.get(),
             pqRoots = pqRoots.get(),
             pqKeysPinned = pqKeysPinned.get(),
             pqPinRefused = pqPinRefused.get(),
             pqDowngradeRefused = pqDowngradeRefused.get(),
-            pqDowngradeResetDeclined = pqDowngradeResetDeclined.get(),
-            pqGroupOnlyResetRefunded = pqGroupOnlyResetRefunded.get(),
+            dmSessionsAdded = dmSessionsAdded.get(),
+            dmSessionsDropped = dmSessionsDropped.get(),
+            dmLossesDeclared = dmLossesDeclared.get(),
+            dmLossesHeard = dmLossesHeard.get(),
+            setEffectsDropped = setEffectsDropped.get(),
             presenceKeysSent = presenceKeysSent.get(),
             presenceKeysStored = presenceKeysStored.get(),
             presenceKeysReplaced = presenceKeysReplaced.get(),
@@ -2793,6 +2907,10 @@ class MeshMetrics {
             spoolAttachProved = spoolAttachProved.get(),
             spoolAttachRefused = spoolAttachRefused.get(),
             spoolAttachLocked = spoolAttachLocked.get(),
+            spoolCopyCapped = spoolCopyCapped.get(),
+            spoolResealHeldBack = spoolResealHeldBack.get(),
+            spoolResealStartPasses = spoolResealStartPasses.get(),
+            spoolHeldBackFull = spoolHeldBackFull.get(),
         )
 
     /** The [Snapshot.Lora] counters alone, read now. */
@@ -2946,6 +3064,9 @@ class MeshMetrics {
             val introAnswersHeld: Long = 0,
             // The acceptance watcher's passes, the first snapshot's included (ADR 2026-12.ajfq): a test's ordering signal.
             val acceptancePasses: Long = 0,
+            // Revision 177: root moves' held flushes and roster reads handled, the tests' ordering signals.
+            val heldRootPasses: Long = 0,
+            val rosterPasses: Long = 0,
             val contactRequestsRaised: Long = 0,
             // ADR 2026-10.4mjm: a race loser moved back onto its own init, which the peer had answered.
             val ratchetSwappedBack: Long = 0,
@@ -2955,9 +3076,18 @@ class MeshMetrics {
             val pqKeysPinned: Long = 0,
             val pqPinRefused: Long = 0,
             val pqDowngradeRefused: Long = 0,
-            // Revision 16: threshold-one resets a group-only peer's budget declined.
+            // The session set's §12 (ADR 2026-12.p57z): DM sessions added and dropped, losses declared here and heard.
+            val dmSessionsAdded: Long = 0,
+            val dmSessionsDropped: Long = 0,
+            val dmLossesDeclared: Long = 0,
+            val dmLossesHeard: Long = 0,
+            /** A seal's session-set effects the buffer was full for (contract §8, revision 143): the 60 s pass ran them. */
+            val setEffectsDropped: Long = 0,
+            // Always 0 (the session-set contract's revisions 186 and 187): pqxdh revision 16's declined at-once reset and the
+            // stage 3 review's refunded budget slot, whose arms went with §9. The group-only budget is drawn at a lock
+            // declaration's mint now (revisions 189 and 190), and its refusal counts nothing new. Kept so a reader's keys
+            // don't move, as `RATCHET_CLASSICAL_REFUSED` is.
             val pqDowngradeResetDeclined: Long = 0,
-            // The stage 3 crypto review: a group-only reset's budget slot handed back because it sealed nothing.
             val pqGroupOnlyResetRefunded: Long = 0,
             // ADR 2026-11.xp6d: presence keys sent and stored, eras replaced, our own rotations, a restored generation
             // clamped, and a restore's resets sent over a link.
@@ -3196,6 +3326,10 @@ class MeshMetrics {
             val spoolAttachProved: Long = 0,
             val spoolAttachRefused: Long = 0,
             val spoolAttachLocked: Long = 0,
+            val spoolCopyCapped: Long = 0,
+            val spoolResealHeldBack: Long = 0,
+            val spoolResealStartPasses: Long = 0,
+            val spoolHeldBackFull: Long = 0,
         )
 
         /** The LoRa plane. */

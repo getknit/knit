@@ -9,7 +9,8 @@ topics: [custody, convergence, moderation, privacy]
 # ADR 2026-09.bts9 — The block list never enters custody: a blocker carries a blocked sender's frames like every other node
 
 Status: Accepted (2026-09-14). Amends ADR 010 (the block list also leaves `canCarry` and `KeyExchange.want`,
-and a message sent during a block stays unseen after the unblock). GitLab work item #45.
+and what a block hides stays hidden).
+GitLab work item #45.
 
 **What was observed.** The mesh-in-a-box lab, 2026-09-14, first run of
 `BlockAndRequestLabTest.aBlockedSendersRoomPostIsStillAckedAndBlockingStaysInvisible`: Bob blocks Alice, Alice
@@ -50,15 +51,13 @@ everyone else — still hash differently; the band only hides *which* frames dif
 documenting the churn as accepted, would have cost every phone that blocks an active room poster its NAN
 cue plane for the life of the block.
 
-The corollary, decided with it: **a message sent while its sender was blocked stays unseen after an
-unblock.** Before this change such a DM trickled in by accident — dropped on the delivery path but marked
-seen by the router, then re-served by a peer once the ten-minute seen window lapsed, if a peer still held
-it. Now the blocker holds it in custody himself (an addressed DM is self-custodied so the digests converge,
-`InboundPipeline.onDeliver`), so nobody re-serves it and there is no replay from own custody on unblock.
-That is what the confirm sheet already says ("You won't receive messages from them") and what every other
-messenger does. The replay-on-unblock alternative (feed own custodied frames from that sender through
-`onDeliver`, the `PendingInbound.release` shape) was rejected as new machinery — ordering, group seeds that
-died at the blocked gate, a late ✓✓ — for a behaviour nobody had asked for.
+The corollary, decided with it:
+**what a block hides stays hidden.**
+Its recipient holds an addressed DM in custody itself, as its carriers do, so the digests converge (`InboundPipeline.onDeliver`). That is what the
+confirm sheet already says ("You won't receive messages from them") and what every other messenger does. The
+alternative, a replay of own custodied frames through `onDeliver` (the `PendingInbound.release` shape), was
+rejected as new machinery for a behaviour nobody had asked for. The 2026-12-18 amendment below keeps the rule with
+`blocked_frames`.
 
 **What it costs.** A blocker spends custody on the blocked sender's frames, bounded by the frame-global
 quotas every node applies alike (`ForwardRepository.DEFAULT_MAX_PER_SENDER = 200`, the group, broadcast and
@@ -70,3 +69,19 @@ version — reopens this exact class; a local decision is a *delivery* gate (`do
 `rules/mesh.md` now says so. Kept true by `BlockAndRequestLabTest` (un-ignored; Bob rides the custody oracle
 as a carrier), `TimeLabTest.aDmReceivedWhileBlockedStaysUnseenAfterTheUnblock`, and
 `InboundPipelineTest.canCarryStillCarriesABlockedSender`.
+
+## Amendment 2026-12-18 — what a block hides stays hidden (the session-set contract §4, revision 180)
+
+Draft. The corollary above stands:
+what a block hides stays hidden.
+
+**Decision:** `blocked_frames` (`BlockedFrameEntity`, `mesh/BlockedFrames`, `InboundPipeline.heldByBlockRecord`) keeps
+the rule above (the details: the session-set contract §4, revision 180), read on the delivery path alone: custody still
+carries, digests and serves every frame for others, so the rule above stands. It fails closed
+(`MessageRepository.writePendingBlocked`; `SettingsStore.unblock` answers false when its `beforeUnblock` throws). It
+keeps 2,048 entries per bucket and 16,384 in all (`BLOCKED_KEPT_PER_ENTRY`, `BLOCKED_KEPT_TOTAL`), is carried in a
+backup (`BackupTables.CARRIED`) and kept through a contact's removal; a wipe of the database clears it.
+
+Kept true by `BlockHidesLabTest`, `BlockedFrameRecordTest`, `BlockedFramesLoadTest`, `InboundPipelineTest`'s
+`blocked_frames` cases, `SettingsStoreTest`'s `beforeUnblock` and `blockedSince` cases and `KnitDatabaseMigrationTest`'s
+47 → 48 `blocked_frames` case.

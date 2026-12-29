@@ -71,6 +71,34 @@ class EditLabTest {
             listOf(bob, carol).forEach { assertEquals(it.name, "bring drinks and snacks", it.messages.find(post)?.body) }
         }
 
+    /**
+     * A DM edit between a set pair (both nodes post-quantum): the set seal draws its own stamp (revision 147), and the edit
+     * frame must carry that stamp, or the receiver's AAD, built from the envelope's `sentAt`, fails and the edit is lost.
+     * Bob shows the edited words, Alice's edit is acked, and nothing failed its AEAD.
+     */
+    @Test
+    fun aDmEditBetweenASetPairOpensAndIsAcked() =
+        runBlocking {
+            val alice = lab.pqNode("alice").apply { setDisplayName("Alice") }
+            val bob = lab.pqNode("bob").apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            lab.befriend(alice, bob)
+            lab.awaitPinned(bob, alice, alice.publishedVersion())
+            lab.awaitPinned(alice, bob, bob.publishedVersion())
+            assertTrue(alice.sendDm(bob, "see you at 6"))
+            assertTrue(bob.sendDm(alice, "ok"))
+            val dm = alice.ownMessageId(alice.dmWith(bob), "see you at 6")
+            lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+            assertTrue("a set pair", alice.sessionSetWith(bob) != null && bob.sessionSetWith(alice) != null)
+
+            assertEquals(EditOutcome.Sent, alice.edit(dm, "see you at 7"))
+            lab.assertConverged(listOf(alice, bob), atLeast = 2) { it.dmWith(if (it === alice) bob else alice) }
+            assertEquals("see you at 7", bob.messages.find(dm)?.body)
+            assertTrue("the edit acked", lab.tryAwait(1) { if (alice.messages.find(dm)?.editAcked == true) 1 else 0 })
+            assertEquals("no edit failed its AEAD", 0L, bob.drops(DropReason.RATCHET_AEAD_FAIL))
+        }
+
     /** An edit that overtakes its message is held and folds in when the message lands: the reader never sees the typo. */
     @Test
     fun anEditThatOvertakesItsMessageFoldsIn() =

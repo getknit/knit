@@ -7,11 +7,13 @@ import androidx.sqlite.execSQL
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import java.io.File
 
@@ -37,7 +39,17 @@ import java.io.File
 class KnitDatabaseMigrationTest {
     private val dbFile = File.createTempFile("knit-migration", ".db").apply { delete() } // path must be free
 
-    @get:Rule
+    // The database and its side files go once the test ends, failed or not: left behind, they had gathered in /tmp by
+    // the thousand. The outer rule, so the helper has closed what it opened first.
+    @get:Rule(order = 0)
+    val deleteDbFiles =
+        object : ExternalResource() {
+            override fun after() {
+                listOf("", "-wal", "-shm", "-journal", ".lck").forEach { File(dbFile.path + it).delete() }
+            }
+        }
+
+    @get:Rule(order = 1)
     val helper =
         MigrationTestHelper(
             instrumentation = InstrumentationRegistry.getInstrumentation(),
@@ -1700,12 +1712,316 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    @Test
+    fun `migrate 47 to 48 keeps every receive row under the any-key fingerprint and adds the empty session set`() =
+        runTest {
+            helper.createDatabase(47).use { c -> seedRatchetRows(c, v42 = true) }
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c -> assertSessionSetArrival(c) }
+        }
+
+    /** An earlier released schema (v2.14.0-alpha.1 shipped v41) through every migration since, to v48. */
+    @Test
+    fun `migrate 41 to 48 keeps every receive row under the any-key fingerprint and adds the empty session set`() =
+        runTest {
+            helper.createDatabase(41).use { c -> seedRatchetRows(c, v42 = false) }
+            helper
+                .runMigrationsAndValidate(
+                    48,
+                    listOf(
+                        KnitMigrations.MIGRATION_41_42,
+                        KnitMigrations.MIGRATION_42_43,
+                        KnitMigrations.MIGRATION_43_44,
+                        KnitMigrations.MIGRATION_44_45,
+                        KnitMigrations.MIGRATION_45_46,
+                        KnitMigrations.MIGRATION_46_47,
+                        KnitMigrations.MIGRATION_47_48,
+                    ),
+                ).use { c -> assertSessionSetArrival(c) }
+        }
+
+    /**
+     * The session-set contract §6 (revision 81) and §4 (revision 80), folded into the same v48: every message's latest-copy
+     * stamp is its `sentAt` (it had one copy, its own), and the deleted record arrives empty and takes rows of its writers'
+     * shape, keyed by (sender, id).
+     */
+    @Test
+    fun `migrate 47 to 48 takes each message's frame stamp from its sentAt and adds an empty deleted record`() =
+        runTest {
+            helper.createDatabase(47).use { c ->
+                c.execSQL(
+                    "INSERT INTO messages (id, senderId, conversationId, body, sentAt, received, receivedVia, mentions, " +
+                        "replyToHasAttachment, moderation, pendingKey, kind, originViaMqtt, originSigned, attachmentAnimated, " +
+                        "attachmentSticker, replyCheck, replyToFlagged, attachmentFetchApproved, videoPosterFlagged, " +
+                        "translationFlagged, translationGuessed, sealedConfirmed, editSeq, editAcked, editSent) " +
+                        "VALUES ('m1', 'alice', 'alice', 'hi', 1234, 0, 0, '[]', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+                )
+            }
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c ->
+                c.prepare("SELECT sentAt, frameSentAt FROM messages WHERE id = 'm1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(1234L, s.getLong(0))
+                    assertEquals("its one copy's stamp", 1234L, s.getLong(1))
+                }
+                c.prepare("SELECT COUNT(*) FROM deleted_dms").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("no build before this kept one", 0L, s.getLong(0))
+                }
+                // Ids and the delete's time alone: nothing records when a deleted message was written.
+                c.prepare("SELECT name FROM pragma_table_info('deleted_dms') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("peerId", "messageId", "deletedAt"), columns)
+                }
+                c.execSQL("INSERT INTO deleted_dms (peerId, messageId, deletedAt) VALUES ('alice', 'm1', 9)")
+                // The same id from another sender is another entry: the key is (sender, id).
+                c.execSQL("INSERT INTO deleted_dms (peerId, messageId, deletedAt) VALUES ('bob', 'm1', 9)")
+                c.prepare("SELECT COUNT(*) FROM deleted_dms WHERE messageId = 'm1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(2L, s.getLong(0))
+                }
+            }
+        }
+
+    /**
+     * The session-set contract §6 (revisions 86 to 91), folded into the same v48: the quota hold's ledger, a tag and a stamp
+     * with no peer, and its waits, in queue order by their sequence, both arriving empty.
+     */
+    @Test
+    fun `migrate 47 to 48 adds the quota hold's empty tables`() =
+        runTest {
+            helper.createDatabase(47).close()
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c ->
+                // The quota hold's ledger (revisions 86 and 87): created empty, a tag and a stamp, no peer.
+                c.prepare("SELECT name FROM pragma_table_info('resent_copies') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("tag", "stampedAt"), columns)
+                }
+                c.prepare("SELECT COUNT(*) FROM resent_copies").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(0L, s.getLong(0))
+                }
+                // The hold's waits (revision 91): created empty, in queue order by their sequence.
+                c.prepare("SELECT name FROM pragma_table_info('resend_waits') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("seq", "peerId", "kind", "ids", "heldAt"), columns)
+                }
+                c.execSQL("INSERT INTO resend_waits (peerId, kind, ids, heldAt) VALUES ('alice', 0, 'm1,m2', 9)")
+                c.execSQL("INSERT INTO resend_waits (peerId, kind, ids, heldAt) VALUES ('bob', 1, 'm3', 9)")
+                c.prepare("SELECT peerId FROM resend_waits ORDER BY seq").use { s ->
+                    val order = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("alice", "bob"), order)
+                }
+                // Its pending second passes (revision 95), empty on arrival.
+                c.prepare("SELECT name FROM pragma_table_info('resend_passes') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("seq", "peerId", "dueAt", "ids", "unsealed"), columns)
+                }
+                c.prepare("SELECT COUNT(*) FROM resend_passes").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(0L, s.getLong(0))
+                }
+            }
+        }
+
+    /**
+     * The session-set contract §11 (revisions 112 to 120), folded into the same v48: the spool plane's copy count per relay
+     * and its refund floor per peer, both arriving empty.
+     */
+    @Test
+    fun `migrate 47 to 48 adds the copy count's empty tables`() =
+        runTest {
+            helper.createDatabase(47).close()
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c ->
+                c.prepare("SELECT name FROM pragma_table_info('spool_copies') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("spoolKey", "countKey", "peerId", "places", "taken", "pushes", "bonus", "expiresAt"), columns)
+                }
+                c.prepare("SELECT name FROM pragma_table_info('spool_copy_refunds') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("peerId", "refundedAt", "owedTag"), columns)
+                }
+                c.prepare("SELECT name FROM pragma_table_info('spool_roster_key') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("id", "key"), columns)
+                }
+                listOf("spool_copies", "spool_copy_refunds", "spool_roster_key").forEach { table ->
+                    c.prepare("SELECT COUNT(*) FROM $table").use { s ->
+                        assertTrue(s.step())
+                        assertEquals(0L, s.getLong(0))
+                    }
+                }
+            }
+        }
+
+    /**
+     * The session-set contract §4 (revision 180), folded into the same v48: `blocked_frames`, arriving empty, keyed by
+     * sender and id together.
+     */
+    @Test
+    fun `migrate 47 to 48 adds an empty blocked_frames`() =
+        runTest {
+            helper.createDatabase(47).close()
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c ->
+                c.prepare("SELECT name FROM pragma_table_info('blocked_frames') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("peerId", "frameId", "bucket", "kind", "seq"), columns)
+                }
+                c.prepare("SELECT COUNT(*) FROM blocked_frames").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(0L, s.getLong(0))
+                }
+                c.execSQL("INSERT INTO blocked_frames (peerId, frameId, bucket, kind, seq) VALUES ('alice', 'f1', 'alice', 0, 1)")
+                // Another sender under the same id is its own entry.
+                c.execSQL("INSERT INTO blocked_frames (peerId, frameId, bucket, kind, seq) VALUES ('bob', 'f1', 'bob', 0, 2)")
+                c.prepare("SELECT COUNT(*) FROM blocked_frames WHERE frameId = 'f1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(2L, s.getLong(0))
+                }
+            }
+        }
+
+    /**
+     * The session-set contract §8 (revision 177), folded into the same v48: the held DM ✓✓, arriving empty, keyed by author
+     * and id together, each with its two marks and the time it was held.
+     */
+    @Test
+    fun `migrate 47 to 48 adds an empty held receipts table`() =
+        runTest {
+            helper.createDatabase(47).close()
+            helper.runMigrationsAndValidate(48, listOf(KnitMigrations.MIGRATION_47_48)).use { c ->
+                c.prepare("SELECT name FROM pragma_table_info('held_receipts') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(listOf("peerId", "messageId", "firstDelivery", "onFault", "heldAt"), columns)
+                }
+                c.prepare("SELECT COUNT(*) FROM held_receipts").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(0L, s.getLong(0))
+                }
+                c.execSQL(
+                    "INSERT INTO held_receipts (peerId, messageId, firstDelivery, onFault, heldAt) VALUES ('alice', 'm1', 1, 0, 1)",
+                )
+                // Another author under the same id is its own entry.
+                c.execSQL(
+                    "INSERT INTO held_receipts (peerId, messageId, firstDelivery, onFault, heldAt) VALUES ('bob', 'm1', 0, 1, 2)",
+                )
+                c.prepare("SELECT COUNT(*) FROM held_receipts WHERE messageId = 'm1'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals(2L, s.getLong(0))
+                }
+            }
+        }
+
+    /** A classical session ([v42]: with the post-quantum columns), its local epoch, a receive chain and a skipped key. */
+    private fun seedRatchetRows(
+        c: SQLiteConnection,
+        v42: Boolean,
+    ) {
+        val pqColumns = if (v42) ", rootIsPq, prevRootIsPq, lastUnreadableResetAt" else ""
+        val pqValues = if (v42) ",0,0,4242" else ""
+        c.execSQL(
+            "INSERT INTO ratchet_sessions (peerId, confirmed, weAreInitiator, root, prevRoot, prevRootWeAreInitiator, " +
+                "prevRootExpiresAt, establishedAt, initEphPub, initPkid, peerInitEphPub, peerBasePub, peerBaseEpoch, " +
+                "sendEpoch, sendEpochPub, sendChainKey, sendCount, sendEpochStartedAt, sendEpochBaseEpoch, sendEpochExport, " +
+                "highestPeAcked, lastResetSentAt, updatedAt$pqColumns) " +
+                "VALUES ('peer-1',1,0,x'01',NULL,0,0,100,NULL,1,x'03',x'06',2,2,NULL,NULL,0,0,0,NULL,0,4242,7$pqValues)",
+        )
+        c.execSQL("INSERT INTO ratchet_local_epochs (peerId, epoch, priv, pub, createdAt) VALUES ('peer-1', 2, x'0a', x'0b', 50)")
+        c.execSQL(
+            "INSERT INTO ratchet_recv_epochs (peerId, epoch, rootTag, chainKey, next, lastUsedAt) VALUES ('peer-1', 2, 77, x'0c', 5, 60)",
+        )
+        c.execSQL(
+            "INSERT INTO ratchet_skipped_keys (peerId, epoch, idx, rootTag, msgKey, createdAt) VALUES ('peer-1', 2, 3, 77, x'0d', 61)",
+        )
+    }
+
+    private fun assertSessionSetArrival(c: SQLiteConnection) {
+        // The classical row and its epochs are untouched: a peer enters the set at runtime (contract §10), never here.
+        c.prepare("SELECT peerId, sendEpoch, lastResetSentAt FROM ratchet_sessions").use { s ->
+            assertTrue(s.step())
+            assertEquals("peer-1", s.getText(0))
+            assertEquals(2L, s.getLong(1))
+            assertEquals(4242L, s.getLong(2))
+            assertFalse(s.step())
+        }
+        c.prepare("SELECT createdAt FROM ratchet_local_epochs WHERE peerId = 'peer-1' AND epoch = 2").use { s ->
+            assertTrue(s.step())
+            assertEquals(50L, s.getLong(0))
+        }
+        // §4, revisions 4 and 34: every row survives the rebuild with the empty "any key" sentinel in its key.
+        c.prepare("SELECT next, chainKey, lastUsedAt, ekFingerprint FROM ratchet_recv_epochs WHERE peerId = 'peer-1'").use { s ->
+            assertTrue(s.step())
+            assertEquals(5L, s.getLong(0))
+            assertArrayEquals(byteArrayOf(0x0c), s.getBlob(1))
+            assertEquals(60L, s.getLong(2))
+            assertArrayEquals(ByteArray(0), s.getBlob(3))
+            assertFalse(s.step())
+        }
+        c.prepare("SELECT msgKey, createdAt, ekFingerprint FROM ratchet_skipped_keys WHERE peerId = 'peer-1' AND idx = 3").use { s ->
+            assertTrue(s.step())
+            assertArrayEquals(byteArrayOf(0x0d), s.getBlob(0))
+            assertEquals(61L, s.getLong(1))
+            assertArrayEquals(ByteArray(0), s.getBlob(2))
+        }
+        // Another era's row for the same (epoch, rootTag) now sits beside it instead of conflicting.
+        c.execSQL(
+            "INSERT INTO ratchet_recv_epochs (peerId, epoch, rootTag, chainKey, next, lastUsedAt, ekFingerprint) " +
+                "VALUES ('peer-1', 2, 77, x'0e', 0, 62, x'22')",
+        )
+        c.prepare("SELECT COUNT(*) FROM ratchet_recv_epochs WHERE peerId = 'peer-1' AND epoch = 2 AND rootTag = 77").use { s ->
+            assertTrue(s.step())
+            assertEquals(2L, s.getLong(0))
+        }
+        for (table in listOf("ratchet_set_peers", "ratchet_set_sessions", "ratchet_set_dropped", "ratchet_set_local_epochs")) {
+            c.prepare("SELECT COUNT(*) FROM $table").use { s ->
+                assertTrue(s.step())
+                assertEquals("no build before this kept one", 0L, s.getLong(0))
+            }
+        }
+        // Revision 68 §4: a peer row written without the owed sealed-again ✓✓ ids owes none.
+        c.execSQL(
+            "INSERT INTO ratchet_set_peers (peerId, enteredAt, stateLost, resealDeferred, undecryptable, lockRefusals, " +
+                "lockRefusedIds, lockResealedIds, updatedAt, resealGeneration) VALUES ('peer-1', 1, 0, 0, '[]', '[]', '[]', '[]', 1, 0)",
+        )
+        c.prepare("SELECT reAnswersOwed FROM ratchet_set_peers WHERE peerId = 'peer-1'").use { s ->
+            assertTrue(s.step())
+            assertEquals("[]", s.getText(0))
+        }
+        assertStampMarkColumns(c)
+        // A local epoch of the writer's shape; `SessionSetRepositoryTest` runs the writer's own SQL.
+        c.execSQL(
+            "INSERT INTO ratchet_set_local_epochs (peerId, sessionId, epoch, priv, pub, createdAt, mintSeq, supersededAt) " +
+                "VALUES ('peer-1', x'00112233445566778899aabbccddeeff', 1, x'0a', x'0b', 70, 1, NULL)",
+        )
+        c.prepare("SELECT mintSeq, supersededAt FROM ratchet_set_local_epochs").use { s ->
+            assertTrue(s.step())
+            assertEquals(1L, s.getLong(0))
+            assertTrue(s.isNull(1))
+        }
+    }
+
+    /**
+     * Revision 147 §8 on [c], holding set peer `peer-1`: a row written without the stamp source's mark has none (the first
+     * seal's draw is the clock), and the mark's two columns take what is written.
+     */
+    private fun assertStampMarkColumns(c: SQLiteConnection) {
+        c.prepare("SELECT stampLast, stampLastClock FROM ratchet_set_peers WHERE peerId = 'peer-1'").use { s ->
+            assertTrue(s.step())
+            assertTrue(s.isNull(0))
+            assertTrue(s.isNull(1))
+        }
+        c.execSQL("UPDATE ratchet_set_peers SET stampLast = 81, stampLastClock = 80 WHERE peerId = 'peer-1'")
+        c.prepare("SELECT stampLast, stampLastClock FROM ratchet_set_peers WHERE peerId = 'peer-1'").use { s ->
+            assertTrue(s.step())
+            assertEquals(81L, s.getLong(0))
+            assertEquals(80L, s.getLong(1))
+        }
+    }
+
     private companion object {
         /**
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 47
+        const val CURRENT_VERSION = 48
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

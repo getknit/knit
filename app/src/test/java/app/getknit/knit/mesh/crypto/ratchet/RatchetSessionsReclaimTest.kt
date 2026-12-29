@@ -42,6 +42,9 @@ class RatchetSessionsReclaimTest {
                 .allowMainThreadQueries()
                 .build()
         val reclaims = mutableListOf<String>()
+
+        /** Each commit's newly anchored peer init ([RatchetSessions.OpenedUnder.anchoredInitEph]), in order. */
+        val anchored = mutableListOf<ByteArray?>()
         var sessions = build()
         lateinit var peer: Side
 
@@ -86,7 +89,11 @@ class RatchetSessionsReclaimTest {
             val r = checkNotNull(env.r)
             val outcome = sessions.peekOpen(nodeId, peer.nodeId, peer.ik.pub, r, env.nonce, env.ct, AAD, now, sentAt)
             assertTrue("expected Opened, got $outcome", outcome is OpenOutcome.Opened)
-            assertTrue(sessions.commitOpen(nodeId, peer.nodeId, peer.ik.pub, r, env.nonce, env.ct, AAD, now, sentAt) {})
+            val committed =
+                sessions.commitOpen(nodeId, peer.nodeId, peer.ik.pub, r, env.nonce, env.ct, AAD, now, sentAt) {
+                    anchored += it.anchoredInitEph
+                }
+            assertTrue(committed)
         }
 
         suspend fun session(): RatchetEngine.SessionState = checkNotNull(sessions.sessionFor(peer.nodeId))
@@ -193,6 +200,34 @@ class RatchetSessionsReclaimTest {
             assertTrue("no row of the adopted root", dao.recvEpochs(a.nodeId, checkNotNull(init.r).se).none { it.rootTag == adoptedTag })
             // The key banked under the reclaimed root is still there to open its frame.
             b.open(first, T1 + 7, sentAt = T1 + 1)
+        }
+
+    /**
+     * The relay-reroot contract's rule 4 fires on every new anchor and never on a reclaim: an establish, a replacement and a
+     * lost race each report the init they anchored; the reclaim that undoes the race keeps that anchor and reports none.
+     */
+    @Test
+    fun aReclaimAnchorsNoNewInitWhileTheEstablishTheResetAndTheLostRaceEachDo() =
+        runTest {
+            val (a, b) = pair()
+            val init = a.seal("hello, with my init", T)
+            val aliceInit = checkNotNull(init.r?.init).eph
+            b.open(init, T, sentAt = T)
+            assertArrayEquals("an establish anchors a's init", aliceInit, b.anchored.last())
+            a.open(b.seal("hi", T + 1), T + 1, sentAt = T + 1)
+            assertNull("an answer anchors nothing", a.anchored.last())
+
+            b.restore()
+            val reset = b.reset(T1)
+            a.open(reset, T1, sentAt = T1)
+            assertArrayEquals("a replacement anchors the reset", checkNotNull(reset.r?.init).eph, a.anchored.last())
+            val answer = a.seal("answer under the reset", T1 + 1)
+
+            b.open(init, T1 + 2, sentAt = T)
+            assertArrayEquals("the race b lost anchors a's old init", aliceInit, b.anchored.last())
+            b.open(answer, T1 + 3, sentAt = T1 + 1)
+            assertEquals(listOf(a.nodeId), b.reclaims)
+            assertNull("the reclaim keeps that anchor and reports none", b.anchored.last())
         }
 
     /** Rule C's own reset floor: the reclaim stamps the answer, so the heuristic's reset inside the minute is declined. */

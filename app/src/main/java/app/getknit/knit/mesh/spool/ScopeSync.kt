@@ -1,5 +1,6 @@
 package app.getknit.knit.mesh.spool
 
+import androidx.annotation.VisibleForTesting
 import app.getknit.knit.fieldlog.FieldEvent
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.mesh.CarriedFrame
@@ -7,8 +8,10 @@ import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.MeshMetrics
 import app.getknit.knit.mesh.PRESENCE_LINGER_MS
 import app.getknit.knit.mesh.SPOOL_COVER_MS
+import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.scope.SpoolPow
+import app.getknit.knit.mesh.everyRound
 import app.getknit.knit.mesh.isPresenceEvidence
 import app.getknit.knit.mesh.isRouteEvidence
 import app.getknit.knit.mesh.protocol.CommonsPost
@@ -17,6 +20,8 @@ import app.getknit.knit.mesh.protocol.RelayEnvelope
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
 import app.getknit.knit.mesh.runCatchingUnlessCancelled
+import app.getknit.knit.mesh.runRound
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -27,6 +32,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,6 +40,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 /**
@@ -322,10 +329,22 @@ class ScopeSync(
     // The mesh's own carry gate — pinned sender key, signature valid. Reused rather than
     // re-implemented so a spool-delivered frame is authenticated by exactly the rule the radios use.
     private val canCarry: suspend (WireEnvelope, RelayEnvelope) -> Boolean,
-    // The mesh bridge: `MeshRouter.handleInbound`. Dedup, delivery, custody, and relay live behind it. True when the router
-    // admitted this copy and ran it to the end, false when it was a duplicate or refused: only an admitted copy's own open
-    // says anything about the frame, which is what [accountedLedger] may record (ADR 2026-11.p76f).
-    private val deliver: suspend (WireEnvelope, RelayEnvelope, String) -> Boolean,
+    // The mesh bridge: `MeshRouter.handleInbound`. Dedup, delivery, custody, and relay live behind it. [Bridged.ADMITTED] when
+    // the router admitted this copy and ran it to the end; [Bridged.NOT_ADMITTED] when it was a duplicate or refused: only an
+    // admitted copy's own open says anything about the frame, which is what [accountedLedger] may record (ADR 2026-11.p76f).
+    // [Bridged.UNTESTED] when it was a duplicate the router could not hand to the sealed-again test (its queue full), which
+    // is held back and pulled again (the session-set contract §4, "every route reaches the test").
+    private val deliver: suspend (WireEnvelope, RelayEnvelope, String) -> Bridged,
+    // Whether the sealed-again test would take a copy (`InboundPipeline.sealedAgainCandidate`: a set peer's DM to us under
+    // an id that peer's row holds or the user deleted). Only such an [Bridged.UNTESTED] copy is held back to be pulled again
+    // (the session-set contract §4); any other is accounted, as a duplicate always was. The default takes none.
+    private val sealedAgainCandidate: suspend (RelayEnvelope) -> Boolean = { false },
+    // How many copies the router's seen-copy queue has room for before it is half full (`MeshManager`). A copy held back
+    // untested waits for room, past the dedup window too, before it is pulled again, and each scope's round releases at most
+    // this many: back-pressure from the queue's own drain, so a flood that keeps the queue full costs no repeated pulls, and a
+    // copy released past the room comes back untested and is held again (the session-set contract §4). The default has room
+    // for every one.
+    private val seenCopyRoom: () -> Int = { Int.MAX_VALUE },
     // The local blob store, for attachments (§4.5/§9.5). Null switches the attachment half off
     // entirely — the frame plane is unaffected, which is what keeps this additive.
     private val blobs: ScopeBlobs? = null,
@@ -403,7 +422,7 @@ class ScopeSync(
     private val onTurnHosts: (List<String>) -> Unit = {},
     // The peer-written blobs this device uploaded (ADR 2026-11.b9q8), across a restart: a blob we pull back is never the
     // peer's presence. The default remembers nothing, which is every test that does not ask.
-    private val uploads: SpoolUploadLedger = SpoolUploadLedger.None,
+    uploads: SpoolUploadLedger = SpoolUploadLedger.None,
     // §9.6's accounted set across a restart ([SpoolAccountedLedger]): a DM or pair blob handled once is not pulled and
     // re-delivered again by the next process. The default remembers nothing, which is the in-memory set C-9.6-4 allows.
     private val accountedLedger: SpoolAccountedLedger = SpoolAccountedLedger.None,
@@ -426,22 +445,73 @@ class ScopeSync(
     // Whether a DM or pair scope's peer is one to keep our `pqkeys` live for: its pinned profile carries `CAP_PQ`. A build
     // without the bit quarantines the frame, so it is never sent one. The default says no.
     private val pqCapable: suspend (peerId: String) -> Boolean = { false },
+    // Which of the given DM ids to [peerId] have their message row present and ticked ([ResealHold.dropAcked]), asked once
+    // per held peer a round: a held re-seal whose DM was acked leaves the hold, and one whose row is missing stays until
+    // its TTL. `MeshManager` reads the rows' tick, which a sealed receipt sets and custody's `onAck` never sees for a DM.
+    // The default acks none.
+    private val ackedAmong: suspend (peerId: String, ids: Set<String>) -> Set<String> = { _, _ -> emptySet() },
+    // Which of the given DM ids to [peerId] still have a message row: a held re-seal whose row was deleted leaves the hold,
+    // so a DM the person deleted is never pushed (the relay-reroot contract, revision 7). Read beside [ackedAmong], once
+    // per held peer a round. The default keeps every row.
+    private val existingAmong: suspend (peerId: String, ids: Set<String>) -> Set<String> = { _, ids -> ids },
+    // The id hex of the DM scope [peerId]'s current session root derives, or null with none to judge by
+    // ([ResealHold.retainScope]): a held re-seal sealed under another root leaves the hold. Read from the ratchet, never
+    // the scope table, which may still be catching up with the commit that moved the root. The default judges nothing.
+    private val dmScopeOf: suspend (peerId: String) -> String? = { null },
+    // Whether this phone has opened this sender's frame under this id, matched on sender and id (`InboundPipeline.openedHere`:
+    // a message row of that sender's, or the pipeline's
+    // mark of a DM step it committed, which a ctl DM needs since it never writes a row): a pulled copy the router did not
+    // admit, whose id custody holds under other bytes and which was never opened here, is a re-seal of a DM whose original
+    // we dropped, and is pulled again once the router's dedup window ends ([Worker.heldBack], C-9.6-5). The default says yes.
+    private val openedHere: suspend (senderId: String, frameId: String) -> Boolean = { _, _ -> true },
+    // The sender's DM root generation (`RatchetSessions.rootGeneration`), read before a delivery and again after it: a copy
+    // that may open later whose sender's root moved meanwhile is pulled again at once rather than left waiting for an
+    // adoption that already happened ([Worker.waitingOpen], the relay-reroot contract's rule 4). The default never moves.
+    private val rootGeneration: (peerId: String) -> Long = { 0L },
+    // The held re-seals' restart marks ([ResealMarks], `SettingsKeys.SPOOL_RESEAL_MARKS`): added as a re-seal is held,
+    // removed once every relay of its placement took it or it left the hold. The default marks nothing.
+    resealMarks: ResealMarks = ResealMarks.None,
+    // The root tag of every session held with a set peer (`RatchetSessions.heldRootTags`), null for a classical peer: a held
+    // re-seal sealed under a session the set no longer holds leaves the hold (relay-reroot rule 3 by session). The default
+    // reads every peer as classical.
+    private val heldRootTags: suspend (peerId: String) -> Set<Long>? = { null },
+    // The copy count across a restart ([SpoolCopies], the session-set contract §11). The default remembers nothing.
+    copyLedger: SpoolCopyLedger = SpoolCopyLedger.None,
+    // A set peer's relay unit now: each held session's root tag → its place in the unit (the anchor 0, null outside), or null
+    // when the peer exports nothing. What [onUnitMoved] re-ranks the peer's scopes by, with no re-derivation. The default
+    // knows none, so a unit move changes nothing.
+    private val unitOf: suspend (peerId: String) -> Map<Long, Int?>? = { null },
+    // The given DM peers' standing for the subscription plan ([PlanPeers]): who is accepted on its own DM, and who is present
+    // only through a group roster. Read with each table; one that throws (its tie key unreadable) keeps the table as it was.
+    // The default admits every peer, as a table with no standing to read.
+    private val standing: suspend (Set<String>) -> PlanPeers = { PlanPeers() },
+    // A monotonic millisecond clock for the `sub` pacer ([SubPacer]), never the wall clock a phone may step.
+    private val pace: () -> Long = { System.nanoTime() / NANOS_PER_MS },
+    // How many ids each relay's memo of what it was sent holds; a test lowers it.
+    private val uploadMemoCap: Int = UploadMemo.CAP,
+    // Stamp searches, shared by every relay's worker: the day's found stamps and the searches that came up empty, since
+    // a search for (scope, day, bits) comes out the same on each.
+    // A test hands its own miner, to count the mines or fail them.
+    private val searches: StampSearches = StampSearches(::mineStamp),
 ) {
     private val workers = ConcurrentHashMap<String, Worker>()
     private val sealCache = SealCache(SEAL_CACHE_MAX)
 
-    // [uploads] in memory: scope id hex → blob id hex → expiry. Shared by every worker, since an id we pushed to one
-    // spool says nothing about the peer when another serves it. Written before the push goes out (a socket that dies
-    // after the spool stored the blob must not leave it unrecorded), read by every accept. Guarded by itself.
-    private val uploaded = HashMap<String, LinkedHashMap<String, Long>>()
+    // How many of a peer's scopes on each relay a frame or an attachment went into (the session-set contract §11).
+    private val copies = SpoolCopies(copyLedger, log)
 
-    // The scope ids of the last table this process derived, for [pruneUploads]: only a scope that leaves one is forgotten.
-    @Volatile
-    private var lastUploadTable: Set<String> = emptySet()
+    // Our own re-seals of DMs, per peer, for the peer's live DM scopes (C-4.4-19, [onReseal]). Here and never on a worker,
+    // so every relay of the placement folds and pushes the same set.
+    private val reseals = ResealHold()
 
-    // Whether [uploaded] has been read from [uploads] this process; the first [reconcile] loads it, under its lock.
-    @Volatile
-    private var uploadsLoaded = false
+    // The hold's restart marks and the start pass ([ResealBook]).
+    private val resealBook = ResealBook(reseals, resealMarks, log)
+
+    // Completed by the first [reconcile]: the start pass waits on it, so its re-seals find the workers the table runs.
+    private val firstReconcile = CompletableDeferred<Unit>()
+
+    // [uploads] in memory, shared by every worker ([OwnUploads]).
+    private val ownUploads = OwnUploads(uploads, clock, log)
 
     // [accountedLedger]'s rows as loaded at start, not yet handed to a worker: spool key → scope id hex → blob ids, oldest
     // first. A worker takes a scope's ids the first time that scope enters its table ([Worker.adoptScopes]), not at load:
@@ -474,44 +544,41 @@ class ScopeSync(
     @Volatile
     private var scopes: List<Scope> = emptyList()
 
+    // The table's peers' standing ([standing]), beside [scopes]: what [SubscriptionPlan] admits and ranks by.
+    @Volatile
+    private var planPeers: PlanPeers = PlanPeers()
+
+    // The scope ids the last derivation's plan admitted ([SubscriptionPlan.order] over the table): one that gains a member
+    // takes a `sub` pass, a reorder alone doesn't.
+    @Volatile private var admitted: Set<String> = emptySet()
+
     /**
      * Serializes [reconcile]: derivations now run on every input event as well as the poll, and two in
      * flight could adopt tables in the wrong order — the older one's `forgetScopesNotIn` dropping the anchors
      * a newer scope had just earned. Events that land while one runs collapse into one queued re-derivation
-     * ([reconcileQueued]), which starts only after the running one and so reads the inputs it may have missed.
+     * ([tableChanges]), which starts only after the running one and so reads the inputs it may have missed.
      */
     private val reconcileLock = Mutex()
-    private val reconcileQueued = AtomicBoolean(false)
+
+    // Unit moves, merged per peer into one drain under [reconcileLock] ([onUnitMoved]).
+    internal val unitMoves = PeerCoalescer(reconcileLock) { rerank(it) }
+
+    // Table events, merged into one queued derivation under [reconcileLock] ([onScopeTableChanged]).
+    private val tableChanges = PeerCoalescer(reconcileLock) { reconcile() }
 
     /** Starts the plane on the mesh session scope. Restart-safe, like the other services under `MeshManager`. */
     fun start(session: CoroutineScope) {
         if (supervisor?.isActive == true) return
         this.session = session
+        val failed: (Exception) -> Unit = { log("scope table derivation failed: ${it.javaClass.simpleName}") }
         supervisor =
             session.launch {
-                while (isActive) {
-                    reconcileLock.withLock { reconcile() }
-                    delay(RECONCILE_INTERVAL_MS)
-                }
+                // The first derivation at once, then the poll (#206: a derivation that throws costs its round, never the loop).
+                // The first round ends the wait for the first table whatever it came to, so nothing waits on a failed one.
+                runRound(failed) { reconcileLock.withLock { reconcile() } }
+                firstReconcile.complete(Unit)
+                everyRound(RECONCILE_INTERVAL_MS, failed) { reconcileLock.withLock { reconcile() } }
             }
-    }
-
-    /**
-     * Reads [uploads] once per process, from the first [reconcile], before any worker exists to accept a blob. A store that
-     * fails reads as empty.
-     */
-    private suspend fun loadUploads() {
-        if (uploadsLoaded) return
-        val _ = runCatching { uploads.expire(clock()) }
-        val stored =
-            runCatching { uploads.load(clock()) }.getOrElse { e ->
-                log("uploads ledger unreadable: ${e.javaClass.simpleName}")
-                emptyMap()
-            }
-        synchronized(uploaded) {
-            stored.forEach { (scopeHex, ids) -> uploaded.getOrPut(scopeHex) { LinkedHashMap() }.putAll(ids) }
-        }
-        uploadsLoaded = true
     }
 
     /**
@@ -535,63 +602,6 @@ class ScopeSync(
         spoolKey: String,
         scopeHex: String,
     ): List<String> = synchronized(storedAccounted) { storedAccounted[spoolKey]?.remove(scopeHex).orEmpty() }
-
-    /** Whether this device uploaded [blobIdHex] into [scopeHex] itself (ADR 2026-11.b9q8). */
-    private fun uploadedByUs(
-        scopeHex: String,
-        blobIdHex: String,
-    ): Boolean = synchronized(uploaded) { uploaded[scopeHex]?.containsKey(blobIdHex) == true }
-
-    /**
-     * Records a peer-written blob as ours before it is pushed; true when it was not already recorded. Bounded per scope
-     * at [UPLOADS_BOUND], oldest first: past the bound an entry can only cost one presence signal, never a delivery.
-     */
-    private suspend fun recordUpload(
-        scopeHex: String,
-        blobIdHex: String,
-        expiresAt: Long,
-    ): Boolean {
-        val fresh =
-            synchronized(uploaded) {
-                val ids = uploaded.getOrPut(scopeHex) { LinkedHashMap() }
-                val fresh = ids.put(blobIdHex, expiresAt) == null
-                while (ids.size > UPLOADS_BOUND) ids.remove(ids.keys.first())
-                fresh
-            }
-        if (fresh) {
-            runCatching { uploads.record(scopeHex, blobIdHex, expiresAt, UPLOADS_BOUND) }
-                .onFailure { log("uploads ledger write failed: ${it.javaClass.simpleName}") }
-        }
-        return fresh
-    }
-
-    /** Forgets an entry [recordUpload] just wrote, for a push the spool definitely refused: it holds no copy of ours. */
-    private suspend fun forgetUpload(
-        scopeHex: String,
-        blobIdHex: String,
-    ) {
-        synchronized(uploaded) { uploaded[scopeHex]?.remove(blobIdHex) }
-        val _ = runCatching { uploads.forget(scopeHex, blobIdHex) }
-    }
-
-    /** Drops every expired entry of the ledger, in memory and on disk. */
-    private suspend fun expireUploads() {
-        val now = clock()
-        synchronized(uploaded) { uploaded.values.forEach { ids -> ids.values.removeAll { it <= now } } }
-        val _ = runCatching { uploads.expire(now) }
-    }
-
-    /** Drops the ledger of every scope that was in the last table this process derived and is not in [live]. */
-    private suspend fun pruneUploads(live: Set<String>) {
-        val left = lastUploadTable - live
-        lastUploadTable = live
-        if (left.isEmpty()) return
-        synchronized(uploaded) { uploaded.keys.removeAll(left) }
-        val _ = runCatching { uploads.forgetScopes(left) }
-    }
-
-    /** How many entries of the uploads ledger [scopeHex] holds, for the debug bridge. */
-    private fun uploadCount(scopeHex: String): Int = synchronized(uploaded) { uploaded[scopeHex]?.size ?: 0 }
 
     /** Stops every worker. The session scope's own cancellation stops the supervisor. */
     fun stop() {
@@ -628,12 +638,39 @@ class ScopeSync(
         peerId: String,
         env: RelayEnvelope,
         wire: WireEnvelope,
-    ): Boolean {
-        val targets = scopes.filter { it.peerId == peerId && !it.retiring }
-        if (targets.isEmpty()) return false
-        var any = false
-        for (worker in workers.values) if (worker.pushDirect(targets, env, wire)) any = true
-        return any
+    ): Boolean =
+        scopes.filter { it.peerId == peerId && !it.retiring }.let { at ->
+            at.isNotEmpty() && workers.values.map { it.pushDirect(at, env, wire) }.any { it }
+        }
+
+    /**
+     * Pushes our own `groupleave` [env] for [groupId] into the group's current scope on every connected spool, before the
+     * caller marks the group left. Leaving purges the group's root, so the next derivation drops its scope, and one that ran
+     * before the worker's push round (an acceptance move re-derives at once) left the leave in custody with no scope to
+     * ride. Each spool's push runs on the plane's own session, detached from the caller ([firstWithin]): the caller waits at
+     * most [GROUP_LEAVE_PUSH_MS] for the first to land, and a push still queued behind a round, or mining a stamp, lands
+     * later: each pins its scope's subscription until it has run ([Worker.leavePush]), since a derivation un-marks a dropped
+     * scope's. True when a spool took it inside the bound.
+     */
+    suspend fun pushGroupLeave(
+        groupId: String,
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ): Boolean =
+        scopes.filter { it.groupId == groupId && !it.retiring && !it.pair && it.commonsId == null }.let { at ->
+            at.isNotEmpty() && firstWithin(session, GROUP_LEAVE_PUSH_MS, workers.values.map { it.leavePush(at, env, wire) })
+        }
+
+    /**
+     * Pulls [senderId]'s floor-refused copies again at each relay's next connected round (the relay-reroot contract's rule 4,
+     * revisions 13 and 15): a copy the router admitted, that custody did not keep and that failed in a way later state may
+     * cure (`openLater`, `InboundPipeline.mayOpenLater`), is accounted in memory only, and [Worker]'s `accepted` set kept it
+     * from a second pull for the rest of the connection. The pipeline calls this when it adopts the init such a copy rides,
+     * and when its replacement floor ends: each such copy whose frame still waits is un-accounted, released and its scope
+     * marked dirty, so the next round lists and pulls it. A copy whose frame opened since (custody's replay) stays accounted.
+     */
+    fun repullOpenable(senderId: String) {
+        for (worker in workers.values) worker.repullOpenable(senderId)
     }
 
     /**
@@ -734,10 +771,7 @@ class ScopeSync(
     fun canCast(
         peerId: String,
         peerTicketed: Boolean,
-    ): Boolean {
-        val scope = castScope(peerId) ?: return false
-        return workers.values.any { it.canCast(scope, peerTicketed) }
-    }
+    ): Boolean = castScopes(peerId).any { scope -> workers.values.any { it.canCast(scope, peerTicketed) } }
 
     /**
      * Whether every connected spool that carries our DM scope with [peerId] would refuse our upload of an attachment of
@@ -750,9 +784,8 @@ class ScopeSync(
         peerId: String,
         size: Int,
     ): Boolean {
-        val scope = castScope(peerId) ?: return false
-        val carrying = workers.values.filter { it.carries(scope) }
-        return carrying.isNotEmpty() && carrying.none { it.takesUpload(scope, size) }
+        val carrying = castScopes(peerId).flatMap { scope -> workers.values.filter { it.carries(scope) }.map { it to scope } }
+        return carrying.isNotEmpty() && carrying.none { (worker, scope) -> worker.takesUpload(scope, size) }
     }
 
     /**
@@ -767,9 +800,10 @@ class ScopeSync(
         peerTicketed: Boolean,
         lingerMs: Long = PRESENCE_LINGER_MS,
     ): Boolean {
-        val scope = castScope(peerId) ?: return false
         val now = clock()
-        return workers.values.any { it.canCast(scope, peerTicketed) && it.peerSeenWithin(scope, now, lingerMs) }
+        return castScopes(peerId).any { scope ->
+            workers.values.any { it.canCast(scope, peerTicketed) && it.peerSeenWithin(scope, now, lingerMs) }
+        }
     }
 
     /**
@@ -780,9 +814,10 @@ class ScopeSync(
 
     /**
      * Casts one signed frame to [peerId] through every connected spool that would carry it (docs/VOICE_CALLS.md §2.7)
-     * and returns how many took it. Sealed once: the same frame cast to two spools is the same bytes, and the peer's
-     * router drops the second copy by frame id. The frame must be in the cast set, outward. Never under a worker's
-     * round lock and never a request: a walkie chunk is live or lost, and a heal round must not hold one back.
+     * and returns how many spools took it. Sealed once per scope: the same frame cast to two spools is the same bytes, and
+     * the peer's router drops the second copy by frame id. A set peer's every live scope takes it ([castScopes]). The frame
+     * must be in the cast set, outward. Never under a worker's round lock and never a request: a walkie chunk is live or
+     * lost, and a heal round must not hold one back.
      */
     suspend fun cast(
         peerId: String,
@@ -791,14 +826,17 @@ class ScopeSync(
         sig: ByteArray,
         signed: ByteArray,
     ): Int {
-        val scope = castScope(peerId) ?: return 0
-        if (!ScopeFrames.castEligible(env, selfId(), scope, inbound = false)) return 0
-        val data = ScopeFrames.sealCast(scope, sig, signed)
-        return workers.values.count { it.castOut(scope, data, peerTicketed) }
+        val me = selfId()
+        val took = HashSet<String>()
+        for (scope in castScopes(peerId).filter { ScopeFrames.castEligible(env, me, it, inbound = false) }) {
+            val data = ScopeFrames.sealCast(scope, sig, signed)
+            workers.values.forEach { if (it.castOut(scope, data, peerTicketed)) took += it.url }
+        }
+        return took.size
     }
 
-    /** The peer's current DM scope, the one a cast rides: never a retiring one, never the pair scope. */
-    private fun castScope(peerId: String): Scope? = scopes.firstOrNull { it.peerId == peerId && !it.retiring && !it.pair }
+    /** The peer's live DM scopes a cast, a sig or an upload check rides, unit first ([RelayRank.liveDmScopes]). */
+    private fun castScopes(peerId: String): List<Scope> = RelayRank.liveDmScopes(scopes, peerId)
 
     /**
      * Whether a group mesh call's frame of [groupId]'s could be cast now (ADR 2026-12.f92p): group casts are on, and
@@ -873,20 +911,23 @@ class ScopeSync(
         sig: ByteArray,
         signed: ByteArray,
     ): Int {
-        val scope = sigScope(conversationId) ?: return 0
-        if (!ScopeFrames.sigEligible(env, selfId(), scope, inbound = false)) return 0
-        val data = ScopeFrames.sealSig(scope, sig, signed)
-        return workers.values.count { worker ->
-            val ahead = worker.queuedBytes()
-            worker.sigOut(scope, data).also { sent ->
+        val me = selfId()
+        val took = HashSet<String>()
+        for (scope in sigScopes(conversationId).filter { ScopeFrames.sigEligible(env, me, it, inbound = false) }) {
+            val data = ScopeFrames.sealSig(scope, sig, signed)
+            for (worker in workers.values) {
+                val ahead = worker.queuedBytes()
+                val sent = worker.sigOut(scope, data)
+                if (sent) took += worker.url
                 // A link's signal is live and on a clock (the offer's answer wait): each spool's take, and the bytes it
                 // had queued ahead of it, which on a slow uplink is where the seconds go. Typing cues are left out.
                 if (env.type == FrameType.LINK) {
-                    val took = if (sent) "sent" else "not sent"
-                    log("${SpoolUrl.host(worker.url)}: sig link ${env.id.take(LOG_HASH_CHARS)} ${data.size}B $took, ${ahead}B queued ahead")
+                    val word = if (sent) "sent" else "not sent"
+                    log("${SpoolUrl.host(worker.url)}: sig link ${env.id.take(LOG_HASH_CHARS)} ${data.size}B $word, ${ahead}B queued ahead")
                 }
             }
         }
+        return took.size
     }
 
     /**
@@ -894,10 +935,7 @@ class ScopeSync(
      * advertised sigs and that has answered the SUB of the conversation's current scope (C-7.8-9, C-7.8-10). What a
      * direct link asks before it seals a signal (C-7.8-17): no such spool, no attempt. Lock-free, like [canCast].
      */
-    fun canSig(conversationId: String): Boolean {
-        val scope = sigScope(conversationId) ?: return false
-        return workers.values.any { it.canSig(scope) }
-    }
+    fun canSig(conversationId: String): Boolean = sigScopes(conversationId).any { scope -> workers.values.any { it.canSig(scope) } }
 
     /**
      * The bytes queued on the busiest socket among the connected spools a sig of [conversationId]'s would leave through
@@ -905,18 +943,16 @@ class ScopeSync(
      * refused by. For the field log.
      */
     fun sigQueuedAhead(conversationId: String): Long? {
-        val scope = sigScope(conversationId) ?: return null
-        return workers.values.filter { it.canSig(scope) }.maxOfOrNull { it.queuedBytes() }
+        val targets = sigScopes(conversationId)
+        return workers.values.filter { worker -> targets.any { worker.canSig(it) } }.maxOfOrNull { it.queuedBytes() }
     }
 
     /**
-     * The scope a sig of [conversationId]'s rides: the DM peer's current scope or the group's, never a retiring one, a
-     * pair scope or a commons (C-7.8-13). A DM's conversation id is its peer's node id, which no group id can equal.
+     * The scopes a sig of [conversationId]'s rides: the DM peer's live scopes ([castScopes], every session's for a set peer,
+     * revision 107) or the group's current one, never a retiring one, a pair scope or a commons (C-7.8-13). A DM's
+     * conversation id is its peer's node id, which no group id can equal.
      */
-    private fun sigScope(conversationId: String): Scope? =
-        scopes.firstOrNull {
-            !it.retiring && !it.pair && it.commonsId == null && (it.peerId == conversationId || it.groupId == conversationId)
-        }
+    private fun sigScopes(conversationId: String): List<Scope> = RelayRank.sigScopes(scopes, conversationId)
 
     /**
      * The credential-free STUN URIs every connected spool advertised in its HELLO (C-7.6-20), in worker order and
@@ -953,6 +989,153 @@ class ScopeSync(
     }
 
     /**
+     * [frame] is our re-seal of a DM to [peerId], with the DM's id and new bytes (`MeshManager.reseal`: a race-loss or keep
+     * re-seal, a reset's, or its second pass). Custody keeps the original under the id (ADR 2026-10.dmgw), so the re-seal
+     * is held here instead and counts as held in [peerId]'s live DM scopes until its `sentAt + ttlMs` (C-4.4-19): folded
+     * into their digest, pushed when a listing lacks it, at the next connected round of every relay that carries them, and
+     * accounted at each push. A newer re-seal of the same id replaces it; the DM's ack ends it.
+     *
+     * [scopeHex] is the DM scope the root [frame] was sealed under derives, read by the caller right after the seal: the
+     * one scope it rides. Not the live scope of the table now, which may predate the commit that moved the root; a scope
+     * the table has not derived yet takes the re-seal once it does, and a root the session moves past ends it.
+     *
+     * One pass's re-seals come together, so their restart marks ([resealMarks]) go down in one write, under the same lock
+     * as the puts, before any worker can push them. Nothing is held while no relay is configured (the plane is off), and
+     * those ids' marks go: no round would ever push or drop them, and every start would re-seal them again (the relay-reroot
+     * contract, revision 8). One made while a relay is configured but none is connected yet, before the first reconcile or
+     * while paused, is held and marked, and pushed at the next connected round. A re-seal whose root exports no scope (an
+     * unconfirmed init, a restored phone's own reset) is not held either.
+     *
+     * The start-pass record is written here, once the re-seal is held: a held id the start pass handed out
+     * ([ResealBook.hold], consumed) is recorded as re-sealed at start, and every other held id is owed its own start re-seal
+     * again. A start-pass id this pass could not hold loses its mark, so no later start re-seals it in a loop.
+     */
+    suspend fun onReseal(
+        peerId: String,
+        frames: List<Resealed>,
+    ) {
+        // Revision 201: while the peer's refund floor runs, every re-seal sealed under the floor debt's owed session is
+        // recorded at seal time, its id and signature, whatever path sealed it; a recorded copy, held or carried by custody,
+        // takes the owed scope's place and the one push past the cap.
+        copies.recordReseals(
+            peerId,
+            frames.mapNotNull { r ->
+                r.sessionTag?.let { SpoolCopies.Record(SpoolCopies.key(r.frame.envelope, peerId), hex(r.frame.sig), it) }
+            },
+            clock(),
+        )
+        copies.grantOwedAndFlush(scopes)
+        if (urls().isEmpty()) {
+            resealBook.unmark(frames.map { it.frame.envelope.id })
+            return
+        }
+        val ttl = scopes.firstOrNull { liveDmScopeOf(it, peerId) }?.bounds?.ttlMs ?: ScopeRegistry.DEFAULT_TTL_MS
+        val held = resealBook.hold(peerId, frames, ttl, clock())
+        if (held.isEmpty()) return
+        val hexes = scopes.filter { it.peerId == peerId }.map { it.idHex }
+        workers.values.forEach { worker -> hexes.forEach(worker::markDirty) }
+    }
+
+    /**
+     * A §6 re-seal run toward [peerId] has begun, started by one of revision 127's three causes: a heard loss, whose
+     * new session's root tag is [lossSessionTag], our own confirmed declaration, whose declared session's root tag it
+     * is (revision 163), or the 48 h retry (null tag). Nothing else calls this. The copy count refunds the pushes of
+     * every frame kept for the peer, once per peer per [SpoolCopies.REFUND_FLOOR_MS], so the run's new signatures reach
+     * the scopes the earlier ones spent. A refund that names a session also owes one place for that session's scope
+     * (revisions 120 and 163), granted once the table holds that scope ([SpoolCopies.grantOwed]). Persisted at once. A
+     * peer the table holds no DM scope for (a stranger, a peer in `blockedNodeIds`) refunds nothing and spends no
+     * floor. Waits for the first table derivation, so a run that starts before it is judged against the derived table.
+     * True when the outcome is final (refunded, inside the floor, or no DM scope); false while the plane hasn't started, or
+     * for a run inside the floor past its grants (revision 206), when the caller leaves the refund pending for the next run.
+     */
+    suspend fun onResealRun(
+        peerId: String,
+        lossSessionTag: Long?,
+        // When the refund was recorded, on our clock, or null when not known.
+        recordedAt: Long? = null,
+    ): Boolean {
+        // After the first derivation, every outcome is final; before the plane starts, or past a bounded wait for its first
+        // table, there is no table to judge by and the refund stays pending.
+        if (session == null || withTimeoutOrNull(FIRST_TABLE_WAIT_MS) { firstReconcile.await() } == null) return false
+        val outcome = copies.judgeRun(peerId, lossSessionTag, recordedAt, clock(), scopes) { heldRootTags(peerId) }
+        if (outcome != SpoolCopies.RunOutcome.REFUNDED) return outcome == SpoolCopies.RunOutcome.FINAL
+        val hexes = scopes.filter { it.peerId == peerId }.map { it.idHex }
+        workers.values.forEach { worker -> hexes.forEach(worker::markDirty) }
+        return true
+    }
+
+    /**
+     * Whether a pending refund cause toward [peerId] is due at the floor's end (the session-set contract §11, revision 207):
+     * the plane runs and has derived its table, a relay is carried, the table holds a DM scope of the peer, and the peer's
+     * last refund's floor has ended. The 60 s pass then takes the cause as a refund itself (`InboundPipeline.takeRefund`).
+     */
+    suspend fun floorEndRefundDue(peerId: String): Boolean {
+        if (session == null || !firstReconcile.isCompleted || urls().isEmpty()) return false
+        if (scopes.none { liveDmScopeOf(it, peerId) }) return false
+        copies.load(clock())
+        return copies.refundFloorEnded(peerId, clock())
+    }
+
+    /**
+     * Whether every relay worker is idle ([Worker.idle]): after [onCustodyChanged] marks every scope, true only once a round
+     * over all of them has run to its end with nothing marked since. For the lab scenarios.
+     */
+    @VisibleForTesting
+    fun relaysIdle(): Boolean = workers.values.all { it.idle() }
+
+    /** [countKey]'s copy count on every relay ([SpoolCopies.countOf]), for the lab scenarios. */
+    @VisibleForTesting
+    fun copyCountOf(countKey: String): List<SpoolCopies.EntryView> = copies.countOf(countKey)
+
+    /** The ids marked for a re-seal at start ([resealMarks]), for the tests and the debug bridge. */
+    suspend fun markedReseals(): Set<String> = resealBook.marked()
+
+    /**
+     * The start pass's ids (spec C-4.4-19's restart marks): once per process, after the first table is derived, the marked
+     * ids this process does not hold and no earlier start has re-sealed ([ResealBook.takeStart]). A mark costs at most one
+     * start re-seal per re-seal it stands for, whatever a relay does with the push. Empty on every later call: a pause and
+     * resume is no restart.
+     */
+    suspend fun takeStartReseals(): Set<String> {
+        if (!resealBook.claimStartPass()) return emptySet()
+        firstReconcile.await()
+        return resealBook.takeStart()
+    }
+
+    /** Unmarks [ids], which the start pass found acked, gone or past their TTL; they leave the start pass too. */
+    suspend fun unmarkReseals(ids: Collection<String>) = resealBook.unmark(ids)
+
+    /**
+     * Ends the start pass ([takeStartReseals]): every id it handed out that no [onReseal] held (its re-seal could not be
+     * made) leaves it and loses its mark, so a later re-seal of that id in this process is its own, owed its own start
+     * re-seal, and no start re-seals it in a loop.
+     */
+    suspend fun endStartPass() = resealBook.endStartPass()
+
+    /** [url] took [frame], our held re-seal to [peerId], into [scope]; [ResealBook.pushed] over every worker's places for the peer. */
+    private fun resealPushed(
+        peerId: String,
+        frame: CarriedFrame,
+        url: String,
+        scope: Scope,
+    ) = resealBook.pushed(peerId, frame, ResealHold.MarkPlace(url, scope.idHex, scope.set), placesOf(peerId))
+
+    // Every worker's places for a held re-seal to [peerId] ([Worker.markPlaces]).
+    private fun placesOf(peerId: String) = workers.values.flatMapTo(HashSet()) { it.markPlaces(peerId) }
+
+    /** Unmarks the ids no longer owed a restart re-seal ([ResealBook.flush]). */
+    private suspend fun flushReseals() = resealBook.flush(::placesOf)
+
+    /** Whether [scope] is [peerId]'s live DM scope, the one a held re-seal rides: never retiring, a pair scope or a commons. */
+    private fun liveDmScopeOf(
+        scope: Scope,
+        peerId: String,
+    ): Boolean = scope.peerId == peerId && !scope.retiring && !scope.pair && scope.commonsId == null
+
+    /** How many re-seals are held, every peer together, for the debug bridge and the tests. */
+    fun heldReseals(): Int = reseals.count()
+
+    /**
      * Local custody changed (we originated or carried a frame): wake every worker so an eligible frame is
      * pushed now rather than at the next tick. Cheap and idempotent — the heal loop re-derives the diff.
      */
@@ -987,17 +1170,49 @@ class ScopeSync(
      * unchanged table wakes nobody, so a spurious call costs the derivation and nothing else.
      */
     fun onScopeTableChanged() {
-        val host = session ?: return
-        // One queued derivation absorbs every event that lands before it starts; it clears the flag as it
-        // takes the lock, so an event during its run queues the next one rather than being lost.
-        if (!reconcileQueued.compareAndSet(false, true)) return
-        host.launch {
-            reconcileLock.withLock {
-                reconcileQueued.set(false)
-                reconcile()
-            }
-        }
+        // One queued derivation absorbs every event that lands before it starts; it clears its mark as it takes the lock, so
+        // an event during its run queues the next one rather than being lost, and one cancelled before it ran queues none.
+        tableChanges.offer(TABLE_EVENT, session ?: return)
     }
+
+    /**
+     * We wrote a DM to [peerId], which puts it in the plan's units tier (the session-set contract §11, revision 134: written
+     * to on its own DM thread). Re-derives only for a peer the standing doesn't admit yet and whose DM scope the table
+     * holds, so a conversation costs one derivation, not one per message; a peer with no scope yet (our init unanswered)
+     * is admitted by the derivation its session's confirmation runs.
+     */
+    fun onDmAuthored(peerId: String) {
+        val holds = scopes.any { it.peerId == peerId && !it.pair && it.commonsId == null }
+        if (holds && planPeers.accepted?.contains(peerId) == false) onScopeTableChanged()
+    }
+
+    /**
+     * A set peer's relay unit moved with its scopes unchanged (`RatchetSessions.unitMoves`, the session-set contract §11):
+     * only the ranks move, which say which scope takes the peer's own frames and where a cast goes first. Acted on only for
+     * a peer whose scopes the table already holds, so a stranger's or an unaccepted peer's flips cost nothing, and then
+     * without re-deriving the table: the peer's scopes are re-ranked in place and marked for the next round. An add or a drop
+     * comes as a root change, which re-derives, and so does a peer's first confirmed session; a later session's confirm that
+     * leaves the scopes as they were comes here, with the unit it moved.
+     */
+    fun onUnitMoved(peerId: String) {
+        val host = session ?: return
+        if (holdsSetScopesFor(peerId)) unitMoves.offer(peerId, host)
+    }
+
+    /** [onUnitMoved]'s drain, under [reconcileLock]: each pending peer's unit read once, every moved scope marked once. */
+    private suspend fun rerank(peers: Set<String>) {
+        val (table, moved) = RelayRank.rerankAll(scopes, peers) { runCatchingUnlessCancelled { unitOf(it) }.getOrNull() }
+        if (moved.isEmpty()) return
+        scopes = table
+        log("unit moved for ${peers.size} peer(s): ${moved.size} scope(s) re-ranked")
+        workers.values.forEach { worker -> moved.forEach(worker::markDirty) }
+    }
+
+    /** Whether the table holds a set scope of [peerId]'s: the peers a unit move concerns. */
+    fun holdsSetScopesFor(peerId: String): Boolean = scopes.any { it.peerId == peerId && it.set }
+
+    /** Each scope's place in its peer's relay unit, for the tests. */
+    internal fun unitRanks(): Map<String, Int?> = scopes.filter { it.set }.associate { it.idHex to it.rank?.unit }
 
     /**
      * Derives the scope table, then runs a worker per relay it needs — the [urls] base and every scope's own relays
@@ -1008,14 +1223,16 @@ class ScopeSync(
         // The ledgers load here, under [reconcileLock], so whichever reconcile runs first reads them before it adopts a
         // table. An event's reconcile ([onScopeTableChanged], the ratchet roots loading at startup) used to beat the
         // supervisor's load, and a scope adopted then never took its stored accounted ids (#366).
-        loadUploads()
+        ownUploads.load()
         loadAccounted()
+        copies.loadAndExpire(clock())
         // First, before any early return: with the relays off nothing below runs, and an expired upload row still names
         // a scope and when we relayed into it (removal removes, ADR 2026-09.adgd).
-        expireUploads()
+        ownUploads.expire()
         val _ = runCatching { accountedLedger.expire(clock()) }
         val base = urls().toSet()
         val table = if (base.isEmpty()) emptyList() else registry.scopes(clock())
+        val stood = standing(table.mapNotNullTo(HashSet()) { scope -> scope.peerId?.takeIf { scope.commonsId == null } })
         val wanted = base + table.flatMap { it.spools.orEmpty() }
         workers.keys.filterNot { it in wanted }.forEach { workers.remove(it)?.stop() }
         // A removed worker's stop() cancels its session before the teardown's republish, and with the relays
@@ -1024,16 +1241,25 @@ class ScopeSync(
         publishRelays(wanted)
         if (wanted.isEmpty()) {
             scopes = emptyList()
+            firstReconcile.complete(Unit)
             return
         }
         scopes = table
+        // A standing that moved (a peer accepted, `blockedNodeIds`, a group left) can admit a scope with none added or
+        // dropped: the workers take a `sub` pass when the admitted set gains one, or it waits for the next timed round.
+        // A reorder (a roster peer's group posting) wakes nobody.
+        val nowAdmitted = SubscriptionPlan.order(table, stood).mapTo(HashSet()) { it.idHex }
+        val planMoved = !admitted.containsAll(nowAdmitted)
+        admitted = nowAdmitted
+        planPeers = stood
         metrics.onSpoolTableDerived()
+        copies.grantOwedAndFlush(table)
         // Only a scope this process saw derived and then saw leave takes its rows: a table derived before the ratchet
         // roots load (with no DM scope, or none at all) must not forget the uploads of scopes it simply lacks yet, or the
         // next round would read our own re-pulls as presence again. Rows of a scope removed while the app was down go
-        // with their expiry ([expireUploads]), as do those of a table that goes empty: an empty one is as likely a
+        // with their expiry ([OwnUploads.expire]), as do those of a table that goes empty: an empty one is as likely a
         // derivation that has not seen the roots as the last contact gone.
-        if (table.isNotEmpty()) pruneUploads(table.mapTo(mutableSetOf()) { it.idHex })
+        if (table.isNotEmpty()) ownUploads.prune(table.mapTo(mutableSetOf()) { it.idHex })
         wanted.forEach { url ->
             val worker = workers.computeIfAbsent(url) { Worker(it) }
             val changed = worker.adoptScopes(scopes, forgetOnDisk = table.isNotEmpty())
@@ -1041,34 +1267,49 @@ class ScopeSync(
             // Only a changed table wakes the heal loop — a scope that appeared needs its SUB now. An
             // unchanged one used to wake every worker on every reconcile regardless, and each wake ran a
             // full custody round per scope: four times the 60 s tick, idle or converged, for nothing.
-            if (changed) worker.wake()
+            if (changed || planMoved) worker.wake()
         }
+        firstReconcile.complete(Unit)
     }
 
     /** Every custody frame that may ride [scope], keyed by the blob id it deterministically seals to. */
     private suspend fun held(
         scope: Scope,
         frames: List<CarriedFrame>,
+        // Frames held for this scope that custody does not keep (our `pqkeys` wrapper, our held re-seals): each push of
+        // one is accounted ([Held.accountOnPush]). Listed after [frames], so one whose bytes custody also holds keeps this flag.
+        extra: List<CarriedFrame> = emptyList(),
     ): Map<String, Held> {
         val me = selfId()
-        return frames
-            .filter { carried ->
+        return (frames.map { it to false } + extra.map { it to true })
+            .filter { (carried, _) ->
                 // The one asymmetric rule (§7.4): a commons takes anyone's profile in, but only our own out.
                 if (scope.commonsId != null) {
                     ScopeFrames.pushableToCommons(carried.envelope, me, scope.id)
                 } else {
                     ScopeFrames.eligibleFor(carried.envelope, me, scope)
                 }
-            }.associate { carried ->
-                val sealed = sealCache.get(scope, carried)
-                hex(sealed.blobId) to Held(sealed, carried)
+            }.associate { (carried, accountOnPush) ->
+                val blobId = sealCache.get(scope, carried)
+                hex(blobId) to Held(blobId, carried, accountOnPush)
             }
     }
 
-    /** A local custody frame together with its sealed form for one scope. */
+    /**
+     * A local frame together with its sealed form for one scope. [accountOnPush] marks one custody does not keep — our
+     * `pqkeys` wrapper (C-4.4-17) or a held re-seal (C-4.4-19) — which each push accounts (§9.6), so once it is no longer
+     * held the spool's copy folds as accounted and is never pulled back.
+     */
     private class Held(
-        val sealed: ScopeFrames.Sealed,
+        val blobId: ByteArray,
         val carried: CarriedFrame,
+        val accountOnPush: Boolean = false,
+    )
+
+    /** A [Held] frame sealed again for its push (the seal is deterministic; the cache keeps only the id, revision 109). */
+    private class Sealing(
+        val held: Held,
+        val blob: ByteArray,
     )
 
     /** A blob delivered on this connection whose frame custody kept: the frame's id, and the ledger expiry it earned. */
@@ -1082,18 +1323,6 @@ class ScopeSync(
         val gone: Set<String>,
         val accepted: Int,
     )
-
-    /** What one `aput` came to ([Worker.putChunk]). */
-    private enum class ChunkPut {
-        /** Stored, or refused in a way that leaves the next chunk worth trying. */
-        NEXT,
-
-        /** The rest of this attachment is not worth attempting on this connection now. */
-        STOP,
-
-        /** The spool refused it `size` (S-7.6-31): too large for this relay under this ticket. */
-        TOO_LARGE,
-    }
 
     /** An attachment a round passed by without a round trip, and how much of a later look it still owes. */
     private enum class LocalPass(
@@ -1150,6 +1379,29 @@ class ScopeSync(
         // itself, bounded like [accepted], and pruned and cleared with it.
         private val custodied = HashMap<String, LinkedHashMap<String, Custodied>>()
 
+        // A copy the router did not admit, whose id custody holds under other bytes and no message row answers: a peer's
+        // re-seal of a DM whose original we dropped, pulled while our router still dedups the id (C-9.6-5), per
+        // scope: blob id hex → when it may be pulled again, past [SeenSet.DEFAULT_TTL_MS] and a round. Released rather than
+        // settled, so neither [accepted] nor §9.6 keeps it out; one retry, and a copy still not admitted then is accounted.
+        // Survives a reconnect (a fresh connection inside the window would only meet the same dedup), bounded like
+        // [custodied], pruned with the scope. Guarded by itself.
+        private val heldBack = HashMap<String, LinkedHashMap<String, Long>>()
+
+        // Of [heldBack]'s ids, those held back untested ([Bridged.UNTESTED]), per scope: due only once the dedup window has
+        // passed and the seen-copy queue has room ([seenCopyRoom]). Guarded by [heldBack], kept and pruned with it.
+        private val untestedHeld = HashMap<String, MutableSet<String>>()
+
+        // The accounted copies whose frame may still open here (`openLater`, the relay-reroot contract's rule 4), per scope:
+        // blob id hex → (envelope id, sender). Accounted in memory, as before, so the fold counts them, and handed back to the
+        // round by [repullOpenable] once the sender's init is adopted or its floor ends. Bounded like [heldBack], oldest
+        // first, pruned with the scope and the listing. Guarded by itself.
+        private val waitingOpen = HashMap<String, LinkedHashMap<String, Pair<String, String>>>()
+
+        // The blobs [repullOpenable] has already handed back once, per scope (C-9.6-6's "pulled once more"): such a copy that
+        // fails again is accounted for good and never waits again, however many inits its sender gets adopted (one a minute
+        // at most). Bounded like [waitingOpen], oldest first, pruned with the scope and the listing. Guarded by [waitingOpen].
+        private val rePulled = HashMap<String, LinkedHashSet<String>>()
+
         // §9.6's accounted set, per scope: blob id hex → its digest contribution. Holds the fold value
         // rather than the id so a round costs no hex round-trip and a prune is a key removal. Unlike
         // [accepted] this SURVIVES a reconnect — that is the whole point of it (ADR 062) — and, for a DM or pair scope, a
@@ -1162,6 +1414,9 @@ class ScopeSync(
         // made it, at the end of a round, an event or a direct push: never before `deliver` returns, and one transaction
         // a round rather than one a blob. A write lost to a crash costs what the in-memory set always did, one re-pull.
         private val spoolKey = SpoolAccountedLedger.spoolKey(url)
+
+        // This relay's view of the copy count (the session-set contract §11).
+        private val counts = ScopeCopyCount(copies, spoolKey, clock) { boundsFor(it).ttlMs }
         private val onDisk = HashMap<String, HashSet<String>>()
         private val diskOps = ArrayList<SpoolAccountedLedger.Op>()
         private val diskWrite = Mutex()
@@ -1177,12 +1432,32 @@ class ScopeSync(
         // [handleScopeError] tells a demand from a stamp the spool turned down.
         private val stampedSubs: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+        // The scopes whose latest SUB went while a stamp demand already stood ([stampDemanded]): only then is that SUB's `pow`
+        // a repeat. One sent before the demand is a first, whenever its answer lands.
+        private val subSentUnderDemand: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        // How fast `sub` records go to this spool ([SubPacer]); kept across connections, each of which fills it again.
+        private val subPacer = SubPacer(pace)
+
+        // scopeHex → when (on [pace]'s clock) a `sub` entry the spool refused `rate` may be asked again: the spool's `retryMs`,
+        // clamped to 5–60 s (revision 125). A hold, not a park: the scopes ahead of it stand. Survives a reconnect, not a restart.
+        private val rateHeldUntil = ConcurrentHashMap<String, Long>()
+
+        // The pass [scheduleSubPass] has waiting, if any, on [pace]'s clock.
+        private val subPass = EarliestDeadline()
+
         // scopeHex → when a SUB for it may be tried again, after the spool refused it (`quota`: the spool
         // is at its `maxScopes`; `pow`: it wants a stamp we could not or would not mine). Without this the
         // refused scope is re-SUBbed every tick for as long as the spool stays full — and a `pow` refusal
         // re-mines 2^26 hashes each time, which is a battery attack that costs the spool one record.
         // Survives a reconnect: the spool's fullness is not our event either.
         private val refusedUntil = ConcurrentHashMap<String, Long>()
+
+        // Scope hex → when its pushes and `aput`s may go again after one was held back for want of a stamp ([heldBack]).
+        // Unlike [refusedUntil] it leaves the scope's `sub`. And the scopes a digest read as shed ([StampDemands.onDigest]):
+        // their pushes carry a stamp already held, never a new one, until a digest that is no shed.
+        private val heldUntil = ConcurrentHashMap<String, Long>()
+        private val shedHere: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
         // §9.5's quarantine, per scope: attachment hash → when it was quarantined. Timed rather than
         // pruned to the listing like [invalid], because presence is discovered by asking, never listed:
@@ -1246,6 +1521,19 @@ class ScopeSync(
         private val allDirty = AtomicBoolean(false)
         private val tickDue = AtomicBoolean(false)
 
+        // Set from a round's start to its end ([healAll]), the marks drained at its start included; for [idle].
+        private val healing = AtomicBoolean(false)
+
+        /**
+         * No round runs and none is marked: every mark this worker took has been looked at by a round that ran to its end.
+         * For the lab scenarios ([ScopeSync.relaysIdle]).
+         */
+        @VisibleForTesting
+        fun idle(): Boolean = !healing.get() && !allDirty.get() && !tickDue.get() && dirty.isEmpty()
+
+        // The frames this round's scopes delivered with a final outcome, while a round runs ([healAll]); null between rounds.
+        private val roundDelivered = AtomicReference<MutableList<CarriedFrame>?>(null)
+
         // The scope table as of the last reconcile: a change to it is what wakes this worker from there.
         @Volatile
         private var lastLive: Set<String> = emptySet()
@@ -1277,11 +1565,28 @@ class ScopeSync(
         private val tooLargeUploads = HashMap<String, MutableSet<String>>()
         private val sizeRefused = LinkedHashSet<String>()
 
-        // The word of the `err ticket` an `aput` drew on this connection (`missing`, `expired`, `flags`, or `budget`
-        // without a pseudonym to mark): uploads stay locked here until a files ticket is next accepted. Reset with
-        // every session, since the next connection presents afresh.
+        // The `err ticket` an `aput` drew here (`missing`, `expired`, `flags`, or `budget` without a pseudonym to mark), when, on
+        // [pace], and the ticket accepted when it went: uploads stay locked at this relay for [UPLOAD_LOCK_MS], across
+        // its connections, unless a files ticket of other bytes is accepted ([reopenUploads]).
         @Volatile
-        private var uploadRefusal: String? = null
+        private var uploadLock: UploadLock? = null
+
+        // What this relay took, frames by blob id and attachments by id, kept across this worker's connections; and the
+        // scopes a digest has answered on this connection, whose first one reads as a possible shed.
+        private val sentFrames = UploadMemo(pace, uploadMemoCap)
+        private val sentAttachments = UploadMemo(pace, uploadMemoCap)
+        private val sentChunks = ChunkMemo(pace)
+        private val digestSeen: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        // Each id's `rate` back-off here, frames and attachments, across connections; and the scopes re-subscribed after
+        // a `not_subscribed` with no store since, whose repeat then parks.
+        private val rateBackoff = RateBackoff(pace)
+
+        // Kept across connections on purpose: a later `not_subscribed` from a relay with no store since then parks.
+        private val resubbed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        // Each scope's stamp demand at this relay, and the scopes it has digested, across connections.
+        private val demands = StampDemands(pace)
 
         // What the last hello said about attachments ([SpoolStatus.seenAttachments]); kept across sessions.
         @Volatile
@@ -1324,6 +1629,11 @@ class ScopeSync(
         // verdict, a clear) never sends the same bytes twice on one connection. Reset with every session.
         @Volatile
         private var presented: HeldTicket? = null
+
+        // The files ticket the spool accepted on the current connection: the one an `aput` goes under ([uploadRefused]). Reset
+        // with every session.
+        @Volatile
+        private var acceptedTicket: HeldTicket? = null
         private val presentLock = Mutex()
 
         // The most recent `err` code this spool answered with, for diagnostics. Cleared on a clean
@@ -1498,6 +1808,15 @@ class ScopeSync(
          * spool's own subscription outlives this (there is no `unsub` record); [mine] keeps its events out.
          */
         fun forgetScopesNotIn(live: Set<String>) {
+            // A pending leave push's scope keeps what that push needs: its subscription, a demanded stamp and the stamp itself.
+            val kept = live + leavePinned.keys
+            sentFrames.markScopesLeft(kept)
+            sentAttachments.markScopesLeft(kept)
+            stamps.keys.retainAll(kept)
+            stampDemanded.retainAll(kept)
+            demands.retain(kept)
+            heldUntil.keys.retainAll(kept)
+            shedHere.retainAll(kept)
             for (map in listOf(
                 spoolDigests,
                 spoolCounts,
@@ -1505,9 +1824,9 @@ class ScopeSync(
                 localCounts,
                 peerSeenAt,
                 peerLiveAt,
-                stamps,
                 pinnedBounds,
                 refusedUntil,
+                rateHeldUntil,
             )) {
                 map.keys.retainAll(live)
             }
@@ -1516,13 +1835,77 @@ class ScopeSync(
             }
             synchronized(accounted) { accounted.keys.retainAll(live) }
             synchronized(custodied) { custodied.keys.retainAll(live) }
-            stampDemanded.retainAll(live)
+            synchronized(heldBack) {
+                heldBack.keys.retainAll(live)
+                untestedHeld.keys.retainAll(live)
+            }
+            synchronized(waitingOpen) {
+                waitingOpen.keys.retainAll(live)
+                rePulled.keys.retainAll(live)
+            }
             stampedSubs.retainAll(live)
+            subSentUnderDemand.retainAll(live)
             synchronized(invalidAttachments) { invalidAttachments.keys.retainAll(live) }
             synchronized(parked) { parked.keys.retainAll(live) }
             // And the connection's own record, or a scope that comes back is never SUBbed again and its heal
             // round waits forever for a digest that was already answered before it left.
-            connection?.retainSubscriptions(live)
+            connection?.retainSubscriptions(kept)
+        }
+
+        // Scope hex → leave pushes still to run here ([leavePush]): their subscriptions outlive the table, so a derivation that
+        // drops the group's scope before the push gets the round leaves the push its gate.
+        private val leavePinned = ConcurrentHashMap<String, Int>()
+
+        /**
+         * The places at this relay a held re-seal to [peerId] is owed at (the session-set contract §11, revision 137 item 1):
+         * each of the peer's live DM scopes here the plan admits and that isn't parked (subscribed, in flight or rate-held).
+         */
+        fun markPlaces(peerId: String): List<ResealHold.MarkPlace> {
+            val now = clock()
+            return scopes
+                .filter { liveDmScopeOf(it, peerId) && it.belongsAt(url) && it.idHex in admitted && (refusedUntil[it.idHex] ?: 0L) <= now }
+                .map { ResealHold.MarkPlace(url, it.idHex, it.set) }
+        }
+
+        /** [pushDirect] of a group leave into [targets], to run detached ([ScopeSync.pushGroupLeave], [LeavePush]). */
+        fun leavePush(
+            targets: List<Scope>,
+            env: RelayEnvelope,
+            wire: WireEnvelope,
+        ): LeavePush = LeavePush(targets.map { it.idHex }, leavePinned) { pushLeave(targets, env, wire) }
+
+        // Whether [scope] is in the table now: a round or a push that suspended since it was handed the scope asks again.
+        private fun inTable(scope: Scope): Boolean = scopes.any { it.idHex == scope.idHex }
+
+        /**
+         * A push's guard ([SpoolConnection.push]): [scope] in the table, then [upload] written before the wire (ADR
+         * 2026-11.b9q8), then the table read again after that write, so a scope dropped meanwhile takes nothing and the
+         * record is undone exactly.
+         */
+        private suspend fun tableGuard(
+            scope: Scope,
+            upload: OwnUploads.Pending,
+        ): Boolean {
+            if (!inTable(scope)) return false
+            upload.take()
+            if (inTable(scope)) return true
+            upload.undo()
+            return false
+        }
+
+        /**
+         * [leavePush]'s push: the group's scope is gone from the table once it runs, so no round carries the leave here. One
+         * that a parked scope here kept out goes again when the park ends, while its pin keeps the subscription, at most
+         * [LEAVE_TRIES] times in all.
+         */
+        private suspend fun pushLeave(
+            targets: List<Scope>,
+            env: RelayEnvelope,
+            wire: WireEnvelope,
+        ): Boolean {
+            val parkEnd = { targets.mapNotNull { scope -> pushesHeldUntil(scope.idHex).takeIf { at -> at > clock() } }.minOrNull() }
+            // The group's scope has left the table by design: the leave goes there regardless.
+            return pushPastParks(LEAVE_TRIES, MAX_REFUSAL_PARK_MS, clock, parkEnd) { pushDirect(targets, env, wire, tableOnly = false) }
         }
 
         /**
@@ -1679,7 +2062,10 @@ class ScopeSync(
                 failed == null -> {
                     log("$host: ticket accepted (exp ${ticket.claims.exp}, fl ${ticket.claims.fl})")
                     tickets?.answered(url, ticket, refusal = null)
-                    if (ticket.grantsFiles) reopenUploads(ticket)
+                    if (ticket.grantsFiles) {
+                        acceptedTicket = ticket
+                        reopenUploads(ticket)
+                    }
                 }
 
                 failed.code == SpoolErrCode.TICKET -> {
@@ -1702,7 +2088,7 @@ class ScopeSync(
          */
         fun uploadsOn(conn: SpoolConnection): SpoolUploads {
             val own = conn.uploads()
-            val refusal = uploadRefusal
+            val refusal = uploadLock?.takeIf { pace() - it.at < UPLOAD_LOCK_MS }?.word
             return when {
                 !conn.gated(SpoolTicket.FL_FILES) -> own
                 refusal == SpoolUploads.BUDGET -> SpoolUploads.Spent
@@ -1717,19 +2103,21 @@ class ScopeSync(
 
         /**
          * An `aput` here drew `err ticket` [word] (C-7.6-24): `budget` spends the connection's ticket pseudonym at this
-         * relay for its day, anything else locks this connection until a files ticket is next accepted. Nothing is
-         * retried: the attachment is settled by the caller, and the next ones are settled without asking.
+         * relay for its day, anything else locks this relay's uploads for an hour, across its connections, unless a files
+         * ticket of other bytes is accepted. Nothing is retried: the attachment is settled by the caller, and the next
+         * ones are settled without asking.
          */
         private fun uploadRefused(
             conn: SpoolConnection,
             word: String?,
+            under: HeldTicket?,
         ) {
             val reason = word ?: SpoolUploads.MISSING
             val pseudonym = conn.uploadPseudonym()
             if (reason == SpoolUploads.BUDGET && pseudonym != null) {
                 spentUploads[spentKey()] = pseudonym
             } else {
-                uploadRefusal = reason
+                uploadLock = UploadLock(reason, pace(), under)
             }
             log("${SpoolUrl.host(url)}: uploads refused: $reason")
         }
@@ -1740,8 +2128,10 @@ class ScopeSync(
          * attachment a round settled as [LocalPass.LOCKED] is looked at on the next round rather than an hour later.
          */
         private fun reopenUploads(ticket: HeldTicket) {
-            // The refusal lock was this connection's ticket's; an accepted files ticket replaces it either way.
-            uploadRefusal = null
+            // The same bytes the lock was drawn under keep it: only a different ticket earns another try.
+            val lock = uploadLock
+            if (lock != null && pace() - lock.at < UPLOAD_LOCK_MS && lock.ticket?.sameAs(ticket) == true) return
+            uploadLock = null
             val pseudonym = ticket.pseudonym
             val key = spentKey()
             if (pseudonym != null && spentUploads[key] == pseudonym) return
@@ -1804,7 +2194,7 @@ class ScopeSync(
                             accountedCount = accountedFor(scope.idHex).size,
                             peerSeenAt = peerSeenAt[scope.idHex],
                             peerLiveAt = peerLiveAt[scope.idHex],
-                            ownUploads = uploadCount(scope.idHex),
+                            ownUploads = ownUploads.count(scope.idHex),
                             pair = scope.pair,
                             pendingReset = scope.resetInit != null,
                         )
@@ -1865,8 +2255,9 @@ class ScopeSync(
             val conn = connect(socket)
             software = null
             presented = null
-            uploadRefusal = null
+            acceptedTicket = null
             connection = conn
+            digestSeen.clear()
             val pump = host.launch { for (bytes in socket.incoming) conn.onMessage(bytes) }
             // The socket dying before (or instead of) the spool's hello must resolve the handshake rather
             // than park this worker forever; so must a spool that opens the socket and then says nothing.
@@ -1886,6 +2277,7 @@ class ScopeSync(
             if (!ready && conn.isOpen && socket.closeReason == null) conn.abort(NO_HELLO)
             if (ready) {
                 rememberHello(conn)
+                subPacer.onConnected()
                 // Paired with the dialer's "spool socket failed" line: together they bound when a frame could reach
                 // the spool (a call offer queued in between went out on the next hello, possibly after its end).
                 log("${SpoolUrl.host(url)}: connected (hello ${readyAt - dialedAt} ms after the dial)")
@@ -1925,7 +2317,7 @@ class ScopeSync(
                         // A conflated token is handed over without suspending; a round that marks its own
                         // scope again would otherwise run back to back and starve the pump and the ticker.
                         yield()
-                        healAll(conn, timed = tickDue.getAndSet(false))
+                        healRound(conn)
                     }
                 } finally {
                     ticker.cancel()
@@ -2082,30 +2474,53 @@ class ScopeSync(
                 clock = clock,
                 onCast = { handleCast(it) },
                 onSig = { handleSig(it) },
+                // A whole record refused: the spool's bucket is smaller than the pacer's estimate.
+                onSubRecordRefused = { code, refused, _ -> subRecordRefused(code, refused) },
+                pace = pace,
             )
 
         /**
-         * SUBs [wanted], as much of it as the spool can take. `maxScopes` is the spool's *total* scope
-         * count (a new one past it is refused `quota`), so the cap here is a ceiling rather than the
-         * guarantee — [refusedUntil] is what stops a refused scope being asked for again every tick. A
-         * commons goes first: it is what a private relay exists for, and the one scope nobody else can
-         * carry for us.
+         * SUBs [wanted], in the cap order ([SubscriptionPlan]) and in records of at most the spool's `maxScopes` entries, as
+         * fast as [subPacer] lets them go (the session-set contract §11, revisions 110, 124, 125 and 128). A spool keeps no
+         * per-connection count of subscriptions, so nothing here measures room: a scope the spool can't take is refused
+         * (`quota`, `pow`: parked in [refusedUntil]; `rate`: held in [rateHeldUntil] for its `retryMs`), and the scopes ahead
+         * of it stand. What the pacer holds back goes at a later pass, which [scheduleSubPass] wakes.
          */
         private fun subscribe(
             conn: SpoolConnection,
             wanted: List<Scope>,
         ) {
             val now = clock()
-            val room = (conn.limits?.maxScopes ?: Int.MAX_VALUE).coerceAtLeast(1) - conn.subscribedCount
-            val batch =
-                wanted
-                    .filterNot { (refusedUntil[it.idHex] ?: 0L) > now }
-                    .sortedBy { it.commonsId == null }
-                    .take(room.coerceAtLeast(0))
-            if (batch.isEmpty()) return
+            val pending =
+                SubscriptionPlan.order(wanted, planPeers).filterNot {
+                    (refusedUntil[it.idHex] ?: 0L) > now || (rateHeldUntil[it.idHex] ?: Long.MIN_VALUE) > pace()
+                }
+            val sent =
+                SubscriptionPlan.records(pending, conn.limits?.maxScopes ?: Int.MAX_VALUE).takeWhile { record ->
+                    paced(conn, record)
+                }
+            if (sent.isNotEmpty()) subPacer.endPass()
+        }
+
+        /** [record] sent if the pacer lets it go now; else the next pass is scheduled. False when it didn't go. */
+        private fun paced(
+            conn: SpoolConnection,
+            record: List<Scope>,
+        ): Boolean {
+            val wait = subPacer.take(record.size)
+            if (wait != null) scheduleSubPass(wait)
+            return wait == null && sendSub(conn, record)
+        }
+
+        /** Sends one `sub` record of [record]. False when it couldn't go, and the connection was ended for it. */
+        private fun sendSub(
+            conn: SpoolConnection,
+            record: List<Scope>,
+        ): Boolean {
             val subs =
-                batch.map { scope ->
-                    val pow = stampFor(scope, conn.powBits)
+                record.map { scope ->
+                    if (scope.idHex in stampDemanded) subSentUnderDemand.add(scope.idHex) else subSentUnderDemand.remove(scope.idHex)
+                    val pow = stampFor(scope, conn.powBits, sub = true)
                     if (pow != null) stampedSubs.add(scope.idHex) else stampedSubs.remove(scope.idHex)
                     ScopeSub(scope = scope.id, bounds = declaredBounds(scope, conn), pow = pow)
                 }
@@ -2115,6 +2530,19 @@ class ScopeSync(
             // connected forever while subscribing to nothing.
             if (!sent && conn.isOpen) conn.abort(SpoolErrCode.TOO_LARGE)
             if (sent) retireFault(SpoolErrCode.TOO_LARGE)
+            return sent
+        }
+
+        /** Wakes the worker for another `sub` pass in [delayMs], unless one is already scheduled. */
+        private fun scheduleSubPass(delayMs: Long) {
+            val host = this@ScopeSync.session ?: return
+            // The earliest deadline wins: a later one waits behind it, a sooner one replaces it.
+            subPass.schedule(pace() + delayMs) {
+                host.launch {
+                    delay(delayMs)
+                    wake()
+                }
+            }
         }
 
         /**
@@ -2246,6 +2674,16 @@ class ScopeSync(
                 scope.bounds
             }
 
+        /** One [healAll] round, timed when the tick is due, marked [healing] from its start to its end ([idle]). */
+        private suspend fun healRound(conn: SpoolConnection) {
+            healing.set(true)
+            try {
+                healAll(conn, timed = tickDue.getAndSet(false))
+            } finally {
+                healing.set(false)
+            }
+        }
+
         /**
          * One round: presence and subscriptions every time, then a heal for each scope that is dirty — or
          * every scope when [timed] (the 60 s tick) or when local custody moved. The marks are drained
@@ -2269,11 +2707,81 @@ class ScopeSync(
             }
             // Our own `pqkeys` first, re-wrapped and stored before anything in the round pushes (C-4.4-17).
             val pq = ownPqKeysFor(due)
+            // Our held re-seals, for their peers' live DM scopes (C-4.4-19).
+            val resealed = resealsFor(due)
             // One custody read serves every scope in the round (it used to be one per scope per round —
             // a full table decode, four times a minute, converged or not).
             val custody = store.liveFrames(clock())
-            due.forEach { heal(conn, it, custody, timed, pq[it.idHex]) }
+            // A frame one scope delivered this round, with a final outcome (custody kept these exact bytes), is held for the
+            // round's later scopes (the session-set contract §11, revision 101): under the fan-out a pair's frame sits in
+            // each of its scopes, and the one custody read predates the delivery, so each scope would pull it again. Laid
+            // over the read, it seals to the later scope's own blob id, so only that frame's bytes match (id and signature).
+            val delivered = ArrayList<CarriedFrame>()
+            roundDelivered.set(delivered)
+            try {
+                due.forEach { scope ->
+                    val seen = synchronized(delivered) { delivered.toList() }
+                    val frames = if (seen.isEmpty()) custody else custody + seen
+                    heal(conn, scope, frames, timed, listOfNotNull(pq[scope.idHex]) + resealed[scope.idHex].orEmpty())
+                }
+            } finally {
+                roundDelivered.set(null)
+            }
             flushAccounted()
+            flushReseals()
+            copies.flush()
+        }
+
+        /**
+         * Our held re-seals for this round, by the due scopes they count as held in (C-4.4-19): each peer's live DM scopes
+         * only — never a retiring one, a pair scope or a commons — and in each only the re-seals sealed under the root it
+         * derives from, still inside its TTL (C-9.2-1); in a set peer's scopes, every re-seal sealed under a session still
+         * held, in each of them (the session-set contract §11, revision 100). Before that, once per held peer: an entry whose
+         * root the session has moved past goes ([dmScopeOf]), or, for a set peer, whose session left the set
+         * ([heldRootTags]); and one whose DM's row is ticked ([ackedAmong]) or gone ([existingAmong]). A peer
+         * whose rows could not be read keeps its entries and has none folded this round. Empty when nothing is held for a
+         * due scope's peer.
+         */
+        private suspend fun resealsFor(due: List<Scope>): Map<String, List<CarriedFrame>> {
+            val held = reseals.peers()
+            if (held.isEmpty()) return emptyMap()
+            val into = due.mapNotNull { scope -> scope.peerId?.takeIf { it in held && liveDmScopeOf(scope, it) }?.let { scope to it } }
+            if (into.isEmpty()) return emptyMap()
+            val now = clock()
+            val unread = HashSet<String>()
+            for (peer in into.mapTo(HashSet()) { it.second }) {
+                // A set peer's entries last while their session is held (relay-reroot rule 3 by session); a classical
+                // peer's while its root derives their scope.
+                val tags = runCatchingUnlessCancelled { heldRootTags(peer) }
+                when {
+                    // Unread: nothing of this peer's is served unpruned this round, as a failed row read does.
+                    tags.isFailure -> unread += peer
+
+                    tags.getOrNull() != null -> reseals.retainSessions(peer, checkNotNull(tags.getOrNull()))
+
+                    else -> runCatchingUnlessCancelled { dmScopeOf(peer) }.onSuccess { reseals.retainScope(peer, it) }
+                }
+                if (!pruneByRows(peer)) unread += peer
+            }
+            return into
+                .filterNot { (_, peer) -> peer in unread }
+                .associate { (scope, peer) ->
+                    scope.idHex to reseals.live(peer, scope.idHex, boundsFor(scope).ttlMs, now, set = scope.set)
+                }
+        }
+
+        /**
+         * Drops [peer]'s held re-seals whose DM's row is ticked or gone, from one read of each per round. Both reads or
+         * neither: false when they failed, which is never "acked" or "row gone", so the entries stay and sit this round out
+         * rather than be pushed on a guess.
+         */
+        private suspend fun pruneByRows(peer: String): Boolean {
+            val ids = reseals.ids(peer)
+            if (ids.isEmpty()) return true
+            return runCatchingUnlessCancelled { ackedAmong(peer, ids) to existingAmong(peer, ids) }
+                .onSuccess { (acked, existing) -> reseals.dropAcked(peer, acked + (ids - existing)) }
+                .onFailure { log("${SpoolUrl.host(url)}: re-seal rows unreadable: ${it.javaClass.simpleName}") }
+                .isSuccess
         }
 
         /**
@@ -2300,41 +2808,103 @@ class ScopeSync(
             scope: Scope,
             custody: List<CarriedFrame>,
             timed: Boolean,
-            ownPq: CarriedFrame?,
-        ) = round.withLock { healLocked(conn, scope, custody, timed, ownPq) }
+            extra: List<CarriedFrame>,
+        ) = round.withLock { healLocked(conn, scope, custody, timed, extra) }
 
         private suspend fun healLocked(
             conn: SpoolConnection,
             scope: Scope,
             custody: List<CarriedFrame>,
             timed: Boolean,
-            ownPq: CarriedFrame?,
+            extra: List<CarriedFrame>,
         ) {
             // The round's custody read serves both halves: the frames, and the attachments they
             // reference. Attachments are healed even when the frame digests already agree — they are
             // outside the digest by design (§6.5), so it can never signal them.
             val frames = if (scope.commonsId != null) commonsFrames(scope.commonsId, custody) else custody
             val dead = if (scope.commonsId != null) tombstonesSeen[scope.idHex].orEmpty() else emptySet()
-            // Our own `pqkeys` wrapper counts as held where it is kept live (C-4.4-17): folded into the local digest like a
-            // custodied frame, and pushed whenever the listing lacks it. Its push accounts it too ([pushMissing]), so once a
-            // re-wrap replaces it the copy the spool still lists folds as accounted and is never pulled back.
-            val local = held(scope, ownPq?.let { frames + it } ?: frames).filterKeys { it !in dead }
+            // Our own `pqkeys` wrapper (C-4.4-17) and our held re-seals (C-4.4-19) count as held where they are kept live:
+            // folded into the local digest like a custodied frame, and pushed whenever the listing lacks them. Each push
+            // accounts them too ([pushMissing]), so once a re-wrap, a newer re-seal, an ack or the TTL ends one, the copy the
+            // spool still lists folds as accounted and is never pulled back.
+            val heldHere = held(scope, frames, extra).filterKeys { it !in dead }
+            // What this scope can push now: an entry of the memo outside it has left the push set.
+            sentFrames.markLeft(scope.idHex, heldHere.keys)
+            // The copy count (the session-set contract §11): a frame whose places or pushes on this relay are spent, and that
+            // this scope hasn't counted, is held aside. It folds only once a listing shows the spool holds it anyway (then
+            // accounted, [noteCounts]), so a scope the count leaves out still reaches digest equality.
+            // As [pushOne] judges it: an id the memo evicted at its cap is not free to re-push.
+            val aside =
+                heldHere.filter { (idHex, held) ->
+                    !counts.counts(
+                        scope,
+                        idHex,
+                        held.carried.envelope,
+                        !sentFrames.wasEvicted(idHex),
+                        hex(held.carried.sig),
+                    )
+                }
+            val local = if (aside.isEmpty()) heldHere else heldHere.filterKeys { it !in aside }
             // §9.6: fold the accounted band in beside what we hold, so a scope whose spool keeps blobs our
             // custody has aged out can still reach digest equality. Never both — an id that came back into
             // custody would otherwise XOR itself out of the fold and diverge us permanently.
             val accountedHere = accountedFor(scope.idHex).filterKeys { it !in local }
             val localFold =
-                ScopeCrypto.scopeDigest(local.values.map { it.sealed.blobId }) xor
+                ScopeCrypto.scopeDigest(local.values.map { it.blobId }) xor
                     accountedHere.values.fold(0L) { acc, contribution -> acc xor contribution }
             localDigests[scope.idHex] = localFold
             localCounts[scope.idHex] = local.size + accountedHere.size
+            // Attachments follow their frames' count: a frame held aside here, and not accounted, names nothing this scope
+            // should take ([ScopeCopyCount.attachmentFrames]).
+            val asideSigs = aside.filterKeys { it !in accountedHere }.values.mapTo(HashSet()) { hex(it.carried.sig) }
+            val attached = ScopeCopyCount.attachmentFrames(frames, asideSigs)
             val anchor = spoolDigests[scope.idHex] ?: return // the SUB hasn't been answered yet
-            if (anchor == localFold) {
-                healAttachments(conn, scope, frames, timed)
+            // A held copy whose bytes custody keeps (an exact copy held back untested, §4) folds into the digest, so equal digests
+            // would never list it again: past its wait, the round lists once to pull it.
+            // Only one the round could pull: not accepted on this connection, not quarantined.
+            val takenHere = acceptedFor(scope.idHex)
+            val quarantinedHere = synchronized(invalid) { invalid[scope.idHex]?.toSet().orEmpty() }
+            val exactDue =
+                heldBackDue(
+                    scope.idHex,
+                    heldBackFor(scope.idHex, clock()),
+                ).any { it in local && it !in takenHere && it !in quarantinedHere }
+            if (anchor == localFold && !exactDue) {
+                // Equal digests: the spool holds every held re-seal too, whoever pushed it.
+                noteListedReseals(scope, local, local.keys)
+                healAttachments(conn, scope, attached, timed)
                 return
             }
-            reconcileListing(conn, scope, local, accountedHere)
-            healAttachments(conn, scope, frames, timed)
+            reconcileListing(conn, scope, local, accountedHere, aside)
+            healAttachments(conn, scope, attached, timed)
+        }
+
+        /**
+         * What a listing says about the copy count: each held blob it names is counted in [scope] ([SpoolCopies.onListed]);
+         * one held [aside] that the scope can't count is accounted instead, so it folds there and is never pulled. True when
+         * the local view moved.
+         */
+        private fun noteCounts(
+            scope: Scope,
+            local: Map<String, Held>,
+            aside: Map<String, Held>,
+            spoolIds: Map<String, ByteArray>,
+        ): Boolean {
+            if (ScopeCopyCount.peerOf(scope) == null) return false
+            var moved = false
+            for ((idHex, held) in local + aside) {
+                val blobId = spoolIds[idHex] ?: continue
+                val env = held.carried.envelope
+                val counted = counts.listed(scope, idHex, env)
+                if (idHex in aside) {
+                    // Moved only when the next fold differs: counted here now, or newly accounted. An id already accounted
+                    // (or one the round can't change) moves nothing, or a scope whose digests stay apart would list on.
+                    val accounted = !counted && account(scope.idHex, idHex, blobId, persistUntil(scope, env))
+                    if (accounted) metrics.onSpoolAccounted()
+                    if (counted || accounted) moved = true
+                }
+            }
+            return moved
         }
 
         /**
@@ -2347,6 +2917,8 @@ class ScopeSync(
             scope: Scope,
             local: Map<String, Held>,
             accountedHere: Map<String, Long>,
+            // Held, but outside this scope's copy count: never pulled, never pushed ([noteCounts]).
+            aside: Map<String, Held> = emptyMap(),
         ) {
             // The anchor this round lists against. The pump stores a newer digest off the round's lock
             // while the LIST is in flight (#322); `reanchor` writes only over this value, never over that.
@@ -2366,17 +2938,26 @@ class ScopeSync(
             val tombstoned = listing.tombstones.mapTo(mutableSetOf()) { hex(it) }
             val learnt =
                 noteListing(scope, local, spoolIds.keys, tombstoned, accountedHere.keys, quarantined) or
-                    accountAgedOut(scope, spoolIds, local, accountedHere)
+                    accountAgedOut(scope, spoolIds, local, accountedHere) or
+                    noteCounts(scope, local, aside, spoolIds)
             // Skip what we already processed on this connection, and what we have accounted for across
             // every connection. The scope TTL (48 h) deliberately outlives mesh custody (24 h), so a frame
             // we delivered and then swept still sits at the spool for another day: it is absent from
             // `local` forever, and without these two sets the heal round re-pulls it every tick for that
             // whole second day — silently, since `accept` short-circuits before the counters move.
             val processed = acceptedFor(scope.idHex)
+            pruneHeldBack(scope.idHex, spoolIds.keys)
+            noteListedReseals(scope, local, spoolIds.keys)
+            val waiting = heldBackFor(scope.idHex, clock())
+            // A held id past its wait is pulled again even when custody folds its bytes: an exact copy held back untested
+            // (§4) has bytes custody keeps, and the `local` filter alone would leave it until custody ages them out.
+            val heldDue = heldBackDue(scope.idHex, waiting)
             val wanted =
                 spoolIds
-                    .filterKeys { it !in local && it !in quarantined && it !in processed && it !in accountedHere }
-                    .values
+                    .filterKeys {
+                        (it !in local || it in heldDue) && it !in aside && it !in quarantined && it !in processed &&
+                            it !in accountedHere && it !in waiting
+                    }.values
                     .toList()
             val pulled = pullMissing(conn, scope, wanted)
             val pushed = pushMissing(conn, scope, local, spoolIds.keys, tombstoned, quarantined)
@@ -2577,49 +3158,224 @@ class ScopeSync(
             // A retiring scope is drained, never refilled (C-3.1-3) — but for our own unanswered reset into the
             // scope its peer is still on (C-3.1-5, ADR 2026-10.j67x).
             if (scope.retiring && scope.resetInit == null) return emptyList()
+            // A scope the spool refused `quota` or `pow` is parked for pushes as for its `sub` (C-9.1-5); one held back for want of
+            // a stamp, for its pushes alone.
+            if (pushesHeldUntil(scope.idHex) > clock()) return emptyList()
             val me = selfId()
             val pushed = mutableListOf<ByteArray>()
             val refill =
                 pushable(conn, scope, local, spoolIds, tombstoned, quarantined).filter {
-                    ScopeFrames.mayRefill(it.carried.envelope, me, scope)
+                    ScopeFrames.mayRefill(it.held.carried.envelope, me, scope)
                 }
-            for (entry in refill) {
-                // A frame of the peer's own, pushed by us, is recorded before it goes out (ADR 2026-11.b9q8): pulled
-                // back later it is our upload, not the peer's presence. Before, not after the ok, so a socket that
-                // dies once the spool has stored it still leaves the record; only a definite refusal takes it back.
-                val idHex = hex(entry.sealed.blobId)
-                val peerFrame = scope.peerId != null && entry.carried.envelope.senderId == scope.peerId
-                val recorded = peerFrame && recordUpload(scope.idHex, idHex, clock() + boundsFor(scope).ttlMs)
-                val pow = stampFor(scope, conn.powBits)
-                val reply = conn.push(scope.id, entry.sealed.blobId, entry.sealed.blob, pow)
-                if (reply is SpoolReply.Ok) {
-                    pushed.add(entry.sealed.blobId)
-                    metrics.onSpoolPushed()
-                    accountOwnPqKeys(scope, idHex, entry)
-                } else {
-                    if (recorded && reply is SpoolReply.Failed) forgetUpload(scope.idHex, idHex)
-                    if (reply is SpoolReply.Failed && !stampDemand(scope.idHex, reply, pow)) refused(reply.code)
-                    // A per-blob refusal is worth stepping over; anything else (quota, a dead socket) ends
-                    // the round.
-                    if (reply !is SpoolReply.Failed || !survivable(reply)) break
+            // A per-blob refusal is worth stepping over; anything else (quota, a dead socket) ends the round. A `rate` waits out
+            // its hint and retries the refused blob once (S-6.4-4); a second `rate` in the round ends it.
+            var rated = false
+            var outcome = PushOutcome.NEXT
+            for (sealing in refill) {
+                outcome = pushOne(conn, scope, sealing, pushed)
+                if (outcome == PushOutcome.RATED && !rated) {
+                    rated = true
+                    if (!rateBackoff.waiting(hex(sealing.held.blobId))) outcome = pushOne(conn, scope, sealing, pushed)
                 }
+                if (outcome != PushOutcome.NEXT) break
             }
+            // Ended on a second `rate` with nothing taken: look again without waiting for the tick; the pacer spaces it.
+            if (outcome == PushOutcome.RATED && pushed.isEmpty()) markDirty(scope.idHex)
             return pushed
         }
 
+        /** One of [pushMissing]'s pushes: [PushOutcome.NEXT] when the round goes on, [PushOutcome.RATED] after a `rate`. */
+        private suspend fun pushOne(
+            conn: SpoolConnection,
+            scope: Scope,
+            sealing: Sealing,
+            pushed: MutableList<ByteArray>,
+        ): PushOutcome {
+            val entry = sealing.held
+            val idHex = hex(entry.blobId)
+            // The copy count again, push by push: an earlier push this round may have spent the last place or push. An id
+            // the memo evicted at its cap is not free to re-push.
+            val free = !sentFrames.wasEvicted(idHex)
+            if (!counts.counts(scope, idHex, entry.carried.envelope, free, hex(entry.carried.sig))) {
+                return capped(scope, entry)
+            }
+            // A frame of the peer's own, pushed by us, is recorded before it goes out (ADR 2026-11.b9q8), inside the send's
+            // guard ([tableGuard]): pulled back later it is our upload, not the peer's presence. Before, not after the ok, so a
+            // socket that dies once the spool has stored it still leaves the record; a withheld push or a definite refusal
+            // takes it back.
+            val pow = stampFor(scope, conn.powBits)
+            val underMark = demands.marked(scope.idHex)
+            if (pow == null && underMark) return heldBack(scope)
+            val peerFrame = scope.peerId != null && entry.carried.envelope.senderId == scope.peerId
+            // The table as published at the send itself (the session-set contract §11): a scope dropped since the round read
+            // its `due` list takes nothing, and nothing is recorded. The peer's frame is recorded as ours at the same moment,
+            // in memory, so a push abandoned at the guard evicts no older entry; the ledger write follows the send.
+            val upload = ownUploads.pending(scope.idHex, idHex, clock() + boundsFor(scope).ttlMs, record = peerFrame)
+            val reply = conn.push(scope.id, entry.blobId, sealing.blob, pow) { tableGuard(scope, upload) }
+            if (reply is SpoolReply.Withheld) return PushOutcome.STOP
+            upload.settle(reply)
+            val demand = demands.of(scope.idHex, reply, underMark, pow != null)
+            val answer = byScope(answerOf(reply), demand, scope.idHex in resubbed)
+            noteSent(sentFrames, idHex, scope, answer.counted, demand)
+            if (reply is SpoolReply.Ok) return pushStored(scope, idHex, entry, free, pushed)
+            if (reply !is SpoolReply.Failed ||
+                (demand != StampDemand.REPEAT && stampDemand(scope.idHex, reply, pow))
+            ) {
+                return PushOutcome.STOP
+            }
+            refused(reply.code)
+            return refusedPush(conn, scope, idHex, reply, answer)
+        }
+
+        /** [pushOne]'s `ok`. */
+        private fun pushStored(
+            scope: Scope,
+            idHex: String,
+            entry: Held,
+            free: Boolean,
+            pushed: MutableList<ByteArray>,
+        ): PushOutcome {
+            rateBackoff.stored(idHex)
+            resubbed.remove(scope.idHex)
+            pushed.add(entry.blobId)
+            metrics.onSpoolPushed()
+            counts.pushed(scope, idHex, entry.carried.envelope, free)
+            accountUncustodied(scope, idHex, entry)
+            return PushOutcome.NEXT
+        }
+
         /**
-         * Accounts a pushed [entry] when it is our own `pqkeys` wrapper (C-4.4-17), the one held frame custody does not
-         * keep: it is held only while it is the current one, so accounted as it goes in (§9.6, as a direct push is) it folds
-         * as accounted once a re-wrap replaces it, and is never pulled back. Any other frame is custody's, and left alone.
+         * Records a push or an `aput` run in [memo]: a [counted] answer, and any request a `pow` answered. A first
+         * demand, or a stamp refused, is one of the id's two attempts in the hour, and the request again with a stamp
+         * is the other.
          */
-        private fun accountOwnPqKeys(
+        private fun noteSent(
+            memo: UploadMemo,
+            idHex: String,
+            scope: Scope,
+            counted: Boolean,
+            demand: StampDemand,
+        ) {
+            if (counted || demand != StampDemand.NONE) memo.sent(idHex, scope.idHex, shareOf(scope))
+            if (demand == StampDemand.FIRST || demand == StampDemand.STALE) memo.retry(idHex)
+        }
+
+        /** What a refused push does next, by its kind. */
+        private suspend fun refusedPush(
+            conn: SpoolConnection,
+            scope: Scope,
+            idHex: String,
+            reply: SpoolReply.Failed,
+            answer: PushAnswer,
+        ): PushOutcome =
+            when (answer) {
+                PushAnswer.RATE -> {
+                    rateBackoff.rated(idHex, reply.retryMs)
+                    survivable(scope, reply)
+                    PushOutcome.RATED
+                }
+
+                PushAnswer.BLOB -> {
+                    PushOutcome.NEXT
+                }
+
+                PushAnswer.RESUB -> {
+                    resubscribe(conn, scope)
+                    PushOutcome.STOP
+                }
+
+                // `quota` and `pow` park in [survivable]; everything else about the scope parks at the floor.
+                PushAnswer.COME_BACK -> {
+                    survivable(scope, reply)
+                    PushOutcome.STOP
+                }
+
+                else -> {
+                    parkAndFree(scope)
+                    PushOutcome.STOP
+                }
+            }
+
+        /**
+         * Parks [scope] at the floor for an answer about the scope, and frees what it holds there in
+         * the memo of what was sent: the park, not the hour, is that answer's bound, and the memo
+         * still lets each id go only twice in its hour.
+         */
+        private fun parkAndFree(scope: Scope) {
+            park(scope.idHex, null)
+            sentFrames.forget(scope.idHex)
+            sentAttachments.forget(scope.idHex)
+        }
+
+        /** A `not_subscribed`: the scope's subscription is un-marked and its next digest counts as its first, once. */
+        private fun resubscribe(
+            conn: SpoolConnection,
+            scope: Scope,
+        ) {
+            resubbed += scope.idHex
+            digestSeen.remove(scope.idHex)
+            conn.retainSubscriptions(scopes.mapTo(HashSet()) { it.idHex } + leavePinned.keys - scope.idHex)
+            markDirty(scope.idHex)
+        }
+
+        /** A scope's share of what this relay was sent: its peer, the roster tier together, its group or its commons. */
+        private fun shareOf(scope: Scope): String {
+            val peer = scope.peerId
+            return when {
+                scope.commonsId != null -> "c:${scope.commonsId}"
+                scope.groupId != null -> "g:${scope.groupId}"
+                peer == null -> scope.idHex
+                peer in planPeers.roster && planPeers.accepted?.contains(peer) != true -> "roster"
+                else -> "p:$peer"
+            }
+        }
+
+        /** A push the copy count spent here ([pushOne]): a held re-seal is settled at this scope (revision 137 item 1). */
+        private fun capped(
+            scope: Scope,
+            entry: Held,
+        ): PushOutcome {
+            metrics.onSpoolCopyCapped()
+            val peer = scope.peerId ?: return PushOutcome.NEXT
+            if (entry.accountOnPush && entry.carried.envelope.type != FrameType.PQKEYS) resealPushed(peer, entry.carried, url, scope)
+            return PushOutcome.NEXT
+        }
+
+        /**
+         * A held re-seal of ours the spool already lists (the peer, or another of our relays' rounds, pushed the same bytes
+         * first): taken there as surely as by our own push, so it is accounted and told to the hold ([accountUncustodied]),
+         * and its restart mark can clear once every relay of the placement lists or took it. Read off a listing, or off
+         * digests that already agree, which say the spool holds every blob [local] does.
+         */
+        private fun noteListedReseals(
+            scope: Scope,
+            local: Map<String, Held>,
+            spoolIds: Set<String>,
+        ) {
+            for ((idHex, entry) in local) {
+                if (entry.accountOnPush && entry.carried.envelope.type != FrameType.PQKEYS && idHex in spoolIds) {
+                    accountUncustodied(scope, idHex, entry)
+                }
+            }
+        }
+
+        /**
+         * Accounts a pushed [entry] custody does not keep ([Held.accountOnPush]): our own `pqkeys` wrapper (C-4.4-17) or a
+         * held re-seal (C-4.4-19). Each is held only while it is current, so accounted as it goes in (§9.6, as a direct push
+         * is) it folds as accounted once a re-wrap, a newer re-seal, an ack or its TTL ends it, and is never pulled back. A
+         * re-seal's push is also told to the hold, whose bounds evict a pushed entry first. Any other frame is custody's,
+         * and left alone.
+         */
+        private fun accountUncustodied(
             scope: Scope,
             idHex: String,
             entry: Held,
         ) {
+            if (!entry.accountOnPush) return
             val env = entry.carried.envelope
-            if (env.type != FrameType.PQKEYS) return
-            if (account(scope.idHex, idHex, entry.sealed.blobId, persistUntil(scope, env))) metrics.onSpoolAccounted()
+            if (account(scope.idHex, idHex, entry.blobId, persistUntil(scope, env))) metrics.onSpoolAccounted()
+            val peer = scope.peerId
+            if (env.type != FrameType.PQKEYS && peer != null) resealPushed(peer, entry.carried, url, scope)
         }
 
         /** The frames this spool lacks and will accept: not held, not tombstoned, not quarantined, live, in size. */
@@ -2630,17 +3386,19 @@ class ScopeSync(
             spoolIds: Set<String>,
             tombstoned: Set<String>,
             quarantined: Set<String>,
-        ): List<Held> {
+        ): List<Sealing> {
             // The tighter of the two, not the spool's: pushing past the bound we declared at SUB is wrong
             // whatever the spool says it would accept.
             val bounds = boundsFor(scope)
             val maxBlob = minOf(conn.limits?.maxBlob ?: Int.MAX_VALUE, bounds.maxBlob)
             val now = clock()
             return local
-                .filterKeys { it !in spoolIds && it !in tombstoned && it !in quarantined }
-                .values
+                .filterKeys {
+                    it !in spoolIds && it !in tombstoned && it !in quarantined && !sentFrames.holds(it) && !rateBackoff.waiting(it)
+                }.values
                 .filterNot { ScopeFrames.deadOnArrival(it.carried.envelope, bounds.ttlMs, now) }
-                .filter { it.sealed.blob.size <= maxBlob }
+                .map { Sealing(it, ScopeFrames.seal(scope, it.carried.sig, it.carried.signed).blob) }
+                .filter { it.blob.size <= maxBlob }
         }
 
         /**
@@ -2655,13 +3413,15 @@ class ScopeSync(
             targets: List<Scope>,
             env: RelayEnvelope,
             wire: WireEnvelope,
+            // False for a group leave, whose scope has left the table by design ([pushLeave]); true for a pair's frame.
+            tableOnly: Boolean = true,
         ): Boolean =
             round.withLock {
                 val conn = connection ?: return@withLock false
                 val me = selfId()
                 var any = false
                 for (scope in mine(targets, conn)) {
-                    if (pushDirectInto(conn, scope, me, env, wire)) {
+                    if (pushDirectInto(conn, scope, me, env, wire, tableOnly)) {
                         any = true
                         // The next round folds the accounted band into the local digest, so the status reads
                         // converged now rather than at the 60 s tick — no LIST, the anchor already matches.
@@ -2669,27 +3429,48 @@ class ScopeSync(
                     }
                 }
                 flushAccounted()
+                copies.flush()
                 any
             }
 
         /** One scope's share of [pushDirect]: every gate a round's push meets, then the push and its accounting. */
+        @Suppress("LongParameterList") // [pushDirect]'s inputs, and whether the table gates it
         private suspend fun pushDirectInto(
             conn: SpoolConnection,
             scope: Scope,
             me: String,
             env: RelayEnvelope,
             wire: WireEnvelope,
+            tableOnly: Boolean,
         ): Boolean {
-            if (scope.retiring || !conn.isSubscribed(scope.idHex)) return false
-            if (!ScopeFrames.eligibleFor(env, me, scope)) return false
-            val bounds = boundsFor(scope)
-            if (ScopeFrames.deadOnArrival(env, bounds.ttlMs, clock())) return false
-            val sealed = ScopeFrames.seal(scope, wire.sig, wire.signed)
-            if (sealed.blob.size > minOf(conn.limits?.maxBlob ?: Int.MAX_VALUE, bounds.maxBlob)) return false
+            val sealed = directSealed(conn, scope, me, env, wire) ?: return false
+            // The copy count, as a round's push meets it ([SpoolCopies]), an id the memo evicted not free.
+            val free = !sentFrames.wasEvicted(hex(sealed.blobId))
+            if (!counts.counts(scope, hex(sealed.blobId), env, free)) {
+                metrics.onSpoolCopyCapped()
+                return false
+            }
             val pow = stampFor(scope, conn.powBits)
-            val reply = conn.push(scope.id, sealed.blobId, sealed.blob, pow)
-            if (reply is SpoolReply.Failed && !stampDemand(scope.idHex, reply, pow)) refused(reply.code)
+            val underMark = demands.marked(scope.idHex)
+            if (pow == null && underMark) {
+                heldBack(scope)
+                return false
+            }
+            // As [pushOne]: the table at the send itself, but for a leave, whose scope has left it by design.
+            val reply = conn.push(scope.id, sealed.blobId, sealed.blob, pow) { !tableOnly || inTable(scope) }
+            // Withheld: nothing went, so nothing is counted, memoised or answered.
+            if (reply is SpoolReply.Withheld) return false
+            val demand = demands.of(scope.idHex, reply, underMark, pow != null)
+            noteSent(sentFrames, hex(sealed.blobId), scope, byScope(answerOf(reply), demand, scope.idHex in resubbed).counted, demand)
+            // The first demand is answered at once, with the stamp: the mark now holds, so this goes once. Its SUBs carry one too,
+            // as after a round's push.
+            if (demand == StampDemand.FIRST && reply is SpoolReply.Failed) {
+                stampDemand(scope.idHex, reply, pow)
+                return pushDirectInto(conn, scope, me, env, wire, tableOnly)
+            }
+            if (reply is SpoolReply.Failed) directRefused(scope, reply, pow, demand)
             if (reply !is SpoolReply.Ok) return false
+            counts.pushed(scope, hex(sealed.blobId), env, free)
             if (account(scope.idHex, hex(sealed.blobId), sealed.blobId, persistUntil(scope, env))) metrics.onSpoolAccounted()
             // Fold into the anchor only where one exists — before the SUB is answered there is nothing to
             // fold into, and inventing one would be a digest the spool never sent.
@@ -2699,16 +3480,59 @@ class ScopeSync(
             return true
         }
 
+        /** [pushDirectInto]'s gates before the stamp: the sealed frame, or null when it doesn't go into [scope] here. */
+        private fun directSealed(
+            conn: SpoolConnection,
+            scope: Scope,
+            me: String,
+            env: RelayEnvelope,
+            wire: WireEnvelope,
+        ): ScopeFrames.Sealed? {
+            if (scope.retiring || !conn.isSubscribed(scope.idHex) || pushesHeldUntil(scope.idHex) > clock()) return null
+            if (!ScopeFrames.eligibleFor(env, me, scope)) return null
+            val bounds = boundsFor(scope)
+            if (ScopeFrames.deadOnArrival(env, bounds.ttlMs, clock())) return null
+            val sealed = ScopeFrames.seal(scope, wire.sig, wire.signed)
+            return sealed.takeIf { it.blob.size <= minOf(conn.limits?.maxBlob ?: Int.MAX_VALUE, bounds.maxBlob) }
+        }
+
+        /** A refused [pushDirectInto]: as a round's push reads it, a scope's answer parks it there. */
+        private fun directRefused(
+            scope: Scope,
+            reply: SpoolReply.Failed,
+            pow: PowStamp?,
+            demand: StampDemand,
+        ) {
+            if (demand != StampDemand.REPEAT) stampDemand(scope.idHex, reply, pow)
+            refused(reply.code)
+            when (byScope(answerOf(reply), demand, scope.idHex in resubbed)) {
+                PushAnswer.PARK -> parkAndFree(scope)
+                PushAnswer.COME_BACK -> park(scope.idHex, reply.retryMs)
+                else -> Unit
+            }
+        }
+
         /**
          * Whether the rest of this round is worth attempting after a refused PUSH. A rate limit is worth
          * waiting out (the spool disconnects a persistent offender, so we spend the hint rather than the
-         * strike budget); a quota refusal means the scope is full and the round is over.
+         * strike budget), and drains the `sub` pacer's estimate too. A `quota` or `pow` the spool meant (a demanded stamp
+         * is answered before this) parks [scope] as a refused `sub` does (C-9.1-5; the session-set contract §11, revisions
+         * 124 and 125), and ends this scope's round.
          */
-        private suspend fun survivable(reply: SpoolReply.Failed): Boolean =
+        private suspend fun survivable(
+            scope: Scope,
+            reply: SpoolReply.Failed,
+        ): Boolean =
             when (reply.code) {
                 SpoolErrCode.RATE -> {
-                    delay(reply.retryMs?.coerceIn(0L, MAX_RATE_WAIT_MS) ?: MAX_RATE_WAIT_MS)
+                    subPacer.onRate(record = false)
+                    delay(maxOf(reply.retryMs?.coerceIn(0L, MAX_RATE_WAIT_MS) ?: MAX_RATE_WAIT_MS, RateBackoff.FIRST_STEP_MS))
                     true
+                }
+
+                SpoolErrCode.QUOTA, SpoolErrCode.POW -> {
+                    park(scope.idHex, reply.retryMs)
+                    false
                 }
 
                 SpoolErrCode.TOMBSTONED, SpoolErrCode.TOO_LARGE, SpoolErrCode.BAD_ID -> {
@@ -2845,6 +3669,13 @@ class ScopeSync(
             blobStore: ScopeBlobs,
         ): Boolean? {
             val aid = ScopeCrypto.attachmentId(scope.keys, scope.id, aHashBytes)
+            // The copy count (the session-set contract §11): at most [SpoolCopies.MAX_PLACES] of the peer's scopes per relay
+            // take an attachment we hold. One with no place left here is settled unasked, and looked at again on the timed
+            // recheck, after which a heard loss may have freed the new session's scope.
+            if (mine && !counts.attachmentMayPush(scope, ref.aHash, hex(aid))) {
+                metrics.onSpoolCopyCapped()
+                return true
+            }
             val presence = conn.ahave(scope.id, aid) ?: return null
             if (mine) return pushAttachment(conn, scope, ref, aid, aHashBytes, presence, blobStore)
             return fetchAttachment(conn, scope, ref, aid, presence, blobStore) ||
@@ -3265,6 +4096,10 @@ class ScopeSync(
         ): Boolean {
             // Every early return here is a reason no later round would act differently — settled, not pending.
             if (!worthPushing(scope, ref, presence)) return true
+            // An attachment this relay took whole, or refused for good, within the hour is not put again yet.
+            val aidHex = hex(aid)
+            if (sentAttachments.holds(aidHex)) return true
+            if (rateBackoff.waiting(aidHex)) return false
             val bytes = blobStore.bytes(ref.aHash) ?: return true
             if (bytes.isEmpty() || bytes.size > ScopeAttachments.MAX_ATTACHMENT_BYTES) return true
             val total = ScopeAttachments.chunkCount(bytes.size)
@@ -3276,26 +4111,141 @@ class ScopeSync(
                 settleTooLarge(conn, scope, ref.aHash)
                 return true
             }
+            return putMissingChunks(conn, scope, ref, aid, aHashBytes, bytes, total, presence)
+        }
+
+        /** [pushAttachment]'s upload: the chunks [presence] says this spool lacks, and what the run comes to. */
+        private suspend fun putMissingChunks(
+            conn: SpoolConnection,
+            scope: Scope,
+            ref: ScopeAttachments.Ref,
+            aid: ByteArray,
+            aHashBytes: ByteArray,
+            bytes: ByteArray,
+            total: Int,
+            presence: SpoolReply.Presence,
+        ): Boolean {
+            val aidHex = hex(aid)
+            // Held back for want of a stamp, or parked: mining again before that ends would only spend the budget again. After it
+            // the next put mines again, unless a full search for that scope, day and bits came up empty ([ExhaustedSearches]).
+            if (pushesHeldUntil(scope.idHex) > clock()) return false
             val stamp = stampFor(scope, conn.powBits)
-            val missing = (0 until total).filter { presence.total == 0 || !ScopeAttachments.bitSet(presence.bits, it) }
-            for (index in missing) {
+            if (stamp == null && demands.live(scope.idHex)) {
+                heldBack(scope)
+                return false
+            }
+            val lacking = (0 until total).filter { presence.total == 0 || !ScopeAttachments.bitSet(presence.bits, it) }
+            // A chunk the relay took twice this hour isn't put again, whatever its `ahave` says.
+            val missing = lacking.filterNot { sentChunks.spent(aidHex, it) }
+            if (missing.isEmpty() && lacking.isNotEmpty()) return true
+            val run = putChunks(conn, scope, ref, aid, aHashBytes, bytes, total, missing, stamp)
+            // The spool's own `size` (S-7.6-31): too large for this relay, whatever we computed. Settled, never a lock, and
+            // nothing marked spent (C-7.6-32).
+            if (run.end == ChunkPut.TOO_LARGE) {
+                refusedSize(conn, scope, ref.aHash)
+                return true
+            }
+            // Its scope left the table before any chunk went: nothing reached the relay, so nothing is remembered as sent, and
+            // the scope, back in a table, is put to again at once.
+            if (run.end == ChunkPut.WITHHELD && run.sent == 0) return false
+            noteRun(scope, aidHex, run, missing.size)
+            if (run.end != null) return false
+            logUploaded(scope, ref, missing.size, total)
+            countAttachment(scope, ref, aid, listed = missing.isEmpty(), whole = run.stored == missing.size)
+            return true
+        }
+
+        /** What a run of [missing] chunks of [aidHex] comes to in the memo and the back-off. */
+        private fun noteRun(
+            scope: Scope,
+            aidHex: String,
+            run: ChunkRun,
+            missing: Int,
+        ) {
+            // A run that put chunks counts as sent whatever ended it, but for a gate that asks us back or a `rate`.
+            val counted = run.sent > 0 && run.end != ChunkPut.GATED && run.end != ChunkPut.RATED
+            // A stamp demand or a refused stamp, as a push's;
+            // and a lock a ticket of other bytes may lift on this connection.
+            val demand =
+                when {
+                    !counted -> StampDemand.NONE
+                    run.end == ChunkPut.ASKED || run.end == ChunkPut.LOCKED -> StampDemand.FIRST
+                    run.end == ChunkPut.STALE -> StampDemand.STALE
+                    else -> StampDemand.NONE
+                }
+            noteSent(sentAttachments, aidHex, scope, counted, demand)
+            if (run.end == null && run.stored == missing) rateBackoff.stored(aidHex)
+        }
+
+        /** Puts each of [missing], sealed, until one ends the run ([ChunkPut.STOP], [ChunkPut.RATED], [ChunkPut.TOO_LARGE]). */
+        @Suppress("LongParameterList") // the run's inputs, threaded once from the attachment pass
+        private suspend fun putChunks(
+            conn: SpoolConnection,
+            scope: Scope,
+            ref: ScopeAttachments.Ref,
+            aid: ByteArray,
+            aHashBytes: ByteArray,
+            bytes: ByteArray,
+            total: Int,
+            missing: List<Int>,
+            stamp: PowStamp?,
+        ): ChunkRun {
+            var stored = 0
+            for ((sent, index) in missing.withIndex()) {
                 val sealed =
                     ScopeCrypto.sealChunk(scope.keys, scope.id, aHashBytes, index, total, ScopeAttachments.sliceAt(bytes, index))
-                val put = putChunk(conn, scope, aid, index, total, sealed, stamp)
-                if (put == ChunkPut.STOP) return false
-                // The spool's own `size` (S-7.6-31): too large for this relay, whatever we computed. Settled, never a
-                // lock, and nothing marked spent (C-7.6-32).
-                if (put == ChunkPut.TOO_LARGE) {
-                    synchronized(settledAttachments) {
-                        sizeRefused += ref.aHash
-                        if (sizeRefused.size > BLOB_SET_MAX) sizeRefused.remove(sizeRefused.first())
+                when (val put = putOrRetry(conn, scope, aid, index, total, sealed, stamp)) {
+                    ChunkPut.STORED -> {
+                        // The scope's place is spent at its first stored chunk (the session-set contract §11, revision 157):
+                        // a run something ends partway has spent it too, so the next scope doesn't start free. Its later
+                        // chunks, and a resumed run here, find the aid counted and spend nothing more.
+                        if (stored++ == 0) counts.attachmentTaken(scope, ref, hex(aid), listed = false)
+                        sentChunks.stored(hex(aid), index)
                     }
-                    settleTooLarge(conn, scope, ref.aHash)
-                    return true
+
+                    ChunkPut.NEXT -> {
+                        // Not stored and not the end of the run: the next chunk goes.
+                    }
+
+                    // Withheld went nowhere: the run counts only the chunks before it, which did.
+                    ChunkPut.WITHHELD -> {
+                        return ChunkRun(sent, stored, put)
+                    }
+
+                    else -> {
+                        return ChunkRun(sent + 1, stored, put)
+                    }
                 }
             }
-            logUploaded(scope, ref, missing.size, total)
-            return true
+            return ChunkRun(missing.size, stored, null)
+        }
+
+        /** The spool's own `size` for [aHash] (S-7.6-31): too large for this relay, whatever we computed. Settled, never a lock. */
+        private fun refusedSize(
+            conn: SpoolConnection,
+            scope: Scope,
+            aHash: String,
+        ) {
+            synchronized(settledAttachments) {
+                sizeRefused += aHash
+                if (sizeRefused.size > BLOB_SET_MAX) sizeRefused.remove(sizeRefused.first())
+            }
+            settleTooLarge(conn, scope, aHash)
+        }
+
+        /**
+         * The spool holds every chunk of [ref] in [scope] now: by our puts, or [listed] already. The copy count spends the
+         * scope's place ([SpoolCopies.onPushed] / [SpoolCopies.onListed]); an attachment spends no pushes.
+         */
+        private fun countAttachment(
+            scope: Scope,
+            ref: ScopeAttachments.Ref,
+            aid: ByteArray,
+            listed: Boolean,
+            // Every put answered `ok`: a refused chunk leaves the scope short, and spends no place.
+            whole: Boolean,
+        ) {
+            if (whole) counts.attachmentTaken(scope, ref, hex(aid), listed)
         }
 
         // One line per attachment of ours that went up, by hash: the counters count chunks, and say nothing of which one.
@@ -3316,8 +4266,30 @@ class ScopeSync(
             presence: SpoolReply.Presence,
         ): Boolean = !scope.retiring && !presence.dead && ref.sentAt + boundsFor(scope).ttlMs > clock()
 
+        /** [putChunk], and once more after a `rate` (S-6.4-4): a second `rate` ([ChunkPut.RATED] again) ends this attachment. */
+        private suspend fun putOrRetry(
+            conn: SpoolConnection,
+            scope: Scope,
+            aid: ByteArray,
+            index: Int,
+            total: Int,
+            sealed: ByteArray,
+            stamp: PowStamp?,
+        ): ChunkPut =
+            putChunk(conn, scope, aid, index, total, sealed, stamp)
+                .let {
+                    if (it == ChunkPut.RATED &&
+                        !rateBackoff.waiting(hex(aid))
+                    ) {
+                        putChunk(conn, scope, aid, index, total, sealed, stamp)
+                    } else {
+                        it
+                    }
+                }
+
         /**
-         * Stores one sealed chunk: [ChunkPut.NEXT] when the next one is worth trying, [ChunkPut.STOP] when the rest of this
+         * Stores one sealed chunk: [ChunkPut.STORED] on an `ok`, [ChunkPut.NEXT] when it was refused but the next one is
+         * worth trying, [ChunkPut.RATED] after a `rate` whose hint was waited out, [ChunkPut.STOP] when the rest of this
          * attachment is not, or [ChunkPut.TOO_LARGE] when the spool refused it `size` (S-7.6-31).
          */
         @Suppress("LongParameterList") // the aput record's own field list
@@ -3330,10 +4302,14 @@ class ScopeSync(
             sealed: ByteArray,
             stamp: PowStamp?,
         ): ChunkPut {
-            val reply = conn.aput(scope.id, aid, index, total, ScopeCrypto.blobId(sealed), sealed, stamp)
+            val underMark = demands.marked(scope.idHex)
+            val underTicket = acceptedTicket
+            // As [pushOne]'s: the table at the send itself. A withheld chunk ends the attachment here, counted nowhere.
+            val reply = conn.aput(scope.id, aid, index, total, ScopeCrypto.blobId(sealed), sealed, stamp) { inTable(scope) }
+            if (reply is SpoolReply.Withheld) return ChunkPut.WITHHELD
             if (reply is SpoolReply.Ok) {
                 metrics.onSpoolAttachmentPushed()
-                return ChunkPut.NEXT
+                return ChunkPut.STORED
             }
             if (reply !is SpoolReply.Failed) return ChunkPut.STOP
             // The files gate (S-7.6-22), ahead of [survivable], which frame PUSH shares: no strike, no error to show —
@@ -3341,13 +4317,52 @@ class ScopeSync(
             // is the one word that is about this attachment alone (C-7.6-32).
             if (reply.code == SpoolErrCode.TICKET) {
                 if (reply.msg == SpoolUploads.SIZE) return ChunkPut.TOO_LARGE
-                uploadRefused(conn, reply.msg)
-                return ChunkPut.STOP
+                uploadRefused(conn, reply.msg, underTicket)
+                return ChunkPut.LOCKED
             }
-            if (stampDemand(scope.idHex, reply, stamp)) return ChunkPut.STOP
+            // A second stamp demand within the hour parks and counts; the put the first answered counts too.
+            val demand = demands.of(scope.idHex, reply, underMark, stamp != null)
+            if (demand != StampDemand.REPEAT && stampDemand(scope.idHex, reply, stamp)) return ChunkPut.ASKED
             refused(reply.code)
-            return if (survivable(reply)) ChunkPut.NEXT else ChunkPut.STOP
+            val end = refusedChunk(conn, scope, hex(aid), reply, demand)
+            // A refused stamp parks the scope as a push's does, and the chunk counts and goes again after the park.
+            return if (demand == StampDemand.STALE) ChunkPut.STALE else end
         }
+
+        /** What a refused `aput` does next, by its kind; `ticket` was handled before. */
+        private suspend fun refusedChunk(
+            conn: SpoolConnection,
+            scope: Scope,
+            aidHex: String,
+            reply: SpoolReply.Failed,
+            demand: StampDemand,
+        ): ChunkPut =
+            when (byScope(answerOf(reply, aput = true), demand, scope.idHex in resubbed)) {
+                PushAnswer.RATE -> {
+                    rateBackoff.rated(aidHex, reply.retryMs)
+                    survivable(scope, reply)
+                    ChunkPut.RATED
+                }
+
+                PushAnswer.BLOB -> {
+                    ChunkPut.NEXT
+                }
+
+                PushAnswer.RESUB -> {
+                    resubscribe(conn, scope)
+                    ChunkPut.GATED
+                }
+
+                PushAnswer.COME_BACK -> {
+                    survivable(scope, reply)
+                    ChunkPut.GATED
+                }
+
+                else -> {
+                    parkAndFree(scope)
+                    ChunkPut.STOP
+                }
+            }
 
         private fun quarantineAttachment(
             scope: Scope,
@@ -3391,8 +4406,16 @@ class ScopeSync(
                 return
             }
             if (scope.commonsId != null) clearStale(scope)
-            // A digest is the spool holding the scope, so it asks no stamp for it again until it sheds it.
-            stampDemanded.remove(scopeHex)
+            // A digest is the spool holding the scope, so it asks no stamp for it again until it sheds it; but a demand on a
+            // push or an `aput` stands its hour. A shed starts no search: its next pushes carry a stamp already held.
+            val digested = demands.onDigest(scopeHex, digest.count, first = scopeHex !in digestSeen)
+            if (digested.shed) shedHere += scopeHex else shedHere -= scopeHex
+            if (!digested.marked) stampDemanded.remove(scopeHex)
+            // The scope's first digest on this connection, or an empty one, may mean it was shed.
+            if (digestSeen.add(scopeHex) || digest.count == 0) {
+                sentFrames.forget(scopeHex)
+                sentAttachments.forget(scopeHex)
+            }
             val value = ScopeCrypto.digestValue(digest.digest)
             val moved = spoolDigests.put(scopeHex, value) != value
             val grew = spoolCounts.put(scopeHex, digest.count) != digest.count
@@ -3468,17 +4491,65 @@ class ScopeSync(
                 markStale(commons)
                 return
             }
-            if (scopeHex != null && code == SpoolErrCode.POW && demanded(scopeHex, stamped = scopeHex in stampedSubs)) return
+            val stamped = scopeHex != null && scopeHex in stampedSubs
+            if (scopeHex != null && code == SpoolErrCode.POW && demanded(scopeHex, stamped, scopeHex in subSentUnderDemand)) return
             refused(code)
-            if (scopeHex == null) return
-            // A refused stamp is stale (day rollover, or the spool raised its difficulty): drop it so the
-            // next SUB/PUSH mines a fresh one instead of replaying the rejected counter forever.
-            if (code == SpoolErrCode.POW) stamps.remove(scopeHex)
-            // A refused SUB is parked, not retried every tick. The spool's own hint is honoured inside our
-            // own window only — `coerceIn`, never `max`, or one absurd `retryMs` parks a scope for good.
-            if (code == SpoolErrCode.QUOTA || code == SpoolErrCode.POW) {
-                refusedUntil[scopeHex] = clock() + (retryMs ?: MIN_REFUSAL_PARK_MS).coerceIn(MIN_REFUSAL_PARK_MS, MAX_REFUSAL_PARK_MS)
+            when (code) {
+                SpoolErrCode.RATE -> rateHeld(scopeHex, retryMs)
+                SpoolErrCode.QUOTA, SpoolErrCode.POW -> scopeHex?.let { parkRefused(it, code, retryMs, stamped) }
+                else -> Unit
             }
+        }
+
+        /**
+         * A whole `sub` record refused: a `rate` halves the pacer's estimate (its scopes are already held), and a code this
+         * client doesn't know parks them at the park's floor. `quota` and `pow` were parked scope by scope already.
+         */
+        private fun subRecordRefused(
+            code: String,
+            refused: List<String>,
+        ) {
+            when (code) {
+                SpoolErrCode.RATE -> subPacer.onRate(record = true)
+                SpoolErrCode.QUOTA, SpoolErrCode.POW -> Unit
+                else -> refused.forEach { park(it, null) }
+            }
+        }
+
+        /** A `rate`: it drains the pacer's estimate, and one entry's ([scopeHex]) is held for the spool's hint (revision 125). */
+        private fun rateHeld(
+            scopeHex: String?,
+            retryMs: Long?,
+        ) {
+            subPacer.onRate(record = false)
+            if (scopeHex == null) return
+            val hold = (retryMs ?: SubPacer.RATE_HOLD_MIN_MS).coerceIn(SubPacer.RATE_HOLD_MIN_MS, SubPacer.RATE_HOLD_MAX_MS)
+            rateHeldUntil[scopeHex] = pace() + hold
+            scheduleSubPass(hold)
+        }
+
+        /**
+         * A `quota` or `pow` for [scopeHex]: parked, not retried every tick (C-9.1-5). A refused stamp is stale (day rollover,
+         * or the spool raised its difficulty), so it is dropped; the next ask is answered from the day's found stamp unless the
+         * relay raised its bits or the day changed, when it searches. A `pow` on a SUB that went [stamped] = false says
+         * nothing of the stamp held, which stays.
+         */
+        private fun parkRefused(
+            scopeHex: String,
+            code: String,
+            retryMs: Long?,
+            stamped: Boolean,
+        ) {
+            if (code == SpoolErrCode.POW && stamped) stamps.remove(scopeHex)
+            park(scopeHex, retryMs)
+        }
+
+        /** Parks [scopeHex] after a `quota` or `pow` (C-9.1-5): no `sub` and no push into it until the park ends. */
+        private fun park(
+            scopeHex: String,
+            retryMs: Long?,
+        ) {
+            refusedUntil[scopeHex] = clock() + (retryMs ?: MIN_REFUSAL_PARK_MS).coerceIn(MIN_REFUSAL_PARK_MS, MAX_REFUSAL_PARK_MS)
         }
 
         /**
@@ -3534,7 +4605,9 @@ class ScopeSync(
             // that reveals this peer is originated inside [deliver], and the LoRa plane's Internet cover
             // has to already know the peer is here for that receipt to stay off the air.
             notePeerPresence(scope, opened.env, idHex, source)
-            val admitted = deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
+            val generation = rootGeneration(opened.env.senderId)
+            val bridged = deliver(opened.wire, opened.env, SPOOL_SOURCE_PREFIX + url)
+            val admitted = bridged == Bridged.ADMITTED
             metrics.onSpoolBridged()
             if (scope.commonsId != null) {
                 // A member's profile (the only other frame a commons carries). Custody keeps it — it is a
@@ -3549,15 +4622,307 @@ class ScopeSync(
             // work. Asking the store rather than re-deriving the rule is deliberate: "will custody hold
             // it" is the store's own dead-on-arrival + quota decision (`ForwardRepository.store`), and a
             // second copy of a convergence-critical TTL rule here is exactly how the two drift apart.
+            return settleBridged(scope, idHex, blobId, opened, admitted, generation, untested = bridged == Bridged.UNTESTED)
+        }
+
+        /**
+         * [acceptClaimed]'s §9.6 step for a bridged DM, pair or group blob: remembered as custodied, accounted, or held back
+         * for one later pull (C-9.6-5, and an [untested] copy).
+         */
+        @Suppress("LongParameterList") // the bridged copy and what its delivery said
+        private suspend fun settleBridged(
+            scope: Scope,
+            idHex: String,
+            blobId: ByteArray,
+            opened: ScopeFrames.Opened,
+            admitted: Boolean,
+            // The sender's root generation read before the delivery ([rootGeneration]).
+            generation: Long,
+            // The router took it as a duplicate and couldn't hand it to the sealed-again test ([Bridged.UNTESTED]).
+            untested: Boolean = false,
+        ): Accept {
             val until = if (admitted) persistUntil(scope, opened.env) else null
             // "Holds" is a live row (#366): an expired one the custody sweep has not reclaimed yet is in no fold, ours or the
-            // spool's, so `has` would leave the blob neither held nor accounted.
-            if (store.frame(opened.env.id, clock()) != null) {
-                rememberCustodied(scope.idHex, idHex, Custodied(opened.env.id, until))
-            } else if (account(scope.idHex, idHex, blobId, until)) {
-                metrics.onSpoolAccounted()
+            // spool's, so `has` would leave the blob neither held nor accounted. And holds *this blob*: custody keeps the first
+            // bytes under an id (ADR 2026-10.dmgw), so a sender's re-seal of a DM whose original we custody seals to another
+            // blob, which custody will never fold. Compared byte for byte, signature included (a signature names one signing,
+            // and the blob seals both), never through a seal (C-9.6-1).
+            val row = store.frame(opened.env.id, clock())
+            if (admitted) synchronized(heldBack) { forgetHeld(scope.idHex, idHex) }
+            val sameBlob = row != null && row.signed.contentEquals(opened.wire.signed) && row.sig.contentEquals(opened.wire.sig)
+            // Held back only for the sender custody already holds under the id, when it holds one (C-9.6-5).
+            val holdable = holdable(admitted, opened.env, row?.envelope?.senderId)
+            // An untested copy the sealed-again test would take goes before the custody match: an exact copy of a held DM is
+            // owed its test too (§4, revision 69's exact-copy answer), and remembered as custodied it would never come again.
+            // The candidate read stands in for the match's other work, keeping a routine echo out of the held-back set.
+            settleUntested(scope, idHex, blobId, opened.env, until, untested && holdable)?.let { return it }
+            when {
+                sameBlob -> {
+                    rememberCustodied(scope.idHex, idHex, Custodied(opened.env.id, until))
+                    roundDelivered.get()?.let { seen -> synchronized(seen) { seen.add(row) } }
+                }
+
+                holdable && holdBack(scope, idHex, opened.env) -> {
+                    return Accept.DEFERRED
+                }
+
+                account(scope.idHex, idHex, blobId, until) -> {
+                    metrics.onSpoolAccounted()
+                    noteWaitingOpen(scope.idHex, idHex, opened.env, WaitingCopy(admitted, until, generation))
+                }
             }
+            // Settled without being held again: a held entry for it is done. Left, an exact copy's entry would stay due for good
+            // and list its scope every round (a retry the router didn't admit but handed on: a reopen guard, a refusal, the id
+            // re-marked in its window).
+            synchronized(heldBack) { forgetHeld(scope.idHex, idHex) }
             return Accept.DELIVERED
+        }
+
+        /**
+         * [settleBridged]'s step for an [untested] copy that may be held back: one the sealed-again test would take is held
+         * back, or accounted if the set is full; null for any other, which settles as a duplicate always did.
+         */
+        @Suppress("LongParameterList") // the bridged copy and what its settle step already read
+        private suspend fun settleUntested(
+            scope: Scope,
+            idHex: String,
+            blobId: ByteArray,
+            env: RelayEnvelope,
+            until: Long?,
+            untested: Boolean,
+        ): Accept? {
+            if (!untested || !sealedAgainCandidate(env)) return null
+            if (holdBack(scope, idHex, env, untested = true)) return Accept.DEFERRED
+            if (account(scope.idHex, idHex, blobId, until)) metrics.onSpoolAccounted()
+            return Accept.DELIVERED
+        }
+
+        /**
+         * Remembers an accounted copy whose frame may still open ([waitingOpen]): one the router admitted, kept off the ledger
+         * (no expiry), whose own open just failed in a way `openLater` names curable — the pipeline clears that mark on a
+         * failure it does not call curable, so the read is this delivery's. A copy already handed back once ([rePulled]) is
+         * not: it stays accounted for good. One whose sender's root moved while it was delivered (the adoption it waits for
+         * may have run before the failure was noted) is handed back at once, without spending that one re-pull: the move may
+         * be another root change (our own re-root, a forget). Drops the oldest past the bound.
+         */
+        private fun noteWaitingOpen(
+            scopeHex: String,
+            idHex: String,
+            env: RelayEnvelope,
+            copy: WaitingCopy,
+        ) {
+            if (!copy.admitted || copy.until != null || !openLater(env.id)) return
+            val moved = rootGeneration(env.senderId) != copy.generation
+            val noted =
+                synchronized(waitingOpen) {
+                    // Not the copy's one re-pull, and ahead of it: the move may be no adoption at all (our own re-root, a
+                    // forget), and a copy that spent its re-pull on an earlier move-free adoption still comes back once per move.
+                    // Each move is a committed root change, so this hand-back is bounded by those.
+                    if (moved) return@synchronized true
+                    if (rePulled[scopeHex]?.contains(idHex) == true) return@synchronized false
+                    val waiting = waitingOpen.getOrPut(scopeHex) { LinkedHashMap() }
+                    waiting.remove(idHex)
+                    waiting[idHex] = env.id to env.senderId
+                    while (waiting.size > BLOB_SET_MAX) waiting.remove(waiting.keys.first())
+                    true
+                }
+            if (noted && moved) handBack(scopeHex, idHex, env.id)
+        }
+
+        /** Records [idHex] as handed back once in [scopeHex] ([rePulled]); called under [waitingOpen]'s lock. */
+        private fun markRePulled(
+            scopeHex: String,
+            idHex: String,
+        ) {
+            val once = rePulled.getOrPut(scopeHex) { LinkedHashSet() }
+            once.add(idHex)
+            while (once.size > BLOB_SET_MAX) once.remove(once.first())
+        }
+
+        /** Un-accounts [idHex] in [scopeHex], releases its claim and marks the scope, so the next connected round pulls it. */
+        private fun handBack(
+            scopeHex: String,
+            idHex: String,
+            envelopeId: String,
+        ) {
+            synchronized(accounted) { accounted[scopeHex]?.remove(idHex) }
+            release(scopeHex, idHex)
+            log("${SpoolUrl.host(url)}: pulling ${envelopeId.take(LOG_HASH_CHARS)} again: its frame may open now")
+            markDirty(scopeHex)
+        }
+
+        /**
+         * [ScopeSync.repullOpenable] on this relay: each of [senderId]'s waiting copies whose frame still waits is taken out
+         * of [waitingOpen] and handed back once ([handBack], [rePulled]), so the next connected round pulls it again. Not
+         * written to the ledger (an `openLater` copy never is), so nothing on disk moves. A copy that opened since stays
+         * accounted.
+         */
+        fun repullOpenable(senderId: String) {
+            val due =
+                synchronized(waitingOpen) {
+                    waitingOpen
+                        .flatMap { (scopeHex, waiting) ->
+                            waiting
+                                .filterValues { (_, sender) -> sender == senderId }
+                                .map { (idHex, entry) -> Triple(scopeHex, idHex, entry.first) }
+                                .onEach { waiting.remove(it.second) }
+                        }.filter { (scopeHex, idHex, envelopeId) ->
+                            openLater(envelopeId).also { if (it) markRePulled(scopeHex, idHex) }
+                        }
+                }
+            for ((scopeHex, idHex, envelopeId) in due) handBack(scopeHex, idHex, envelopeId)
+        }
+
+        /**
+         * C-9.6-5: whether to release, for one later pull, a DM to us the router did not admit, whose bytes custody does not
+         * hold (other bytes under the id from the same sender, or none: an original that came only as a LoRa compact copy,
+         * or that custody evicted) and which no message row answers: a sender's re-seal of a DM whose original we dropped while the router
+         * kept the id marked. Any such drop qualifies — a downgrade refusal the gates settled, a failure that armed no
+         * reopen, a floored reset's backlog, a refused reopen guard, a radio copy that re-marked the id after the guard
+         * lapsed. Settled or accounted now, it would never open. Held back until the dedup window and a round have passed,
+         * then pulled again, when the router admits it and it opens (its ✓✓ is the ordinary one); true while it is held. A
+         * copy still not admitted at that retry is final: false, and the caller accounts it in memory. So is one met while
+         * the scope's set is full: a set a hostile contact can fill evicts nothing, so no blob leaves it unaccounted.
+         *
+         * An [untested] copy is held back the same way, opened here or not: a duplicate of a DM we hold, the sealed-again
+         * test's to take, whose hand-off to that test failed (the router's queue full or not yet running). It is pulled once
+         * more past the dedup window, admitted then, and tested (the session-set contract §4, "every route reaches the
+         * test"). It is due only once the dedup window has passed **and** the seen-copy queue has room again ([seenCopyRoom]):
+         * released by the queue's own drain, never by a schedule, so while a flood keeps the queue full it is not pulled at
+         * all, and once the flood stops it goes through. Unlike C-9.6-5's one retry, a copy met untested again at that pull is
+         * held again in the same entry, waiting for the window and the drain once more: a sustained flood keeps it held,
+         * never accounted untested. What bounds it is the set itself: [BLOB_SET_MAX] per scope, evicting nothing (a copy met
+         * while it is full is accounted at once and counted), [pruneHeldBack] when the spool's listing drops the blob, and the
+         * scope's own retention. An exact copy (bytes custody keeps) is pulled again past its wait like any other.
+         */
+        private suspend fun holdBack(
+            scope: Scope,
+            idHex: String,
+            env: RelayEnvelope,
+            untested: Boolean = false,
+        ): Boolean {
+            val now = clock()
+            val due =
+                synchronized(heldBack) { heldBack[scope.idHex]?.get(idHex) }
+            if (due != null) return if (untested && due <= now) holdAgain(scope, idHex, env, now) else retryDue(scope, idHex, due, now)
+            if (!untested && openedHere(env.senderId, env.id)) return false
+            val taken =
+                synchronized(heldBack) {
+                    val held = heldBack.getOrPut(scope.idHex) { LinkedHashMap() }
+                    (held.size < BLOB_SET_MAX).also { room ->
+                        if (room) {
+                            held[idHex] = now + SeenSet.DEFAULT_TTL_MS + tickIntervalMs
+                            if (untested) untestedHeld.getOrPut(scope.idHex) { HashSet() }.add(idHex)
+                        }
+                    }
+                }
+            if (!taken) {
+                metrics.onSpoolHeldBackFull()
+                log("${SpoolUrl.host(url)}: re-seal ${env.id.take(LOG_HASH_CHARS)} accounted unheld: the held-back set is full")
+                return false
+            }
+            metrics.onSpoolResealHeldBack()
+            log("${SpoolUrl.host(url)}: re-seal ${env.id.take(LOG_HASH_CHARS)} from ${env.senderId.take(LOG_HASH_CHARS)} held back")
+            return true
+        }
+
+        /** An untested copy met untested again at its retry: held again, in the entry it already holds (the set doesn't grow). */
+        private fun holdAgain(
+            scope: Scope,
+            idHex: String,
+            env: RelayEnvelope,
+            now: Long,
+        ): Boolean {
+            synchronized(heldBack) {
+                heldBack[scope.idHex]?.let { held -> if (idHex in held) held[idHex] = now + SeenSet.DEFAULT_TTL_MS + tickIntervalMs }
+                // An entry first held for C-9.6-5 and now untested waits for the queue's room like any untested hold.
+                untestedHeld.getOrPut(scope.idHex) { HashSet() }.add(idHex)
+            }
+            metrics.onSpoolResealHeldBack()
+            log("${SpoolUrl.host(url)}: re-seal ${env.id.take(LOG_HASH_CHARS)} untested again: held back once more")
+            return true
+        }
+
+        /** A held-back copy met again: still waiting (true) until [due], then its one retry, which leaves the set (false). */
+        private fun retryDue(
+            scope: Scope,
+            idHex: String,
+            due: Long,
+            now: Long,
+        ): Boolean {
+            if (due > now) return true
+            synchronized(heldBack) { forgetHeld(scope.idHex, idHex) }
+            return false
+        }
+
+        /**
+         * Whether a copy the router didn't admit may be held back (C-9.6-5): a DM to us, from the sender custody holds under
+         * its id when custody holds one ([rowSender]).
+         */
+        private suspend fun holdable(
+            admitted: Boolean,
+            env: RelayEnvelope,
+            rowSender: String?,
+        ): Boolean = !admitted && dmToUs(env) && (rowSender == null || rowSender == env.senderId)
+
+        /** Whether [env] is a DM addressed to this phone: the one frame C-9.6-5 holds back. */
+        private suspend fun dmToUs(env: RelayEnvelope): Boolean =
+            env.type == FrameType.CHAT && env.group == null && env.recipientId == selfId()
+
+        /** Drops held-back ids the spool's listing no longer names: unlisted, they can never be pulled again. */
+        private fun pruneHeldBack(
+            scopeHex: String,
+            live: Set<String>,
+        ) {
+            synchronized(heldBack) {
+                heldBack[scopeHex]?.keys?.retainAll(live)
+                untestedHeld[scopeHex]?.retainAll(live)
+            }
+            synchronized(waitingOpen) {
+                waitingOpen[scopeHex]?.keys?.retainAll(live)
+                rePulled[scopeHex]?.retainAll(live)
+            }
+        }
+
+        /**
+         * [scopeHex]'s held-back blob ids still inside their wait at [now] ([heldBack]): before their due time, or, held back
+         * untested, past the room the seen-copy queue has ([seenCopyRoom]): the oldest due untested ids up to that room are
+         * released, and the rest wait.
+         */
+        private fun heldBackFor(
+            scopeHex: String,
+            now: Long,
+        ): Set<String> {
+            var room = seenCopyRoom()
+            return synchronized(heldBack) {
+                val untested = untestedHeld[scopeHex].orEmpty()
+                heldBack[scopeHex]
+                    ?.filter { (id, due) ->
+                        when {
+                            due > now -> true
+                            id !in untested -> false
+                            room > 0 -> false.also { room-- }
+                            else -> true
+                        }
+                    }?.keys
+                    ?.toSet()
+                    .orEmpty()
+            }
+        }
+
+        /** [scopeHex]'s held-back blob ids past their wait: every held id not in [waiting]. */
+        private fun heldBackDue(
+            scopeHex: String,
+            waiting: Set<String>,
+        ): Set<String> = synchronized(heldBack) { heldBack[scopeHex]?.keys?.minus(waiting).orEmpty() }
+
+        /** Drops [idHex] from [scopeHex]'s held-back set and its untested mark; called under [heldBack]'s lock. */
+        private fun forgetHeld(
+            scopeHex: String,
+            idHex: String,
+        ) {
+            heldBack[scopeHex]?.remove(idHex)
+            untestedHeld[scopeHex]?.remove(idHex)
         }
 
         /**
@@ -3629,7 +4994,7 @@ class ScopeSync(
          *
          * Three conditions, and all matter. The frame must be authored by the peer the scope is *of* — our
          * own frames and (in a group scope) any other member's say nothing about this one. The blob must not be one
-         * this device uploaded ([uploadedByUs], ADR 2026-11.b9q8): we push the peer's own frames into our pair scope,
+         * this device uploaded ([OwnUploads.byUs], ADR 2026-11.b9q8): we push the peer's own frames into our pair scope,
          * and pulling one back after a restart or a custody sweep is our upload coming home. And it must pass
          * [isPresenceEvidence], because a spool holds blobs for 48 h and a client pulls whatever it lacks
          * whenever it next connects, so a scope yields old frames as a matter of course; without the age
@@ -3650,14 +5015,14 @@ class ScopeSync(
             val peer = scope.peerId ?: return
             if (env.senderId != peer) return
             val host = SpoolUrl.host(url)
-            if (uploadedByUs(scope.idHex, idHex)) {
+            if (ownUploads.byUs(scope.idHex, idHex)) {
                 log("$host: ${peer.take(LOG_HASH_CHARS)} ${env.type} ${idHex.take(LOG_HASH_CHARS)} is our own upload, not presence")
                 return
             }
             val now = clock()
             if (!isPresenceEvidence(env, now)) return
             peerSeenAt[scope.idHex] = now
-            val live = source == Source.EVENT && !knownHere(scope, idHex, env)
+            val live = source == Source.EVENT && !knownHere(scope, idHex, env, now)
             val route = isRouteEvidence(env, now, live)
             if (route) peerLiveAt.merge(scope.idHex, if (live) now else minOf(now, env.sentAt), ::maxOf)
             log(
@@ -3667,12 +5032,16 @@ class ScopeSync(
             republishPresence()
         }
 
-        /** Whether we already held [idHex]'s frame before this copy: in custody, or accounted on this spool. */
+        /**
+         * Whether we already held [idHex]'s frame before this copy: live in custody, or accounted on this spool. An expired
+         * row the sweep has not reached is not held (#400), so a re-send under its id with a fresh stamp is news.
+         */
         private suspend fun knownHere(
             scope: Scope,
             idHex: String,
             env: RelayEnvelope,
-        ): Boolean = synchronized(accounted) { accounted[scope.idHex]?.containsKey(idHex) == true } || store.has(env.id)
+            now: Long,
+        ): Boolean = synchronized(accounted) { accounted[scope.idHex]?.containsKey(idHex) == true } || store.has(env.id, now)
 
         /**
          * A blob that failed validation or the carry gate. Quarantined only when *we pulled it* (spec
@@ -3817,11 +5186,27 @@ class ScopeSync(
             known: Set<String>,
         ): Boolean = synchronized(invalid) { invalid[scopeHex]?.removeAll { it in known && it !in live } == true }
 
+        /** When [scopeHex]'s pushes may go again: a park ([refusedUntil]) or a push held back ([heldUntil]), whichever ends later. */
+        private fun pushesHeldUntil(scopeHex: String): Long = maxOf(refusedUntil[scopeHex] ?: 0L, heldUntil[scopeHex] ?: 0L)
+
+        /**
+         * A push or an `aput` into [scope] while its stamp demand lasts, with no stamp to send (mining found none, or the worker
+         * is stopping): nothing goes out, uncounted, and the scope's pushes wait [MIN_REFUSAL_PARK_MS]; its `sub` still goes, and
+         * the demand's mark stands. Its next push mines again, unless a full search for that scope, day and bits came up empty
+         * ([ExhaustedSearches]).
+         */
+        private fun heldBack(scope: Scope): PushOutcome {
+            heldUntil[scope.idHex] = clock() + MIN_REFUSAL_PARK_MS
+            log("${SpoolUrl.host(url)}: no stamp for ${scope.idHex.take(LOG_HASH_CHARS)}, its request held back")
+            return PushOutcome.STOP
+        }
+
         /**
          * Whether a refused PUSH or APUT was the spool asking for a stamp the request did not carry — then
          * the scope is marked [stampDemanded] and the next round sends one, with no error raised. A refusal
          * of a stamp that went out is stale or short (the spool's day or difficulty moved): the stamp is
-         * dropped, so the next request mines afresh, and the refusal stands as one.
+         * dropped (the next ask is answered from the day's found stamp unless the relay raised its bits or the day changed,
+         * when it searches), and the refusal stands as one.
          */
         private fun stampDemand(
             scopeHex: String,
@@ -3833,20 +5218,26 @@ class ScopeSync(
                 stamps.remove(scopeHex)
                 return false
             }
-            if (stampDemanded.add(scopeHex)) wake()
+            // Woken even when a shed marked the scope while this request was on its way:
+            // the next round sends it stamped.
+            stampDemanded.add(scopeHex)
+            wake()
             return true
         }
 
         /**
-         * A SUB's `err pow`: true when it was the spool's first demand for a stamp the SUB did not carry, so
-         * the next round re-SUBs with one, unparked. A refused stamp, or a demand we already could not meet
-         * (mining ran out of budget), falls through to the ordinary refusal — parked, the stamp dropped.
+         * A SUB's `err pow`: true when it was a first demand for a stamp the SUB did not carry, so the next pass re-SUBs with
+         * one, unparked. Judged by the SUB's own send ([subSentUnderDemand]): one sent before any demand stood is a
+         * first, whatever demand a push drew meanwhile. A refused stamp, or a SUB sent while a demand stood that we could not
+         * meet (mining ran out of budget), falls through to the ordinary refusal — parked.
          */
         private fun demanded(
             scopeHex: String,
             stamped: Boolean,
+            underDemand: Boolean,
         ): Boolean {
-            if (stamped || !stampDemanded.add(scopeHex)) return false
+            if (stamped || underDemand) return false
+            stampDemanded.add(scopeHex)
             wake()
             return true
         }
@@ -3855,37 +5246,48 @@ class ScopeSync(
         private fun stampFor(
             scope: Scope,
             bits: Int,
+            sub: Boolean = false,
         ): PowStamp? {
-            // A commons exists from the spool's boot, so it is never an unknown scope and never gated (§7.4):
-            // mining for it would spend a phone's battery on a stamp the spool ignores.
-            if (bits <= 0 || scope.commonsId != null || scope.idHex !in stampDemanded) return null
+            // A commons exists from the spool's boot, so it is never an unknown scope and never gated (§7.4): mining
+            // for it would spend a phone's battery on a stamp the spool ignores. While a push's or an `aput`'s demand
+            // lasts, though, every push and `aput` carries a stamp, a 0-bit one if the hello asked none; a SUB only on
+            // a demand. After a shed, a push carries one already held, and none is mined.
+            val asked = bits > 0 && scope.commonsId == null && scope.idHex in stampDemanded
             val now = clock()
-            stamps[scope.idHex]?.let { if (SpoolPow.reusable(it.d, now)) return it }
+            val held = stamps[scope.idHex]?.takeIf { SpoolPow.reusable(it.d, now) }
+            if (!asked && (sub || !demands.live(scope.idHex))) return held.takeIf { !sub && scope.idHex in shedHere }
+            if (held != null) return held
             val day = SpoolPow.utcDay(now)
-            val started = System.nanoTime()
-            val n = SpoolPow.stamp(scope.id, day, bits, POW_BUDGET)
-            val tookMs = (System.nanoTime() - started) / NS_PER_MS
-            log("${SpoolUrl.host(url)}: mined a $bits-bit stamp in $tookMs ms${if (n == null) ", none found" else ""}")
-            if (n == null) return null
+            // Stops with this worker (a relay removed, the plane stopped or restarted): its stamp would never be sent.
+            val alive = { job?.isActive == true && this@ScopeSync.session?.isActive == true }
+            val n = searches.search(scope, day, bits.coerceAtLeast(0), now, alive) { log("${SpoolUrl.host(url)}: $it") } ?: return null
             return PowStamp(n = n, d = day).also { stamps[scope.idHex] = it }
         }
     }
 
     /**
-     * Memoizes the deterministic seal per (scope, frame). Sealing is the only per-frame cost in a heal
+     * Memoizes the deterministic seal per (scope, frame bytes). Keyed by the signature beside the id, never the id alone: a
+     * re-seal of a DM keeps its id and carries new bytes, and keyed by id it took its custody original's blob, so the two
+     * collapsed onto one and the re-seal was never pushed (C-4.4-19). Sealing is the only per-frame cost in a heal
      * round, and the result never changes — that is what makes the local blob-id set derivable on demand
      * instead of persisted, so this milestone needs no `forward_store` column and no DB migration.
+     *
+     * Only the blob id is kept, never the sealed bytes (the session-set contract §11, revision 109): sized for four scopes
+     * per peer ([SEAL_CACHE_MAX]), a cache of whole blobs could reach hundreds of megabytes. A push seals the frame again.
      */
     private class SealCache(
         private val max: Int,
-    ) : LinkedHashMap<String, ScopeFrames.Sealed>(INITIAL_CACHE_CAPACITY, LOAD_FACTOR, true) {
+    ) : LinkedHashMap<String, ByteArray>(INITIAL_CACHE_CAPACITY, LOAD_FACTOR, true) {
         @Synchronized
         fun get(
             scope: Scope,
             carried: CarriedFrame,
-        ): ScopeFrames.Sealed = getOrPut("${scope.idHex}|${carried.envelope.id}") { ScopeFrames.seal(scope, carried.sig, carried.signed) }
+        ): ByteArray =
+            getOrPut("${scope.idHex}|${carried.envelope.id}|${hex(carried.sig)}") {
+                ScopeFrames.seal(scope, carried.sig, carried.signed).blobId
+            }
 
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ScopeFrames.Sealed>?): Boolean = size > max
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > max
     }
 
     /** How a blob reached [Worker.accept]: asked for by a `pull`, or pushed at us by a live `event`. */
@@ -3904,6 +5306,21 @@ class ScopeSync(
 
         /** A commons post whose author is not pinned yet: left unclaimed for a later try. */
         PARKED,
+
+        /** A re-seal pulled inside the router's dedup window (C-9.6-5): released, and pulled again once it ends. */
+        DEFERRED,
+    }
+
+    /** What the mesh bridge ([deliver], `MeshRouter.handleInbound`) did with one copy. */
+    enum class Bridged {
+        /** Admitted and run to the end. */
+        ADMITTED,
+
+        /** A duplicate handed on, or a refusal. */
+        NOT_ADMITTED,
+
+        /** A duplicate whose hand-off to the sealed-again test failed: held back and pulled again (the session-set contract §4). */
+        UNTESTED,
     }
 
     companion object {
@@ -3980,18 +5397,28 @@ class ScopeSync(
         private const val FALLBACK_MIME = "image/jpeg"
         private const val BLOB_SET_MAX = 512
 
-        // The uploads ledger's per-scope bound: a full DM scope (`maxFrames` = 400) with room to spare.
-        private const val UPLOADS_BOUND = 512
-
         /** How much of an attachment's hash a log line names (as `MeshManager`'s blob lines do). */
         private const val LOG_HASH_CHARS = 8
+
+        /** How long a group leave waits for the relays before the group is marked left ([pushGroupLeave]). */
+        const val GROUP_LEAVE_PUSH_MS = 5_000L
 
         /** How many rounds a commons post waits for its author's profile before it is written off (§7.4). */
         private const val MAX_PARK_ROUNDS = 8
 
         /** Above a commons' pinned `maxFrames`, so a full room fits in the accounted set with room to spare. */
         private const val ACCOUNT_HEADROOM = 64
-        private const val SEAL_CACHE_MAX = 2_048
+
+        private const val NANOS_PER_MS = 1_000_000L
+
+        // How long a refunding run waits for the first table before leaving its refund pending ([onResealRun]).
+        private const val FIRST_TABLE_WAIT_MS = 5_000L
+
+        // [onScopeTableChanged]'s one pending key: a derivation reads every input, so every event is the same event.
+        private const val TABLE_EVENT = "table"
+
+        // Four scopes per peer (the session-set contract §11, revision 107), where 2,048 served one; ids only (revision 109).
+        private const val SEAL_CACHE_MAX = 8_192
         private const val INITIAL_CACHE_CAPACITY = 64
         private const val LOAD_FACTOR = 0.75f
 
@@ -4011,8 +5438,6 @@ class ScopeSync(
 
         private const val MS_PER_S = 1_000L
 
-        private const val NS_PER_MS = 1_000_000L
-
         /**
          * [SpoolStatus.lastError] when a spool's listing named more ids than a conforming one can hold
          * for the scope (§12.2), so the round was refused rather than anchored on it. Client-minted, like
@@ -4023,7 +5448,247 @@ class ScopeSync(
         /** The floor of §12.2's tombstone count bound, `max(2 × maxFrames, 1024)`. */
         private const val MIN_TOMBSTONE_BOUND = 1024
 
-        /** Hashcash budget per stamp: ~67 M hashes, comfortably above the spec's 20-bit recommendation. */
-        private const val POW_BUDGET = 1L shl 26
+        // How long an `aput`'s `err ticket` locks a relay's uploads, across its connections.
+        private const val UPLOAD_LOCK_MS = 60 * 60_000L
+
+        // How many times a group leave is pushed into a relay that parked its scope ([Worker.pushLeave]).
+        private const val LEAVE_TRIES = 3
+    }
+}
+
+/** What `settleBridged` knew of one accounted copy: whether the router admitted it, its ledger expiry, its sender's generation. */
+private class WaitingCopy(
+    val admitted: Boolean,
+    val until: Long?,
+    val generation: Long,
+)
+
+/**
+ * A detached group-leave push ([ScopeSync.pushGroupLeave]) and the subscriptions it pins in [pins] (scope hex → pending pushes):
+ * [pin] before the caller's tombstone can derive its scopes away, [run] the push, [release] once its job has ended, whether it
+ * ran, threw, or was cancelled before it started.
+ */
+internal class LeavePush(
+    private val hexes: List<String>,
+    private val pins: ConcurrentHashMap<String, Int>,
+    val run: suspend () -> Boolean,
+) {
+    private val released = AtomicBoolean(false)
+
+    fun pin() = hexes.forEach { pins.merge(it, 1, Int::plus) }
+
+    fun release() {
+        if (released.compareAndSet(false, true)) hexes.forEach { hex -> pins.computeIfPresent(hex) { _, n -> (n - 1).takeIf { it > 0 } } }
+    }
+}
+
+/**
+ * Pins and launches each of [pushes] on [host], detached from the caller and from each other (one that throws ends no other),
+ * and waits at most [boundMs] for the first to return true. Never cancels them: one still running when the bound passes runs
+ * to its end on [host]. A [host] that is null or already cancelled takes no pin and pushes nothing; each push's pins go back
+ * when its job ends, a job cancelled before it ran included.
+ */
+internal suspend fun firstWithin(
+    host: CoroutineScope?,
+    boundMs: Long,
+    pushes: List<LeavePush>,
+): Boolean {
+    if (host == null || !host.isActive || pushes.isEmpty()) return false
+    pushes.forEach { it.pin() }
+    val took = CompletableDeferred<Boolean>()
+    val jobs =
+        pushes.map { push ->
+            host
+                .launch { if (runCatchingUnlessCancelled { push.run() }.getOrDefault(false)) took.complete(true) }
+                .also { it.invokeOnCompletion { push.release() } }
+        }
+    host.launch {
+        jobs.joinAll()
+        took.complete(false)
+    }
+    return withTimeoutOrNull(boundMs) { took.await() } == true
+}
+
+/** How a run of [ScopeSync]'s `putChunks` went: the chunks put, those stored, and what ended it early, or null when it ran through. */
+private class ChunkRun(
+    val sent: Int,
+    val stored: Int,
+    val end: ChunkPut?,
+)
+
+/**
+ * A relay's `err ticket` on an `aput` ([ScopeSync]'s `uploadsOn`): its [word], when on the pace clock, and the [ticket] the
+ * connection had accepted when the `aput` went.
+ */
+private class UploadLock(
+    val word: String,
+    val at: Long,
+    val ticket: HeldTicket?,
+)
+
+/** What one `aput` came to ([ScopeSync]'s `putChunk`). */
+private enum class ChunkPut {
+    /** Stored: the spool answered `ok`. */
+    STORED,
+
+    /** Refused in a way that leaves the next chunk worth trying. */
+    NEXT,
+
+    /** The rest of this attachment is not worth attempting on this connection now. */
+    STOP,
+
+    /** Refused `rate`, its hint waited out: worth one more put of the same chunk (S-6.4-4). */
+    RATED,
+
+    /** A stamp demanded of a put that carried none: counted, and put again with the stamp on the next round. */
+    ASKED,
+
+    /** Refused `err ticket` (but `size`): counted, the bytes went, and this relay's uploads lock. */
+    LOCKED,
+
+    /** Refused `pow` on a stamp it carried: counted, the stamp dropped and the scope parked; it goes again after. */
+    STALE,
+
+    /** Refused by a gate that asks us back (`quota`, a stamp refused, a lost subscription): not counted as sent. */
+    GATED,
+
+    /** The spool refused it `size` (S-7.6-31): too large for this relay under this ticket. */
+    TOO_LARGE,
+
+    /** Never sent: its scope had left the table at the send ([SpoolReply.Withheld]). Counted nowhere. */
+    WITHHELD,
+}
+
+/**
+ * Mines a stamp (§8, [SpoolPow.stamp] within [POW_BUDGET]) for (scope id, UTC day, bits): the counter found, a search that
+ * ran its whole budget and found none, or one stopped because [alive] turned false.
+ */
+typealias StampMiner = (scopeId: ByteArray, day: Long, bits: Int, alive: () -> Boolean) -> Mined
+
+/** What a stamp search came to ([StampMiner]). */
+sealed interface Mined {
+    /** The counter that meets the bits. */
+    data class Found(
+        val n: Long,
+    ) : Mined
+
+    /** The whole budget, and none. */
+    data object Exhausted : Mined
+
+    /** Ended early, its caller gone: says nothing of the stamp. */
+    data object Stopped : Mined
+}
+
+/** Hashcash budget per stamp: ~67 M hashes, comfortably above the spec's 20-bit recommendation. */
+private const val POW_BUDGET = 1L shl 26
+
+internal fun mineStamp(
+    scopeId: ByteArray,
+    day: Long,
+    bits: Int,
+    alive: () -> Boolean,
+): Mined {
+    var stopped = false
+    val n = SpoolPow.stamp(scopeId, day, bits, POW_BUDGET) { alive().also { if (!it) stopped = true } }
+    return when {
+        n != null -> Mined.Found(n)
+        stopped -> Mined.Stopped
+        else -> Mined.Exhausted
+    }
+}
+
+/**
+ * [push] up to [tries] times: again after one that failed while [parkEnd] names a park still to end, once it has ended
+ * by [clock], waiting at most [maxWaitMs].
+ */
+internal suspend fun pushPastParks(
+    tries: Int,
+    maxWaitMs: Long,
+    clock: () -> Long,
+    parkEnd: () -> Long?,
+    push: suspend () -> Boolean,
+): Boolean {
+    repeat(tries) {
+        if (push()) return true
+        val now = clock()
+        val end = parkEnd()?.takeIf { at -> at > now } ?: return false
+        delay((end - now).coerceAtMost(maxWaitMs))
+    }
+    return false
+}
+
+/** How one of a round's pushes ended: the round goes on, it met a `rate` (S-6.4-4), or the rest isn't worth trying. */
+internal enum class PushOutcome { NEXT, RATED, STOP }
+
+/** What a push's or an `aput`'s answer says of a stamp. */
+internal enum class StampDemand {
+    // Not a `pow`.
+    NONE,
+
+    // A demand of a request that carried no stamp: counted, and the request goes again with one.
+    FIRST,
+
+    // A stamp that went out, refused: it is dropped; the next ask takes the day's found stamp unless the relay raised its bits
+    // or the day changed, when it searches.
+    STALE,
+
+    // A demand inside the hour of the last one: about the scope, so it parks and counts.
+    REPEAT,
+}
+
+/**
+ * [answer] as the scope reads it: a repeat stamp demand, or a repeat `not_subscribed` after a re-sub with no store
+ * since ([resubbed]), is about the scope, not a lost subscription or a missing stamp, and parks.
+ */
+internal fun byScope(
+    answer: PushAnswer,
+    demand: StampDemand,
+    resubbed: Boolean,
+): PushAnswer = if (demand == StampDemand.REPEAT || (answer == PushAnswer.RESUB && resubbed)) PushAnswer.PARK else answer
+
+/**
+ * What a push or `aput` answer is, as the memo of what a relay was sent reads it. [counted] answers are attempts
+ * whose bytes reached the relay; the rest keep their own bounds: a `rate` its back-off ([RateBackoff]), a gate that asks
+ * us back its park or lock, a lost subscription its one re-sub.
+ */
+internal enum class PushAnswer(
+    val counted: Boolean,
+) {
+    STORED(true),
+
+    // Refused `rate`.
+    RATE(false),
+
+    // `quota`, `pow`, and a ticket on an `aput`: come back later.
+    COME_BACK(false),
+
+    // About the blob: `tombstoned`, `too_large`, `bad_id`, `malformed`, and a `conflict` on an `aput`.
+    BLOB(true),
+
+    // `not_subscribed`, the first time on a connection.
+    RESUB(false),
+
+    // About the scope or the connection: `internal`, every code not named, and a `ticket` or `conflict` on a push.
+    PARK(true),
+
+    // Closed or unanswered once the record went out.
+    CLOSED(true),
+}
+
+/** [reply] as an [PushAnswer]; [aput] for an attachment chunk's. */
+internal fun answerOf(
+    reply: SpoolReply,
+    aput: Boolean = false,
+): PushAnswer {
+    if (reply is SpoolReply.Ok) return PushAnswer.STORED
+    if (reply !is SpoolReply.Failed) return PushAnswer.CLOSED
+    return when (reply.code) {
+        SpoolErrCode.RATE -> PushAnswer.RATE
+        SpoolErrCode.QUOTA, SpoolErrCode.POW -> PushAnswer.COME_BACK
+        SpoolErrCode.TOMBSTONED, SpoolErrCode.TOO_LARGE, SpoolErrCode.BAD_ID, SpoolErrCode.MALFORMED -> PushAnswer.BLOB
+        SpoolErrCode.NOT_SUBSCRIBED -> PushAnswer.RESUB
+        SpoolErrCode.TICKET -> if (aput) PushAnswer.COME_BACK else PushAnswer.PARK
+        SpoolErrCode.CONFLICT -> if (aput) PushAnswer.BLOB else PushAnswer.PARK
+        else -> PushAnswer.PARK
     }
 }

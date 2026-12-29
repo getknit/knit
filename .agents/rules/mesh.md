@@ -98,7 +98,9 @@ free). Two invariants that are easy to break:
   Do not "tighten" that back to a recipient match — it is the only carrier of the prekey, and without it a
   peer off the radios can never bootstrap or repair a DM session, nor receive group sender-key seeds. A retiring
   scope is pulled and never pushed into, with one exception (C-3.1-5, ADR 2026-10.j67x): the scope our own
-  unanswered reset replaced takes that reset (`ScopeFrames.mayRefill`), since its peer is still on it.
+  unanswered reset replaced takes that reset (`ScopeFrames.mayRefill`), since its peer is still on it. A session-set peer's scopes are
+  never retiring and take every own frame, older flagged inits included, under a per-relay copy count (`SpoolCopies`; the
+  session-set contract §11).
 - **A cast is the plane's one unstored lane, and it has its own set** (`ScopeSync.cast` / `handleCast`,
   `docs/VOICE_CALLS.md` §2.7). It carries a walkie's `talk` frame and nothing else (`ScopeFrames.castEligible`), sealed
   as a third object class (`ScopeCrypto.sealCast`, version `0x04`) so it never opens as a blob or a chunk. It enters
@@ -184,7 +186,7 @@ free). Two invariants that are easy to break:
   **cover hint and never an election input** (the ADR 044 election reads `suppressDataPath`'s link set;
   never reuse `linkedPeers` for this) — and `AckSync`'s spool route. The stamp now precedes `deliver`
   on purpose (the receipt answering the revealing DM is originated inside it), and is still not a gate.
-- **Two pushes are not sourced from custody, and both are accounted.** The direct push (`ScopeSync.pushDirect`,
+- **Three pushes are not sourced from custody, and all are accounted.** The direct push (`ScopeSync.pushDirect`,
   spec §9.4 C-9.4-3, ADR 2026-09.y5f3) carries exactly one frame class — a room post's **signed**
   `relay = false` delivery tick at its ride deadline (`ScopeCrypto.seal` takes the 64-byte signature, so
   ADR 059's unsigned form cannot ride here) — through the same §4.4 rule, the outward dead-on-arrival
@@ -195,7 +197,13 @@ free). Two invariants that are easy to break:
   `pqkeys` wrapper (ADR 2026-11.d97g, spec C-4.4-15 to C-4.4-17, `SpoolPqKeys`): one persisted re-wrap of the
   published frame, folded into each eligible DM or pair scope's held set as if custodied, pushed by the ordinary heal
   loop, and accounted at each push so a replaced wrapper is never pulled back. Never push the published `pqkeys` frame
-  itself (C-9.2-1 and the tombstones refuse it within the week), and never another member's.
+  itself (C-9.2-1 and the tombstones refuse it within the week), and never another member's. The third is our own
+  re-seal of a DM (`ScopeSync.onReseal`, spec C-4.4-19, the relay-reroot contract §3): custody keeps the original's bytes
+  under the id, so the newest re-seal is held in `ScopeSync` (never a worker), folded as held into the peer's live DM
+  scope its sealing root derives (never the table's live scope at hand-off; toward a set peer, every scope of the peer
+  while the session it was sealed under is held, `ResealHold.retainSessions`) until `sentAt + ttlMs`, the root moving on,
+  or the DM's row being ticked or deleted, pushed by the heal loop and accounted at each push. A seal is keyed by the
+  frame's bytes, never its id alone, and a pulled copy whose id custody holds under other bytes is accounted (C-9.6-1).
 - **One frame id, one set of bytes.** A node's own profile is signed from live settings
   (`currentProfileEnvelope`), and its id keys on the publish stamp — so a second signing of the same stamp
   while a settings write is still landing is a *variant*: same id, different `signed`, a second blob at
@@ -380,8 +388,10 @@ coordinated wire break; adding a nullable/defaulted field or a new `type` is add
 **Below the row cap, anything the content digest is folded over must be bounded by a rule that's identical on every
 node** (same key, same direction, same origins, same liveness). A sender, group or room bucket keeps its newest-N by the
 **frame-global `(sentAt, id)`**. Admission, the TTLs, those trims and the fold apply on **every** origin (`ORIGIN_SELF`
-included); fold **live** ids only; refuse a frame past its frame-global expiry or past the five-minute future window at
-store time; and carry a frame naming a group only when its members and departed derive to the group's id and its sender
+included); fold **live** ids only; only a live row holds an id (`ForwardStore.has`), and storing the id replaces an
+expired row the sweep has not reached in the same write (the session-set contract's §6, revision 95, #400), so a later
+copy under a lapsed id lands alike whatever a node's sweep phase; refuse a frame past its frame-global expiry or past the
+five-minute future window at store time; and carry a frame naming a group only when its members and departed derive to the group's id and its sender
 is a member (the group gate, in `ForwardRepository.store`, never in `canCarry`, which is also the spool plane's delivery
 gate). Every one of these reads the frame and the held set alone, so two stores under `maxRows` that hold the same
 frames keep the same frames. Don't make the room or group trim fair: shipped builds and knit-ios keep newest-N there,

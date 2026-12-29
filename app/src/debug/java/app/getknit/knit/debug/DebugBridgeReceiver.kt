@@ -269,7 +269,9 @@ import java.util.Locale
  *   --es conv <id>` sends a saved or recent one through `ingestPicked` as the tray does.
  * - [ACTION_STATE] — self id/name, transport health, the reachable peer set, and the mesh metrics; add
  *   `--es conv <id>` to also dump that thread's most recent messages (`--ei limit N`, default
- *   [DEFAULT_MESSAGE_LIMIT]) with each message's `received` delivery tick — how "verify receipt" works.
+ *   [DEFAULT_MESSAGE_LIMIT]) with each message's `received` delivery tick — how "verify receipt" works. Of the metrics,
+ *   `pqDowngradeResetDeclined` and `pqGroupOnlyResetRefunded` are always 0 (the session-set contract's revisions 186 and
+ *   187), as the `RATCHET_CLASSICAL_REFUSED` drop is: kept so a reader's keys don't move.
  * - [ACTION_STORE] — the store-and-forward carry set (the id set the cue-plane content digest is folded over),
  *   with `digestVersion`, all/live fingerprints, `expiredIds`, the full `allIds`, and capped per-row detail
  *   (`--ei limit N`, default [DEFAULT_STORE_LIMIT]) — to diff why two devices never converge their digests.
@@ -2197,8 +2199,17 @@ class DebugBridgeReceiver :
             .put("pqKeysPinned", snap.keys.pqKeysPinned)
             .put("pqPinRefused", snap.keys.pqPinRefused)
             .put("pqDowngradeRefused", snap.keys.pqDowngradeRefused)
+            // Always 0 (the session-set contract's revisions 186 and 187): their arms went with §9, and the group-only budget's
+            // refusal at a lock declaration's mint counts nothing new (revisions 189 and 190). Kept so a reader's keys don't move.
             .put("pqDowngradeResetDeclined", snap.keys.pqDowngradeResetDeclined)
             .put("pqGroupOnlyResetRefunded", snap.keys.pqGroupOnlyResetRefunded)
+            // The session set's §12 (ADR 2026-12.p57z): DM sessions added and dropped, losses declared here and heard; knit-ios
+            // reports the same keys.
+            .put("dmSessionsAdded", snap.keys.dmSessionsAdded)
+            .put("dmSessionsDropped", snap.keys.dmSessionsDropped)
+            .put("dmLossesDeclared", snap.keys.dmLossesDeclared)
+            .put("dmLossesHeard", snap.keys.dmLossesHeard)
+            .put("setEffectsDropped", snap.keys.setEffectsDropped)
             // The advertiser's mark writes and those committed at synchronous=FULL (ADR 2026-11.xp6d, step 5b): a healthy
             // phone shows durable > 0 and notFull 0; restore failures leave a connection at FULL. Counts only.
             .put("presenceMarkWrites", snap.keys.presenceMarkWrites)
@@ -2691,7 +2702,9 @@ class DebugBridgeReceiver :
                     .put("hasPeerInitAnchor", p.hasPeerInitAnchor)
                     // Rule C (ADR 2026-10.4mjm): non-null while prevRoot is our own init lost to a race.
                     .put("prevRootOwnInitAt", p.prevRootOwnInitAt ?: JSONObject.NULL)
-                    .put("localEpochs", JSONArray(p.localEpochs.map { (epoch, at) -> "$epoch@$at" })),
+                    .put("localEpochs", JSONArray(p.localEpochs.map { (epoch, at) -> "$epoch@$at" }))
+                    // The session set (ADR 2026-12.p57z), added beside the classical fields: null for a peer outside it.
+                    .put("sessionSet", p.sessionSet ?: JSONObject.NULL),
             )
         }
         return reply.put("peers", peers)
@@ -5061,8 +5074,7 @@ class DebugBridgeReceiver :
         if (!groupId.startsWith(Conversations.GROUP_ID_PREFIX)) return reply("error", "missing --es conv <g-…>")
         val existing = groups.find(groupId) ?: return reply("error", "no such group")
         if (existing.left) return reply("ok", "already left").put("groupId", groupId)
-        mesh.sendGroupLeave(groupId)
-        groups.leave(groupId)
+        mesh.leaveGroup(groupId)
         return reply("ok", "left").put("groupId", groupId)
     }
 
@@ -5128,7 +5140,7 @@ class DebugBridgeReceiver :
         if (!dry) {
             hits.values.forEach { m ->
                 localDelete.delete(m.id, m.attachmentHash)
-                if (forward.has(m.id)) custodyKept++
+                if (forward.has(m.id, System.currentTimeMillis())) custodyKept++
                 if (m.attachmentHash != null) blobsChecked++
                 deleted++
             }
@@ -5184,7 +5196,7 @@ class DebugBridgeReceiver :
             if (dry) return@forEach
             hits.forEach { m ->
                 // Custody first: the blob's unreferenced check counts carried frames too.
-                if (forward.has(m.id)) {
+                if (forward.has(m.id, System.currentTimeMillis())) {
                     forward.remove(m.id)
                     custodyRemoved++
                 }

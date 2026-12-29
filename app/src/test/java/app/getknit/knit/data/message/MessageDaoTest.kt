@@ -48,9 +48,9 @@ class MessageDaoTest : RoomDbTest() {
             // And when each was sent and whether it is a DM's (#195), and its conversation (#282): only c1 has a recipient.
             assertEquals(
                 listOf(
-                    AttachmentFetchRow("H1", "peer", 2_000_000L, approved = false, own = false, sentAt = 1L, dm = false, NEARBY),
-                    AttachmentFetchRow("H1", "me", 1_500_000L, approved = false, own = true, sentAt = 2L, dm = false, NEARBY),
-                    AttachmentFetchRow("H3", "peer", null, approved = false, own = false, sentAt = 3L, dm = true, "peer"),
+                    AttachmentFetchRow("H1", "peer", 2_000_000L, approved = false, own = false, frameSentAt = 1L, dm = false, NEARBY),
+                    AttachmentFetchRow("H1", "me", 1_500_000L, approved = false, own = true, frameSentAt = 2L, dm = false, NEARBY),
+                    AttachmentFetchRow("H3", "peer", null, approved = false, own = false, frameSentAt = 3L, dm = true, "peer"),
                 ),
                 dao.attachmentFetchRows(me = "me", commonsGlob = COMMONS_GLOB),
             )
@@ -68,7 +68,7 @@ class MessageDaoTest : RoomDbTest() {
             assertEquals(
                 listOf(3L to true),
                 dao.attachmentFetchRowsFor("H3", me = "me", commonsGlob = COMMONS_GLOB).map {
-                    it.sentAt to
+                    it.frameSentAt to
                         it.dm
                 },
             )

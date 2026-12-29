@@ -90,3 +90,46 @@ forced resets spaced past the minute were each adopted within about 5 s. No init
 was held (`holding floored reset` never logged), and each phone logged one reset request per force that was not
 declined. So the sender half kept every forced reset out of the peer's floor, and the receiver's hold and re-open is
 checked only in the lab. A DM each way crossed afterwards and was ticked.
+
+## Amendment 2026-12-07 — every adoption replays what its init carried (relay-reroot rule 4)
+
+Status: Draft, with the paired change `relay-reroot` (knit-next #392; the relay-reroot contract §4, revisions 11, 13, 14,
+15 and 18). No wire, vector or schema change. It reaches classical sessions, so release builds.
+
+**What was observed.** Case F: a resetter's or re-rooter's DM, sealed on its new init unflagged, reaches the receiver
+ahead of the flagged frame while the receiver's 60-minute incidental floor runs (it lost the crossing that opened the
+pair). It fails, and no floored reset is held yet to explain it. The flagged frame is then adopted, but the replay this ADR
+added ran only after a floored re-open, so the DM sat in custody with no row for its day: custody folds it, so no digest
+re-offers it, and nothing crossed, so nothing re-seals it.
+
+**What changed.**
+
+- **One trigger.** Every DM commit that newly anchors a peer init (`RatchetSessions.OpenedUnder.anchoredInitEph`: an
+  establish, a replacement, a race lost or won, a re-root, a reset, a floored re-open; never a reclaim, which keeps its
+  anchor) runs the backlog replay once (`InboundPipeline.onInitAnchored` → `MeshManager.replayAnchoredInit`), from
+  `v2Commit` and `ratchetOnly`, after the init's answer. `reopenFlooredResets` no longer replays itself.
+- **Bounded scan.** The backlog is read by sender and recipient (`ForwardStore.liveDmChatFrames`, the `recipientId`
+  index), never all of custody, then filtered by the init's ephemeral, oldest first.
+- **Full content.** A replayed frame applies everything a late live arrival does; it anchors and abandons nothing, so the
+  era work that follows a first open does not run for it.
+- **A spool-only copy keeps its re-pull.** A DM whose unflagged init the incidental floor alone refused is noted openable
+  (`InboundPipeline.unflaggedInitFloored`, a floor-lifted peek, its `AEAD_FAIL` or the `DUPLICATE` a restarted numbering
+  meets), and `ScopeSync.repullOpenable` pulls it again at the next connected round once its init is adopted or the floor
+  ends (`InboundPipeline.dueFloorWaits`, the 60 s tick). Spec C-9.6-6.
+
+- **Bounded and robust** (the first review round, revision 19). A waiting copy is handed back once ever per (scope, blob),
+  and only one whose own failure on that pull was curable waits, so a contact whose resets are adopted every minute buys
+  one more pull per copy; a copy whose sender's root moved during its delivery is handed back at once. One replayed
+  frame's failure never ends the walk, and the re-pull runs whatever the walk did (`AnchorReplay`). Every committed DM
+  step reports a new anchor, the walkie chunk and the beacon included. A re-anchor of a root we had left (j67x) can apply
+  an already-opened frame once more, one extra re-seal pass and seed flush at most, accepted.
+
+**What it costs.** One custody read of the pair's rows per adoption; one extra peek per failing frame whose unflagged init
+meets a running incidental floor; one more pull per adoption or floor end for a waiting spool copy.
+
+Pinned by: `InboundPipelineTest`'s rule 4 cases, `ScopeSyncTest`'s re-pull case, `ForwardRepositoryTest`'s pair read, and
+`ReplayOnAdoptionLabTest`.
+
+## Amendment 2026-12-27 — pairs in the session set don't run this rule
+
+This rule is FSR §7's, and it stays the law for classical pairs, in the frozen §7 engine. A pair in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §9) doesn't run it: the set's own rules for adding, choosing and declaring a loss replace it there. Kept true by `RatchetSessionsSetTest`, which steps set pairs through the core alone, and by this rule's own tests, which still run on classical pairs.

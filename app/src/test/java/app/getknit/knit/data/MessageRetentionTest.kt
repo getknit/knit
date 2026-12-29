@@ -1,7 +1,10 @@
 package app.getknit.knit.data
 
+import androidx.room3.withWriteTransaction
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageEntity
+import app.getknit.knit.data.ratchet.SessionSetPeerEntity
+import app.getknit.knit.data.ratchet.SessionSetRows
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -23,6 +26,7 @@ class MessageRetentionTest : RoomDbTest() {
             maxPerPendingThread = 2,
             pendingThreadMaxAgeMs = 1_000L,
             maxPendingThreads = 2,
+            writeTransaction = { block -> db.withWriteTransaction { block() } },
         )
 
     private suspend fun put(
@@ -50,6 +54,82 @@ class MessageRetentionTest : RoomDbTest() {
             .first()
             .map { it.id }
             .toSet()
+
+    /** A set peer's row (the session set's `ratchet_set_peers`) with [owed] sealed-again ✓✓ ids owed to it. */
+    private suspend fun owe(
+        peerId: String,
+        vararg owed: String,
+    ) {
+        db.ratchetDao().upsertSetPeer(
+            SessionSetPeerEntity(
+                peerId = peerId,
+                enteredAt = 1L,
+                lossDeclaredAt = null,
+                declared = null,
+                declaredSentAt = null,
+                stateLost = false,
+                owedDeclaration = null,
+                resealAt = null,
+                resealDueAt = 0L,
+                retryAt = null,
+                undecryptable = "[]",
+                lockRefusals = "[]",
+                lockRefusedIds = "[]",
+                lockResealedIds = "[]",
+                updatedAt = 1L,
+                resealGeneration = 0L,
+            ),
+        )
+        db.messageDao().storeOwedReAnswersOf(peerId, SessionSetRows.encodeIds(owed.toList()))
+    }
+
+    private suspend fun owedTo(peerId: String) = db.messageDao().owedReAnswersOf(peerId)?.let(SessionSetRows::decodeIds)
+
+    /**
+     * Revision 69 §4: an owed re-answer goes with its message. Request retention drops an unaccepted stranger's stale
+     * thread wholesale, and the ✓✓ ids owed to that stranger go with it, in the same transaction.
+     */
+    @Test
+    fun `an owed re-answer toward an unaccepted stranger goes when request retention drops the thread`() =
+        runTest {
+            val now = 10_000L
+            put("dm-1", "stranger", sentAt = now - 5_000L, sender = "stranger")
+            put("dm-2", "stranger", sentAt = now - 5_001L, sender = "stranger")
+            owe("stranger", "dm-1", "dm-2")
+
+            repo().sweepRetention(now, protected = emptySet())
+
+            assertFalse(db.messageDao().exists("dm-1"))
+            assertEquals(emptyList<String>(), owedTo("stranger"))
+        }
+
+    /** The same when request retention only trims the thread to its newest few: the trimmed ids' owed ✓✓ go too. */
+    @Test
+    fun `an owed re-answer goes when request retention trims its message, and stays for one it keeps`() =
+        runTest {
+            val now = 10_000L
+            (1..4).forEach { put("dm-$it", "stranger", sentAt = now - it, sender = "stranger") }
+            owe("stranger", "dm-1", "dm-4")
+
+            repo().sweepRetention(now, protected = emptySet())
+
+            assertEquals(setOf("dm-1", "dm-2"), ids("stranger"))
+            assertEquals(listOf("dm-1"), owedTo("stranger"))
+        }
+
+    /** A local delete and a thread delete drop the owed ✓✓ of what they removed. */
+    @Test
+    fun `a local delete and a thread delete drop the owed re-answers they remove`() =
+        runTest {
+            put("dm-1", "peer", sentAt = 1L, sender = "peer")
+            put("dm-2", "peer", sentAt = 2L, sender = "peer")
+            owe("peer", "dm-1", "dm-2")
+
+            repo().delete("dm-1")
+            assertEquals(listOf("dm-2"), owedTo("peer"))
+            repo().deleteByConversation("peer")
+            assertEquals(emptyList<String>(), owedTo("peer"))
+        }
 
     @Test
     fun `Nearby is capped by count and age`() =
@@ -97,6 +177,24 @@ class MessageRetentionTest : RoomDbTest() {
 
             assertTrue(ids("stranger").isEmpty()) // stranger request thread gone
             assertEquals(setOf("k1"), ids("friend")) // protected thread retained
+        }
+
+    @Test
+    fun `the sweep returns the request threads it dropped whole, never one it trimmed or protected`() =
+        runTest {
+            val now = 10_000L
+            put("s1", "stale", sentAt = now - 5_000L) // stale and unprotected: dropped whole
+            put("k1", "friend", sentAt = now - 5_000L) // as stale, but protected
+            (1..5).forEach { put("a$it", "busy", sentAt = now - it) } // trimmed to its newest two, kept
+            put("b1", "quiet", sentAt = now - 10)
+            put("c1", "oldest", sentAt = now - 20) // third live request thread past maxPendingThreads = 2: dropped whole
+            (1..5).forEach { put("n$it", Conversations.NEARBY, sentAt = now - it) } // a room, trimmed by count
+
+            val dropped = repo().sweepRetention(now, protected = setOf("friend"))
+
+            assertEquals("the stale and the over-cap request threads", setOf("stale", "oldest"), dropped)
+            assertEquals("the trimmed thread stays, two rows", 2, ids("busy").size)
+            assertEquals("the protected thread stays whole", setOf("k1"), ids("friend"))
         }
 
     @Test

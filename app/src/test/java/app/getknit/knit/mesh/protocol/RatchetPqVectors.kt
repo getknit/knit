@@ -511,14 +511,13 @@ internal class RatchetPqNegatives(
  *
  * - `v4Opening`: Alice, ready toward Bob, initiates v4; her frames stay v4 until Bob's answer confirms her, and every frame
  *   after is v3 under the post-quantum root.
- * - `reRoot`: a classical session, then Alice becomes ready and re-roots it (`FLAG_RESET`, `CTL_PQ_ROOT`), numbering her
- *   new send epochs past every local epoch she holds (revision 18); a frame Bob sealed on the old root before the re-root
- *   landed still opens (revision 15), and Bob's answer confirms the new root.
- * - `reRootOverOwnReset`: Alice's classical reset, which Bob (locked) refuses; then ready, she re-roots over it, and the
- *   re-root carries the reset's ask (`CTL_SESSION_RESET`) instead (revision 18 (b)), its epochs again past every one held.
  * - `resetTowardPqPeerKeepsEras` (revision 25, F1): a classical reset toward a peer whose profile carries `CAP_PQ`
  *   (`pqCapable`) numbers its send epochs past every one held and keeps receive state, so a frame Bob sealed on the old
- *   root still opens, and Bob's answer confirms the reset's root.
+ *   root still opens, and Bob's answer confirms the reset's root. F1's classical case (the session-set contract's revision
+ *   61), so it stays.
+ *
+ * `reRoot` and `reRootOverOwnReset`, the `CTL_PQ_ROOT` re-root's two transcripts, are retired with the re-root (the
+ * session-set contract §9, revision 186), and with them the `reRoot` op.
  */
 internal class RatchetPqTranscripts(
     private val alice: VectorParty,
@@ -550,8 +549,6 @@ internal class RatchetPqTranscripts(
     suspend fun scenarios(): JsonArray =
         buildJsonArray {
             add(v4Opening())
-            add(reRoot())
-            add(reRootOverOwnReset())
             add(resetTowardPqPeerKeepsEras())
         }
 
@@ -616,95 +613,6 @@ internal class RatchetPqTranscripts(
             assertTrue("the root is post-quantum", checkNotNull(party("bob").store.sessionOf(alice.nodeId)).rootIsPq)
         }.json()
 
-    private suspend fun reRoot(): JsonObject =
-        transcript(
-            "reRoot",
-            "A classical session (Alice's v3 init, Bob's answer, Alice's epoch 2). Then Alice becomes ready toward Bob " +
-                "(pinKem), and Bob seals a frame on the classical root that is still in flight when Alice re-roots: a v4 init " +
-                "with FLAG_RESET whose plaintext is CTL_PQ_ROOT. Her new send epoch is numbered past every local epoch she " +
-                "holds, max(sendEpoch, highest local epoch) + 1 = 3, never 1 (revision 18), and she keeps the old root's " +
-                "receive chains, so Bob's in-flight frame still opens (revision 15). Bob opens the re-root (a replacement), " +
-                "and his answer under the new root confirms Alice, whose next frame is v3.",
-            listOf(Draw.Key(189), Draw.Key(190), Draw.Key(191), Draw.Key(192), Draw.Kem(193), Draw.Key(194), Draw.Key(195)),
-            listOf(Draw.Key(196), Draw.Key(197), Draw.Key(198)),
-        ).apply {
-            val first = seal("alice", "bob", "Hi Bob", t0, v3 = true).assertForm(EncEnvelope.VERSION_DM_V3, withInit = true)
-            open("bob", first, t0 + 5 * SECOND, OPENED)
-            val reply = seal("bob", "alice", "Hi Alice", t0 + 10 * SECOND, v3 = true)
-            open("alice", reply, t0 + 12 * SECOND, OPENED)
-            val next = seal("alice", "bob", "Good to hear from you", t0 + 15 * SECOND, v3 = true)
-            open("bob", next, t0 + 16 * SECOND, OPENED)
-            readyToward("alice", "bob", bobKem1, t0 + 20 * SECOND)
-            val inFlight = seal("bob", "alice", "Sealed before the re-root", t0 + 30 * SECOND, v3 = true)
-            val held = checkNotNull(party("alice").store.localEpochsOf(bob.nodeId).maxOfOrNull { it.epoch })
-            val before = sendEpochOf("alice")
-            val reRoot = checkNotNull(reRoot("alice", "bob", t0 + 10 * MINUTE, REROOT))
-            reRoot.assertForm(EncEnvelope.VERSION_DM_PQ, withInit = true)
-            assertEquals("the re-root numbers past every local epoch held", maxOf(before, held) + 1, checkNotNull(reRoot.enc.r).se)
-            open("bob", reRoot, t0 + 10 * MINUTE + 5 * SECOND, OPENED, onOpened = { assertEquals(MessageContent.CTL_PQ_ROOT, it?.ctl) })
-            open("alice", inFlight, t0 + 10 * MINUTE + 6 * SECOND, OPENED, note = "sealed on the classical root before the re-root landed")
-            val answer = seal("bob", "alice", "Under the new root", t0 + 10 * MINUTE + 10 * SECOND, v3 = true)
-            answer.assertForm(EncEnvelope.VERSION_DM_V3, withInit = false)
-            open("alice", answer, t0 + 10 * MINUTE + 12 * SECOND, OPENED)
-            val confirmed = seal("alice", "bob", "Confirmed", t0 + 10 * MINUTE + 15 * SECOND, v3 = true)
-            confirmed.assertForm(EncEnvelope.VERSION_DM_V3, withInit = false)
-            open("bob", confirmed, t0 + 10 * MINUTE + 16 * SECOND, OPENED)
-            assertTrue(checkNotNull(party("alice").store.sessionOf(bob.nodeId)).rootIsPq)
-        }.json()
-
-    private suspend fun reRootOverOwnReset(): JsonObject =
-        transcript(
-            "reRootOverOwnReset",
-            "A classical session, then Bob becomes ready toward Alice and so locks her. Alice, not ready yet, sends a " +
-                "classical reset (v2, FLAG_RESET), which restarts her send epochs at 1; Bob refuses it unread " +
-                "(DOWNGRADE_REFUSED). Alice then becomes ready and re-roots over her own pending reset, past the reset's " +
-                "60 s floor: the re-root carries CTL_SESSION_RESET in place of CTL_PQ_ROOT (revision 18 (b)), so Bob runs " +
-                "his reset arm, and its epoch is numbered past every local epoch she holds (the reset's 1 and the old " +
-                "root's 2): 3. Bob's answer confirms the new root.",
-            listOf(
-                Draw.Key(9),
-                Draw.Key(10),
-                Draw.Key(12),
-                Draw.Key(13),
-                Draw.Key(14),
-                Draw.Iv(15),
-                Draw.Key(16),
-                Draw.Kem(17),
-                Draw.Key(112),
-            ),
-            listOf(Draw.Key(11), Draw.Key(18)),
-        ).apply {
-            val first = seal("alice", "bob", "Hi Bob", t0, v3 = true)
-            open("bob", first, t0 + 5 * SECOND, OPENED)
-            val reply = seal("bob", "alice", "Hi Alice", t0 + 10 * SECOND, v3 = true)
-            open("alice", reply, t0 + 12 * SECOND, OPENED)
-            val next = seal("alice", "bob", "Good to hear from you", t0 + 15 * SECOND, v3 = true)
-            open("bob", next, t0 + 16 * SECOND, OPENED)
-            readyToward("bob", "alice", aliceKem1, t0 + 20 * SECOND)
-            val reset =
-                checkNotNull(
-                    reset("alice", "bob", t0 + 30 * SECOND, RatchetSessions.ResetCause.ON_DEMAND, REROOT, decidedBy = "noFloor"),
-                )
-            open("bob", reset, t0 + 35 * SECOND, DOWNGRADE_REFUSED, note = "a classical init from a peer Bob has locked")
-            readyToward("alice", "bob", bobKem1, t0 + 40 * SECOND)
-            val held = checkNotNull(party("alice").store.localEpochsOf(bob.nodeId).maxOfOrNull { it.epoch })
-            val before = sendEpochOf("alice")
-            val reRoot = checkNotNull(reRoot("alice", "bob", t0 + 2 * MINUTE, REROOT))
-            reRoot.assertForm(EncEnvelope.VERSION_DM_PQ, withInit = true)
-            assertEquals("the re-root numbers past every local epoch held", maxOf(before, held) + 1, checkNotNull(reRoot.enc.r).se)
-            open(
-                "bob",
-                reRoot,
-                t0 + 2 * MINUTE + 5 * SECOND,
-                OPENED,
-                note = "the reset's ask rides the re-root: CTL_SESSION_RESET",
-                onOpened = { assertEquals(MessageContent.CTL_SESSION_RESET, it?.ctl) },
-            )
-            val answer = seal("bob", "alice", "Under the new root", t0 + 2 * MINUTE + 10 * SECOND, v3 = true)
-            answer.assertForm(EncEnvelope.VERSION_DM_V3, withInit = false)
-            open("alice", answer, t0 + 2 * MINUTE + 12 * SECOND, OPENED)
-        }.json()
-
     private suspend fun resetTowardPqPeerKeepsEras(): JsonObject =
         transcript(
             "resetTowardPqPeerKeepsEras",
@@ -759,7 +667,6 @@ internal class RatchetPqTranscripts(
         const val MINUTE = 60_000L
         const val OPENED = "OPENED"
         const val REROOT = "REROOT"
-        const val DOWNGRADE_REFUSED = "DOWNGRADE_REFUSED"
 
         /** What `transcriptFormat` adds for the post-quantum transcripts. */
         fun formatJson(): JsonObject =
@@ -779,14 +686,6 @@ internal class RatchetPqTranscripts(
                 )
                 putJsonArray("ops") {
                     add(JsonPrimitive("pinKem: from here actor is ready toward peer, holding kemPrekey (and has locked it)"))
-                    add(
-                        JsonPrimitive(
-                            "reRoot: actor re-roots its classical session with peer (RatchetSessions.sealPqReRoot): a v4 init " +
-                                "with FLAG_RESET; plaintextOffered is CTL_PQ_ROOT and plaintextSealed what it sealed: the " +
-                                "same, or CTL_SESSION_RESET over its own pending classical reset; its first send epoch is " +
-                                "max(sendEpoch, highest local epoch held) + 1",
-                        ),
-                    )
                 }
                 putJsonObject("fields") {
                     put(

@@ -6,6 +6,8 @@ import app.getknit.knit.mesh.protocol.ChatContent
 import app.getknit.knit.mesh.protocol.EncEnvelope
 import app.getknit.knit.mesh.protocol.FrameId
 import app.getknit.knit.mesh.protocol.FrameType
+import app.getknit.knit.mesh.protocol.GroupInfo
+import app.getknit.knit.mesh.protocol.GroupLeaveContent
 import app.getknit.knit.mesh.protocol.KeyReqContent
 import app.getknit.knit.mesh.protocol.PqIdentity
 import app.getknit.knit.mesh.protocol.PqKeysContent
@@ -131,6 +133,40 @@ class LabSybil(
         val bytes = WireCodec.encodeEnvelope(env)
         return WireEnvelope(relay = relay, sig = party.sign(bytes), signed = bytes)
     }
+
+    /**
+     * A post sealed to nobody in [group] stamped [sentAt]: a fork names whatever roster and creator it likes, so the group
+     * is made up, and only its id must derive from its roster for custody to carry it.
+     */
+    fun groupPost(
+        group: GroupInfo,
+        sentAt: Long,
+    ): WireEnvelope =
+        signed(
+            RelayEnvelope(
+                type = FrameType.CHAT,
+                id = FrameId.new(),
+                senderId = nodeId,
+                sentAt = sentAt,
+                group = group,
+                payload = WireCodec.encodePayload(ChatContent(enc = sealedNoise(Random(sentAt)))),
+            ),
+        )
+
+    /** This identity's signed leave of [groupId] stamped [sentAt], as any member's own leave is. */
+    fun groupLeave(
+        groupId: String,
+        sentAt: Long,
+    ): WireEnvelope =
+        signed(
+            RelayEnvelope(
+                type = FrameType.GROUP_LEAVE,
+                id = FrameId.new(),
+                senderId = nodeId,
+                sentAt = sentAt,
+                payload = WireCodec.encodePayload(GroupLeaveContent(groupId)),
+            ),
+        )
 
     /** A Nearby-room post of [body] stamped [sentAt]: cleartext, delivered to everyone who hears it, carried for six hours. */
     fun room(

@@ -204,3 +204,7 @@ restored side, which holds no session row at all (#189's comment). Regression:
 phone is now the one exception the scope table makes. While its own flagged reset is unanswered and the anchor its
 backup carried is armed, `ScopeRegistry`'s `restored` seam emits that reset's new root live and the anchor as the
 retiring scope. A superseding reset inherits the anchor, and C-3.1-5's one refill applies unchanged (spec C-3.1-6).
+
+## Amendment 2026-12-27 — pairs in the session set don't run this rule
+
+This rule is FSR §7's, and it stays the law for classical pairs, in the frozen §7 engine. A pair in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §9) doesn't run it: the set's own rules for adding, choosing and declaring a loss replace it there. Kept true by `RatchetSessionsSetTest`, which steps set pairs through the core alone, and by this rule's own tests, which still run on classical pairs.

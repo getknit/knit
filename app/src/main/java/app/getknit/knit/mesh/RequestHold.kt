@@ -188,6 +188,17 @@ class AcceptanceSnapshot(
     ): Boolean = isAccepted(peerId) || isAcceptedGroupMember(peerId, activeGroups)
 
     /**
+     * Of [peerIds], the session-set peers whose DM scopes may export (the session-set contract §11, revision 113): each
+     * [acceptsPeer] over [activeGroups] (`GroupRepository.active`, the groups we haven't left), and none in [blocked].
+     * What `RatchetSessions`' `exportsSet` reads. Unlike [acceptsPeer], [blocked] counts here.
+     */
+    suspend fun admitsSetExport(
+        peerIds: Collection<String>,
+        blocked: Set<String>,
+        activeGroups: suspend () -> Collection<GroupEntity>,
+    ): Set<String> = peerIds.filterTo(HashSet()) { it !in blocked && acceptsPeer(it, activeGroups) }
+
+    /**
      * Whether [peerId] is a member of an active group ([activeGroups], `GroupRepository.active`) this snapshot accepts: the
      * group half of [acceptsPeer], and the intro answer gate's `acceptedGroupMember` clause (ADR 2026-11.sc3w).
      */

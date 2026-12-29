@@ -521,7 +521,10 @@ class ProfileDetailsViewModel(
 
     /** Unblocks this peer, restoring their (never-deleted) message history. */
     fun unblock() {
-        viewModelScope.launch { settings.unblock(nodeId, peerDeviceTag) }
+        viewModelScope.launch {
+            // `SettingsStore.unblock` answers false (revision 180): say so.
+            if (!settings.unblock(nodeId, peerDeviceTag)) _events.tryEmit(R.string.unblock_failed)
+        }
     }
 
     // This chat's mute (ADR 2026-11.sp7k), null in a rig that wires none.

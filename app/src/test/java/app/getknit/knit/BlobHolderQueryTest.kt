@@ -37,10 +37,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
@@ -54,6 +54,10 @@ import kotlin.random.Random
 @Suppress("LargeClass") // one query's contract, both ends of it
 @OptIn(ExperimentalCoroutinesApi::class)
 class BlobHolderQueryTest {
+    // Every temp dir a rig makes is deleted after its test, failed or not (they had gathered in /tmp by the thousand).
+    @get:Rule
+    val temps = TempFiles()
+
     /** In-memory, content-addressed [BlobStore]; [lying] answers a query as holding blobs it cannot serve. */
     private class Store(
         private val dir: File,
@@ -103,9 +107,9 @@ class BlobHolderQueryTest {
         recheckMs: Long = BlobExchange.FETCHING_RECHECK_MS,
     ) {
         val transport = FakeLoopTransport(id).apply { if (answers) advertises = Protocol.CAP_BLOB_HAVE }
-        val store = Store(Files.createTempDirectory("hq-$id").toFile())
+        val store = Store(temps.dir("hq-$id"))
         var now = 0L
-        val partials = PartialBlobs(Files.createTempDirectory("hq-parts-$id").toFile(), minBytes = 1)
+        val partials = PartialBlobs(temps.dir("hq-parts-$id"), minBytes = 1)
         val events = CopyOnWriteArrayList<BlobExchange.BlobEvent>()
 
         // Whom the conversation naming any blob here is addressed to (null: unknown, everyone a member).
@@ -800,7 +804,7 @@ class BlobHolderQueryTest {
             assertEquals(3, listOf(b, c, phone).count { it.asksFrom(hash).isNotEmpty() })
             // Widening keeps the first pick's ask: it may hold the closest copy.
             assertTrue(listOf(b, c).all { it.cancelsFrom(hash).isEmpty() })
-            val path = File.createTempFile("land", ".bin").apply { writeBytes(bytes) }.path
+            val path = temps.file("land", ".bin").apply { writeBytes(bytes) }.path
             a.exchange.onReceived(hash, "image/jpeg", path, from = "b")
             assertTrue("b brought it", b.cancelsFrom(hash).isEmpty())
             assertEquals("withdrawn once", listOf("a"), c.cancelsFrom(hash))
@@ -2568,9 +2572,9 @@ class BlobHolderQueryTest {
             a.transport.bulkRoutes["b"] = BulkRoute.Linked
             a.transport.bulkRoutes["c"] = BulkRoute.Linked
             c.transport.bulkRoutes["a"] = BulkRoute.Linked
-            val keptPrefix = Files.createTempFile("cut", ".bin").toFile().apply { writeBytes(ByteArray(100)) }
+            val keptPrefix = temps.file("cut", ".bin").apply { writeBytes(ByteArray(100)) }
             assertTrue(a.partials.keep(hash, keptPrefix, basedOn = null))
-            val bad = Files.createTempFile("bad", ".bin").toFile().apply { writeBytes(ByteArray(bytes.size)) }
+            val bad = temps.file("bad", ".bin").apply { writeBytes(ByteArray(bytes.size)) }
 
             a.exchange.onReceived(hash, "image/jpeg", bad.absolutePath, resumedFrom = 100, from = "b")
 
@@ -2798,7 +2802,7 @@ class BlobHolderQueryTest {
             val a = Node("a", backgroundScope)
             val bytes = picture()
             val hash = sha256Hex(bytes)
-            val dir = Files.createTempDirectory("hq-rx").toFile()
+            val dir = temps.dir("hq-rx")
             val bad = File(dir, "bad").apply { writeBytes(picture(1_999)) }
             val good = File(dir, "good").apply { writeBytes(bytes) }
 

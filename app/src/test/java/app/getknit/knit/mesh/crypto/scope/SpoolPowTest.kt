@@ -109,6 +109,14 @@ class SpoolPowTest {
     }
 
     @Test
+    fun miningStopsOnceItsCallerIsNoLongerAlive() {
+        var asks = 0
+        val n = SpoolPow.stamp(ByteArray(32) { 5 }, day = 1L, bits = 256, maxAttempts = 1_000_000) { ++asks < 3 }
+        assertNull("gave up when asked", n)
+        assertEquals("asked every ${SpoolPow.ALIVE_EVERY} attempts until told to stop", 3, asks)
+    }
+
+    @Test
     fun miningAllocatesNothingPerAttempt() {
         val threads = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
         val scopeId = ByteArray(32) { 3 }

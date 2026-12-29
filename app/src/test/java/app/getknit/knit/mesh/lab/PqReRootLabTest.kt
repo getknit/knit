@@ -2,16 +2,11 @@ package app.getknit.knit.mesh.lab
 
 import app.getknit.knit.data.ratchet.RatchetRepository
 import app.getknit.knit.mesh.DropReason
-import app.getknit.knit.mesh.PqAskPlanner
 import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.protocol.Protocol
-import app.getknit.knit.mesh.protocol.WireEnvelope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -21,15 +16,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * The post-quantum re-root's timing and what it must keep readable, between real stacks (ADR 2026-11.d97g; the pqxdh
- * contract §6, §8 and §9, revisions 11, 13, 18 and 21): a re-root over our own classical reset the peer refused (at the
- * next seal, at once, and the drained root's frames racing it), the responder's skew wait, an anchored v4 init outliving its
- * KEM prekey, and the local-epoch sweep after a quiet pair's re-root. [PqSessionLabTest] holds the crossings.
+ * A classical pair going post-quantum, and what must stay readable across it, between real stacks (ADR 2026-11.d97g; the
+ * pqxdh contract §6 and §8, revisions 11, 13 and 21, as the session set reads them): the responder behind the initiator's
+ * clock entering the set at its seal, an anchored v4 init outliving its KEM prekey, and the local-epoch sweep after a quiet
+ * pair moved to a v4 session. The `CTL_PQ_ROOT` re-root these cases were first written around is deleted (the session-set
+ * contract §9, revision 186), with the three cases that pinned it. [PqSessionLabTest] holds the crossings.
  *
- * Every node here has no board, for the reason [PqSessionLabTest] gives. A side that stays not ready toward its peer never
- * receives the peer's `pqkeys` (a lossy pipe) until the case lifts the loss and has it ask ([becomeReady]). The asks' grace
- * and the reset floors run on the lab clock and move with a jump and a poke ([LabNode.reoffer]); the open path's floors run
- * on the wall clock and are never moved.
+ * Every node here has no board, for the reason [PqSessionLabTest] gives. The asks' grace and the reset floors run on the lab
+ * clock and move with a jump and a poke ([LabNode.reoffer]); the open path's floors run on the wall clock and are never moved.
  */
 @RunWith(RobolectricTestRunner::class)
 class PqReRootLabTest {
@@ -48,164 +42,24 @@ class PqReRootLabTest {
         lab.close()
     }
 
-    // --- 3. a re-root over our own classical reset the peer refused ---
+    // --- 1. the responder behind the initiator's clock ---
 
     /**
-     * Revision 18: Alice is not ready toward Bob (his `pqkeys` never reach her); Bob, locked against her, opened their
-     * session v4. Alice forces a reset, which is classical; Bob refuses it as a downgrade and resets nothing yet: his reset
-     * is declined inside qerd's minute ([refusedResetPair]). Her DMs meanwhile ride her refused reset and are refused too,
-     * and Bob's go unacked. Once
-     * Alice pins Bob's `pqkeys` past the minute's floor she re-roots v4 over her own pending classical reset **at her next
-     * seal**: the re-root carries `CTL_SESSION_RESET`, so Bob runs his reset arm (re-seals his 24 h, flushes his seeds), and
-     * she re-seals her own unacked window under it.
+     * Revision 11's case, read in the session set: the responder of a classical root holds `establishedAt` on the initiator's
+     * clock, which runs [SKEW_MS] ahead of its own — past `MAX_FUTURE_SKEW_MS`. Ready toward the initiator (which is not
+     * ready toward it), it enters the set at its next seal (its peer's key is pinned, contract §1) and starts a v4 session
+     * there: §8 compares no two clocks, so revision 11's skew wait has no counterpart (§9), and the initiator takes the v4
+     * session from that frame.
      *
-     * Bob's own DM of the window never reaches Alice before the re-root: its bytes are lost on the air, every custody
-     * re-serve of them included (a loss keyed on the signature, which a re-seal does not share), so only his reset arm can
-     * bring it. Without that loss Alice reads it under the drained root and acks it, and the arm has nothing to re-seal.
-     *
-     * Oracle: every DM of Alice's window is one row on Bob, Bob's DM is one row on Alice (his reset arm's re-seal), and the
-     * pair converges on Alice's post-quantum root, ✓✓ included.
-     */
-    @Test
-    fun aReRootAtTheNextSealOverOurOwnRefusedClassicalResetRunsThePeersResetArm() = runBlocking { reRootOverRefusedReset(atOnce = false) }
-
-    /**
-     * [aReRootAtTheNextSealOverOurOwnRefusedClassicalResetRunsThePeersResetArm] with Alice the smaller id: her re-root goes
-     * **at once**, on her pin (or the re-offer tick once the floor ends), with no DM of hers to carry it.
-     */
-    @Test
-    fun aReRootAtOnceOverOurOwnRefusedClassicalResetRunsThePeersResetArm() = runBlocking { reRootOverRefusedReset(atOnce = true) }
-
-    private suspend fun reRootOverRefusedReset(atOnce: Boolean) {
-        val (alice, bob) = refusedResetPair(aliceSmaller = atOnce)
-        assertTrue(alice.sendDm(bob, "alice while refused"))
-        // Bob's DM parks, then its bytes are lost on this pipe until the reset arm has been seen; whatever else he sent
-        // meanwhile goes through. `lossy` replaces the pipe's predicate, so each one below carries every loss still wanted.
-        bob.transport.hold(alice.transport)
-        assertTrue(bob.sendDm(alice, "bob while refused"))
-        val bobsUnacked = bob.ownMessageId(bob.dmWith(alice), "bob while refused")
-        val original = checkNotNull(bob.transport.held(alice.transport).firstOrNull { it.idIs(bobsUnacked) }) { "bob's dm never parked" }
-        val theOriginal = { w: WireEnvelope -> w.sig.contentEquals(original.sig) }
-        bob.transport.lossy(alice.transport) { it.isPqKeys() || theOriginal(it) }
-        bob.transport.release(alice.transport) { held -> held.filterNot(theOriginal) }
-        assertEquals("bob's reset is declined inside qerd's minute", 0L, bob.ratchetRow(alice)?.lastResetSentAt)
-
-        becomeReady(alice, bob, keep = theOriginal)
-        if (!atOnce) assertTrue(alice.sendDm(bob, "alice after the re-root"))
-        alice.reoffer() // the at-once re-root's tick, past the floor
-        lab.awaitOneRoot(alice, bob)
-        assertTrue("alice's re-root is v4 and hers", alice.rootIsPq(bob) && alice.ratchetRow(bob)?.weAreInitiator == true)
-
-        assertTrue(
-            "bob's reset arm never re-sealed his unacked dm: ${bob.transport.sent.filter { bobsUnacked in it }}",
-            lab.tryAwait(1) { alice.count(bob, "bob while refused") },
-        )
-        val held = checkNotNull(alice.custodySig(bobsUnacked)) { "alice custodies no copy of bob's dm" }
-        assertFalse("alice holds bob's original bytes, not his reset arm's re-seal", held.contentEquals(original.sig))
-        bob.transport.lossy(alice.transport)
-        lab.assertConverged(listOf(alice, bob), atLeast = if (atOnce) 4 else 5, conversation = dmThreadOf(alice, bob))
-        assertEquals("alice's refused dm is one row on bob", 1, bob.count(alice, "alice while refused"))
-        assertEquals("bob's dm is one row on alice", 1, alice.count(bob, "bob while refused"))
-    }
-
-    /**
-     * The drained case of revision 21: Alice's re-root comes after the minute's floor, while Bob is still on the root
-     * Alice's refused classical reset drained (his own v4 root, at its first epochs) and seals against it during the
-     * race — his DM sealed after her re-root left and before it reached him. Her re-root numbers its epochs past every
-     * local epoch she still holds, so the key his frame is sealed against survives under the drained root.
-     *
-     * Oracle: Bob's frames on the drained root open on Alice — no `AEAD_FAIL` with no init — and the pair converges.
-     */
-    @Test
-    fun theRefusedPeersFramesOnTheDrainedRootOpenThroughTheReRootRace() =
-        runBlocking {
-            val (alice, bob) = refusedResetPair(aliceSmaller = false)
-            becomeReady(alice, bob)
-            bob.transport.hold(alice.transport)
-            alice.transport.hold(bob.transport)
-            assertTrue(alice.sendDm(bob, "alice after the re-root"))
-            assertTrue("alice re-rooted", alice.transport.held(bob.transport).any { it.isReRootFrom(alice) })
-            assertTrue(bob.sendDm(alice, "bob during the race"))
-            val failsBefore = alice.drops(DropReason.RATCHET_AEAD_FAIL)
-
-            bob.transport.release(alice.transport, keepHolding = true)
-            assertTrue(
-                "bob's frame on the drained root never opened on alice: aead=${alice.drops(DropReason.RATCHET_AEAD_FAIL) - failsBefore} " +
-                    "(${alice.rowLine(bob)}; local epochs ${alice.session(bob)?.localEpochs})\n${lab.report(listOf(alice, bob))}",
-                lab.tryAwait(1) { alice.count(bob, "bob during the race") },
-            )
-            alice.transport.release(bob.transport)
-            bob.transport.release(alice.transport)
-
-            lab.awaitOneRoot(alice, bob)
-            lab.assertConverged(listOf(alice, bob), atLeast = 4, conversation = dmThreadOf(alice, bob))
-            assertEquals("bob's frames on the drained root open", failsBefore, alice.drops(DropReason.RATCHET_AEAD_FAIL))
-        }
-
-    /**
-     * Alice and Bob, a locked pair on Bob's v4 root (Bob opened it; Bob's `pqkeys` never reach Alice, so she is not ready),
-     * and Alice's forced classical reset over it, which Bob refuses (counted) without a reset of his own. Not because his v4
-     * init settles the refusal: since revision 30 a confirmed init of ours no longer does, and the refusal is live evidence.
-     * His reset is declined inside qerd's minute (Alice answered his init seconds before, and both stamps are on the wall
-     * clock, which the lab never moves here), and stays owed for his real 60 s re-offer round, which these cases end before.
-     * A run slowed past a minute of wall time would see it go. [aliceSmaller] picks who is Alice by node id. Returns
-     * (alice, bob).
-     */
-    private suspend fun refusedResetPair(aliceSmaller: Boolean): Pair<LabNode, LabNode> {
-        val (smaller, larger) = bySize(lab.pqNode("alice"), lab.pqNode("bob"))
-        val (alice, bob) = if (aliceSmaller) smaller to larger else larger to smaller
-        lab.link(alice, bob) { bob.transport.lossy(alice.transport) { it.isPqKeys() } }
-        lab.awaitAcquainted(alice, bob)
-        lab.befriend(alice, bob)
-        lab.awaitPinned(bob, alice, alice.publishedVersion())
-        assertTrue(bob.sendDm(alice, "bob opens"))
-        lab.await(1) { alice.count(bob, "bob opens") }
-        assertTrue(alice.sendDm(bob, "alice answers"))
-        lab.await(1) { bob.count(alice, "alice answers") }
-        assertTrue("bob's root is v4", alice.rootIsPq(bob) && bob.rootIsPq(alice))
-
-        val refused = bob.metrics.keys().pqDowngradeRefused
-        assertEquals(null, alice.resetSession(bob))
-        assertFalse("alice's reset is classical", alice.rootIsPq(bob))
-        lab.await(1) { (bob.metrics.keys().pqDowngradeRefused - refused).toInt() }
-        // The count moves inside the refusal's handling: Bob finishes it (its reset gates) before the case goes on.
-        withContext(Dispatchers.Default) { bob.transport.awaitInboundDrained() }
-        return alice to bob
-    }
-
-    /**
-     * Lifts the loss of [peer]'s `pqkeys` toward [node] and has [node] ask for them past the grace, until it pins them.
-     * [keep] is the loss the pipe keeps instead (`lossy` replaces its predicate): none by default.
-     */
-    private suspend fun becomeReady(
-        node: LabNode,
-        peer: LabNode,
-        keep: (WireEnvelope) -> Boolean = { false },
-    ) {
-        peer.transport.lossy(node.transport, keep)
-        node.reoffer() // the want's first sight: the grace runs from it
-        lab.clock.advance(PqAskPlanner.GRACE_MS + PQ_SLACK_MS)
-        node.reoffer()
-        lab.awaitPinned(node, peer, peer.publishedVersion())
-    }
-
-    // --- 4. the responder waits out the skew ---
-
-    /**
-     * Revision 11: the responder of a classical root holds `establishedAt` on the initiator's clock, which runs
-     * [SKEW_MS] ahead of its own — past `MAX_FUTURE_SKEW_MS`. Ready toward the initiator (which is not ready toward it), it
-     * re-roots neither at once nor at its next seal while its own clock is at or before `establishedAt + MAX_FUTURE_SKEW_MS`:
-     * a v4 init stamped earlier would read as stale there. Past that, its next seal re-roots and the initiator adopts.
-     *
-     * Oracle: no re-root inside the window (the DM sealed classically), one after it, and the pair converges on the
-     * responder's post-quantum root once the clocks agree again (the initiator's frames are future-stamped to the responder's
+     * Oracle: the responder in the set at its first seal inside the old window, and the pair converges on the
+     * responder's post-quantum session once the clocks agree again (the initiator's frames are future-stamped to the responder's
      * custody while the skew lasts, so the oracle runs after it).
      */
     @Test
-    fun aResponderBehindTheInitiatorsClockReRootsOnlyPastTheSkew() =
+    fun aResponderBehindTheInitiatorsClockEntersTheSetAtItsSealWithNoSkewWait() =
         runBlocking {
             val (smaller, larger) = bySize(lab.node("alice", board = false), lab.node("bob", board = false))
-            // The smaller initiates, so the larger's at-once rule never applies to the responder and only its seal re-roots.
+            // The smaller initiates; the responder enters the session set at its own seal, which starts its v4 session.
             val (initiator, responder) = smaller to larger
             lab.link(initiator, responder)
             lab.awaitAcquainted(initiator, responder)
@@ -230,17 +84,18 @@ class PqReRootLabTest {
             lab.awaitPinned(responder, initiator, initiator.publishedVersion())
             assertTrue("still inside the skew window", responder.now() <= establishedAt + Protocol.MAX_FUTURE_SKEW_MS)
 
+            // In the session set (contract §1, §8) the responder enters at this seal and starts its v4 session at once: no
+            // rule compares its clock with the initiator's, so there is no skew wait (§9 deletes revision 11's).
             assertTrue(responder.sendDm(initiator, "inside the skew"))
             responder.reoffer()
             lab.await(1) { initiator.count(responder, "inside the skew") }
-            assertFalse("the responder re-rooted inside the skew", responder.rootIsPq(initiator))
-            assertEquals("and minted nothing", 0L, responder.metrics.keys().pqRoots)
+            assertTrue("the responder entered the set at its seal", responder.sessionSetWith(initiator) != null)
 
             lab.clock.advance(establishedAt + Protocol.MAX_FUTURE_SKEW_MS - responder.now() + PQ_SLACK_MS)
             assertTrue(responder.sendDm(initiator, "past the skew"))
             lab.awaitOneRoot(initiator, responder)
             assertTrue(
-                "the responder's re-root",
+                "the responder's v4 session, started at its seal on entering the set",
                 responder.rootIsPq(initiator) && responder.ratchetRow(initiator)?.weAreInitiator == true,
             )
 
@@ -253,7 +108,7 @@ class PqReRootLabTest {
             lab.assertConverged(listOf(initiator, responder), atLeast = 4, conversation = dmThreadOf(initiator, responder))
         }
 
-    // --- 5. a KEM prekey rotated out under an anchored init ---
+    // --- 2. a KEM prekey rotated out under an anchored init ---
 
     /**
      * Revision 13 (the `pe = 0` base): Bob opens to Alice v4 against her newest X25519 prekey and a KEM prekey four
@@ -328,13 +183,14 @@ class PqReRootLabTest {
 
     private var rotations = 0
 
-    // --- 6. the local-epoch sweep after a quiet pair's re-root ---
+    // --- 3. the local-epoch sweep after a quiet pair goes post-quantum ---
 
     /**
      * The quiet pair (finding hunt, revision 21's numbering): Xavi and Yuri hold a classical root a day and 23 hours old,
      * Xavi's one local epoch minted when it began. Yuri, apart, seals a DM on it (a fresh epoch of his, based on Xavi's
-     * old one); it sits in his custody, lost on the air. Both go post-quantum; Xavi re-roots (Yuri never receives Xavi's
-     * `pqkeys`, so only Xavi re-roots) and they talk enough for three new local epochs and an ack past the old one. An hour
+     * old one); it sits in his custody, lost on the air. Both go post-quantum; Xavi enters the session set at his next seal
+     * and starts a v4 session there (Yuri never receives Xavi's `pqkeys`, so only Xavi does) and they talk enough for
+     * three new local epochs and an ack past the old one. An hour
      * on, Xavi's local-epoch sweep runs: the old epoch is superseded, acked past, and 48 h old **by mint time**, though Yuri
      * sealed against it inside the last day. Then Yuri's custody serves the DM.
      *
@@ -429,7 +285,7 @@ class PqReRootLabTest {
     ): Int = checkNotNull(x.session(y)).localEpochs.count { it.first !in s0 }
 
     private companion object {
-        /** The initiator's lead in [aResponderBehindTheInitiatorsClockReRootsOnlyPastTheSkew]: past the 5 min bound. */
+        /** The initiator's lead in [aResponderBehindTheInitiatorsClockEntersTheSetAtItsSealWithNoSkewWait]: past the 5 min bound. */
         const val SKEW_MS = Protocol.MAX_FUTURE_SKEW_MS + 2 * 60_000L
 
         const val WEEK_MS = 7 * PQ_DAY_MS

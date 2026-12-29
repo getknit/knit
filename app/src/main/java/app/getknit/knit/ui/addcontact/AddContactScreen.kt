@@ -162,6 +162,7 @@ internal fun AddContactEventsEffect(
     val clipLabel = stringResource(R.string.add_contact_clip_label)
     val relayAddedMessage = stringResource(R.string.relays_invite_applied)
     val relayRefusedMessage = stringResource(R.string.relays_invite_refused_url)
+    val unblockFailedMessage = stringResource(R.string.unblock_failed)
     LaunchedEffect(Unit) {
         val say = snackbarMessages(snackbarHostState)
         events.collect { event ->
@@ -180,6 +181,10 @@ internal fun AddContactEventsEffect(
 
                 AddContactEvent.Invalid -> {
                     say(invalidMessage)
+                }
+
+                AddContactEvent.UnblockFailed -> {
+                    say(unblockFailedMessage)
                 }
 
                 is AddContactEvent.Scanned -> {

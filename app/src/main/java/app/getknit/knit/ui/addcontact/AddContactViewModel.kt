@@ -86,6 +86,9 @@ sealed interface AddContactEvent {
 
     /** A card's relay hint names a relay this build cannot dial (the editor's own scheme rule). */
     data object RelayRefused : AddContactEvent
+
+    /** `ContactImporter.import`'s `SettingsStore.unblock` answered false: nothing was added. */
+    data object UnblockFailed : AddContactEvent
 }
 
 /**
@@ -168,9 +171,14 @@ class AddContactViewModel(
         val preview = (_state.value as? AddContactUiState.Preview)?.ready ?: return
         _state.value = AddContactUiState.Importing
         viewModelScope.launch {
-            importer.import(preview, unblock)
-            _events.tryEmit(AddContactEvent.Imported(preview.nodeId))
-            _state.value = AddContactUiState.Idle
+            if (importer.import(preview, unblock)) {
+                _events.tryEmit(AddContactEvent.Imported(preview.nodeId))
+                _state.value = AddContactUiState.Idle
+            } else {
+                // [AddContactEvent.UnblockFailed]: nothing was added, so back to the preview, with the reason.
+                _state.value = AddContactUiState.Preview(preview)
+                _events.tryEmit(AddContactEvent.UnblockFailed)
+            }
         }
     }
 

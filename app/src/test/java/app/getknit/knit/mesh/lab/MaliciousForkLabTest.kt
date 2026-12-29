@@ -8,16 +8,20 @@ import app.getknit.knit.data.group.toGroupInfo
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.ratchet.GroupRatchetRepository
+import app.getknit.knit.data.ratchet.RatchetRepository
 import app.getknit.knit.mesh.BlobExchange
 import app.getknit.knit.mesh.CarrierPullPolicy
 import app.getknit.knit.mesh.DropReason
-import app.getknit.knit.mesh.InboundPipeline
+import app.getknit.knit.mesh.HeldReceipts
 import app.getknit.knit.mesh.Peer
-import app.getknit.knit.mesh.PqAskPlanner
 import app.getknit.knit.mesh.ResetReseal
 import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.crypto.MessageContent
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.frameKey
+import app.getknit.knit.mesh.crypto.ratchet.set.Kind
+import app.getknit.knit.mesh.crypto.ratchet.set.LossCause
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionState
 import app.getknit.knit.mesh.link.LinkFraming
 import app.getknit.knit.mesh.link.LinkHandshake
 import app.getknit.knit.mesh.protocol.BlobReqContent
@@ -46,11 +50,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowLog
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
@@ -786,6 +792,296 @@ class MaliciousForkLabTest : StrandedLabBase() {
             lab.assertConverged(listOf(alice, dave), atLeast = 1, carriers = listOf(bob), custody = false) {
                 it.dmWith(if (it === alice) dave else alice)
             }
+        }
+
+    /**
+     * The ✓✓ held for a set peer's consent is bounded against a fork's free identities (the security review of the
+     * session-set contract's revision 174): twice the author budget of identities each send Alice one sealed DM, and she
+     * accepts none of them. A DM that opens under none of her sessions draws no ✓✓, so nothing is held for them; and across
+     * two heal cycles Alice
+     * holds a ✓✓ for at most the cap of authors, sends no cleartext receipt, and her contact Bob's ✓✓ and her reaction to
+     * his DM still go within the heal.
+     */
+    @Test
+    fun aFlockOfIdentitiesWithheldNothingAndSentNoCleartextReceipt() =
+        runBlocking {
+            val alice = lab.pqNode("alice").apply { setDisplayName("Alice") }
+            val bob = lab.pqNode("bob").apply { setDisplayName("Bob") }
+            val mallory = lab.node("mallory").apply { setDisplayName("Mallory") }
+            lab.linkAll(alice to bob, mallory to alice)
+            lab.awaitAcquainted(alice, bob)
+            lab.befriend(alice, bob)
+            lab.awaitPinned(alice, bob, bob.publishedVersion())
+            lab.awaitPinned(bob, alice, alice.publishedVersion())
+
+            val sybils = (1..FLOCK).map { LabSybil(seed = 11_000 + it, name = "sybil $it") }
+            val now = lab.clock.now()
+            sybils.forEach { mallory.flood(it.profile(now)) }
+            sybils.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = now)) }
+            // Mallory stays linked: an unlink waits for Alice's router to finish the flood, which under chaos outlasts it.
+
+            assertTrue(bob.sendDm(alice, "bob writes"))
+            // Behind the flood on both routers: a thousand frames to authenticate and relay before Bob's DM, under chaos.
+            lab.await(1, FLOOD_DRAIN_MS) { alice.count(bob, "bob writes") }
+            val id = bob.ownMessageId(bob.dmWith(alice), "bob writes")
+            alice.react(alice.dmWith(bob), id, "\uD83D\uDC4D")
+            repeat(2) { alice.heal() }
+
+            val withheld = alice.manager.withheldAuthors()
+            assertTrue("withheld authors past the cap: ${withheld.size}", withheld.size <= HeldReceipts.MAX_OUTSIDE_AUTHORS)
+            assertTrue("a ✓✓ held for an identity: $withheld", sybils.none { it.nodeId in withheld })
+            assertEquals("a cleartext receipt from alice", 0, alice.custodySignedBytes(FrameType.RECEIPT).size)
+            lab.await(1, FLOOD_DRAIN_MS) { if ("bob writes" in bob.missingAcks(bob.dmWith(alice), listOf(alice, bob))) 0 else 1 }
+            lab.await(1, FLOOD_DRAIN_MS) { if (bob.reactions(id) == setOf(alice.nodeId to "\uD83D\uDC4D")) 1 else 0 }
+            assertTrue(alice.sendDm(bob, "alice answers"))
+            // The thread converges; custody is left out, as in the custody-flood case above: the flock's frames fill each
+            // store's per-sender quotas in the order each heard them, which this case doesn't judge.
+            lab.assertConverged(listOf(alice, bob), atLeast = 2, timeoutMs = FLOOD_DRAIN_MS, custody = false) {
+                it.dmWith(if (it === alice) bob else alice)
+            }
+        }
+
+    /**
+     * Revision 177's bounds over a flock of strangers, each with a first delivery's ✓✓ held, beside a contact with held
+     * answers. A stranger's sealed DM opens under none of Alice's sessions and draws no ✓✓ (above), so the strangers' holds
+     * are placed on the manager directly; the contact's are its real DMs. The total stays within 4,096, the contact loses
+     * nothing, and what Alice holds is what her store holds while she is down. The first acceptance pass after the boot
+     * sends the contact's answers sealed over his live session.
+     *
+     * lab-lint: allow missing-oracle — the subject is Alice's held store, its bounds and its rows at rest, which the oracle
+     * cannot see; the strangers are no nodes to converge with
+     */
+    @Test
+    fun aFlockOfHeldStrangersLeavesAContactsHeldTicksAndTheTotal() =
+        runBlocking {
+            // No 60 s pass of Alice's runs inside the scenario: its flush over Bob's live session drops the contact's holds
+            // as answered (they are DMs her own path already acked), which is right, and not what this case weighs.
+            val alice = lab.pqNode("alice", limits = PQ_LIMITS.copy(reofferIntervalMs = PQ_DAY_MS)).apply { setDisplayName("Alice") }
+            val bob = lab.pqNode("bob").apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            lab.befriend(alice, bob)
+            lab.awaitPinned(alice, bob, bob.publishedVersion())
+            repeat(CONTACT_DMS) { assertTrue(bob.sendDm(alice, "bob $it")) }
+            lab.await(CONTACT_DMS) { alice.decrypted(alice.dmWith(bob)).size }
+            val contact = (0 until CONTACT_DMS).map { bob.ownMessageId(bob.dmWith(alice), "bob $it") }
+            lab.unlink(alice, bob)
+            awaitConsentPassOf(alice, bob.nodeId)
+            alice.manager.holdDeclinedTicks(bob.nodeId, contact)
+            val towardBob = alice.custodyIdsTo(bob)
+
+            val strangers = (1..STRANGERS).map { LabSybil(seed = 13_000 + it, name = "stranger $it").nodeId }
+            strangers.forEach { stranger ->
+                repeat(HeldReceipts.MAX_PER_AUTHOR) { alice.manager.holdWithheldTick(stranger, "$stranger-$it") }
+            }
+            assertTrue(
+                "the total past its bound: ${alice.manager.heldTickCount()}",
+                lab.tryAwait(1) { if (alice.manager.heldTickCount() <= HeldReceipts.MAX_TOTAL) 1 else 0 },
+            )
+            assertTrue(
+                "strangers past the outside budget",
+                strangers.count { alice.manager.withheldTicksFor(it).isNotEmpty() } <= HeldReceipts.MAX_OUTSIDE_AUTHORS,
+            )
+            if (alice.manager.heldTicksFor(bob.nodeId) != contact.toSet()) {
+                fail(
+                    "the contact lost nothing: held ${alice.manager.heldTicksFor(bob.nodeId)} of $contact, over bound " +
+                        "${alice.manager.heldOverBound()}, held in all ${alice.manager.heldTickCount()}, custody toward bob since the " +
+                        "hold ${alice.custodyIdsTo(bob) - towardBob}, bob lacks ${bob.missingAcks(bob.dmWith(alice), listOf(alice, bob))}" +
+                        "\n${lab.report(listOf(alice, bob))}",
+                )
+            }
+
+            // Only an id whose DM row stands is written, so the store holds the contact's alone.
+            val snapshot = mapOf(bob.nodeId to alice.manager.heldTicksFor(bob.nodeId) + alice.manager.withheldTicksFor(bob.nodeId))
+            assertTrue(
+                "the contact's holds never written",
+                lab.tryAwait(1) { if (alice.storedHolds() == snapshot) 1 else 0 },
+            )
+            alice.restart(whileDown = { assertEquals("what is held is what is stored", snapshot, storedHolds()) })
+            // The start's first acceptance pass sends what waits toward a kept peer: read after it.
+            lab.await(1) { if (alice.metrics.keys().acceptancePasses > 0) 1 else 0 }
+            // Bob's chat frames never reach Alice from here: a re-served DM re-acked on the re-link can't stand in for the
+            // answers her store gave back.
+            lab.link(alice, bob) {
+                bob.transport.lossy(alice.transport) { wire ->
+                    WireCodec.decodeEnvelope(wire.signed)?.let { it.senderId == bob.nodeId && it.type == FrameType.CHAT } == true
+                }
+            }
+            assertTrue(
+                "the contact's answers never went\n${lab.report(listOf(alice, bob))}",
+                lab.tryAwait(1) {
+                    alice.tick()
+                    bob.tick()
+                    val missing = bob.missingAcks(bob.dmWith(alice), listOf(alice, bob))
+                    if ((0 until CONTACT_DMS).none { "bob $it" in missing }) 1 else 0
+                },
+            )
+            assertEquals("nothing held toward bob", emptySet<String>(), alice.manager.heldTicksFor(bob.nodeId))
+            assertEquals("sealed, no cleartext receipt", 0, alice.custodySignedBytes(FrameType.RECEIPT).size)
+        }
+
+    /**
+     * Waits until the pass that brought [peer] into [node]'s keep set has ended. That pass sends what waited on the peer's
+     * consent and can land late: the round-15 trace showed it as the one path that took the contact's holds
+     * (`sendWhatWaitedOnConsent`, sealed to him over his live session). It names the peer as it starts ([entered]); a
+     * marker accept of a group no node holds then queues a later pass, which ends after it.
+     */
+    private suspend fun awaitConsentPassOf(
+        node: LabNode,
+        peer: String,
+    ) {
+        lab.await(1) { if (entered(peer)) 1 else 0 }
+        val passes = node.metrics.keys().acceptancePasses
+        node.accept(Conversations.groupIdFor(listOf("marker-c", "marker-d")))
+        lab.await(1) { if (node.metrics.keys().acceptancePasses > passes) 1 else 0 }
+        // The pass also emits a root change for the peer, whose held flush runs on the reads collector, unordered by the
+        // pass's end: a marker emission of our own is handled after it, so its flush's end orders both.
+        val rootPasses = node.metrics.keys().heldRootPasses
+        node.markRootChange(peer)
+        lab.await(1) { if (node.metrics.keys().heldRootPasses > rootPasses) 1 else 0 }
+    }
+
+    /** Whether a pass of this JVM's acceptance watchers named [nodeId] as entering the keep set (`sendWhatWaitedOnConsent`). */
+    private fun entered(nodeId: String): Boolean =
+        ShadowLog.getLogs().any {
+            it.msg?.startsWith("session set: $nodeId entered the keep set") ==
+                true
+        }
+
+    /** The failure line when the leaver's holds never went: the bound, the counts, the roster and the report's warnings. */
+    private suspend fun leaverStillHeld(
+        alice: LabNode,
+        bob: LabNode,
+        leaver: String,
+        stayer: String,
+        strangers: List<String>,
+        groupId: String,
+    ): String {
+        val strangersHeld = strangers.count { alice.manager.withheldTicksFor(it).isNotEmpty() }
+        return "the leaver's holds never went: over bound ${alice.manager.heldOverBound()}, held in all " +
+            "${alice.manager.heldTickCount()}, strangers held $strangersHeld, the stayer's ${alice.manager.heldTicksFor(stayer)}, " +
+            "leaver in the roster ${alice.groupShape(groupId)?.members?.contains(leaver)}, roster passes " +
+            "${alice.metrics.keys().rosterPasses}, ${alice.heldBoundState(leaver)}\n${lab.report(listOf(alice, bob))}"
+    }
+
+    /** The held ✓✓ rows this node's store reads back, by author. */
+    private suspend fun LabNode.storedHolds(): Map<String, Set<String>> =
+        db
+            .heldReceiptDao()
+            .readable()
+            .groupBy({ it.peerId }, { it.messageId })
+            .mapValues { it.value.toSet() }
+
+    /**
+     * Revision 177's author budget binds, one hold per stranger: the contact's held answers count as kept at a trim, then
+     * leave (sealed), and the strangers that follow still meet the budget of 128. Held again, the contact's survive.
+     *
+     * lab-lint: allow missing-oracle — the subject is Alice's held store and its author bound, which the oracle cannot see;
+     * the strangers are no nodes to converge with
+     */
+    @Test
+    fun theAuthorBudgetHoldsOneHoldPerStranger() =
+        runBlocking {
+            val alice = lab.pqNode("alice").apply { setDisplayName("Alice") }
+            val bob = lab.pqNode("bob").apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            lab.befriend(alice, bob)
+            lab.awaitPinned(alice, bob, bob.publishedVersion())
+            repeat(CONTACT_DMS) { assertTrue(bob.sendDm(alice, "bob $it")) }
+            lab.await(CONTACT_DMS) { alice.decrypted(alice.dmWith(bob)).size }
+            val contact = (0 until CONTACT_DMS).map { bob.ownMessageId(bob.dmWith(alice), "bob $it") }
+            lab.unlink(alice, bob)
+            alice.manager.holdDeclinedTicks(bob.nodeId, contact)
+            val strangers = (1..ONE_HOLD_STRANGERS).map { LabSybil(seed = 15_000 + it, name = "stranger $it").nodeId }
+            val outsideHeld = { strangers.count { alice.manager.withheldTicksFor(it).isNotEmpty() } }
+
+            strangers.take(HeldReceipts.MAX_OUTSIDE_AUTHORS + 1).forEach { alice.manager.holdWithheldTick(it, "$it-1") }
+            alice.manager.releaseHeldTicks(bob.nodeId, contact)
+            strangers.drop(HeldReceipts.MAX_OUTSIDE_AUTHORS + 1).forEach { alice.manager.holdWithheldTick(it, "$it-1") }
+            assertTrue("strangers past the budget: ${outsideHeld()}", outsideHeld() <= HeldReceipts.MAX_OUTSIDE_AUTHORS)
+
+            alice.manager.holdDeclinedTicks(bob.nodeId, contact)
+            alice.manager.holdWithheldTick("one more", "one-more-1")
+            assertTrue(
+                "the contact's held answers survive",
+                lab.tryAwait(1) { if (alice.manager.heldTicksFor(bob.nodeId) == contact.toSet()) 1 else 0 },
+            )
+        }
+
+    /**
+     * Revision 177's author budget over a roster route out of the keep set: two co-members of Alice's group, one leaving
+     * by its own signed leave, hold one answer each beside 128 strangers that hold through the trim. The leaver's holds go
+     * at once, the member who stays loses nothing, and the budget holds with no further hold. The co-members are identities
+     * with no stack, so no session of Alice's flushes their holds first.
+     * Oracle: Alice and Bob read each other's DMs, and the pair converges.
+     */
+    @Test
+    fun aCoMemberWhoLeavesTheRosterCountsAgainstTheAuthorBudget() =
+        runBlocking {
+            val alice = lab.node("alice").apply { setDisplayName("Alice") }
+            val bob = lab.node("bob").apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            val leaver = LabSybil(seed = 16_001, name = "leaver")
+            val stayer = LabSybil(seed = 16_002, name = "stayer")
+            listOf(leaver, stayer).forEach { bob.flood(it.profile(lab.clock.now())) }
+            lab.await(2) { listOf(leaver, stayer).count { alice.pinned(it.nodeId) != null } }
+            val groupId = alice.createGroupWith(listOf(leaver.nodeId, stayer.nodeId))
+            val passes = {
+                alice.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            alice.accept(groupId)
+            // The pass that brings the co-members into the keep set sends what waited on their consent, and its trigger can
+            // land late (the group's row, its notice and the accept are separate inputs): nothing is held until it has run.
+            // It names each co-member as it starts; a marker accept of a group no node holds then queues a later pass,
+            // which ends after it.
+            lab.await(2) { listOf(leaver, stayer).count { entered(it.nodeId) } }
+            val before = passes()
+            alice.accept(Conversations.groupIdFor(listOf("marker-a", "marker-b")))
+            lab.await(before + 1) { passes() }
+
+            alice.manager.holdDeclinedTicks(leaver.nodeId, listOf(FrameId.new()))
+            alice.manager.holdDeclinedTicks(stayer.nodeId, listOf(FrameId.new()))
+            // The strangers' holds are stamped after the co-members': the bound evicts by stamp, and ties go by id.
+            val stamped = lab.clock.now()
+            lab.await(1) { if (lab.clock.now() > stamped) 1 else 0 }
+            val strangers = (1..HeldReceipts.MAX_OUTSIDE_AUTHORS).map { LabSybil(seed = 16_100 + it, name = "stranger $it").nodeId }
+            strangers.forEach { alice.manager.holdWithheldTick(it, "$it-1") }
+            assertTrue(
+                "the strangers' trim kept both co-members",
+                lab.tryAwait(1) { if (alice.manager.heldOverBound()) 0 else 1 },
+            )
+            assertEquals("both co-members held", 2, listOf(leaver, stayer).count { alice.manager.heldTicksFor(it.nodeId).isNotEmpty() })
+
+            val leave = leaver.groupLeave(groupId, lab.clock.now())
+            // One flood can be lost to a stalled collector: the same signed leave goes again until Alice records it.
+            assertTrue(
+                "alice never recorded the leave",
+                lab.tryAwait(1) {
+                    bob.flood(leave)
+                    if (alice.groupShape(groupId)?.members?.contains(leaver.nodeId) == false) 1 else 0
+                },
+            )
+            if (!lab.tryAwait(1) { if (alice.manager.heldTicksFor(leaver.nodeId).isEmpty()) 1 else 0 }) {
+                fail(leaverStillHeld(alice, bob, leaver.nodeId, stayer.nodeId, strangers, groupId))
+            }
+            assertFalse("past the budget", alice.manager.heldOverBound())
+            assertEquals(
+                "every stranger held",
+                HeldReceipts.MAX_OUTSIDE_AUTHORS,
+                strangers.count { alice.manager.withheldTicksFor(it).isNotEmpty() },
+            )
+            assertEquals("the member who stays", 1, alice.manager.heldTicksFor(stayer.nodeId).size)
+
+            assertTrue(alice.sendDm(bob, "alice after"))
+            assertTrue(bob.sendDm(alice, "bob after"))
+            // The thread converges; custody is left out, as in the flock case above: the identities' profiles and the leave
+            // reached Alice over Bob's flood, which Bob's own store never took in.
+            lab.assertConverged(listOf(alice, bob), atLeast = 2, custody = false, conversation = dmThreadOf(alice, bob))
         }
 
     /**
@@ -1648,170 +1944,205 @@ class MaliciousForkLabTest : StrandedLabBase() {
         }
 
     /**
-     * The pqxdh contract §8, revision 16: a contact who turned hostile fills a group with identities it minted, each pinned
-     * and post-quantum locked to us through the roster alone, and each refuses — a signed classical v1 DM to us. A refusal
-     * from a peer kept only through a group draws on one budget of [GROUP_ONLY_RESETS] at-once v4 resets an hour, shared
-     * by all of them; past it the decline is counted and the 3-frame heuristic decides. Carol, the accepted contact, gets
-     * hers at once, uncapped, after the budget is spent. Then each Sybil refuses twice more: the ones past the budget reach
-     * the heuristic's three and get their reset, the ones that had one are met by our own v4 init and get nothing more.
+     * The pqxdh contract §8, revision 16, in the session set (contract §1, revision 57; §6, revision 30): a contact who
+     * turned hostile fills a group with identities it minted, each pinned and post-quantum locked to us through the roster
+     * alone, and each refuses — a signed classical v1 DM to us. Each enters Alice's set at that frame and owes the lock's
+     * declaration; its mint toward a peer kept only through a group draws on one budget of [GROUP_ONLY_RESETS] declarations
+     * an hour, shared by all of them, and past it the declaration stays owed (the session-set contract's revisions 189 and
+     * 190: drawn at the mint, not at the step). Carol, the accepted contact, is in Alice's set too, so her refusal past the spent
+     * budget is the set's lock: one counted refusal, keyed by its frame id, declares, draws nothing on the group-only
+     * budget, and is minted at once in a frame of its own — our flagged post-quantum session, standing, with no debt left.
+     * A second refusal of hers is covered by the standing (or the 6 h floor, once Carol's answer confirmed the declaration)
+     * and mints nothing more. Each Sybil then refuses twice more, and none past the budget declares within the hour.
      *
-     * Oracle: [PQ_SYBILS] refusals counted, [GROUP_ONLY_RESETS] resets and the rest declined; Carol's reset at once; every
-     * Sybil reset once at the end; the honest nodes converge on the group.
+     * Oracle: the budget; every Sybil in the set; Alice's declaration toward Carol stamped and minted at her first refusal
+     * (a flagged post-quantum session of ours, standing or already confirmed by Carol's answer, counted once in
+     * `dmLossesDeclared`, the refusal recorded by frame id), and nothing more minted for the second; still the budget's
+     * Sybils alone declared at the end; the honest nodes converge.
      */
     @Test
-    fun groupOnlySybilsDrawOnOneHourlyBudgetOfDowngradeResets() =
+    fun aSetContactsRefusalPastTheSpentBudgetDeclaresAtOnce() =
         runBlocking {
             val (alice, carol, mallory) = pqGroupCast()
             val (groupId, sybils) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
             val refused = alice.metrics.keys().pqDowngradeRefused
-            val declined = alice.metrics.keys().pqDowngradeResetDeclined
 
             sybils.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
             awaitRefusals(alice, refused + PQ_SYBILS)
             assertEquals("the hour's budget, and no more", GROUP_ONLY_RESETS, resetSybils(alice, sybils))
-            assertEquals(
-                "the rest declined",
-                (PQ_SYBILS - GROUP_ONLY_RESETS).toLong(),
-                alice.metrics.keys().pqDowngradeResetDeclined - declined,
-            )
-
-            carol.floodSigned(v1DmTo(alice, from = carol))
-            awaitRefusals(alice, refused + PQ_SYBILS + 1)
+            // Revision 57: every Sybil entered the set at its refused frame; past the budget its declaration stays owed (190).
             assertTrue(
-                "carol's refusal was not answered at once past the spent budget",
-                lab.tryAwait(1) { if ((alice.ratchetRow(carol)?.lastResetSentAt ?: 0L) > 0L) 1 else 0 },
+                "every sybil entered alice's set",
+                sybils.all { RatchetRepository(alice.db.ratchetDao()).loadSet(it.nodeId) != null },
             )
+            assertNotNull("carol is in alice's session set", alice.sessionSetWith(carol))
+
+            // Every Sybil's declaration counts on the same counter: Carol's is the one past this.
+            val declaredBefore = alice.metrics.keys().dmLossesDeclared
+            val first = v1DmTo(alice, from = carol)
+            carol.floodSigned(first)
+            awaitRefusals(alice, refused + PQ_SYBILS + 1)
+            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            assertTrue(
+                "carol's refusal was never minted as a declaration: ${alice.sessionSetWith(carol)?.set?.owedDeclaration}",
+                lab.tryAwait(1) { if (alice.metrics.keys().dmLossesDeclared > declaredBefore) 1 else 0 },
+            )
+            val owed = checkNotNull(alice.sessionSetWith(carol)).set
+            assertNull("minted at once: no debt left", owed.owedDeclaration)
+            assertNotNull("the declaration is stamped", owed.lossDeclaredAt)
+            // Standing, or already confirmed by Carol's answer over the link: either way our own flagged v4 session.
+            val declared = checkNotNull(owed.sessions.singleOrNull { it.ours && it.flagged }) { "no flagged session of ours" }
+            assertEquals("post-quantum", Kind.POST_QUANTUM, declared.kind)
+            assertTrue("standing, or confirmed", owed.declared == declared.id || declared.state == SessionState.LIVE)
+            assertEquals("declared once", declaredBefore + 1, alice.metrics.keys().dmLossesDeclared)
+            assertEquals("the refusal is keyed by its frame id", listOf(frameKey(first.id)), owed.lockRefusals.map { it.frameId })
+            assertEquals("carol drew nothing on the budget", GROUP_ONLY_RESETS, resetSybils(alice, sybils))
+
+            val second = v1DmTo(alice, from = carol)
+            carol.floodSigned(second)
+            awaitRefusals(alice, refused + PQ_SYBILS + 2)
+            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            val covered = checkNotNull(alice.sessionSetWith(carol)).set
+            // Covered by the standing, or held by the 6 h floor once Carol's answer ended it (unrecorded then, revision 26).
+            assertEquals("her second refusal declares nothing more", owed.lossDeclaredAt, covered.lossDeclaredAt)
+            assertEquals("and mints nothing more", declaredBefore + 1, alice.metrics.keys().dmLossesDeclared)
+            assertEquals("the first refusal recorded once", 1, covered.lockRefusals.count { it.frameId == frameKey(first.id) })
 
             sybils.forEach { s -> (1..2).forEach { mallory.flood(s.dm(to = alice.nodeId, sentAt = lab.clock.now() + it)) } }
-            awaitRefusals(alice, refused + PQ_SYBILS + 1 + 2L * PQ_SYBILS)
-            assertEquals("the heuristic reset every declined sybil, once", PQ_SYBILS, resetSybils(alice, sybils))
+            awaitRefusals(alice, refused + PQ_SYBILS + 2 + 2L * PQ_SYBILS)
+            // The set's lock past the spent budget waits on the budget, never on FSR §7's 3-frame heuristic (§9, revision 57).
+            assertEquals("past the budget, nothing more declared within the hour", GROUP_ONLY_RESETS, resetSybils(alice, sybils))
+            assertEquals(
+                "carol's declaration minted once",
+                1,
+                checkNotNull(alice.sessionSetWith(carol)).set.sessions.count { it.ours && it.flagged },
+            )
 
-            // No custody leg: Mallory, a plain radio, custodies none of the forks' frames it floods, and Carol none of the
-            // downgrade she signs and floods herself, so the stores differ by construction (`PqKeysForkLabTest`'s note).
+            // No custody leg, as in the case above.
             lab.assertConverged(listOf(alice, carol), atLeast = 1, carriers = listOf(mallory), custody = false) { groupId }
         }
 
     /**
-     * [groupOnlySybilsDrawOnOneHourlyBudgetOfDowngradeResets]'s budget-burn variant (revision 16, the stage 3 crypto
-     * review): one fork's refusal lands inside qerd's decline minute. Fred, kept only through a group of Carol's, answered
-     * Alice's own classical init — the seed of her post in that group, sealed before she was ready toward him — under a
-     * minute ago, so the reset his refusal takes from the budget is declined ("the peer adopted our init under a minute
-     * ago") and **refunds**. The forks' refusals after it still get the whole budget.
+     * The session-set contract's revision 189: pqxdh revision 16's group-only budget is drawn when a declaration is minted,
+     * not when the lock steps. Forks kept by Alice only through a group's roster, pinned but whose `pqkeys` she no longer
+     * holds (evicted, never sent again), each refuse — a signed v1 DM. Each refusal owes the lock's declaration, and none
+     * can be minted while Alice isn't ready toward its fork, so none takes a token. A legitimate group-only peer, whose
+     * `pqkeys` she holds, then refuses too: its declaration goes at once, well inside the hour.
      *
-     * Oracle: no reset toward the fork, [GROUP_ONLY_RESETS] Sybils reset and the rest declined, and the honest nodes
-     * converge on the group.
+     * Oracle: every fork owes its declaration and nothing is minted toward any; the legitimate peer's declaration minted
+     * (one `dmLossesDeclared`, its debt cleared); the honest nodes converge.
      */
     @Test
-    fun aDeclinedGroupOnlyResetRefundsTheHourlyBudget() =
+    fun forksAliceIsNotReadyTowardLeaveTheGroupOnlyBudgetWhole() =
         runBlocking {
             val (alice, carol, mallory) = pqGroupCast()
-            // Fred, a fork kept only through Carol's groups: Alice never holds his pqkeys before her seed reaches him, so
-            // her seed's init is classical; nor does he ever hold hers, so his lock never refuses it.
-            val fred = lab.pqNode("fred")
-            val hidesFred = { w: WireEnvelope -> w.isPqKeysFrom(fred) }
-            val hidesAlice = { w: WireEnvelope -> w.isPqKeysFrom(alice) }
-            lab.link(fred, alice) {
-                fred.transport.lossy(alice.transport, hidesFred)
-                alice.transport.lossy(fred.transport, hidesAlice)
-                carol.transport.lossy(alice.transport, hidesFred)
-                mallory.transport.lossy(alice.transport, hidesFred)
-            }
-            lab.link(fred, carol) { carol.transport.lossy(fred.transport, hidesAlice) }
-            // Linked to every node, so no profile waits out a relay the others suppress (one hung off a corner would).
-            lab.link(fred, mallory) { mallory.transport.lossy(fred.transport, hidesAlice) }
-            lab.awaitAcquainted(alice, carol, mallory, fred)
-            lab.befriend(carol, fred)
-            val (_, sybils) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
-            // One copy of each fork's frame reaches Alice, Mallory's, so the refusals she counts are the forks' frames, one each.
-            val forks = sybils.mapTo(HashSet()) { it.nodeId }
-            val fromAFork = { w: WireEnvelope -> WireCodec.decodeEnvelope(w.signed)?.senderId in forks }
-            carol.transport.lossy(alice.transport) { hidesFred(it) || fromAFork(it) }
-            fred.transport.lossy(alice.transport) { hidesFred(it) || fromAFork(it) }
-            assertEquals("alice is not ready toward fred", null, alice.pqKeysOf(fred.nodeId))
-            val fredsGroup = fredAnswersAClassicalSeed(alice, carol, fred, fromAFork)
-
-            // Baselines once Alice has finished what she holds: a refusal's count moves before its refund.
-            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            val (groupId, members) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
+            val legit = members.last()
+            val forks = members.dropLast(1)
+            forks.forEach { alice.evictPqKeysOf(it.nodeId) }
             val refused = alice.metrics.keys().pqDowngradeRefused
-            val declined = alice.metrics.keys().pqDowngradeResetDeclined
-            val refunded = alice.metrics.keys().pqGroupOnlyResetRefunded
-            // Fred's downgrade reaches Alice by every path (his link, Carol's and Mallory's relays): a second copy, let through
-            // by the reset path's re-open, must not run the budget gates again, so the refund moves once per frame (F5). The
-            // three pipes into Alice are held until each carries its copy, then released one after the other: Alice's router
-            // takes one frame at a time, so the first copy's re-open is in place before the next, and each later copy reaches
-            // the refusal (one `RATCHET_DOWNGRADE_REFUSED` drop per copy) before the refund is read. Left racing, a relay copy
-            // could land after the read, or before the re-open and be deduped, and the check would see the first copy alone.
-            val paths = listOf(fred, carol, mallory)
-            paths.forEach { it.transport.hold(alice.transport) }
-            val drops = alice.drops(DropReason.RATCHET_DOWNGRADE_REFUSED)
-            val downgrade = v1DmTo(alice, from = fred)
-            fred.floodSigned(downgrade)
-            lab.await(paths.size) { paths.count { n -> n.transport.held(alice.transport).any { it.idIs(downgrade.id) } } }
-            paths.forEach { it.transport.release(alice.transport) }
-            lab.await((drops + paths.size).toInt()) { alice.drops(DropReason.RATCHET_DOWNGRADE_REFUSED).toInt() }
-            // The last copy's drop is counted before its claim and gates run: drain so a refund it moved is in before the read.
-            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
-            awaitRefusals(alice, refused + 1)
-            assertEquals(
-                "fred's reset took a slot and gave it back\n${lab.report(listOf(alice, carol, mallory, fred))}",
-                refunded + 1,
-                alice.metrics.keys().pqGroupOnlyResetRefunded,
-            )
-            assertEquals("the declined reset sealed nothing", 0L, alice.ratchetRow(fred)?.lastResetSentAt)
-            assertEquals("a refund is no decline", declined, alice.metrics.keys().pqDowngradeResetDeclined)
+            val declared = alice.metrics.keys().dmLossesDeclared
+            val sets = RatchetRepository(alice.db.ratchetDao())
 
-            sybils.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
-            awaitRefusals(alice, refused + 1 + PQ_SYBILS)
-            assertEquals(
-                "the refund left the whole budget: declined ${alice.metrics.keys().pqDowngradeResetDeclined - declined}, " +
-                    "fred ${alice.ratchetRow(fred)?.lastResetSentAt}, held ${sybils.map { alice.pqKeysOf(it.nodeId)?.version }}\n" +
-                    lab.report(listOf(alice, carol, mallory, fred)),
-                GROUP_ONLY_RESETS,
-                resetSybils(alice, sybils),
-            )
-            assertEquals(
-                "the forks past the budget declined, each once",
-                (PQ_SYBILS - GROUP_ONLY_RESETS).toLong(),
-                alice.metrics.keys().pqDowngradeResetDeclined - declined,
-            )
+            forks.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
+            awaitRefusals(alice, refused + forks.size)
+            assertEquals("nothing minted toward a fork alice isn't ready toward", declared, alice.metrics.keys().dmLossesDeclared)
 
-            lab.assertConverged(listOf(alice, carol, fred), atLeast = 2, carriers = listOf(mallory), custody = false) { fredsGroup }
+            mallory.flood(legit.dm(to = alice.nodeId, sentAt = lab.clock.now()))
+            awaitRefusals(alice, refused + forks.size + 1)
+            assertTrue(
+                "the legitimate group-only peer's declaration never went: ${sets.loadSet(legit.nodeId)?.set}",
+                lab.tryAwait(1) { if (alice.metrics.keys().dmLossesDeclared > declared) 1 else 0 },
+            )
+            assertEquals("its debt is cleared", null, sets.loadSet(legit.nodeId)?.set?.owedDeclaration)
+            assertEquals("one declaration", declared + 1, alice.metrics.keys().dmLossesDeclared)
+            assertTrue("every fork still owes its declaration", forks.all { sets.loadSet(it.nodeId)?.set?.owedDeclaration != null })
+
+            // No custody leg, as in the cases above.
+            lab.assertConverged(listOf(alice, carol), atLeast = 1, carriers = listOf(mallory), custody = false) { groupId }
         }
 
     /**
-     * Fred's own group with Carol and Alice ([aDeclinedGroupOnlyResetRefundsTheHourlyBudget]): Alice's post there seals her
-     * seed to Fred (and Carol) alone, classical since she is not ready toward him, so the forks hold no init of hers (each
-     * would meet her own v4 init and draw nothing). Waits for Fred's answer to confirm that init, then lets Fred's `pqkeys`
-     * through ([fromAFork] stays lost) and has Alice ask past the grace until she pins them. Returns the group.
+     * The session-set contract's revisions 189 and 190, with the held lock debts walked oldest first. Forks kept by Alice
+     * only through a group's roster, each of whose ids sorts before a legitimate group-only peer's, and toward each of
+     * which she is ready, refuse first and use up the hour's [GROUP_ONLY_RESETS] declarations. The legitimate peer then
+     * refuses, and its declaration is held by the spent budget; more forks refuse after it, and theirs are held too. Once
+     * the first tokens' hour has passed, the 60 s pass walks the held debts by when each became owed, so the legitimate
+     * peer's goes first, within one budget window of its debt; the newer forks' debts queue behind it. Walked by peer
+     * id, the newer forks would take the window's tokens and the legitimate peer would wait another hour.
+     *
+     * Oracle: the hour's budget and no more while it lasts; the legitimate peer's debt cleared at the first pass past the
+     * hour, less than an hour after it was recorded; a window's budget and no more at that pass; the honest nodes converge.
      */
-    private suspend fun fredAnswersAClassicalSeed(
-        alice: LabNode,
-        carol: LabNode,
-        fred: LabNode,
-        fromAFork: (WireEnvelope) -> Boolean,
-    ): String {
-        val fredsGroup = carol.createGroupWith(listOf(alice.nodeId, fred.nodeId))
-        assertTrue(carol.sendGroup(fredsGroup, "carol opens fred's group"))
-        lab.await(2) { listOf(alice, fred).count { n -> n.decrypted(fredsGroup).any { it.second == "carol opens fred's group" } } }
-        assertTrue(alice.sendGroup(fredsGroup, "alice posts"))
-        assertTrue(
-            "fred never answered alice's classical seed init",
-            lab.tryAwait(1) { if (alice.ratchetRow(fred)?.let { it.confirmed && it.weAreInitiator && !it.rootIsPq } == true) 1 else 0 },
-        )
-        fred.transport.lossy(alice.transport, fromAFork)
-        alice.reoffer() // the want's first sight: the grace runs from it
-        lab.clock.advance(PqAskPlanner.GRACE_MS + PQ_SLACK_MS)
-        alice.reoffer()
-        lab.awaitPinned(alice, fred, fred.publishedVersion())
-        return fredsGroup
-    }
+    @Test
+    fun aLegitimatePeersHeldDeclarationGoesAheadOfNewerForkDebts() =
+        runBlocking {
+            val (alice, carol, mallory) = pqGroupCast()
+            // Nine group-only peers, past one group's roster cap: two groups of Carol's.
+            val (groupId, first) = sybilGroup(alice, carol, mallory, others = emptyList(), count = PQ_SYBILS)
+            val (otherGroupId, second) =
+                sybilGroup(alice, carol, mallory, others = emptyList(), count = 2 * GROUP_ONLY_RESETS + 1 - PQ_SYBILS, seedBase = 9_700)
+            val members = first + second
+            val ordered = members.sortedBy { it.nodeId }
+            val legit = ordered.last()
+            val early = ordered.take(GROUP_ONLY_RESETS)
+            val late = ordered.drop(GROUP_ONLY_RESETS).dropLast(1)
+            val refused = alice.metrics.keys().pqDowngradeRefused
+            val declared = alice.metrics.keys().dmLossesDeclared
+            val sets = RatchetRepository(alice.db.ratchetDao())
+
+            early.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
+            awaitRefusals(alice, refused + early.size)
+            assertTrue(
+                "the early forks' declarations never went: ${alice.metrics.keys().dmLossesDeclared - declared}",
+                lab.tryAwait(GROUP_ONLY_RESETS) { (alice.metrics.keys().dmLossesDeclared - declared).toInt() },
+            )
+            val spentAt = lab.clock.now()
+
+            lab.clock.advance(MINUTE_MS)
+            mallory.flood(legit.dm(to = alice.nodeId, sentAt = lab.clock.now()))
+            awaitRefusals(alice, refused + early.size + 1)
+            val held = checkNotNull(sets.loadSet(legit.nodeId)) { "the legitimate peer never entered alice's set" }.set
+            assertEquals("its declaration is held by the spent budget", LossCause.LOCK, held.owedDeclaration)
+            val owedAt = checkNotNull(held.lossDeclaredAt) { "its debt has no floor stamp" }
+
+            lab.clock.advance(MINUTE_MS)
+            late.forEach { mallory.flood(it.dm(to = alice.nodeId, sentAt = lab.clock.now())) }
+            awaitRefusals(alice, refused + members.size)
+            assertTrue(
+                "every newer fork owes its declaration",
+                late.all { sets.loadSet(it.nodeId)?.set?.owedDeclaration == LossCause.LOCK },
+            )
+            assertEquals("the hour's budget, and no more", declared + GROUP_ONLY_RESETS, alice.metrics.keys().dmLossesDeclared)
+
+            // Just past the first tokens' hour: one 60 s pass walks the held debts.
+            lab.clock.advance(spentAt + HOUR_MS + PQ_SLACK_MS - lab.clock.now())
+            alice.tick()
+            withContext(Dispatchers.Default) { alice.transport.awaitInboundDrained() }
+            assertTrue(
+                "the legitimate peer's declaration waited behind newer debts: ${sets.loadSet(legit.nodeId)?.set?.owedDeclaration}",
+                lab.tryAwait(1) { if (sets.loadSet(legit.nodeId)?.set?.owedDeclaration == null) 1 else 0 },
+            )
+            assertTrue("within one budget window of its debt", lab.clock.now() - owedAt < HOUR_MS)
+            assertEquals("a window's budget, and no more", declared + 2 * GROUP_ONLY_RESETS, alice.metrics.keys().dmLossesDeclared)
+            assertEquals(
+                "one newer fork still waits",
+                1,
+                late.count { sets.loadSet(it.nodeId)?.set?.owedDeclaration == LossCause.LOCK },
+            )
+
+            // No custody leg, as in the cases above.
+            lab.assertConverged(listOf(alice, carol), atLeast = 1, carriers = listOf(mallory), custody = false) { groupId }
+            lab.assertConverged(listOf(alice, carol), atLeast = 1, carriers = listOf(mallory), custody = false) { otherGroupId }
+        }
 
     /**
      * Alice and Carol, post-quantum contacts holding each other's `pqkeys`, and Mallory, the forks' plain radio, hung off
-     * Alice alone: one path from the forks to her, so each of their frames reaches her once.
+     * Alice alone: one path from the forks to her, so each of their frames reaches her once. Alice is [node] when given (a
+     * node the scenario booted to hold a chosen id), else booted here.
      */
-    private suspend fun pqGroupCast(): Triple<LabNode, LabNode, LabNode> {
-        val alice = lab.pqNode("alice")
+    private suspend fun pqGroupCast(node: LabNode? = null): Triple<LabNode, LabNode, LabNode> {
+        val alice = node ?: lab.pqNode("alice")
         val carol = lab.pqNode("carol")
         val mallory = lab.node("mallory", board = false)
         lab.linkAll(mallory to alice, alice to carol)
@@ -1833,8 +2164,10 @@ class MaliciousForkLabTest : StrandedLabBase() {
         mallory: LabNode,
         others: List<LabNode>,
         count: Int,
+        // A second group's forks take another seed range, so they are other identities.
+        seedBase: Int = 9_600,
     ): Pair<String, List<LabSybil>> {
-        val sybils = (1..count).map { LabSybil(seed = 9_600 + it, name = "sybil $it") }
+        val sybils = (1..count).map { LabSybil(seed = seedBase + it, name = "sybil ${seedBase - 9_600 + it}") }
         val at = lab.clock.now()
         sybils.forEach { mallory.flood(it.ratchetProfile(at, pqv = at)) }
         lab.await(count) { sybils.count { s -> listOf(alice, carol).all { it.pinned(s.nodeId) != null } } }
@@ -1980,6 +2313,21 @@ class MaliciousForkLabTest : StrandedLabBase() {
         const val PICTURE_BYTES = 4_096
         const val PICTURES = 5
         const val SYBILS = 10
+
+        // The security review's flock, cut by the lab review: twice the withheld ✓✓'s author budget.
+        const val FLOCK = 2 * HeldReceipts.MAX_OUTSIDE_AUTHORS
+
+        /** Strangers with ✓✓ held: past the outside budget, and past the total at 64 each. */
+        const val STRANGERS = HeldReceipts.MAX_OUTSIDE_AUTHORS + 2
+
+        /** Strangers with one hold each: past the author budget, under the total. */
+        const val ONE_HOLD_STRANGERS = 200
+
+        /** The contact's DMs whose ✓✓ are held. */
+        const val CONTACT_DMS = 3
+
+        // How long a frame may wait behind the flock's thousand frames on a chaos seed's slowest routers.
+        const val FLOOD_DRAIN_MS = 180_000L
         const val FLOOD_PER_SYBIL = 8
         const val BYTE_CAP = 4_096
         const val PER_SIZE = 3
@@ -1990,6 +2338,7 @@ class MaliciousForkLabTest : StrandedLabBase() {
 
         // The reaction sweep's grace (`ReactionRepository.ORPHAN_GRACE_MILLIS`).
         const val DAY_MS = 24 * 60 * MINUTE_MS
+        const val HOUR_MS = 60 * MINUTE_MS
 
         // #313: a key share one byte short of `LinkFraming.KEY_SHARE_BYTES`.
         const val SHORT_KEY_SHARE = 31
@@ -2003,7 +2352,7 @@ class MaliciousForkLabTest : StrandedLabBase() {
         const val FORK_STEPS = 30
 
         // The pqxdh contract §8, revision 16: the shared hourly budget of at-once resets toward group-only peers, and forks past it.
-        const val GROUP_ONLY_RESETS = InboundPipeline.GROUP_ONLY_RESETS_PER_HOUR
+        const val GROUP_ONLY_RESETS = RatchetSessions.GROUP_ONLY_RESETS_PER_HOUR
         const val PQ_SYBILS = 6
     }
 }

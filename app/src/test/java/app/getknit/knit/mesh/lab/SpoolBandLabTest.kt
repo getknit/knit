@@ -1,7 +1,9 @@
 package app.getknit.knit.mesh.lab
 
 import app.getknit.knit.mesh.DropReason
+import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.spool.FakeSpool
+import app.getknit.knit.mesh.spool.ScopeSync
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -48,7 +50,8 @@ class SpoolBandLabTest {
      * accounts the whole band once (ADR 2026-11.jkmw: the frames he pulls back, and the one custody kept since it came as
      * a live event on this connection), and a restart then pulls none of what his ledger kept. Before #366's fix the band
      * never settled: the pulled frames' expired rows read as held, and the live-event one was never asked about again;
-     * and a restart whose scope table an event derived first never read the ledger at all.
+     * and a restart whose scope table an event derived first never read the ledger at all. Bob accepts before the relay
+     * (the session-set contract §11, revision 139).
      */
     @Test
     fun aRestartDoesNotPullBackWhatTheRelayAlreadyGaveIt() =
@@ -60,6 +63,7 @@ class SpoolBandLabTest {
             lab.awaitAcquainted(alice, bob)
             assertTrue(alice.sendDm(bob, "hello"))
             lab.await(1) { bob.decrypted(bob.dmWith(alice)).size }
+            bob.accept(bob.dmWith(alice))
             lab.awaitDmScope(alice, bob)
             lab.unlink(alice, bob)
             assertTrue(alice.sendDm(bob, "over the relay"))
@@ -196,12 +200,12 @@ class SpoolBandLabTest {
     /**
      * #367 with #301's squat: a fork that read Alice's DM id floods junk under it to Bob over a radio before his spool
      * pulls the real DM, in the band. The router marks the id on the junk and dedups the spool's copy, so
-     * `MeshRouter.handleInbound` answers false and the ledger keeps no row for it (ADR 2026-11.p76f): the copy that won
-     * the dedup said nothing about Alice's frame. Custody refuses both copies as a day old, so after a restart the
-     * spool's re-pull is the real DM's one way in, and it opens.
+     * `MeshRouter.handleInbound` answers false. Custody refuses both copies as a day old and no message answers the id, so
+     * the spool's copy is held back for one more pull past the router's window (spec C-9.6-5) rather than settled, and
+     * that pull opens it. The rest of the band is accounted as before.
      */
     @Test
-    fun aDmIdSquattedAheadOfTheSpoolPullOpensOnTheRestartsRePull() =
+    fun aDmIdSquattedAheadOfTheSpoolPullOpensOnTheRetryPastTheWindow() =
         runBlocking {
             val spool = FakeSpool()
             // Board-less in the boards sweep: the scenario's subject is the relay as the real DM's only way in. With a board
@@ -235,22 +239,21 @@ class SpoolBandLabTest {
             val deduped = bob.metrics.frames().framesDeduped
 
             lab.rejoinRelay(bob)
-            assertTrue(
-                "bob never settled the band of ${band.size}: ${bandRow(bob, alice.nodeId)} ${bob.metrics.spool()}",
-                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, alice.nodeId, band)) 1 else 0 },
-            )
+            // The real DM's own hold-back, never the metric: another id the same rounds meet can move that.
+            val heldBack = lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { heldBackCount(real, alice.nodeId) }
+            assertTrue("bob never held the real DM back: ${bandRow(bob, alice.nodeId)} ${bob.metrics.spool()}", heldBack)
             assertTrue("the router let the real DM past the squat", bob.metrics.frames().framesDeduped > deduped)
             assertFalse("bob read the real DM past the squat", bob.holdsOpened(bob.dmWith(alice), real))
             val kept = bob.accountedRows()
-            assertTrue("the ledger kept the rest of the band", (band - realBlob).any { it in kept })
             assertEquals("the ledger kept a copy the router dropped", emptySet<String>(), realBlob intersect kept)
 
-            bob.restart()
-            bob.manager.refreshRelays()
-            assertTrue(
-                "the restart's re-pull never opened the real DM",
-                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bob.holdsOpened(bob.dmWith(alice), real)) 1 else 0 },
-            )
+            // Past the router's window and a round, the held-back copy is pulled again, admitted, and opens.
+            lab.clock.advance(SeenSet.DEFAULT_TTL_MS + ScopeSync.TICK_INTERVAL_MS + 1_000L)
+            val settled = lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (bandSettled(bob, alice.nodeId, band)) 1 else 0 }
+            assertTrue("bob never settled the band of ${band.size}: ${bandRow(bob, alice.nodeId)} ${bob.metrics.spool()}", settled)
+            assertTrue("the retry never opened the real DM", bob.holdsOpened(bob.dmWith(alice), real))
+            assertTrue("the ledger kept the rest of the band", (band - realBlob).any { it in bob.accountedRows() })
+            assertEquals("one hold-back of the real DM", 1, heldBackCount(real, alice.nodeId))
 
             lab.link(alice, bob)
             lab.assertConverged(listOf(alice, bob), atLeast = 3, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { alice.dmThreadWith(bob)(it) }

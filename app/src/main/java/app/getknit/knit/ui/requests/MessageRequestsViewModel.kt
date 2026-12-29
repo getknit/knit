@@ -22,6 +22,7 @@ import app.getknit.knit.data.settings.ContactRequest
 import app.getknit.knit.data.settings.ContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.MeshController
 import app.getknit.knit.ui.ConversationTable
 import app.getknit.knit.ui.chat.messagePreview
 import app.getknit.knit.ui.observeConversationTable
@@ -88,6 +89,9 @@ class MessageRequestsViewModel(
     // that wires none, shows none and dismisses nothing.
     private val contactRequests: ContactRequests? = null,
     private val clock: () -> Long = System::currentTimeMillis,
+    // Told of a decline, so what the mesh keeps of the stranger's inits goes with the request (the session set's
+    // answered-init record, `MeshController.forgetDeclinedRequest`). Null in a rig without a mesh.
+    private val mesh: MeshController? = null,
 ) : ViewModel() {
     private val myNodeId = MutableStateFlow<String?>(null)
 
@@ -234,6 +238,7 @@ class MessageRequestsViewModel(
      * from never raises one again; a new intro from the same person (after a reinstall or a reset) does. Local only.
      */
     fun dismiss(nodeId: String) {
+        mesh?.forgetDeclinedRequest(nodeId)
         viewModelScope.launch { contactRequests?.dismiss(nodeId, clock()) }
     }
 
@@ -251,6 +256,7 @@ class MessageRequestsViewModel(
                 }
 
                 ConversationKind.DM -> {
+                    mesh?.forgetDeclinedRequest(conversationId)
                     contactRequests?.dismiss(conversationId, clock())
                     messages.deleteByConversation(conversationId)
                 }

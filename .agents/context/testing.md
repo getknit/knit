@@ -328,25 +328,18 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   `PqAskPlanner.FIRST_COOLDOWN_MS`, never a copy of it. `PqSessionLabTest` (the kind race, crossing re-roots with S0 in
   flight, a stranger entering the keep set, the owed reset at the pin) and `PqReRootLabTest` (a re-root over our own
   refused reset, the responder's skew wait, a KEM prekey rotating out under an anchored init, a quiet pair's old-root
-  frame past the local-epoch sweep) hold the session rules, and `PqOwedResetLabTest` the owed downgrade reset:
-  `afterPqPin`'s order before a restore's reset, a peer writing for more than a day, F4's owed reset on a remnant in
-  both root roles and inside our 6 h floor (revisions 28 and 29), revision 30's lone flagged reset at once and inside
-  qerd's minute, a classical reset crossing our v4 init in both stamp orders, a relay replaying the genuine frames, the
-  peer's own v4 reset from before its wipe delivered late over the remnant's owed reset (revision 33), and a blocked
-  locked peer. `LabPqSessions.kt`'s helpers: `goPostQuantum` flips a node by restart and awaits the publish;
+  frame past the local-epoch sweep) hold the session rules, and `SetEntryByEvidenceLabTest` the set's entry by durable
+  evidence (the session-set contract §1, revision 57: a locked peer's classical init and v1 DM, a v1 DM dated before the
+  pin, a pinned stranger's classical init, each in both id orders), with `SetRestoreAnchorLabTest`'s restored phone whose
+  first frame from a locked peer is a classical init. The owed downgrade reset and F4 that the deleted owed-reset scenario
+  class held went with §9. `LabPqSessions.kt`'s helpers: `goPostQuantum` flips a node by restart and awaits the publish;
   `LabNode.ratchetRow` reads the session row; `LabSybil.ratchetProfile` gives a fork a ratchet profile with `CAP_PQ` so
   a node can seal resets to it; `LabNode.custodySig(id)` reads the signature custody holds under an id, which tells a
   re-seal from the original; `LabNode.evictPqKeysOf` makes a locked peer we are not ready toward (the pool's eviction);
-  and `restoreFromBackupBeforePinning` gives a side that lost its state and its pin. The owed reset's timers (its
-  retry-not-before and decline backoff, the 6 h floor as a refusal reads it, qerd's decline as the retry seals,
-  `PqRemnantResets`' 6 h) run on the pipeline's `downgradeClock`, which `MeshManager` leaves at the wall clock while the
-  manager's own resets stamp the floor on the lab clock: a node that must move them boots with
-  `LabLimits.downgradeOnLabClock` (`PQ_LAB_CLOCK`, whose periodic re-offer round is a day apart, so only the case's own
-  `reoffer()` retries after a jump), which sets that clock to the node's lab clock by reflection. A qerd decline moves
-  no counter (`pqDowngradeResetDeclined` counts the group-only budget's alone): read the deferral with
-  `LabNode.owesDowngradeReset`. A forced retry at a pin (`afterPqPin`) inside qerd's minute declines again and doubles
-  the backoff, so a case that waits for a declined reset ticks through the decline steps
-  (`PqOwedResetLabTest.tickThroughDeclines`) rather than one minute's tick. qerd's answer stamps and the replacement
+  and `restoreFromBackupBeforePinning` gives a side that lost its state and its pin. The pipeline's `downgradeClock` (a
+  refused v1 DM's claim, the group-only budget) is the wall clock unless a node boots with `LabLimits.downgradeOnLabClock`
+  (`PQ_LAB_CLOCK`, whose periodic re-offer round is a day apart, so only the case's own `reoffer()` retries after a
+  jump), which sets it to the node's lab clock by reflection. qerd's answer stamps and the replacement
   floor stay on the wall clock (shorten the floor with `resetFloorMs` and poll `reopenFlooredResets`).
   `LabTransport.lossy` replaces a pipe's predicate rather than adding to it, so compose predicates
   (`{ it.isPqKeys() || … }`) and pass them on through any helper that sets its own. Rotate KEM prekeys by hand
@@ -358,14 +351,13 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   opened, so a replay that must reach the ratchet withholds a frame until the replay; a node's raw `flood` never
   custodies what it sends, and the pipe's memo keeps the far end's serve from crossing back, so leave that relay out of
   custody parity; a classical reset stamped before our init is a stale init, dropped `AEAD_FAIL` and uncounted, never a
-  refusal (revision 1); and a `pqkeys` pin launches `MeshManager.afterPqPin` unawaited (no drain covers it), whose
-  forced retry of an owed reset can hold the frame's turn, on a clock read before the case's jump, while the tick the
-  case makes runs and skips it (chaos seed 1032), so keep a restored peer's new `pqkeys` from the node whose owed reset
-  a case times (`PqOwedResetLabTest.wipedPair`); and `MeshLab.befriend` waits for the acceptance re-arm
-  (`acceptanceRearms`), not the contact-acceptance pass (`acceptancePasses`) that releases a restore's held reset, so a
-  case whose restore reset waits for readiness awaits that pass before the pin, or it lands after the pin and its marker
-  floors the owed reset (chaos seeds 1018 and 1010). `MaliciousForkLabTest`'s group-only cases hold the hourly reset
-  budget and its refund.
+  refusal (revision 1); a `pqkeys` pin launches `MeshManager.afterPqPin` unawaited (no drain covers it); and
+  `MeshLab.befriend` waits for the acceptance re-arm (`acceptanceRearms`), not the contact-acceptance pass
+  (`acceptancePasses`) that releases a restore's held reset, so a case whose restore reset waits for readiness awaits
+  that pass before the pin, or it lands after it. `MaliciousForkLabTest`'s group-only cases hold the hourly budget,
+  drawn at a declaration's mint and never at the lock's step (the session-set contract's revisions 189 and 190; a fork
+  this node isn't ready toward is made with `LabNode.evictPqKeysOf(nodeId)`; more group-only peers than one roster holds,
+  `GroupInfo.MAX_MEMBERS`, take a second group of Carol's, its forks from another `seedBase`).
 - **`MaliciousForkLabTest` is the modified-client set** (the malicious-fork review): one frame no build sends per case,
   and what the mesh must not do with it. A fork's identities are `LabSybil`s (fresh keys, a self-certifying profile,
   frames they sign themselves), flooded by a real node with `LabNode.flood`; `LabNode.floodSigned` sends a frame the
@@ -685,6 +677,11 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   it was first read; a scenario about parking boots its holder with a long one
   (`PictureFanoutLabTest`). A carrier linked to a DM's recipient takes no copy of its picture until a jump past
   `CarrierPullPolicy.DEFER_MS` and a tick.
+- **A node id is drawn fresh every run, so which of two nodes is the smaller is a coin toss.** Every rule that picks a
+  side by node id (a race's winner, the post-quantum at-once re-root of the pqxdh contract §9, who dials) acts on one
+  side in half the runs. A group-only refund case (since deleted with FSR §7's owed downgrade reset) once failed in about
+  half its runs because of exactly this: one id order took a path its oracle never meant. A scenario whose oracle holds for one side only creates its
+  pair with `bySize` (`LabPqSessions.kt`) and gives each role the id it needs; one that holds for both runs both.
 - **A held frame that is filtered out at `release` is lost, like a dropped packet** — and the digest exchange
   repairs it only on the next link-up or the 60 s re-offer. A scenario that drops held frames re-links before
   the oracle (`KeyExchangeLabTest`, `SessionLabTest`'s key request), as `RoomTickPlanesLabTest` already did.

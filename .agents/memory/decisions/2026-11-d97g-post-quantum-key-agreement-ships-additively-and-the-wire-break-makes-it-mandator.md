@@ -847,3 +847,73 @@ turn post-quantum on:
 - **Turning it on in releases is a later order.** That order changes the release default, drops the gate's line and
   rewrites the copy as current. Trials T1 and T2 ran on debug builds, so they stand. The 2026-12-05 amendment's case for
   fielding 1a and 1e in the next release is now the case for that order.
+
+## Amendment 2026-12-07 — a stale re-root is refused, and a new session re-roots at once (relay-reroot)
+
+Status: Accepted with the paired change `relay-reroot` (knit-next #392; the relay-reroot contract, revisions 1 to 5).
+Post-quantum sessions only, so debug builds alone today. No wire, vector or schema change. It amends the pqxdh
+contract's §8 and §9, and narrows #184 for re-roots.
+
+**What was observed.** Two post-quantum phones that meet only over a relay re-root on their first DMs. When both write at
+once the two re-roots cross, and under seeded chaos about one pair in eighteen ended on two roots (#184's order): the
+winner confirms its own re-root on the loser's answer, and only then pulls the loser's flagged `CTL_PQ_ROOT` init out of
+the pair scope or the retiring classical scope. A confirmed session is no race, and ADR 024 exempts `FLAG_RESET` from the
+remnant guard, so the stale init was adopted as a replacement.
+
+**Rule 1: a stale re-root is never adopted.** A session that is confirmed, that this phone initiated, and whose root is
+post-quantum never adopts an init whose frame's content is `ctl = 14`. The peer sends `CTL_PQ_ROOT` only from a classical
+root, and it answered our post-quantum one, so the init was sealed before it learned of that root.
+
+- `RatchetEngine.resolveSession` refuses it after the anchor, the race, the stale-`at` and the downgrade checks and before
+  the replacement floor: the frame is judged under the current roots only, nothing is anchored, floored or read as a
+  remnant, and the verdict is `OpenOutcome.Failed.STALE_RE_ROOT`, ranked above `DUPLICATE` as `RESET_FLOORED` is (#251).
+- The ctl is known only once the frame decrypts under the candidate root, so `InboundPipeline` peeks again with
+  `OpenContext.ctlPqRoot` set when the first peek opened a ctl 14 carrying an init, and commits with the same field.
+  `ratchetOnly` counts its refusal as missed. The talk, beacon and link callers commit without decoding and carry none.
+- `DropReason.RATCHET_STALE_RE_ROOT` feeds the reset heuristic like any undecryptable frame, once per id with its floors,
+  and never reopens the id: the frame never opens later.
+- Inside the replacement floor the first peek cannot open the frame (the floored init's root is no candidate), so it is
+  held once as `RESET_FLOORED` (ADR 2026-11.sfms) and refused when the floor ends and it is re-opened.
+- Untouched: `ctl = 1` (a reset, including a re-root over our own pending classical reset), a v4 marker, the race, and a
+  session we answered. #184 stays open for resets.
+- A peer that really is back on a classical root sends at most one `ctl = 14` per era, which the era gate usually counts
+  as pre-era, so these refusals rarely reach our heuristic. The pair heals from the peer's own v4 reset (`ctl = 1`) or the
+  downgrade path, which rule 1 leaves alone. In #184's order the refused frame is in-era and counts: one id per
+  crossing, under the heuristic's three. No restored row sends `ctl = 14` toward a peer holding a newer post-quantum root:
+  session tables are never restored, and every restore reset carries `ctl = 1`.
+
+**Rule 2: a new session counts as active.** §9 revision 10's at-once test widens: the smaller id re-roots at once when a
+DM was sealed or opened in the last 7 days, or when the session's current root was established in the last 7 days and is
+not our own unanswered init (not `weAreInitiator && !confirmed`). Every other gate stands: the smaller id, the keep set,
+readiness, a classical root, and `PqReRootPacer`. The 60 s pass orders the owed downgrade retries, then the held restore
+resets, then the at-once re-roots. The gate is `PqReRootGate`.
+
+- An `establishedAt` past `now + MAX_FUTURE_SKEW_MS` is ignored while it is in the future: a peer whose clock runs fast
+  cannot keep a dormant pair new. Nothing is stored for it, so once our clock reaches the stamp the session counts as new for
+  7 days, and a pair whose peer ran two weeks fast gets one paced re-root two weeks late; accepted.
+
+- Our own unanswered init — a first contact, a reset, a restore's held reset or its after-wipe mark — never qualifies by
+  its stamp: the restore hold keeps its gates, back-off and revision 34's order, and `pqRoot` counts `ctl = 14` sends only.
+- On Android the DM test is `MessageDao.newestSentAt`: the newest row of any kind in the DM thread (a notice too), on the
+  clock that wrote it. A card exchange writes no row, so a card-only pair is active by its establishment alone.
+- Reach on Android is small: a classical first contact over cards already has its first DM's row. The unheld crossing
+  rate is reported, not required to fall.
+
+**Rule 4 lives elsewhere.** Adopting a peer's init replays what custody holds under it (contract §4) is recorded in ADR
+2026-11.sfms's amendment of the same date, beside the floored re-open it generalises.
+
+**Kept true by.** `RatchetEnginePqTest` (the refusal, its edges, the reclaim, the rank above `DUPLICATE`),
+`InboundPipelineTest` (the second peek, the counter, no reopen), `PqReRootGateTest`, and `PqSessionLabTest`'s
+relay-only scenarios: the card control, the radio-pinned post-quantum first root, and both forced crossings.
+
+## Amendment 2026-12-27 — §8's lock refusals and §9's re-root are replaced for pairs in the session set
+
+A pair is in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §1) when this phone's
+post-quantum is on and the peer's ML-DSA key is pinned here or a v4 init of the peer's has opened here, and the set replaces the pqxdh contract's §8 and §9 arms only such a pair reaches (contract §9): the kind rule,
+F1 to F4, the owed downgrade reset, the held restore reset, the re-ask, the race and kind-loss re-seals, and the
+`CTL_PQ_ROOT` re-root with its triggers, pacer and skew wait, along with relay-reroot's rules 1 and 2 (the 2026-12-07
+amendment above). A lock refusal in the set is an input to the core (`SessionEvent.DowngradeRefused`): the refusing
+side declares a loss (contract §6) instead of owing a downgrade reset. `CTL_PQ_ROOT` (14) is retired: never sent, and
+a no-op on receipt (`docs/WIRE_COMPAT.md`). An arm a classical pair can reach stays, as it is, in FSR §7's frozen
+engine (contract revision 57). Kept true by `RatchetSessionsSetTest`, `SessionSetVectorTest` and the session-set lab
+cases.

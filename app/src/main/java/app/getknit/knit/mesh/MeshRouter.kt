@@ -62,6 +62,13 @@ class MeshRouter(
     // side effect (`InboundPipeline.signedBySender`): only such a copy is delivered while the guard stands. Fails closed,
     // so a rig with no pipeline drops every guarded copy. Before `onDeliver`, like `onRelayed`.
     private val verifyReopened: suspend (wire: WireEnvelope, envelope: RelayEnvelope) -> Boolean = { _, _ -> false },
+    // A copy the dedup took for one already seen, handed on without waiting (`MeshManager.queueSeenCopy`, then
+    // `InboundPipeline.checkSeenCopy`): answering a sealed-again DM (the session-set contract §4, revision 66) needs the
+    // ratchet's word on it. Never re-delivered or relayed here, and nothing is awaited on this path. Must not throw. False
+    // when the copy was one to hand on and the hand-off failed (the queue full): [handleInbound] tells its caller, so a
+    // source that can bring the copy again does (§4: every route reaches the test).
+    private val onDuplicate: (wire: WireEnvelope, envelope: RelayEnvelope, fromNodeId: String, kind: TransportKind) -> Boolean =
+        { _, _, _, _ -> true },
     // Whether a [ONE_HOP_TYPES] frame (a group walkie beacon or chunk) is signed by its sender under a key this phone has
     // pinned, checked with no side effect (`InboundPipeline.verifiesOneHop`) before it is scheduled for relay: one that is
     // not is still delivered (the pipeline judges it) and never relayed, so a stranger minting ids cannot spend an honest
@@ -186,6 +193,11 @@ class MeshRouter(
         onLink: Boolean = false,
         proven: Boolean = false,
         link: Any? = null,
+        // Called when this copy was a duplicate whose hand-off to the sealed-again test failed ([onDuplicate] false): the
+        // spool holds such a copy back and pulls it again rather than accounting it (the session-set contract §4, "every
+        // route reaches the test"). Null for the radios: custody folds the id, so no neighbour re-serves the copy, and only
+        // the sender's own re-seal schedule (dmgw's second pass) brings another.
+        onUntested: (() -> Unit)? = null,
     ): Boolean {
         // Before the dedup, the meter and the verify: Android's database drops a leading U+FEFF from every id it binds,
         // so a twin under "\uFEFF" + X would pass the in-memory SeenSet and then take X's custody and message rows
@@ -226,6 +238,7 @@ class MeshRouter(
             // cancelled the one radio hop a carrier behind us depended on. The same holds when the spool's
             // copy came first — see scheduleRelay's seed.
             metrics.onDeduped()
+            if (!onDuplicate(wire, envelope, fromNodeId, kind)) onUntested?.invoke()
             // A lane copy (ADR 2026-12.fc65) says nothing about any radio neighbour of ours, as a spool's doesn't.
             if (fromRadio(fromNodeId) && !relayLateOneHop(wire, envelope, fromNodeId, kind, onLink)) {
                 countOverheard(envelope.id, fromNodeId, onLink)

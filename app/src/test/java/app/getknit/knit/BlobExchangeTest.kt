@@ -30,17 +30,21 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 @Suppress("LargeClass") // one exchange's whole contract: the serve, the walk, the round of asks and the resume
 @OptIn(ExperimentalCoroutinesApi::class)
 class BlobExchangeTest {
+    // Every temp dir a rig makes is deleted after its test, failed or not (they had gathered in /tmp by the thousand).
+    @get:Rule
+    val temps = TempFiles()
+
     /** A store for the prefixes of cut transfers, kept from a single byte so a test needs no 16 KiB file. */
-    private fun partials(): PartialBlobs = PartialBlobs(Files.createTempDirectory("parts").toFile(), minBytes = 1)
+    private fun partials(): PartialBlobs = PartialBlobs(temps.dir("parts"), minBytes = 1)
 
     /** In-memory, content-addressed [BlobStore] backed by a temp directory. */
     private class FakeBlobStore(
@@ -103,13 +107,13 @@ class BlobExchangeTest {
     }
 
     /** A node: its transport, its store, and a [BlobExchange] wired to route requests + incoming files. */
-    private class Node(
+    private inner class Node(
         val id: String,
         scope: CoroutineScope,
     ) {
         val transport = FakeLoopTransport(id)
-        val store = FakeBlobStore(Files.createTempDirectory("blob-$id").toFile())
-        val partials = PartialBlobs(Files.createTempDirectory("parts-$id").toFile(), minBytes = 1)
+        val store = FakeBlobStore(temps.dir("blob-$id"))
+        val partials = PartialBlobs(temps.dir("parts-$id"), minBytes = 1)
         var now = 0L
         val exchange =
             BlobExchange(
@@ -144,7 +148,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-serve").toFile())
+            val store = FakeBlobStore(temps.dir("blob-serve"))
             store.seed("H", "image/jpeg", "img".toByteArray())
             var now = 0L
             val exchange =
@@ -174,7 +178,7 @@ class BlobExchangeTest {
             // No link to b yet: sendFile reports false, so the memo must not swallow the next ask.
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
-            val store = FakeBlobStore(Files.createTempDirectory("blob-refuse").toFile())
+            val store = FakeBlobStore(temps.dir("blob-refuse"))
             store.seed("H", "image/jpeg", "img".toByteArray())
             val exchange =
                 BlobExchange(
@@ -259,7 +263,7 @@ class BlobExchangeTest {
             // one of those must not be asked to re-serve bytes we already hold.
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
-            val store = FakeBlobStore(Files.createTempDirectory("blob-offmesh").toFile())
+            val store = FakeBlobStore(temps.dir("blob-offmesh"))
             val exchange =
                 BlobExchange(
                     transport = r,
@@ -296,7 +300,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-nomime").toFile())
+            val store = FakeBlobStore(temps.dir("blob-nomime"))
             store.seedWithoutMime("H", "img".toByteArray())
             val exchange =
                 BlobExchange(
@@ -320,7 +324,7 @@ class BlobExchangeTest {
         runTest(UnconfinedTestDispatcher()) {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
-            val store = FakeBlobStore(Files.createTempDirectory("blob-fetchcap").toFile())
+            val store = FakeBlobStore(temps.dir("blob-fetchcap"))
             val exchange =
                 BlobExchange(
                     transport = r,
@@ -359,7 +363,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-arriving").toFile())
+            val store = FakeBlobStore(temps.dir("blob-arriving"))
             val exchange =
                 BlobExchange(
                     transport = r,
@@ -397,7 +401,7 @@ class BlobExchangeTest {
             // bytes are on the way stays in it (the transfer may still die) but is not asked for.
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
-            val store = FakeBlobStore(Files.createTempDirectory("blob-tick").toFile())
+            val store = FakeBlobStore(temps.dir("blob-tick"))
             val exchange =
                 BlobExchange(
                     transport = r,
@@ -434,7 +438,7 @@ class BlobExchangeTest {
             // whole classification can pass before `has`. A tick or a want in that gap bought a second copy.
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
-            val store = FakeBlobStore(Files.createTempDirectory("blob-storing").toFile())
+            val store = FakeBlobStore(temps.dir("blob-storing"))
             val exchange =
                 BlobExchange(
                     transport = r,
@@ -481,7 +485,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-busy").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-busy")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -526,7 +530,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-round").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-round")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -567,7 +571,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -609,7 +613,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face-unlink").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face-unlink")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -642,7 +646,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face-relink").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face-relink")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -693,7 +697,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face-carrier").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face-carrier")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -722,7 +726,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face-reach").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face-reach")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -770,7 +774,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-face-room").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-face-room")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     partials = partials(),
@@ -809,7 +813,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-push").toFile())
+            val store = FakeBlobStore(temps.dir("blob-push"))
             store.seed("H", "image/jpeg", byteArrayOf(1, 2, 3))
             val exchange = BlobExchange(server, store, selfId = { "a" }, onObtained = { _, _ -> }, partials = partials())
 
@@ -835,7 +839,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-rank").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-rank")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -871,7 +875,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-gone").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-gone")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -898,7 +902,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-relink").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-relink")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -936,7 +940,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-reach").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-reach")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -966,7 +970,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-join").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-join")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -998,7 +1002,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-timer").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-timer")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { testScheduler.currentTime },
@@ -1031,7 +1035,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-dead-timer").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-dead-timer")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { testScheduler.currentTime },
@@ -1062,7 +1066,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-asker").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-asker")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -1092,7 +1096,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-inflight").toFile())
+            val store = FakeBlobStore(temps.dir("blob-inflight"))
             store.seed("H", "image/jpeg", "img".toByteArray())
             var now = 0L
             val exchange =
@@ -1129,7 +1133,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-nopush").toFile())
+            val store = FakeBlobStore(temps.dir("blob-nopush"))
             val exchange =
                 BlobExchange(
                     transport = server,
@@ -1145,7 +1149,7 @@ class BlobExchangeTest {
             exchange.onRequest("H", "b") // we lack it: pulled on b's behalf, nothing remembered about b
             assertTrue("nothing to serve yet", received.isEmpty())
 
-            val src = Files.createTempFile("blob-src", ".bin").toFile().apply { writeBytes("img".toByteArray()) }
+            val src = temps.file("blob-src", ".bin").apply { writeBytes("img".toByteArray()) }
             exchange.onReceived("H", "image/jpeg", src.absolutePath) // a neighbor served our pull
             assertTrue("obtaining the bytes pushes nothing", received.isEmpty())
 
@@ -1164,7 +1168,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-landing").toFile())
+            val store = FakeBlobStore(temps.dir("blob-landing"))
             var now = 0L
             val exchange =
                 BlobExchange(
@@ -1197,7 +1201,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-taken").toFile()).apply { checkHashes = true }
+            val store = FakeBlobStore(temps.dir("blob-taken")).apply { checkHashes = true }
             val partials = partials()
             val exchange =
                 BlobExchange(
@@ -1240,7 +1244,7 @@ class BlobExchangeTest {
     }
 
     /** A temp file holding [bytes], as a link's cut would leave it. */
-    private fun cutFile(bytes: ByteArray): File = Files.createTempFile("cut", ".bin").toFile().apply { writeBytes(bytes) }
+    private fun cutFile(bytes: ByteArray): File = temps.file("cut", ".bin").apply { writeBytes(bytes) }
 
     @Test
     fun theFirstAskAndTheTickBothCarryTheOffset() =
@@ -1253,7 +1257,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-resume-tick").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-resume-tick")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { now },
@@ -1276,7 +1280,7 @@ class BlobExchangeTest {
             val server = FakeLoopTransport("a")
             val requester = FakeLoopTransport("b")
             server.connect(requester)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-resume-serve").toFile())
+            val store = FakeBlobStore(temps.dir("blob-resume-serve"))
             store.seed("H", "image/jpeg", "image".toByteArray()) // five bytes
             var now = 0L
             val exchange =
@@ -1308,7 +1312,7 @@ class BlobExchangeTest {
             val n2 = FakeLoopTransport("n2")
             r.connect(n1)
             r.connect(n2)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-splice-bad").toFile()).apply { checkHashes = true }
+            val store = FakeBlobStore(temps.dir("blob-splice-bad")).apply { checkHashes = true }
             val partials = partials()
             var refused = 0
             var now = 0L
@@ -1347,7 +1351,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-splice-quiet").toFile()).apply { checkHashes = true }
+            val store = FakeBlobStore(temps.dir("blob-splice-quiet")).apply { checkHashes = true }
             val partials = partials()
             val exchange =
                 BlobExchange(
@@ -1377,7 +1381,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-whole-bad").toFile()).apply { checkHashes = true }
+            val store = FakeBlobStore(temps.dir("blob-whole-bad")).apply { checkHashes = true }
             val partials = partials()
             val exchange =
                 BlobExchange(
@@ -1401,7 +1405,7 @@ class BlobExchangeTest {
             val r = FakeLoopTransport("r")
             val n = FakeLoopTransport("n")
             r.connect(n)
-            val store = FakeBlobStore(Files.createTempDirectory("blob-landed").toFile()).apply { checkHashes = true }
+            val store = FakeBlobStore(temps.dir("blob-landed")).apply { checkHashes = true }
             val partials = partials()
             val exchange =
                 BlobExchange(
@@ -1442,7 +1446,7 @@ class BlobExchangeTest {
 
     private fun exchangeOn(
         t: FakeLoopTransport,
-        store: FakeBlobStore = FakeBlobStore(Files.createTempDirectory("blob-fast").toFile()),
+        store: FakeBlobStore = FakeBlobStore(temps.dir("blob-fast")),
         now: () -> Long = { 0L },
         metered: () -> Boolean = { false },
         onEvent: (BlobExchange.BlobEvent) -> Unit = {},
@@ -1569,7 +1573,7 @@ class BlobExchangeTest {
             FakeLoopTransport("n").also(h::connect)
             val store =
                 FakeBlobStore(
-                    Files.createTempDirectory("blob-fast-serve").toFile(),
+                    temps.dir("blob-fast-serve"),
                 ).apply { seed(PICTURE_HASH, "image/jpeg", PICTURE) }
             val exchange = exchangeOn(h, store)
 
@@ -1731,7 +1735,7 @@ class BlobExchangeTest {
             h.internetOnly += "l"
             val store =
                 FakeBlobStore(
-                    Files.createTempDirectory("blob-link-serve").toFile(),
+                    temps.dir("blob-link-serve"),
                 ).apply { seed(PICTURE_HASH, "image/jpeg", PICTURE) }
             val events = CopyOnWriteArrayList<BlobExchange.BlobEvent>()
             val exchange = exchangeOn(h, store, metered = { true }, onEvent = { events += it })
@@ -1826,7 +1830,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-sticky").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-sticky")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -1863,7 +1867,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-rearm-mark").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-rearm-mark")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -1895,7 +1899,7 @@ class BlobExchangeTest {
         dir: String,
     ) = BlobExchange(
         transport = r,
-        store = FakeBlobStore(Files.createTempDirectory(dir).toFile()),
+        store = FakeBlobStore(temps.dir(dir)),
         selfId = { "r" },
         onObtained = { _, _ -> },
         now = { 0L },
@@ -1963,7 +1967,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-rearm-after").toFile()),
+                    store = FakeBlobStore(temps.dir("blob-rearm-after")),
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -2051,7 +2055,7 @@ class BlobExchangeTest {
             val exchange =
                 BlobExchange(
                     transport = r,
-                    store = FakeBlobStore(Files.createTempDirectory("blob-landed-order").toFile()).apply { checkHashes = true },
+                    store = FakeBlobStore(temps.dir("blob-landed-order")).apply { checkHashes = true },
                     selfId = { "r" },
                     onObtained = { _, _ -> },
                     now = { 0L },
@@ -2240,7 +2244,7 @@ class BlobExchangeTest {
                 val exchange =
                     BlobExchange(
                         transport = r,
-                        store = FakeBlobStore(Files.createTempDirectory("blob-free-fetch").toFile()),
+                        store = FakeBlobStore(temps.dir("blob-free-fetch")),
                         selfId = { "r" },
                         onObtained = { _, _ -> },
                         now = { now },
@@ -2337,7 +2341,7 @@ class BlobExchangeTest {
             h.freeLinkComings += "n"
             val store =
                 FakeBlobStore(
-                    Files.createTempDirectory("blob-link-coming").toFile(),
+                    temps.dir("blob-link-coming"),
                 ).apply { seed(PICTURE_HASH, "image/jpeg", PICTURE) }
             val events = CopyOnWriteArrayList<BlobExchange.BlobEvent>()
             val exchange = exchangeOn(h, store, onEvent = { events += it })
@@ -2394,7 +2398,7 @@ class BlobExchangeTest {
             h.bulkRoutes["source"] = BulkRoute.Linked
             val store =
                 FakeBlobStore(
-                    Files.createTempDirectory("blob-link-coming-refused").toFile(),
+                    temps.dir("blob-link-coming-refused"),
                 ).apply { seed(PICTURE_HASH, "image/jpeg", PICTURE) }
             val events = CopyOnWriteArrayList<BlobExchange.BlobEvent>()
             val exchange = exchangeOn(h, store, onEvent = { events += it })

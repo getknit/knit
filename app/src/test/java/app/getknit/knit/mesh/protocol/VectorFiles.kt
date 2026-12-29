@@ -29,6 +29,14 @@ internal object VectorFiles {
         locate(name).writeText(render(content, asciiOnly))
     }
 
+    /** Writes [text] as the file, for a vector test that renders its own layout (`session-set-v1.json`'s one step per line). */
+    fun writeText(
+        name: String,
+        text: String,
+    ) {
+        locate(name).writeText(text)
+    }
+
     /**
      * The file's text for [content], byte for byte what [write] puts there; a test comparing a regeneration reads this.
      * [asciiOnly] writes DEL and every non-ASCII UTF-16 unit as a `\uXXXX` escape, for a file whose strings carry invisible

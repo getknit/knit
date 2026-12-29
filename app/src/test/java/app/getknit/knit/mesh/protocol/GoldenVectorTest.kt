@@ -1086,6 +1086,11 @@ class GoldenVectorTest {
                         al = checkNotNull(Album.of(id = 0x5eed0a1b, index = 3, count = 4)).toWire(),
                     ),
                 ),
+            // A later copy of a DM carrying the time it was written (the session-set contract §6, revisions 69 and 80): "ot"
+            // last in the named layout, label 24 last in the compact one, a CBOR uint in ms. Every fixture above stays
+            // byte-identical: the field is absent unless set.
+            "messageContentResent" to MessageContent(body = "hi there", ot = 1_756_100_005_000L).encode(),
+            "messageContentV2Resent" to compact(MessageContent(body = "hi there", ot = 1_756_100_005_000L)),
             // A key request carrying post-quantum asks (ADR 2026-11.d97g, the pqxdh contract §5): `pq` after `nodeIds`, each
             // want a node id and the lowest `pqkeys` version that answers it; `nodeIds` still written, empty. The pq-less
             // "keyReqContent" above stays byte-identical: the field is absent unless set.

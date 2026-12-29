@@ -195,6 +195,16 @@ data class MessageContent(
     @SerialName("al")
     @ByteString
     val al: AlbumTag? = null,
+    // When the message was written, in ms on its sender's clock, on a copy that goes out later than that (additive; the
+    // session-set contract §6, revisions 68, 69 and 80): label 24 in the compact layout, absent unless set, so every
+    // other frame seals to the bytes it did before the field. Set only by the one re-send helper (`ResendStamp`), never
+    // by [sealedContent] and never on a ctl. The frame's own `sentAt` is then the time of that copy, which carriers,
+    // custody and the ratchet read. A receiver reads it only for a DM to itself in its one-to-one thread with the sender
+    // (`InboundPipeline.filedAt`), clamped to at most the frame's `sentAt` plus `Protocol.MAX_FUTURE_SKEW_MS`, and files
+    // the row and its notification by it; anywhere else it is ignored. A negative value reads as absent. A CBOR integer
+    // forever: another type fails this whole content's decode, as a wrong-typed "l" does.
+    @SerialName("ot")
+    val ot: Long? = null,
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     fun encode(): ByteArray = cryptoCbor.encodeToByteArray(this)
@@ -319,13 +329,11 @@ data class MessageContent(
         const val CTL_GROUP_TALK_KEY = 13
 
         /**
-         * [ctl]: this frame re-roots a classical DM session on a post-quantum one (ADR 2026-11.d97g, the pqxdh contract
-         * §9, revision 1). Sent only inside a v4 envelope carrying a `FLAG_RESET` init, with no other field. It is only the
-         * marker that says "this flagged init is not a reset": the receiver replaces the session through the replacement
-         * path and does nothing else — no 24 h re-seal, no forced seed flush, no row, no notification. It is never
-         * answered with another `CTL_PQ_ROOT` (there is no echo): the answer any opened init already gets
-         * (`IntroSync.onPeerFrameOpened`) is what confirms the initiator. A build without the feature never sees one: it
-         * drops the v4 envelope at the version gate.
+         * [ctl]: retired (the session-set contract §9, revision 186; `docs/WIRE_COMPAT.md`). A pqxdh-era build sent it to
+         * re-root a classical DM session on a post-quantum one (ADR 2026-11.d97g, the pqxdh contract §9), only inside a v4
+         * envelope carrying a `FLAG_RESET` init. No build sends it now, and on receipt it is a no-op whatever the frame's
+         * session did: no re-seal, no seed flush, no row, no notification, no echo. The value is never reused. A build
+         * without v4 never sees one: it drops the v4 envelope at the version gate.
          */
         const val CTL_PQ_ROOT = 14
 

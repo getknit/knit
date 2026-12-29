@@ -123,3 +123,7 @@ older build. The receiver half, ADR 2026-11.sfms, holds such a reset and re-open
 
 Regression: `RatchetSessionsResetTest`'s #251 cases (answered reset, adopted peer reset, won race), and
 `SessionLabTest.aSecondForcedResetRightAfterTheFirstWasAnsweredIsDeclined`.
+
+## Amendment 2026-12-27 — pairs in the session set don't run this rule
+
+This rule is FSR §7's, and it stays the law for classical pairs, in the frozen §7 engine. A pair in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §9) doesn't run it: the set's own rules for adding, choosing and declaring a loss replace it there. Kept true by `RatchetSessionsSetTest`, which steps set pairs through the core alone, and by this rule's own tests, which still run on classical pairs.

@@ -225,7 +225,9 @@ class IosEmittedVectorTest {
 
     @Test
     fun `carol's ratchet frames verify, re-encode and carry the headers they state`() {
-        assertEquals(12, sealedFrames.size)
+        // 13 with carolResentDmToBob, a set re-send carrying its original time (`ot`, label 24; the session-set contract,
+        // revision 68).
+        assertEquals(13, sealedFrames.size)
         for (name in sealedFrames) {
             val entry = frame(name)
             val sealed = entry.getValue("sealed").jsonObject
@@ -528,7 +530,7 @@ class IosEmittedVectorTest {
         assertEquals("$where: content v", MessageContent.VERSION, c.v)
         assertEquals(
             "$where: a field the vector does not describe",
-            MessageContent(body = c.body, ctl = c.ctl, gk = c.gk, ack = c.ack, rp = c.rp, pr = c.pr, acks = c.acks, pk = c.pk),
+            MessageContent(body = c.body, ctl = c.ctl, gk = c.gk, ack = c.ack, rp = c.rp, pr = c.pr, acks = c.acks, pk = c.pk, ot = c.ot),
             c,
         )
         return buildJsonObject {
@@ -545,6 +547,7 @@ class IosEmittedVectorTest {
             c.pr?.let { put("pr", profileJson(it)) }
             c.gk?.let { put("gk", groupKeyJson(it)) }
             c.pk?.let { put("pk", presenceKeyJson(it)) }
+            c.ot?.let { put("ot", it) }
         }
     }
 

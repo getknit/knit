@@ -24,7 +24,10 @@ import app.getknit.knit.mesh.protocol.frameIdOf
 import app.getknit.knit.mesh.sha256Hex
 import com.google.crypto.tink.subtle.X25519
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -35,6 +38,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,6 +68,15 @@ class ScopeSyncTest {
     private val pairwiseRoot = ByteArray(32) { it.toByte() }
     private val groupRoot = ByteArray(32) { (it + 30).toByte() }
     private val now = 1_000L
+
+    // A drain long enough to run well past the reference push bucket's burst of forty.
+    private val drain = 400
+
+    // An hour's LISTs on one scope: the tick's, and a few more per reconnect.
+    private val roundsInAnHour = 120
+
+    // Ten minutes' LISTs on a settled scope: the tick's, and a few more.
+    private val roundsInTenMinutes = 20
 
     /** A frame's age in the band: past mesh custody's 24 h TTL, inside a DM scope's 48 h. */
     private val bandAgeMs = 25 * 60 * 60_000L
@@ -116,13 +129,16 @@ class ScopeSyncTest {
         }
     }
 
-    private fun member(
+    @Suppress("LongMethod") // one argument per ScopeSync seam, threaded once
+    private fun TestScope.member(
         spool: FakeSpool,
         self: String,
         peer: String,
         custody: FakeCustody = FakeCustody(),
         carryGate: suspend (WireEnvelope, RelayEnvelope) -> Boolean = { _, _ -> true },
         groups: List<GroupScopeRoots> = emptyList(),
+        // [groups] read live instead, so a test can drop a group mid-run.
+        groupsLive: (() -> List<GroupScopeRoots>)? = null,
         blobs: FakeBlobs = FakeBlobs(),
         deferAttachment: suspend (Scope, ScopeAttachments.Ref) -> Boolean = { _, _ -> false },
         provedAttachment: suspend (Scope, ScopeAttachments.Ref) -> Boolean = { _, _ -> false },
@@ -161,12 +177,43 @@ class ScopeSyncTest {
         openLater: (String) -> Boolean = { false },
         // Whether the router admits a delivered copy (`MeshRouter.handleInbound`'s answer); false is its dedup dropping it.
         admitted: (RelayEnvelope) -> Boolean = { true },
+        // Whether a copy the router didn't admit was one it couldn't hand to the sealed-again test (its queue full), and
+        // whether that test would take the copy (`InboundPipeline.sealedAgainCandidate`).
+        untested: suspend (RelayEnvelope) -> Boolean = { false },
+        sealedAgainCandidate: suspend (RelayEnvelope) -> Boolean = { true },
+        // How many copies the router's seen-copy queue has room for (`MeshManager.seenCopyRoom`).
+        seenCopyRoom: () -> Int = { Int.MAX_VALUE },
         // A group mesh call's casts (ADR 2026-12.f92p), and whether the call layer wants a chunk (groupId, sender).
         groupCasts: Boolean = false,
         groupTalkWanted: (String, String) -> Boolean = { _, _ -> true },
         // Our own `pqkeys` for a round's TTL ([OwnPq.keys]), and whose pinned profile carries `CAP_PQ` (the pqxdh contract §5).
         ownPqKeys: suspend (Long) -> CarriedFrame? = { null },
         pqCapable: suspend (String) -> Boolean = { false },
+        // Which held re-seals' DMs have a ticked row, the scope the peer's current root derives (C-4.4-19), and whether a
+        // frame id has a message row (C-9.6-5).
+        ackedAmong: suspend (String, Set<String>) -> Set<String> = { _, _ -> emptySet() },
+        existingAmong: suspend (String, Set<String>) -> Set<String> = { _, ids -> ids },
+        dmScopeOf: suspend (String) -> String? = { null },
+        openedHere: suspend (String, String) -> Boolean = { _, _ -> true },
+        // The sender's DM root generation (`RatchetSessions.rootGeneration`); the default never moves.
+        rootGeneration: (String) -> Long = { 0L },
+        resealMarks: ResealMarks = ResealMarks.None,
+        // The root tags of a set peer's held sessions (`RatchetSessions.heldRootTags`), null for a classical one; and the
+        // copy count's ledger across a restart (the session-set contract §11).
+        heldRootTags: suspend (String) -> Set<Long>? = { null },
+        copyLedger: SpoolCopyLedger = SpoolCopyLedger.None,
+        // A set peer's relay unit by root tag (a unit move's re-rank); the default knows none.
+        unitOf: suspend (String) -> Map<Long, Int?>? = { null },
+        // Awaited before every read of [roots]: one that never completes is a derivation that never ends.
+        rootsGate: CompletableDeferred<Unit>? = null,
+        // The `sub` pacer's monotonic clock: virtual time, so a paced pass moves on as the test steps it.
+        pace: () -> Long = { testScheduler.currentTime },
+        // How many ids each relay's memo of what it was sent holds.
+        uploadMemoCap: Int = UploadMemo.CAP,
+        // Mines a stamp (§8); a test counts or fails the mines.
+        miner: StampMiner = ::mineStamp,
+        // The table's peers' standing for the subscription plan; the default admits every peer.
+        standing: suspend (Set<String>) -> PlanPeers = { PlanPeers() },
     ): Member {
         val metrics = MeshMetrics()
         val delivered = mutableListOf<RelayEnvelope>()
@@ -177,8 +224,11 @@ class ScopeSyncTest {
                 registry =
                     ScopeRegistry(
                         selfId = { self },
-                        roots = { roots() },
-                        groupRoots = { groups },
+                        roots = {
+                            rootsGate?.await()
+                            roots()
+                        },
+                        groupRoots = { groupsLive?.invoke() ?: groups },
                         pairs = { pairs() },
                         placement = { placement() },
                     ),
@@ -192,12 +242,20 @@ class ScopeSyncTest {
                 deliver = { wire, env, _ ->
                     delivered.add(env)
                     wires.add(wire)
-                    // Only custodial types are custodied (InboundPipeline.onDeliver): never a walkie chunk or a typing cue.
-                    if (FrameType.isCustodial(env.type)) {
+                    // Only custodial types are custodied (InboundPipeline.onDeliver): never a walkie chunk or a typing cue. And
+                    // only a copy the router admitted: one it dropped never reaches the pipeline that stores it.
+                    val took = admitted(env)
+                    if (took && FrameType.isCustodial(env.type)) {
                         custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
                     }
-                    admitted(env)
+                    when {
+                        took -> ScopeSync.Bridged.ADMITTED
+                        untested(env) -> ScopeSync.Bridged.UNTESTED
+                        else -> ScopeSync.Bridged.NOT_ADMITTED
+                    }
                 },
+                sealedAgainCandidate = sealedAgainCandidate,
+                seenCopyRoom = seenCopyRoom,
                 blobs = blobs,
                 onAttachmentObtained = { obtained.add(it) },
                 deferAttachment = deferAttachment,
@@ -220,6 +278,19 @@ class ScopeSyncTest {
                 groupTalkWanted = groupTalkWanted,
                 ownPqKeys = ownPqKeys,
                 pqCapable = pqCapable,
+                ackedAmong = ackedAmong,
+                existingAmong = existingAmong,
+                dmScopeOf = dmScopeOf,
+                openedHere = openedHere,
+                rootGeneration = rootGeneration,
+                resealMarks = resealMarks,
+                heldRootTags = heldRootTags,
+                copyLedger = copyLedger,
+                unitOf = unitOf,
+                pace = pace,
+                uploadMemoCap = uploadMemoCap,
+                searches = StampSearches(miner),
+                standing = standing,
             )
         return Member(custody, sync, metrics, delivered, blobs, obtained, wires)
     }
@@ -256,6 +327,40 @@ class ScopeSyncTest {
             .single()
             .scopes
             .single { it.scopeHex == scopeHex }
+
+    // Two virtual hours with a reconnect every half hour (the memo's bounds).
+    private fun TestScope.twoHours(spool: FakeSpool) {
+        repeat(4) {
+            repeat(30) { minute() }
+            spool.dropSockets()
+        }
+    }
+
+    // A relay that keeps nothing and answers every push with [code], and the frames a member pushed it over two hours.
+    private suspend fun TestScope.refusingRelay(code: String): Pair<FakeSpool, List<CarriedFrame>> {
+        val spool =
+            FakeSpool().apply {
+                keepsNothing = true
+                keptRefusal = code
+            }
+        // Parks end on the member's own clock, so it runs with virtual time.
+        val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+        val frames = (0 until 3).map { dmFrame(fid("$code-$it"), from = alice, to = bob, sentAt = now) }
+        frames.forEach { sender.custody.store(it, ForwardStore.ORIGIN_SELF, now) }
+        sender.sync.start(backgroundScope)
+        twoHours(spool)
+        sender.sync.stop()
+        return spool to frames
+    }
+
+    // The rated last chunk's puts in an hour under the back-off: [anAttachmentWhoseLastChunkIsRatedIsBackedOff].
+    private val lastChunkPutsAnHour = 10
+
+    // A virtual minute, every round it brings run (the hour-long cases).
+    private fun TestScope.minute() {
+        advanceTimeBy(60_000)
+        runCurrent()
+    }
 
     /** Steps virtual time in small slices so the infinite loops make progress without being drained. */
     private fun TestScope.pump(rounds: Int = 8) {
@@ -301,7 +406,7 @@ class ScopeSyncTest {
             selfId = { alice },
             urls = { listOf(url) },
             canCarry = { _, _ -> true },
-            deliver = { _, _, _ -> true },
+            deliver = { _, _, _ -> ScopeSync.Bridged.ADMITTED },
             clock = { now },
             // Fixed rather than zero: the floor must not be allowed to swallow the jitter that
             // de-synchronises a population of clients one full spool refused in the same instant.
@@ -819,6 +924,287 @@ class ScopeSyncTest {
             after.sync.stop()
         }
 
+    /**
+     * The session-set contract §11: a round reads its scopes at its start and suspends after, here on a relay slow to
+     * answer its first push into bob's scope. The table drops that scope meanwhile (a dropped session's), and the round,
+     * resuming, pushes nothing more into it: the table is read at each push, not once a round.
+     */
+    @Test
+    fun `a round suspended past a table change pushes nothing more into the scope the table dropped`() =
+        runTest {
+            val spool = FakeSpool()
+            val scope = scopeHex(alice, bob)
+            var roots = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            val member = member(spool, alice, bob, roots = { roots })
+            member.custody.store(dmFrame(fid("m1"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            member.custody.store(dmFrame(fid("m2"), from = alice, to = bob, sentAt = now + 1), ForwardStore.ORIGIN_SELF, now)
+            // The relay takes the first push and is slow to say so: the round waits on it, its next push still to come.
+            spool.holdPushReplies(scopeHex = scope)
+            member.sync.start(backgroundScope)
+            pump()
+            assertEquals("one push in flight", 1, spool.pushAttempts[scope])
+
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            spool.releasePushReplies()
+            pump(rounds = 60)
+            assertEquals("nothing more went into the dropped scope", 1, spool.pushAttempts[scope])
+            member.sync.stop()
+        }
+
+    /** The DM scope [self] holds with [peer] under [root], by hex, and the id an attachment [aHash] takes there. */
+    private fun scopeAndAid(
+        self: String,
+        peer: String,
+        root: ByteArray,
+        aHash: String,
+    ): Pair<String, String> {
+        val id = ScopeCrypto.dmScopeId(root, self, peer)
+        val keys = ScopeCrypto.dmSealKeys(root, self, peer)
+        return hex(id) to hex(ScopeCrypto.attachmentId(keys, id, ScopeAttachments.hashBytes(aHash)!!))
+    }
+
+    /**
+     * The session-set contract §11: an attachment's pass asks the relay what it holds and waits on the answer. The table
+     * drops the scope meanwhile, and once the answer comes no chunk goes into it.
+     */
+    @Test
+    fun `an attachment waiting on the relay's answer puts no chunk into a scope the table dropped`() =
+        runTest {
+            val spool = FakeSpool()
+            val (hash, bytes) = image()
+            var roots = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            val member = member(spool, alice, bob, blobs = FakeBlobs(hash to bytes), roots = { roots })
+            member.custody.store(
+                dmFrame(fid("m1"), from = alice, to = bob, sentAt = now, attachmentHash = hash),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            val aid = aidHex(alice, bob, hash)
+            spool.holdAhaves()
+            member.sync.start(backgroundScope)
+            pump(rounds = 16)
+            assertTrue("the pass asked", aid in spool.presenceAsks)
+
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            spool.releaseAhaves()
+            pump(rounds = 40)
+            assertTrue("a chunk went into the dropped scope: ${spool.aputs}", spool.aputs.none { it.startsWith(aid) })
+            member.sync.stop()
+        }
+
+    /**
+     * ADR 2026-11.b9q8's record, written at the send before the push goes out: a peer frame whose scope leaves the table
+     * while that write is under way is not pushed, and its record is taken back, in memory and on disk.
+     */
+    @Test
+    fun `a peer frame whose scope leaves while its record is written is neither pushed nor recorded`() =
+        runTest {
+            val spool = FakeSpool()
+            val gate = CompletableDeferred<Unit>()
+            val writing = CompletableDeferred<Unit>()
+            val ledger =
+                object : SpoolUploadLedger by MemoryUploadLedger() {
+                    val inner = MemoryUploadLedger()
+
+                    override suspend fun record(
+                        scopeHex: String,
+                        blobIdHex: String,
+                        expiresAt: Long,
+                        keep: Int,
+                    ) {
+                        writing.complete(Unit)
+                        gate.await()
+                        inner.record(scopeHex, blobIdHex, expiresAt, keep)
+                    }
+
+                    override suspend fun forget(
+                        scopeHex: String,
+                        blobIdHex: String,
+                    ) = inner.forget(scopeHex, blobIdHex)
+                }
+            val scope = scopeHex(bob, alice)
+            var roots = listOf(ScopeRoots(alice, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            val member = member(spool, bob, alice, uploads = ledger, roots = { roots })
+            member.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            member.sync.start(backgroundScope)
+            pump()
+            assertTrue("the record is being written", writing.isCompleted)
+
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            gate.complete(Unit)
+            pump(rounds = 16)
+            assertEquals("nothing went into the scope", 0, spool.pushedTo(scope).size)
+            assertEquals("and nothing is recorded", 0, ledger.inner.count(scope))
+            member.sync.stop()
+        }
+
+    /** ADR 2026-11.b9q8: a process that dies after a peer frame's push went out, before the relay's answer, keeps its record. */
+    @Test
+    fun `a peer frame's record survives a process that dies before the relay answers its push`() =
+        runTest {
+            val spool = FakeSpool()
+            val ledger = MemoryUploadLedger()
+            val scope = scopeHex(bob, alice)
+            spool.holdPushReplies(scopeHex = scope)
+            val member = member(spool, bob, alice, uploads = ledger)
+            member.custody.store(profileFrame(FrameId.profileId(alice, now), from = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            member.sync.start(backgroundScope)
+            pump()
+            assertEquals("the push went out", 1, spool.pushAttempts[scope])
+            member.sync.stop()
+            assertEquals("its record is on disk", 1, ledger.count(scope))
+        }
+
+    /**
+     * An attachment pass whose first chunk is withheld (its scope left the table while the pass waited on the relay's
+     * answer) has sent nothing: once the scope is back in the table, its chunks go at the next round, not an hour later.
+     */
+    @Test
+    fun `an attachment withheld before any chunk goes once its scope is back in the table`() =
+        runTest {
+            val spool = FakeSpool()
+            val (hash, bytes) = image()
+            val both = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            var roots = both
+            val member = member(spool, alice, bob, blobs = FakeBlobs(hash to bytes), roots = { roots })
+            member.custody.store(
+                dmFrame(fid("m1"), from = alice, to = bob, sentAt = now, attachmentHash = hash),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            val scope = scopeHex(alice, bob)
+            val aid = aidHex(alice, bob, hash)
+            spool.holdAhaves()
+            member.sync.start(backgroundScope)
+            pump(rounds = 16)
+            assertTrue("the pass asked", aid in spool.presenceAsks)
+
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            spool.releaseAhaves()
+            pump(rounds = 16)
+            assertEquals("nothing went while it was out of the table", 0, spool.chunkCount(scope, aid))
+
+            roots = both
+            member.sync.onScopeTableChanged()
+            repeat(3) { minute() }
+            assertEquals("all of it went once it was back", 3, spool.chunkCount(scope, aid))
+            member.sync.stop()
+        }
+
+    /**
+     * The session-set contract §11: a push waiting in the pacer for its turn, when the table drops its scope, never goes. The
+     * pacer's clock stands still once its burst is spent, so the next push waits until the test moves it.
+     */
+    @Test
+    fun `a push waiting in the pacer never goes into a scope the table dropped meanwhile`() =
+        runTest {
+            val spool = FakeSpool()
+            val scope = scopeHex(alice, bob)
+            var roots = listOf(ScopeRoots(bob, pairwiseRoot), ScopeRoots(carol, pairwiseRoot))
+            var paceAt = 0L
+            val member = member(spool, alice, bob, roots = { roots }, pace = { paceAt })
+            val burst = PushPacer.BURST.toInt()
+            repeat(
+                burst + 1,
+            ) { member.custody.store(dmFrame(fid("m$it"), from = alice, to = bob, sentAt = now + it), ForwardStore.ORIGIN_SELF, now) }
+            member.sync.start(backgroundScope)
+            pump(rounds = 16)
+            val pushed = spool.pushAttempts[scope] ?: 0
+            assertEquals("the burst spent, one push waiting", burst, pushed)
+
+            roots = listOf(ScopeRoots(carol, pairwiseRoot))
+            member.sync.onScopeTableChanged()
+            pump()
+            paceAt += 60_000L
+            pump(rounds = 40)
+            assertEquals("nothing more went into the dropped scope", pushed, spool.pushAttempts[scope] ?: 0)
+            member.sync.stop()
+        }
+
+    /**
+     * The session-set contract §11, revision 157: an attachment's place in a scope is spent at its first stored chunk, so a
+     * run the relay ends partway has spent it; the run that resumes there later spends no second one.
+     */
+    @Test
+    fun `an attachment run ended partway has taken its place, and resuming there takes none more`() =
+        runTest {
+            val spool = FakeSpool()
+            spool.refuseChunk = 1
+            spool.refuseChunkWith = SpoolErrCode.RATE
+            val (hash, bytes) = image()
+            val ledger = MemoryCopyLedger()
+            val member = member(spool, alice, bob, blobs = FakeBlobs(hash to bytes), copyLedger = ledger)
+            member.custody.store(
+                dmFrame(fid("m1"), from = alice, to = bob, sentAt = now, attachmentHash = hash),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            member.sync.start(backgroundScope)
+            pump(rounds = 16)
+            val scope = scopeHex(alice, bob)
+            val aid = aidHex(alice, bob, hash)
+            assertTrue("the run stopped short", spool.chunkCount(scope, aid) in 1 until 3)
+            val key = SpoolCopies.attachmentKey(bob, hash)
+            assertEquals(
+                "its place is spent",
+                listOf(scope),
+                ledger.rows.values
+                    .single { it.countKey == key }
+                    .places,
+            )
+
+            spool.refuseChunk = null
+            repeat(3) { minute() }
+            assertEquals("the resumed run finished", 3, spool.chunkCount(scope, aid))
+            assertEquals(
+                "and took no second place",
+                listOf(scope),
+                ledger.rows.values
+                    .single { it.countKey == key }
+                    .places,
+            )
+            member.sync.stop()
+        }
+
+    /**
+     * The session-set contract §11: one attachment of ours across more than four of a peer's scopes, each in the table in
+     * turn and dropped for the next (sessions replaced one after another), reaches at most four of them, though each run
+     * there ends partway (the relay keeps refusing a later chunk).
+     */
+    @Test
+    fun `one attachment reaches at most four of a peer's scopes taken in turn`() =
+        runTest {
+            val spool = FakeSpool()
+            spool.refuseChunk = 1
+            spool.refuseChunkWith = SpoolErrCode.RATE
+            val (hash, bytes) = image()
+            val rootsInTurn = (1..6).map { n -> ByteArray(32) { (it + n * 7).toByte() } }
+            var roots = listOf(ScopeRoots(bob, rootsInTurn.first()))
+            val member = member(spool, alice, bob, blobs = FakeBlobs(hash to bytes), roots = { roots })
+            member.custody.store(
+                dmFrame(fid("m1"), from = alice, to = bob, sentAt = now, attachmentHash = hash),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            member.sync.start(backgroundScope)
+            for (root in rootsInTurn) {
+                roots = listOf(ScopeRoots(bob, root))
+                member.sync.onScopeTableChanged()
+                repeat(2) { minute() }
+            }
+            val reached = rootsInTurn.count { root -> scopeAndAid(alice, bob, root, hash).let { (s, a) -> spool.chunkCount(s, a) > 0 } }
+            assertTrue("reached $reached scopes", reached in 1..SpoolCopies.MAX_PLACES)
+            member.sync.stop()
+        }
+
     @Test
     fun `a scope's uploads are forgotten when it leaves the table, never because a table lacks it yet`() =
         runTest {
@@ -844,6 +1230,51 @@ class ScopeSyncTest {
             member.sync.onScopeTableChanged()
             pump()
             assertEquals(0, ledger.count(scope))
+            member.sync.stop()
+        }
+
+    /**
+     * The session-set contract §11, revision 134: a peer the plan doesn't admit has its DM scope in the table but no `sub`.
+     * Once its standing moves (a DM we wrote, an accept), the table re-derives unchanged and the plan alone admits it: that
+     * takes a `sub` pass at once, not the next timed round.
+     */
+    @Test
+    fun `a standing that admits a peer subscribes its scope with the table unchanged`() =
+        runTest {
+            val spool = FakeSpool()
+            var accepted = emptySet<String>()
+            val member = member(spool, bob, alice, standing = { PlanPeers(accepted = accepted) })
+            member.sync.start(backgroundScope)
+            pump()
+            val scope = scopeHex(bob, alice)
+            assertFalse("not admitted, not subscribed", scope in spool.subscribedScopes)
+
+            accepted = setOf(alice)
+            member.sync.onDmAuthored(alice)
+            pump()
+            assertTrue("admitted, subscribed with no timed round", scope in spool.subscribedScopes)
+
+            // Admitted now: the conversation's next DM derives nothing.
+            val derived = member.metrics.spool().spoolTablesDerived
+            member.sync.onDmAuthored(alice)
+            pump()
+            assertEquals("a second DM to an admitted peer derives nothing", derived, member.metrics.spool().spoolTablesDerived)
+            member.sync.stop()
+        }
+
+    /** A DM to a peer the table holds no DM scope for (our init unanswered) derives nothing: its confirmation will. */
+    @Test
+    fun `a DM to a peer with no scope in the table derives nothing`() =
+        runTest {
+            val spool = FakeSpool()
+            val member = member(spool, bob, alice, standing = { PlanPeers(accepted = emptySet()) })
+            member.sync.start(backgroundScope)
+            pump()
+            val derived = member.metrics.spool().spoolTablesDerived
+            member.sync.onDmAuthored(carol)
+            member.sync.onDmAuthored(carol)
+            pump()
+            assertEquals("no scope, no derivation", derived, member.metrics.spool().spoolTablesDerived)
             member.sync.stop()
         }
 
@@ -1018,6 +1449,163 @@ class ScopeSyncTest {
             assertEquals("delivered again after the restart", listOf(fid("m1")), after.delivered.map { it.id })
             assertEquals("and, opened now, written down", 1, ledger.ids(scopeHex(alice, bob)).size)
             after.sync.stop()
+        }
+
+    @Test
+    fun `a copy that may open later is pulled again once its sender's init is adopted, not only after a restart`() =
+        runTest {
+            // The relay-reroot contract's rule 4 (revisions 13 and 15): a DM our replacement floor alone refused, which custody
+            // never kept, is re-pulled at the next connected round once the pipeline adopts the init it rides (or the floor
+            // ends) — `repullOpenable`, MeshManager's call after its custody replay. Another sender's adoption moves nothing,
+            // and a frame that opened since is never pulled again.
+            val spool = FakeSpool()
+            var waits = true
+            val member = member(spool, alice, bob, openLater = { it == fid("m1") && waits })
+            member.custody.store(dmFrame(fid("m1"), from = bob, to = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            member.sync.start(backgroundScope)
+            pump()
+            member.custody.sweep(fid("m1"))
+            pump(rounds = 120)
+            assertEquals("pulled once, and accounted in memory", 1, spool.pulled.size)
+
+            member.sync.repullOpenable(alice)
+            pump(rounds = 120)
+            assertEquals("another sender's adoption pulls nothing", 1, spool.pulled.size)
+
+            member.sync.repullOpenable(bob)
+            pump(rounds = 120)
+            assertEquals("pulled again at the next round", 2, spool.pulled.size)
+            assertEquals(2, member.delivered.count { it.id == fid("m1") })
+
+            waits = false
+            member.sync.repullOpenable(bob)
+            pump(rounds = 120)
+            assertEquals("a frame that opened is never pulled again", 2, spool.pulled.size)
+            assertTrue("and the scope converges", member.scopeStatus(scopeHex(alice, bob)).converged)
+            member.sync.stop()
+        }
+
+    @Test
+    fun `a copy whose sender's root moved during its delivery is pulled again at once, keeping its one re-pull`() =
+        runTest {
+            // The sender's root moved while the copy was delivered (our own re-root, a forget, or the adoption itself): the
+            // copy is handed back at once, without waiting for a repullOpenable that may already have run. That hand-back is
+            // not its one re-pull: an adoption after it still pulls it once more, and only then is it spent.
+            val spool = FakeSpool()
+            var generation = 0L
+            val delivered = mutableListOf<RelayEnvelope>()
+            val deliveries = { synchronized(delivered) { delivered.count { it.id == fid("m1") } } }
+            val member =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    openLater = { it == fid("m1") },
+                    rootGeneration = { generation },
+                    admitted = { env ->
+                        synchronized(delivered) { delivered += env }
+                        // The first delivery moves the sender's root before its failure is noted.
+                        if (env.id == fid("m1") && deliveries() == 1) generation++
+                        true
+                    },
+                )
+            member.custody.store(dmFrame(fid("m1"), from = bob, to = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            member.sync.start(backgroundScope)
+            pump()
+            member.custody.sweep(fid("m1"))
+            pump(rounds = 60)
+            assertEquals("handed back at once and pulled again", 2, deliveries())
+
+            member.sync.repullOpenable(bob)
+            pump(rounds = 60)
+            assertEquals("its one re-pull still stands", 3, deliveries())
+            member.sync.repullOpenable(bob)
+            pump(rounds = 60)
+            assertEquals("and is spent now", 3, deliveries())
+            member.sync.stop()
+        }
+
+    @Test
+    fun `a re-pulled copy whose sender's root moves during the re-pull is still handed back at once`() =
+        runTest {
+            // The move is tested ahead of the one re-pull: a copy whose re-pull spent its rePulled mark, and whose sender's
+            // root moves while that re-pull is delivered, comes back once more at once. Bounded by committed root changes.
+            val spool = FakeSpool()
+            var generation = 0L
+            val delivered = mutableListOf<RelayEnvelope>()
+            val deliveries = { synchronized(delivered) { delivered.count { it.id == fid("m1") } } }
+            val member =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    openLater = { it == fid("m1") },
+                    rootGeneration = { generation },
+                    admitted = { env ->
+                        synchronized(delivered) { delivered += env }
+                        // The re-pull's delivery (the second) moves the sender's root before its failure is noted.
+                        if (env.id == fid("m1") && deliveries() == 2) generation++
+                        true
+                    },
+                )
+            member.custody.store(dmFrame(fid("m1"), from = bob, to = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            member.sync.start(backgroundScope)
+            pump()
+            member.custody.sweep(fid("m1"))
+            pump(rounds = 60)
+            assertEquals("pulled once, waiting", 1, deliveries())
+
+            member.sync.repullOpenable(bob)
+            pump(rounds = 60)
+            assertEquals("the re-pull, then the hand-back its move owes", 3, deliveries())
+            member.sync.repullOpenable(bob)
+            pump(rounds = 60)
+            assertEquals("no move, re-pull spent: nothing more", 3, deliveries())
+            member.sync.stop()
+        }
+
+    @Test
+    fun `a contact adopted every minute pulls each waiting copy back once, and an honest one still opens`() =
+        runTest {
+            // The relay-reroot contract's rule 4 against a contact that gets a flagged reset adopted every 61 s (the receiver's
+            // floor is a minute) for two hours while its copies keep failing: C-9.6-6's "pulled once more" is one re-pull per
+            // copy, ever, so each hostile copy is pulled at most twice. An honest copy that opens on its re-pull is unaffected.
+            val adoptionEveryMs = 61_000L
+            val spool = FakeSpool()
+            var t = now
+            val hostile = (1..8).map { fid("h$it") }.toSet()
+            val honest = fid("honest")
+            val delivered = mutableListOf<RelayEnvelope>()
+            val deliveries = { id: String -> synchronized(delivered) { delivered.count { it.id == id } } }
+            val member =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { t },
+                    openLater = { id -> id in hostile || (id == honest && deliveries(honest) < 2) },
+                    admitted = { env ->
+                        synchronized(delivered) { delivered += env }
+                        true
+                    },
+                )
+            (hostile + honest).forEach {
+                member.custody.store(dmFrame(it, from = bob, to = alice, sentAt = now), ForwardStore.ORIGIN_RELAY, now)
+            }
+            member.sync.start(backgroundScope)
+            pump()
+            (hostile + honest).forEach { member.custody.sweep(it) }
+            pump(rounds = 60)
+            (hostile + honest).forEach { assertEquals("pulled once, failing", 1, deliveries(it)) }
+
+            repeat((2 * 60 * 60_000L / adoptionEveryMs).toInt()) {
+                t += adoptionEveryMs
+                member.sync.repullOpenable(bob)
+                pump(rounds = 10)
+            }
+            hostile.forEach { assertTrue("$it pulled ${deliveries(it)} times", deliveries(it) <= 2) }
+            assertEquals("the honest copy came back once and opened", 2, deliveries(honest))
+            member.sync.stop()
         }
 
     @Test
@@ -1352,7 +1940,7 @@ class ScopeSyncTest {
                     deliver = { wire, env, _ ->
                         presentAtDelivery = receiverSync.presentPeers(now)
                         custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
-                        true
+                        ScopeSync.Bridged.ADMITTED
                     },
                     clock = { now },
                     jitter = { 0L },
@@ -1563,6 +2151,107 @@ class ScopeSyncTest {
             sender.sync.stop()
             receiver.sync.stop()
         }
+
+    /**
+     * Leaving purges the group's root, so the derivation that follows drops its scope. One that runs before the worker's
+     * push round leaves our `groupleave` in custody with no scope to ride: the leave goes into the scope first.
+     */
+    @Test
+    fun `a group leave reaches the relay though the scope leaves the table before a push round`() =
+        runTest {
+            val spool = FakeSpool()
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            var groups = listOf(group)
+            val member = member(spool, alice, bob, groups = emptyList(), groupsLive = { groups })
+            member.sync.start(backgroundScope)
+            pump()
+            val scope = hex(ScopeCrypto.groupScopeId(groupRoot, groupId, 1))
+            assertTrue("the group's scope is subscribed", scope in spool.subscribedScopes)
+
+            // Custodied with no round woken, as a leave's derivation can win the race to the worker.
+            val leave = groupLeaveFrame(fid("gl1"), from = alice, groupId = groupId, sentAt = now)
+            member.custody.store(leave, ForwardStore.ORIGIN_SELF, now)
+            assertTrue(
+                "the leave went into the scope",
+                member.sync.pushGroupLeave(groupId, leave.envelope, WireEnvelope(sig = leave.sig, signed = leave.signed)),
+            )
+            groups = emptyList()
+            member.sync.onScopeTableChanged()
+            pump()
+            assertTrue("the relay holds the leave", groupBlob(groupId, leave) in spool.liveIds(scope))
+            member.sync.stop()
+        }
+
+    /** A relay slow to answer the leave's push costs the leave at most [ScopeSync.GROUP_LEAVE_PUSH_MS]; it still holds it. */
+    @Test
+    fun `a group leave waits for a slow relay no longer than its bound`() =
+        runTest {
+            val spool = FakeSpool()
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val member = member(spool, alice, bob, groups = listOf(group))
+            member.sync.start(backgroundScope)
+            pump()
+            val scope = hex(ScopeCrypto.groupScopeId(groupRoot, groupId, 1))
+            val leave = groupLeaveFrame(fid("gl1"), from = alice, groupId = groupId, sentAt = now)
+            spool.holdPushReplies()
+
+            val started = testScheduler.currentTime
+            val took = member.sync.pushGroupLeave(groupId, leave.envelope, WireEnvelope(sig = leave.sig, signed = leave.signed))
+            assertFalse("no answer in time", took)
+            assertTrue("bounded", testScheduler.currentTime - started <= ScopeSync.GROUP_LEAVE_PUSH_MS)
+            assertTrue("the relay took the leave all the same", groupBlob(groupId, leave) in spool.liveIds(scope))
+            spool.releasePushReplies()
+            member.sync.stop()
+        }
+
+    /**
+     * A leave asked from the screen's thread pushes nothing there: each relay's push, and the stamp step with it, run on the
+     * plane's session, and the caller keeps to its bound. The caller's coroutine carries a marker its own work would see; the
+     * session's does not.
+     */
+    @Test
+    fun `a group leave pushes nothing on its caller and keeps to its bound`() =
+        runTest {
+            val spool = FakeSpool(powBits = 4)
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val member = member(spool, alice, bob, groups = listOf(group))
+            member.sync.start(backgroundScope)
+            pump()
+            val scope = hex(ScopeCrypto.groupScopeId(groupRoot, groupId, 1))
+            assertTrue("the group's scope is subscribed", scope in spool.subscribedScopes)
+            val caller = ThreadLocal.withInitial { false }
+            val pushedOnCaller = mutableListOf<Boolean>()
+            spool.pushSeen = { if (it == scope) pushedOnCaller += caller.get() == true }
+            spool.holdPushReplies()
+            val leave = groupLeaveFrame(fid("gl1"), from = alice, groupId = groupId, sentAt = now)
+
+            val started = testScheduler.currentTime
+            withContext(caller.asContextElement(true)) {
+                member.sync.pushGroupLeave(groupId, leave.envelope, WireEnvelope(sig = leave.sig, signed = leave.signed))
+            }
+            assertTrue("bounded", testScheduler.currentTime - started <= ScopeSync.GROUP_LEAVE_PUSH_MS)
+            assertEquals("pushed once, never on the caller", listOf(false), pushedOnCaller)
+            assertTrue("and the relay holds the leave", groupBlob(groupId, leave) in spool.liveIds(scope))
+            spool.releasePushReplies()
+            member.sync.stop()
+        }
+
+    // The blob id [frame] seals to in [groupId]'s scope at version 1 of [groupRoot].
+    private fun groupBlob(
+        groupId: String,
+        frame: CarriedFrame,
+    ): String {
+        val scope =
+            Scope(
+                ScopeCrypto.groupScopeId(groupRoot, groupId, 1),
+                ScopeCrypto.groupSealKeys(groupRoot, groupId, 1),
+                ScopeRegistry.DEFAULT_BOUNDS,
+            )
+        return hex(ScopeFrames.seal(scope, frame.sig, frame.signed).blobId)
+    }
 
     @Test
     fun `a re-minted root moves the group to a fresh scope and drains the old one`() =
@@ -1927,7 +2616,7 @@ class ScopeSyncTest {
                         selfId = { alice },
                         urls = { listOf(url) },
                         canCarry = { _, _ -> true },
-                        deliver = { _, _, _ -> true },
+                        deliver = { _, _, _ -> ScopeSync.Bridged.ADMITTED },
                         clock = { now },
                         jitter = { 0L },
                     )
@@ -1984,7 +2673,7 @@ class ScopeSyncTest {
                     selfId = { alice },
                     urls = { listOf(url) },
                     canCarry = { _, _ -> true },
-                    deliver = { _, _, _ -> true },
+                    deliver = { _, _, _ -> ScopeSync.Bridged.ADMITTED },
                     clock = { now },
                     jitter = { 0L },
                 )
@@ -2234,7 +2923,7 @@ class ScopeSyncTest {
             selfId = { alice },
             urls = { urls },
             canCarry = { _, _ -> true },
-            deliver = { _, _, _ -> true },
+            deliver = { _, _, _ -> ScopeSync.Bridged.ADMITTED },
             online = online,
             clock = { now },
             jitter = { 0L },
@@ -2516,8 +3205,9 @@ class ScopeSyncTest {
         }
 
     @Test
-    fun `no more scopes are subscribed than the spool's advertised maxScopes`() =
+    fun `a sub record carries no more entries than the spool's advertised maxScopes`() =
         runTest {
+            // Revision 110: `maxScopes` bounds one record, not a connection; a later record adds the rest.
             val spool = FakeSpool(maxScopes = 1)
             val group = GroupScopeRoots("g-00112233445566778899aabb", setOf(alice, bob, carol), groupRoot, rootVersion = 1)
             val holder = member(spool, alice, bob, groups = listOf(group))
@@ -2525,7 +3215,8 @@ class ScopeSyncTest {
             holder.sync.start(backgroundScope)
             pump(rounds = 70)
 
-            assertEquals("one scope, however many we carry", 1, spool.subscribedScopes.size)
+            assertEquals("both scopes, one record each", 2, spool.subscribedScopes.size)
+            assertTrue(spool.subRecordSizes.isNotEmpty() && spool.subRecordSizes.all { it <= 1 })
             assertNull(
                 "and no refusal to show for it",
                 holder.sync
@@ -3947,6 +4638,9 @@ class ScopeSyncTest {
             // the connection it was pushed over, and nothing on the wire says a spool dropped a chunk.
             spool.dropChunk(scopeHex(alice, bob), aid, index = 1)
             spool.chunksPut.clear()
+            // An attachment a relay took whole goes to it again only after an hour.
+            advanceTimeBy(UploadMemo.WINDOW_MS)
+            runCurrent()
             spool.dropSockets()
             pump(rounds = 12)
 
@@ -4014,6 +4708,9 @@ class ScopeSyncTest {
             // horizon changes nothing, because a bad chunk is permanent for a copy's life (S-6.5-7) and a
             // retry against a hostile spool buys nothing at all.
             spool.dropChunk(scope, aid, index = 0)
+            // An attachment a relay took whole goes to it again only after an hour.
+            advanceTimeBy(UploadMemo.WINDOW_MS)
+            runCurrent()
             spool.dropSockets()
             pump(rounds = 70)
             assertEquals(3, spool.chunkCount(scope, aid))
@@ -5654,6 +6351,1197 @@ class ScopeSyncTest {
             member.sync.stop()
         }
 
+    // Our own re-seals of DMs on the spool (the relay-reroot contract §3, #325, #392; spec C-4.4-19 and C-9.6-5).
+
+    /**
+     * [original] re-sealed: the same id and `sentAt`, new bytes under a new signature. [dmFrame]'s signature keys on the id
+     * alone, which no two real signatures over different bytes share, so the re-seal signs its bytes as a real one would.
+     */
+    private fun resealOf(
+        original: CarriedFrame,
+        body: ByteArray = byteArrayOf(9, 9, 9),
+    ): CarriedFrame {
+        val env = original.envelope
+        val frame = dmFrame(env.id, env.senderId, checkNotNull(env.recipientId), env.sentAt, body)
+        return CarriedFrame(frame.envelope, MessageDigest.getInstance("SHA-512").digest(frame.signed), frame.signed)
+    }
+
+    /** The blob id [frame] seals to in [scope], hex. */
+    private fun blobOf(
+        scope: Scope,
+        frame: CarriedFrame,
+    ): String = hex(ScopeFrames.seal(scope, frame.sig, frame.signed).blobId)
+
+    /** One timed round at [step] later on both the member's clock and virtual time. */
+    private fun TestScope.tick(advance: () -> Unit = {}) {
+        advance()
+        advanceTimeBy(ScopeSync.TICK_INTERVAL_MS)
+        runCurrent()
+    }
+
+    /** The settings DataStore's re-seal marks, in memory: outlives the [ScopeSync] it was handed to, as a process does not. */
+    private class MemoryMarks : ResealMarks {
+        val ids: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet())
+
+        override suspend fun load(): Set<String> = ids.toSet()
+
+        override suspend fun add(ids: Collection<String>) {
+            this.ids += ids
+        }
+
+        override suspend fun remove(ids: Collection<String>) {
+            this.ids -= ids.toSet()
+            restartedIds -= ids.toSet()
+        }
+
+        val restartedIds: MutableSet<String> = java.util.Collections.synchronizedSet(LinkedHashSet())
+
+        override suspend fun restarted(): Set<String> = restartedIds.toSet()
+
+        override suspend fun addRestarted(ids: Collection<String>) {
+            restartedIds += ids
+        }
+
+        override suspend fun removeRestarted(ids: Collection<String>) {
+            restartedIds -= ids.toSet()
+        }
+    }
+
+    @Test
+    fun `a re-seal's restart mark stays until every relay of the placement took it`() =
+        runTest {
+            val one = FakeSpool()
+            val two = FakeSpool()
+            val urls = listOf("ws://one.test/spool/v1", "ws://two.test/spool/v1")
+            val marks = MemoryMarks()
+            // The second relay is slow to answer the scope's SUB, so its round cannot push yet.
+            two.holdSubscriptions(scopeHex(alice, bob))
+            val sender = member(one, alice, bob, dialer = Relays(mapOf(urls[0] to one, urls[1] to two)), urls = urls, resealMarks = marks)
+            sender.sync.start(backgroundScope)
+            pump()
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            assertEquals("marked as it is held", setOf(fid("dm1")), marks.ids.toSet())
+            pump()
+            assertEquals(1, one.pushedTo(scopeHex(alice, bob)).size)
+            assertEquals("one relay of two took it: the mark stays", setOf(fid("dm1")), marks.ids.toSet())
+
+            two.releaseSubscriptions(scopeHex(alice, bob))
+            pump()
+            assertEquals(1, two.pushedTo(scopeHex(alice, bob)).size)
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal's restart mark goes when its DM is acked or its TTL ends, pushed or not`() =
+        runTest {
+            val spool = FakeSpool()
+            val marks = MemoryMarks()
+            var wall = 10 * dayMs
+            val acked = mutableSetOf<String>()
+            val scope = scopeHex(alice, bob)
+            // The relay is slow to answer the scope's SUB, so nothing is pushed before the ack and the TTL land.
+            spool.holdSubscriptions(scope)
+            val sender =
+                member(spool, alice, bob, clock = { wall }, ackedAmong = { _, ids -> ids intersect acked }, resealMarks = marks)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(
+                bob,
+                listOf(
+                    Resealed(resealOf(dmFrame(fid("acked"), alice, bob, sentAt = wall)), scope),
+                    Resealed(resealOf(dmFrame(fid("lapsing"), alice, bob, sentAt = wall - ScopeRegistry.DEFAULT_TTL_MS + 1)), scope),
+                ),
+            )
+            assertEquals(setOf(fid("acked"), fid("lapsing")), marks.ids.toSet())
+            acked += fid("acked")
+            wall += 1
+            spool.releaseSubscriptions(scope)
+            pump()
+            assertEquals("neither was pushed", emptyList<String>(), spool.pushedTo(scope))
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            assertEquals(0, sender.sync.heldReseals())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `nothing is held or marked while no relay is configured, or for a re-seal whose root exports no scope`() =
+        runTest {
+            // B1, revision 8: with no relay configured no round would push or drop the entry, so its mark would never clear
+            // and every start would re-seal it again. A mark left from before goes.
+            val spool = FakeSpool()
+            val marks = MemoryMarks().apply { ids += fid("dm1") }
+            var relays = emptyList<String>()
+            val sender = member(spool, alice, bob, liveUrls = { relays }, resealMarks = marks)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm1"), alice, bob)), scopeHex(alice, bob))))
+            assertEquals(0, sender.sync.heldReseals())
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+
+            relays = listOf(url)
+            sender.sync.onScopeTableChanged()
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm2"), alice, bob)), null)))
+            assertEquals("no scope to ride", 0, sender.sync.heldReseals())
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a held re-seal the spool already lists is taken there, and its mark clears`() =
+        runTest {
+            // B3: another pusher put the same bytes in first, so this phone never pushes them and its own push never marks
+            // them taken; the listing, or digests that already agree, must.
+            val spool = FakeSpool()
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val first = member(spool, alice, bob, custody = FakeCustody().apply { store(reseal, ForwardStore.ORIGIN_SELF, now) })
+            first.sync.start(backgroundScope)
+            pump()
+            val dm = dmScope(alice, bob)
+            assertEquals(listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+            first.sync.stop()
+
+            val marks = MemoryMarks()
+            val sender = member(spool, alice, bob, resealMarks = marks)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, dm.idHex)))
+            pump()
+            assertEquals("never pushed again", 1, spool.pushedTo(dm.idHex).size)
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            assertTrue(sender.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal the router dedups is held back even when custody holds no copy of the id`() =
+        runTest {
+            // B2: the original came only as a LoRa compact copy, or custody evicted it: no row under the id at all.
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            var deduping = true
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    admitted = { env -> !deduping.also { if (!it) rows += env.id } },
+                    // Matched on sender and id, as the pipeline's record is: the call site must hand the copy's sender.
+                    openedHere = { sender, id -> sender == alice && id in rows },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals(1L, receiver.metrics.spool().spoolResealHeldBack)
+            deduping = false
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals(listOf(fid("dm1")), rows.toList())
+            assertTrue(receiver.scopeStatus(scopeHex(alice, bob)).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    // A copy the router's seen-copy queue refused (the session-set contract §4, "every route reaches the test").
+
+    @Test
+    fun `an untested copy met while the held-back set is full is accounted and counted`() =
+        runTest {
+            // Room at the spool for every copy, so none is evicted there and pruned from the set: the counts are exact.
+            val spool = FakeSpool(maxFrames = 1_000)
+            var wall = now
+            val count = 600
+            val copies = (0 until count).map { resealOf(dmFrame(fid("u$it"), alice, bob, body = byteArrayOf(1))) }
+            val flooder =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { wall },
+                    custody = FakeCustody().apply { copies.forEach { store(it, ForwardStore.ORIGIN_SELF, now) } },
+                )
+            // Every copy a held DM's, refused by a full queue: held back until the set is full, then accounted.
+            val receiver = member(spool, bob, alice, clock = { wall }, admitted = { false }, untested = { true })
+            receiver.sync.start(backgroundScope)
+            pump()
+            flooder.sync.start(backgroundScope)
+            pump(20)
+            tick { wall += ScopeSync.TICK_INTERVAL_MS }
+
+            val stats = receiver.metrics.spool()
+            assertEquals("held up to the set's bound", HELD_BACK_SET_MAX.toLong(), stats.spoolResealHeldBack)
+            assertEquals("every copy past the set met it full", (count - HELD_BACK_SET_MAX).toLong(), stats.spoolHeldBackFull)
+            assertTrue("every copy past the set accounted: ${stats.spoolAccounted}", stats.spoolAccounted >= stats.spoolHeldBackFull)
+            flooder.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `an untested copy is not pulled again while the queue stays full, then once after it drains, and tested`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            var full = true
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    admitted = { env -> !full.also { if (!it) rows += env.id } },
+                    untested = { full },
+                    seenCopyRoom = { if (full) 0 else Int.MAX_VALUE },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("held once", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            val pulledOnce = spool.pulled.size
+            // Past the dedup window, the queue still full: not pulled again at all (released by the drain, not a schedule).
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("no re-pull while the queue is full", pulledOnce, spool.pulled.size)
+            assertEquals("not accounted while untested", 0L, receiver.metrics.spool().spoolAccounted)
+            assertTrue("never admitted yet", rows.isEmpty())
+            // The queue drains: one pull, admitted, tested.
+            full = false
+            repeat(4) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("one pull after the drain", pulledOnce + 1, spool.pulled.size)
+            assertEquals("admitted once the queue had room", listOf(fid("dm1")), rows.toList())
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `an untested exact copy of a held dm is held back, not remembered as custodied`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            // By the time the copy settles, the receiver's custody holds these very bytes (they landed between its listing
+            // and its pull, as a radio copy can): the relay's copy is byte-identical to custody's row.
+            val custody = FakeCustody()
+            var full = true
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    custody = custody,
+                    admitted = { env -> !full.also { if (!it) rows += env.id } },
+                    untested = { custody.store(reseal, ForwardStore.ORIGIN_RELAY, now).let { full } },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("held back for its test", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            // Past its wait it is pulled again although custody folds its bytes, and tested then.
+            val pulledOnce = spool.pulled.size
+            full = false
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("pulled again past its wait", pulledOnce + 1, spool.pulled.size)
+            assertEquals("tested then", listOf(fid("dm1")), rows.toList())
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a drain releases no more untested copies in a round than the queue has room for`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseals = (1..3).map { resealOf(dmFrame(fid("dm$it"), alice, bob)) }
+            val sender = member(spool, alice, bob, clock = { wall })
+            var room = 0
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    admitted = { false },
+                    untested = { true },
+                    seenCopyRoom = { room },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, reseals.map { Resealed(it, scopeHex(alice, bob)) })
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("all three held", 3L, receiver.metrics.spool().spoolResealHeldBack)
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            val pulledHeld = spool.pulled.size
+            // Room for one: one round releases one copy, not three.
+            room = 1
+            tick { wall += ScopeSync.TICK_INTERVAL_MS }
+            assertEquals("one re-pull for room for one", pulledHeld + 1, spool.pulled.size)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `an untested copy met untested again at its retry is held again in its entry, waits for room again, then is tested`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            var full = true
+            var room = 0
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    admitted = { env -> !full.also { if (!it) rows += env.id } },
+                    untested = { full },
+                    seenCopyRoom = { room },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("held once", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            val pulledOnce = spool.pulled.size
+            // The queue drains for a moment and refills: the drained retry comes back untested again.
+            room = 1
+            tick { wall += ScopeSync.TICK_INTERVAL_MS }
+            room = 0
+            assertEquals("pulled again on the drain", pulledOnce + 1, spool.pulled.size)
+            val again = receiver.metrics.spool()
+            assertEquals("held again", 2L, again.spoolResealHeldBack)
+            assertEquals("never accounted untested", 0L, again.spoolAccounted)
+            assertEquals("in its own entry: the set never met full", 0L, again.spoolHeldBackFull)
+            assertTrue("never admitted yet", rows.isEmpty())
+            // Past its new wait, the queue full again: it waits for room once more.
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("no re-pull while the queue is full again", pulledOnce + 1, spool.pulled.size)
+            // Room returns: one pull, admitted, tested.
+            full = false
+            room = Int.MAX_VALUE
+            repeat(4) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("one pull once room returns", pulledOnce + 2, spool.pulled.size)
+            assertEquals("admitted then", listOf(fid("dm1")), rows.toList())
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a c-9-6-5 hold met untested at its retry is held again and waits for the queue's room like any untested hold`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            var full = false
+            var room = 0
+            var admit = false
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    // Not admitted and not untested at first: C-9.6-5's hold (no row opened here), not the queue's.
+                    admitted = { env -> admit.also { if (it) rows += env.id } },
+                    untested = { full },
+                    seenCopyRoom = { room },
+                    openedHere = { _, _ -> false },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("held for C-9.6-5", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            val pulledOnce = spool.pulled.size
+            // Its one retry falls due (no room needed: it isn't untested) and meets a full queue.
+            full = true
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("its retry pulled", pulledOnce + 1, spool.pulled.size)
+            val again = receiver.metrics.spool()
+            assertEquals("held again", 2L, again.spoolResealHeldBack)
+            assertEquals("never accounted untested", 0L, again.spoolAccounted)
+            // Now an untested hold: past its new wait, with no room, it isn't pulled.
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("no re-pull while the queue is full", pulledOnce + 1, spool.pulled.size)
+            full = false
+            admit = true
+            room = Int.MAX_VALUE
+            repeat(4) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("one pull once room returns", pulledOnce + 2, spool.pulled.size)
+            assertEquals("admitted then", listOf(fid("dm1")), rows.toList())
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a held exact copy whose retry is handed on but not admitted leaves the set and lists no more`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            val custody = FakeCustody()
+            var untested = true
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    custody = custody,
+                    admitted = { false },
+                    // Untested at first (held), then handed on and not admitted (a reopen guard, a refusal, the id re-marked).
+                    untested = { custody.store(reseal, ForwardStore.ORIGIN_RELAY, now).let { untested } },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("held back for its test", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            untested = false
+            val pulledOnce = spool.pulled.size
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("pulled again once past its wait", pulledOnce + 1, spool.pulled.size)
+            // Settled then, not held again: its entry is gone, so equal digests list no more and nothing is pulled again, even
+            // on a new connection (which forgets what this one accepted).
+            val lists = spool.listsFor(scopeHex(alice, bob))
+            val pulls = spool.pulled.size
+            spool.dropSockets()
+            repeat(12) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals("no listing per round once settled", lists, spool.listsFor(scopeHex(alice, bob)))
+            assertEquals("no further pulls", pulls, spool.pulled.size)
+            assertEquals("never held again", 1L, receiver.metrics.spool().spoolResealHeldBack)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `an untested copy the sealed-again test would not take is accounted, not held`() =
+        runTest {
+            val spool = FakeSpool()
+            val wall = now
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, clock = { wall })
+            // A ctl DM, a peer outside the set, or an id no row holds: the test would not take it.
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    clock = { wall },
+                    admitted = { false },
+                    untested = { true },
+                    sealedAgainCandidate = { false },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals("not held", 0L, receiver.metrics.spool().spoolResealHeldBack)
+            assertTrue("accounted: ${receiver.metrics.spool()}", receiver.metrics.spool().spoolAccounted > 0)
+            assertTrue(receiver.scopeStatus(scopeHex(alice, bob)).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a contact that floods the held-back set gets each copy pulled at most twice and every listed one accounted`() =
+        runTest {
+            // S1: the set evicts nothing. Past its 512 a copy is accounted at once, and every held one is retried once.
+            val spool = FakeSpool()
+            var wall = now
+            val count = 600
+            val copies = (0 until count).map { resealOf(dmFrame(fid("o$it"), alice, bob, body = byteArrayOf(1))) }
+            val flooder =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { wall },
+                    custody = FakeCustody().apply { copies.forEach { store(it, ForwardStore.ORIGIN_SELF, now) } },
+                )
+            // No copy of any id in custody (B2's shape), so the receiver pushes nothing of its own into the scope.
+            val receiver = member(spool, bob, alice, clock = { wall }, admitted = { false }, openedHere = { _, _ -> false })
+            receiver.sync.start(backgroundScope)
+            pump()
+            flooder.sync.start(backgroundScope)
+            pump(20)
+            repeat(14) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+
+            val scope = scopeHex(alice, bob)
+            val stats = receiver.metrics.spool()
+            assertTrue("the set filled: ${stats.spoolHeldBackFull}", stats.spoolHeldBackFull > 0)
+            assertTrue(
+                "no blob pulled more than twice",
+                spool.pulled
+                    .groupingBy { it }
+                    .eachCount()
+                    .values
+                    .all { it <= 2 },
+            )
+            val status = receiver.scopeStatus(scope)
+            assertTrue("every listed copy is accounted: ${status.localCount} vs ${status.spoolCount}", status.converged)
+            flooder.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a held re-seal whose row is deleted leaves the hold and its mark within a round, and reaches no relay that lacked it`() =
+        runTest {
+            // Revision 7: a DM the person deleted is never pushed. Relay two never answered the SUB, so it never took it.
+            val one = FakeSpool()
+            val two = FakeSpool()
+            val urls = listOf("ws://one.test/spool/v1", "ws://two.test/spool/v1")
+            val scope = scopeHex(alice, bob)
+            two.holdSubscriptions(scope)
+            val marks = MemoryMarks()
+            val rows = mutableSetOf(fid("dm1"))
+            val sender =
+                member(
+                    one,
+                    alice,
+                    bob,
+                    dialer = Relays(mapOf(urls[0] to one, urls[1] to two)),
+                    urls = urls,
+                    existingAmong = { _, ids -> ids intersect rows },
+                    resealMarks = marks,
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm1"), alice, bob)), scope)))
+            pump()
+            assertEquals(1, one.pushedTo(scope).size)
+            assertEquals(setOf(fid("dm1")), marks.ids.toSet())
+
+            rows.clear()
+            tick()
+            assertEquals(0, sender.sync.heldReseals())
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            two.releaseSubscriptions(scope)
+            pump()
+            assertEquals("never pushed where it was not", emptyList<String>(), two.pushedTo(scope))
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a failed row read keeps the held re-seal and pushes nothing for that peer that round`() =
+        runTest {
+            val spool = FakeSpool()
+            var failing = true
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    existingAmong = { _, ids -> if (failing) error("the database is locked") else ids },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            val scope = scopeHex(alice, bob)
+            sender.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm1"), alice, bob)), scope)))
+            pump()
+            tick()
+            assertEquals("kept: a failed read is no missing row", 1, sender.sync.heldReseals())
+            assertEquals("and not pushed on a guess", emptyList<String>(), spool.pushedTo(scope))
+
+            failing = false
+            tick()
+            assertEquals(1, spool.pushedTo(scope).size)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal made while a relay is configured but not connected is held, and pushed once it connects`() =
+        runTest {
+            // Revision 8: the hold reads the configured relays, not the running workers.
+            val spool = FakeSpool()
+            var up = false
+            val dialer =
+                object : SpoolDialer {
+                    override suspend fun dial(url: String): SpoolSocket? = if (up) spool.dial(url) else null
+                }
+            val marks = MemoryMarks()
+            val sender = member(spool, alice, bob, dialer = dialer, resealMarks = marks)
+            sender.sync.start(backgroundScope)
+            pump()
+            val scope = scopeHex(alice, bob)
+            sender.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm1"), alice, bob)), scope)))
+            assertEquals(1, sender.sync.heldReseals())
+            assertEquals(setOf(fid("dm1")), marks.ids.toSet())
+
+            up = true
+            sender.sync.onRouteChanged()
+            pump()
+            assertEquals(1, spool.pushedTo(scope).size)
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a start re-seal is recorded only once held, and a later re-seal of the same id is owed its own`() =
+        runTest {
+            // N-blobs: (a) a reset re-seals X again in the process whose start re-sealed it; (b) a start pass cut short before
+            // its re-seal was held. Either way the next start must re-seal X, not clear its mark.
+            val spool = FakeSpool()
+            val scope = scopeHex(alice, bob)
+            spool.holdSubscriptions(scope) // the relay never takes the push
+            val marks = MemoryMarks().apply { ids += fid("x") }
+
+            // (b): the start pass hands X out and the process dies before it is re-sealed.
+            val cut = member(spool, alice, bob, resealMarks = marks)
+            cut.sync.start(backgroundScope)
+            pump()
+            assertEquals(setOf(fid("x")), cut.sync.takeStartReseals())
+            assertEquals("nothing recorded before the hold", emptySet<String>(), marks.restartedIds.toSet())
+            cut.sync.stop()
+
+            // (a): the next start re-seals X, then a reset re-seals it again in the same process.
+            val next = member(spool, alice, bob, resealMarks = marks)
+            next.sync.start(backgroundScope)
+            pump()
+            assertEquals("not cleared: never re-sealed", setOf(fid("x")), next.sync.takeStartReseals())
+            next.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("x"), alice, bob), byteArrayOf(1)), scope)))
+            assertEquals(setOf(fid("x")), marks.restartedIds.toSet())
+            next.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("x"), alice, bob), byteArrayOf(2)), scope)))
+            assertEquals("the reset's re-seal is owed its own start re-seal", emptySet<String>(), marks.restartedIds.toSet())
+            next.sync.stop()
+
+            val third = member(spool, alice, bob, resealMarks = marks)
+            third.sync.start(backgroundScope)
+            pump()
+            assertEquals(setOf(fid("x")), third.sync.takeStartReseals())
+            third.sync.stop()
+        }
+
+    @Test
+    fun `the same signed bytes under another signature are accounted, and the scope converges`() =
+        runTest {
+            // Revision 8: a signature names one signing, and the blob seals it, so equal signed bytes alone are not this blob.
+            val spool = FakeSpool()
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val resigned = CarriedFrame(original.envelope, ByteArray(ScopeCrypto.SIG_BYTES) { 42 }, original.signed)
+            val sender = member(spool, alice, bob, custody = FakeCustody().apply { store(resigned, ForwardStore.ORIGIN_SELF, now) })
+            val receiver = member(spool, bob, alice, custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_RELAY, now) })
+            sender.sync.start(backgroundScope)
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            repeat(2) { tick() }
+
+            val scope = scopeHex(alice, bob)
+            assertTrue("accounted, not taken as custodied", receiver.metrics.spool().spoolAccounted >= 1)
+            assertTrue(receiver.scopeStatus(scope).converged)
+            assertTrue(sender.scopeStatus(scope).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `aCopyUnderAnIdCustodyHoldsFromAnotherSenderIsAccounted`() =
+        runTest {
+            // Revision 9: held back only for the sender custody already holds under the id.
+            val spool = FakeSpool()
+            val copy = resealOf(dmFrame(fid("x"), alice, bob))
+            val sender = member(spool, alice, bob, custody = FakeCustody().apply { store(copy, ForwardStore.ORIGIN_SELF, now) })
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    custody = FakeCustody().apply { store(dmFrame(fid("x"), carol, bob), ForwardStore.ORIGIN_RELAY, now) },
+                    admitted = { false },
+                    openedHere = { _, _ -> false },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+            assertEquals(0L, receiver.metrics.spool().spoolResealHeldBack)
+            assertEquals(1L, receiver.metrics.spool().spoolAccounted)
+            assertTrue(receiver.scopeStatus(scopeHex(alice, bob)).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a start-pass id the caller skipped leaves the pass, so a later re-seal of it is its own`() =
+        runTest {
+            val spool = FakeSpool()
+            val scope = scopeHex(alice, bob)
+            spool.holdSubscriptions(scope) // the relay never takes the push
+            val marks = MemoryMarks().apply { ids += fid("x") }
+            val first = member(spool, alice, bob, resealMarks = marks)
+            first.sync.start(backgroundScope)
+            pump()
+            assertEquals(setOf(fid("x")), first.sync.takeStartReseals())
+            // The caller could not re-seal X (no key, or its row went stale) and ends the pass.
+            first.sync.endStartPass()
+            assertEquals("its mark goes with it", emptySet<String>(), marks.ids.toSet())
+            first.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("x"), alice, bob)), scope)))
+            assertEquals("a later re-seal is its own, not the start's", emptySet<String>(), marks.restartedIds.toSet())
+            assertEquals(setOf(fid("x")), marks.ids.toSet())
+            first.sync.stop()
+
+            val next = member(spool, alice, bob, resealMarks = marks)
+            next.sync.start(backgroundScope)
+            pump()
+            assertEquals("the next start re-seals it", setOf(fid("x")), next.sync.takeStartReseals())
+            next.sync.stop()
+        }
+
+    @Test
+    fun `a mark is re-sealed at most once at start, ever, beside a relay that never takes the push`() =
+        runTest {
+            // B1/S3: relay two never answers the scope's SUB, so it never takes the re-seal and the mark never clears by
+            // push. Three restarts, each re-sealing what its start pass hands over (MeshManager.resealMarkedAtStart).
+            val one = FakeSpool()
+            val two = FakeSpool()
+            val urls = listOf("ws://one.test/spool/v1", "ws://two.test/spool/v1")
+            val relays = Relays(mapOf(urls[0] to one, urls[1] to two))
+            val scope = scopeHex(alice, bob)
+            two.holdSubscriptions(scope)
+            val marks = MemoryMarks()
+            val first = member(one, alice, bob, dialer = relays, urls = urls, resealMarks = marks)
+            first.sync.start(backgroundScope)
+            pump()
+            first.sync.onReseal(bob, listOf(Resealed(resealOf(dmFrame(fid("dm1"), alice, bob)), scope)))
+            pump()
+            first.sync.stop()
+            assertEquals(setOf(fid("dm1")), marks.ids.toSet())
+
+            var startReseals = 0
+            repeat(3) { restart ->
+                val next = member(one, alice, bob, dialer = relays, urls = urls, resealMarks = marks)
+                next.sync.start(backgroundScope)
+                pump()
+                val due = next.sync.takeStartReseals()
+                assertEquals("a pause and resume is no start", emptySet<String>(), next.sync.takeStartReseals())
+                startReseals += due.size
+                due.forEach { id ->
+                    next.sync.onReseal(
+                        bob,
+                        listOf(Resealed(resealOf(dmFrame(id, alice, bob), byteArrayOf((restart + 10).toByte())), scope)),
+                    )
+                }
+                pump()
+                next.sync.stop()
+            }
+            assertEquals("one start re-seal for the mark, not one per start", 1, startReseals)
+            assertEquals(emptySet<String>(), marks.ids.toSet())
+        }
+
+    @Test
+    fun `a held re-seal with its custody original's id seals to its own blob and is pushed beside it`() =
+        runTest {
+            // Required finding 1: the seal cache keyed by (scope, id) handed the re-seal its original's blob, so `held`
+            // kept one of the two and the re-seal never left.
+            val spool = FakeSpool()
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val reseal = resealOf(original)
+            val custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_SELF, now) }
+            val sender = member(spool, alice, bob, custody = custody)
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+
+            val dm = dmScope(alice, bob)
+            assertTrue("two blobs for one id", blobOf(dm, original) != blobOf(dm, reseal))
+            assertEquals(setOf(blobOf(dm, original), blobOf(dm, reseal)), spool.pushedTo(dm.idHex).toSet())
+            assertEquals(2, spool.pushedTo(dm.idHex).size)
+            val status = sender.scopeStatus(dm.idHex)
+            assertTrue("custody's original and the held re-seal fold to the spool's digest", status.converged)
+            assertEquals(2, status.localCount)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal and custody's copy of the same bytes fold as one blob, never XORed out`() =
+        runTest {
+            // Custody evicted the original and stored the re-seal's own flood once the id was free: the hold and custody
+            // carry the same bytes, which must fold once, or the XOR fold would cancel the pair.
+            val spool = FakeSpool()
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            val sender = member(spool, alice, bob, custody = FakeCustody().apply { store(reseal, ForwardStore.ORIGIN_SELF, now) })
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+
+            val dm = dmScope(alice, bob)
+            assertEquals(listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+            val status = sender.scopeStatus(dm.idHex)
+            assertTrue(status.converged)
+            assertEquals(1, status.localCount)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal rides the scope of the root it was sealed under, once the table derives it, and leaves when the root moves on`() =
+        runTest {
+            // The re-seal lands right after the commit that moved the root, before the table re-derives: it must not ride
+            // the old live scope, where it cannot open, and must reach the new one once the table catches up.
+            val spool = FakeSpool()
+            val newRoot = ByteArray(32) { (it + 70).toByte() }
+            val thirdRoot = ByteArray(32) { (it + 130).toByte() }
+            var root = pairwiseRoot
+            var current: String? = hex(ScopeCrypto.dmScopeId(newRoot, alice, bob))
+            val sender = member(spool, alice, bob, roots = { listOf(ScopeRoots(bob, root)) }, dmScopeOf = { current })
+            sender.sync.start(backgroundScope)
+            pump()
+            val old = dmScope(alice, bob)
+            val new = dmScope(alice, bob, newRoot)
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, new.idHex)))
+            pump()
+            assertEquals("not into the table's stale live scope", emptyList<String>(), spool.pushedTo(old.idHex))
+            assertTrue(sender.scopeStatus(old.idHex).converged)
+
+            root = newRoot
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertEquals(listOf(blobOf(new, reseal)), spool.pushedTo(new.idHex))
+
+            // The session moves on again: the stale re-seal leaves the hold and goes into no newer scope.
+            current = hex(ScopeCrypto.dmScopeId(thirdRoot, alice, bob))
+            root = thirdRoot
+            sender.sync.onScopeTableChanged()
+            pump()
+            tick()
+            assertEquals(0, sender.sync.heldReseals())
+            val third = dmScope(alice, bob, thirdRoot)
+            assertEquals(emptyList<String>(), spool.pushedTo(third.idHex))
+            assertTrue(sender.scopeStatus(third.idHex).converged)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal held before the relays answer is pushed at the first round after, at every relay`() =
+        runTest {
+            val one = FakeSpool()
+            val two = FakeSpool()
+            val urls = listOf("ws://one.test/spool/v1", "ws://two.test/spool/v1")
+            val scope = scopeHex(alice, bob)
+            one.holdSubscriptions(scope)
+            two.holdSubscriptions(scope)
+            val sender = member(one, alice, bob, dialer = Relays(mapOf(urls[0] to one, urls[1] to two)), urls = urls)
+            sender.sync.start(backgroundScope)
+            pump()
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scope)))
+            pump()
+            assertEquals(1, sender.sync.heldReseals())
+            assertEquals(emptyList<String>(), one.pushedTo(scope))
+            one.releaseSubscriptions(scope)
+            two.releaseSubscriptions(scope)
+            pump()
+
+            val dm = dmScope(alice, bob)
+            assertEquals(listOf(blobOf(dm, reseal)), one.pushedTo(dm.idHex))
+            assertEquals(listOf(blobOf(dm, reseal)), two.pushedTo(dm.idHex))
+            assertTrue(sender.sync.status().all { status -> status.scopes.single { it.scopeHex == dm.idHex }.converged })
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a held re-seal rides its peer's live DM scope alone, never a retiring one, a pair scope or another peer's`() =
+        runTest {
+            val spool = FakeSpool()
+            val oldRoot = ByteArray(32) { (it + 90).toByte() }
+            val pairSecret = ByteArray(32) { (it + 110).toByte() }
+            val carolRoot = ByteArray(32) { (it + 50).toByte() }
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = {
+                        listOf(
+                            ScopeRoots(bob, pairwiseRoot, prevPairwiseRoot = oldRoot, prevRootExpiresAt = now + dayMs),
+                            ScopeRoots(carol, carolRoot),
+                        )
+                    },
+                    pairs = { listOf(PairScopeRoots(bob, pairSecret)) },
+                )
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+
+            val live = dmScope(alice, bob)
+            val retiring = dmScope(alice, bob, oldRoot)
+            val pair =
+                Scope(
+                    ScopeCrypto.pairScopeId(pairSecret, alice, bob),
+                    ScopeCrypto.pairSealKeys(pairSecret, alice, bob),
+                    ScopeRegistry.DEFAULT_BOUNDS,
+                    peerId = bob,
+                    pair = true,
+                )
+            val carols = dmScope(alice, carol, carolRoot)
+            assertEquals(listOf(blobOf(live, reseal)), spool.pushedTo(live.idHex))
+            for (other in listOf(retiring, pair, carols)) {
+                assertTrue("${other.idHex} was subscribed", other.idHex in spool.subscribedScopes)
+                assertEquals(emptyList<String>(), spool.pushedTo(other.idHex))
+                assertTrue("and its fold never counts the re-seal", sender.scopeStatus(other.idHex).converged)
+            }
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal past its sentAt plus the scope's TTL is never held, folded or pushed`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = 10 * dayMs
+            val scope = scopeHex(alice, bob)
+            spool.holdSubscriptions(scope)
+            val sender = member(spool, alice, bob, clock = { wall })
+            sender.sync.start(backgroundScope)
+            pump()
+            // Dead on arrival (C-9.2-1): refused at the hand-off.
+            val dead = resealOf(dmFrame(fid("dm1"), alice, bob, sentAt = wall - ScopeRegistry.DEFAULT_TTL_MS))
+            sender.sync.onReseal(bob, listOf(Resealed(dead, scope)))
+            assertEquals(0, sender.sync.heldReseals())
+            // Live when held, dead by the first round that can push.
+            val lapsing = resealOf(dmFrame(fid("dm2"), alice, bob, sentAt = wall - ScopeRegistry.DEFAULT_TTL_MS + 1))
+            sender.sync.onReseal(bob, listOf(Resealed(lapsing, scope)))
+            assertEquals(1, sender.sync.heldReseals())
+            wall += 1
+            spool.releaseSubscriptions(scope)
+            pump()
+
+            val dm = dmScope(alice, bob)
+            assertEquals(emptyList<String>(), spool.pushedTo(dm.idHex))
+            assertEquals(0, sender.sync.heldReseals())
+            assertTrue(sender.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a newer re-seal replaces the older, whose spool copy folds as accounted and is never pulled back`() =
+        runTest {
+            val spool = FakeSpool()
+            val sender = member(spool, alice, bob)
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val first = resealOf(original, byteArrayOf(4))
+            val second = resealOf(original, byteArrayOf(5))
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(first, scopeHex(alice, bob))))
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(second, scopeHex(alice, bob))))
+            pump()
+            repeat(2) { tick() }
+
+            val dm = dmScope(alice, bob)
+            assertEquals(1, sender.sync.heldReseals())
+            assertEquals(listOf(blobOf(dm, first), blobOf(dm, second)), spool.pushedTo(dm.idHex))
+            assertEquals(setOf(blobOf(dm, first), blobOf(dm, second)), spool.liveIds(dm.idHex))
+            assertTrue("never asked for", spool.pulled.isEmpty())
+            assertTrue(sender.delivered.isEmpty())
+            val status = sender.scopeStatus(dm.idHex)
+            assertTrue(status.converged)
+            assertEquals(2, status.localCount)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal that expires from the hold leaves the digest equal, with no re-push and no pull`() =
+        runTest {
+            val spool = FakeSpool()
+            var wall = 10 * dayMs
+            val sender = member(spool, alice, bob, clock = { wall })
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob, sentAt = wall))
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            val dm = dmScope(alice, bob)
+            assertEquals(listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+
+            // Past its sentAt + 48 h; this spool keeps the copy (its own retention runs from its receipt).
+            tick { wall += ScopeRegistry.DEFAULT_TTL_MS }
+            tick()
+            assertEquals(0, sender.sync.heldReseals())
+            assertEquals("pushed once", listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+            assertTrue(spool.pulled.isEmpty())
+            assertTrue("the accounted copy folds in its place", sender.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `an ack ends the hold, so a copy the spool evicts is never pushed again`() =
+        runTest {
+            val spool = FakeSpool()
+            val acked = mutableSetOf<String>()
+            val sender = member(spool, alice, bob, ackedAmong = { _, ids -> ids intersect acked })
+            val reseal = resealOf(dmFrame(fid("dm1"), alice, bob))
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            val dm = dmScope(alice, bob)
+            assertEquals(listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+
+            acked += fid("dm1") // Bob's sealed receipt ticked the row
+            tick()
+            assertEquals(0, sender.sync.heldReseals())
+            spool.expire(dm.idHex, blobOf(dm, reseal))
+            pump()
+            tick()
+            assertEquals("not pushed again", listOf(blobOf(dm, reseal)), spool.pushedTo(dm.idHex))
+            assertTrue(sender.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a pulled re-seal whose original custody holds is accounted, its original custodied, and both sides converge`() =
+        runTest {
+            // Required finding 3: custody keeps the original's bytes under the id,
+            // so the re-seal's blob is one it never folds. Remembered as custodied,
+            // it would sit unfolded until custody aged the original out a day later.
+            val spool = FakeSpool()
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val reseal = resealOf(original)
+            val sender = member(spool, alice, bob, custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_SELF, now) })
+            val receiver = member(spool, bob, alice, custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_RELAY, now) })
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            receiver.sync.start(backgroundScope)
+            pump()
+
+            val dm = dmScope(alice, bob)
+            assertEquals("the re-seal was pulled and handed to the router", listOf(fid("dm1")), receiver.delivered.map { it.id })
+            assertArrayEquals(reseal.signed, receiver.wires.single().signed)
+            assertEquals("the re-seal accounted; the original, whose bytes custody holds, not", 1L, receiver.metrics.spool().spoolAccounted)
+            val status = receiver.scopeStatus(dm.idHex)
+            assertTrue("the next round's anchor equals the local fold", status.converged)
+            assertEquals(2, status.localCount)
+            assertTrue(sender.scopeStatus(dm.idHex).converged)
+            // A further round lists nothing and pulls nothing.
+            val pulls = spool.pulled.size
+            tick()
+            assertEquals(pulls, spool.pulled.size)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal the router dedups, with no message row, is pulled again once the window ends, and then accounted`() =
+        runTest {
+            // C-9.6-5: the original was refused without a reopen (a downgrade the gates settled), so the router drops the
+            // re-seal's id for its window. Settled or accounted now, the re-seal would never open.
+            val spool = FakeSpool()
+            var wall = now
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val reseal = resealOf(original)
+            val sender = member(spool, alice, bob, clock = { wall })
+            var deduping = true
+            val rows = mutableSetOf<String>()
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_RELAY, now) },
+                    clock = { wall },
+                    admitted = { env -> !deduping.also { if (!it) rows += env.id } },
+                    openedHere = { _, id -> id in rows },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            pump()
+            // Joins after the push, so its first copy is a pull, as a backlog's is.
+            receiver.sync.start(backgroundScope)
+            pump()
+            val dm = dmScope(alice, bob)
+            val blob = blobOf(dm, reseal)
+            assertEquals(1, spool.pulled.count { it == blob })
+            assertEquals(1L, receiver.metrics.spool().spoolResealHeldBack)
+            assertEquals("held back, not accounted", 0L, receiver.metrics.spool().spoolAccounted)
+
+            // Inside the window: listed, never pulled again.
+            repeat(5) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals(1, spool.pulled.count { it == blob })
+
+            // Past the window and a round: the router's dedup has lapsed, and the copy opens.
+            deduping = false
+            repeat(8) { tick { wall += ScopeSync.TICK_INTERVAL_MS } }
+            assertEquals(2, spool.pulled.count { it == blob })
+            assertEquals(listOf(fid("dm1")), rows.toList())
+            assertEquals(1L, receiver.metrics.spool().spoolAccounted)
+            assertTrue(receiver.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal the router dedups while a row already answers its id is accounted at once`() =
+        runTest {
+            // The re-seal reached this phone over a radio first: the row exists, so no hold-back, and the spool copy folds.
+            val spool = FakeSpool()
+            val original = dmFrame(fid("dm1"), alice, bob)
+            val reseal = resealOf(original)
+            val sender = member(spool, alice, bob)
+            val receiver =
+                member(
+                    spool,
+                    bob,
+                    alice,
+                    custody = FakeCustody().apply { store(original, ForwardStore.ORIGIN_RELAY, now) },
+                    admitted = { false },
+                    openedHere = { _, _ -> true },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, scopeHex(alice, bob))))
+            receiver.sync.start(backgroundScope)
+            pump()
+            val dm = dmScope(alice, bob)
+            assertEquals(0L, receiver.metrics.spool().spoolResealHeldBack)
+            assertEquals(1L, receiver.metrics.spool().spoolAccounted)
+            assertTrue(receiver.scopeStatus(dm.idHex).converged)
+            sender.sync.stop()
+            receiver.sync.stop()
+        }
+
     /** A [SpoolUploadLedger] that outlives the [ScopeSync] it was handed to, as the database does a process. */
     private class MemoryUploadLedger : SpoolUploadLedger {
         private val rows = mutableMapOf<String, MutableMap<String, Long>>()
@@ -5687,4 +7575,2559 @@ class ScopeSyncTest {
             synchronized(rows) { rows.keys.removeAll(scopes) }
         }
     }
+
+    // --- The session set over a relay (the session-set contract §11): every session a scope, and the copy count. ---
+
+    /** A held session's export root, by index. */
+    private fun setRoot(i: Int) = ByteArray(32) { (i * 7 + it).toByte() }
+
+    /** [peer]'s set roots for sessions [indices], in add order, the first the unit anchor and the last the second member. */
+    private fun setRoots(
+        peer: String,
+        indices: List<Int>,
+    ) = ScopeRoots(
+        peer,
+        setRoot(indices.first()),
+        sessions =
+            indices.mapIndexed { at, i ->
+                SetSessionRoot(
+                    setRoot(i),
+                    i.toLong(),
+                    unitIndex =
+                        if (at == 0) {
+                            0
+                        } else if (at == indices.lastIndex) {
+                            1
+                        } else {
+                            null
+                        },
+                )
+            },
+    )
+
+    /** The set scope session [i] with [peer] derives, as [self] sees it. */
+    private fun setScope(
+        self: String,
+        peer: String,
+        i: Int,
+    ) = Scope(
+        id = ScopeCrypto.dmScopeId(setRoot(i), self, peer),
+        keys = ScopeCrypto.dmSealKeys(setRoot(i), self, peer),
+        bounds = ScopeRegistry.DEFAULT_BOUNDS,
+        peerId = peer,
+        set = true,
+    )
+
+    /** The set scopes [frame] was pushed into, of sessions [indices]. */
+    private fun FakeSpool.scopesHolding(
+        self: String,
+        peer: String,
+        indices: List<Int>,
+        frame: CarriedFrame,
+    ): List<Int> = indices.filter { i -> setScope(self, peer, i).let { blobOf(it, frame) in pushedTo(it.idHex) } }
+
+    @Test
+    fun `each own frame kind reaches each of three set scopes`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            val dm = dmFrame(fid("dm"), alice, bob)
+            val profile = profileFrame(fid("profile"), alice)
+            val pq = pqKeysFrame(fid("pq"), alice)
+            custody.store(dm, ForwardStore.ORIGIN_SELF, now)
+            custody.store(profile, ForwardStore.ORIGIN_SELF, now)
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    custody = custody,
+                    roots = { listOf(setRoots(bob, listOf(1, 2, 3))) },
+                    ownPqKeys = { pq },
+                    pqCapable = { true },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            for (frame in listOf(dm, profile, pq)) {
+                assertEquals(
+                    "${frame.envelope.type} in every scope",
+                    listOf(1, 2, 3),
+                    spool.scopesHolding(alice, bob, listOf(1, 2, 3), frame),
+                )
+            }
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a frame in two set scopes is pulled once a round, and both scopes converge`() =
+        runTest {
+            val spool = FakeSpool()
+            val theirs = FakeCustody()
+            val frame = dmFrame(fid("from-bob"), bob, alice)
+            theirs.store(frame, ForwardStore.ORIGIN_SELF, now)
+            val bobs = member(spool, bob, alice, custody = theirs, roots = { listOf(setRoots(alice, listOf(1, 2))) })
+            bobs.sync.start(backgroundScope)
+            pump()
+            assertEquals(listOf(1, 2), spool.scopesHolding(bob, alice, listOf(1, 2), frame))
+            bobs.sync.stop()
+
+            val alices = member(spool, alice, bob, roots = { listOf(setRoots(bob, listOf(1, 2))) })
+            alices.sync.start(backgroundScope)
+            pump()
+            assertEquals("delivered once", 1, alices.delivered.count { it.id == frame.envelope.id })
+            assertEquals("pulled from one scope only", 1, spool.pulled.size)
+            listOf(1, 2).forEach { assertTrue("session $it converges", alices.scopeStatus(setScope(alice, bob, it).idHex).converged) }
+            alices.sync.stop()
+        }
+
+    /**
+     * A contact that adds a session every minute for an hour, each new one the unit anchor: our frame reaches at most four
+     * of its scopes on the relay, its own frame we custody one, and each scope still reaches digest equality.
+     */
+    @Test
+    fun `an hour of a session a minute spends four places for our frame and one for the peer's`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            val ours = dmFrame(fid("ours"), alice, bob)
+            val peers = dmFrame(fid("theirs"), bob, alice)
+            custody.store(ours, ForwardStore.ORIGIN_SELF, now)
+            custody.store(peers, ForwardStore.ORIGIN_RELAY, now)
+            var minute = 1
+            // The set holds four sessions at most; the newest is the anchor, and the oldest goes as each is added.
+            val held = { (maxOf(1, minute - 3)..minute).toList().reversed() }
+            val sender = member(spool, alice, bob, custody = custody, roots = { listOf(setRoots(bob, held())) })
+            sender.sync.start(backgroundScope)
+            pump()
+            repeat(59) {
+                minute++
+                sender.sync.onScopeTableChanged()
+                pump(rounds = 60)
+            }
+            val all = (1..60).toList()
+            val ourScopes = spool.scopesHolding(alice, bob, all, ours)
+            val peerScopes = spool.scopesHolding(alice, bob, all, peers)
+            assertEquals("our frame: four places", 4, ourScopes.size)
+            assertEquals("the peer's frame: one place, the anchor at the time", 1, peerScopes.size)
+            assertEquals("no blob pushed twice", spool.pushed.size, spool.pushed.toSet().size)
+            held().forEach { i -> assertTrue("session $i converges", sender.scopeStatus(setScope(alice, bob, i).idHex).converged) }
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `our profile and pqkeys count four places for each peer`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            val profile = profileFrame(fid("profile"), alice)
+            val pq = pqKeysFrame(fid("pq"), alice)
+            custody.store(profile, ForwardStore.ORIGIN_SELF, now)
+            val bobSessions = listOf(1, 2, 3, 4, 5)
+            val carolSessions = listOf(11, 12, 13)
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    custody = custody,
+                    roots = { listOf(setRoots(bob, bobSessions), setRoots(carol, carolSessions)) },
+                    ownPqKeys = { pq },
+                    pqCapable = { true },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            for (frame in listOf(profile, pq)) {
+                assertEquals(4, spool.scopesHolding(alice, bob, bobSessions, frame).size)
+                assertEquals(
+                    "another peer's scopes are counted apart",
+                    carolSessions,
+                    spool.scopesHolding(alice, carol, carolSessions, frame),
+                )
+            }
+            sender.sync.stop()
+        }
+
+    /**
+     * Revision 137 item 1: a restart mark's "everywhere" is every plan scope of the peer at each relay that isn't parked. A set
+     * re-seal taken by one of the peer's two scopes at the relay, its other scope's SUB still unanswered (so it can't push
+     * there yet), keeps its mark through a kill; the mark goes once that scope takes it too.
+     */
+    @Test
+    fun `a set re-seal's mark stays until every scope of the peer at the relay took it`() =
+        runTest {
+            val spool = FakeSpool()
+            val marks = MemoryMarks()
+            val roots = { listOf(setRoots(bob, listOf(1, 2))) }
+            val other = setScope(alice, bob, 2).idHex
+            spool.holdSubscriptions(other)
+            val first = member(spool, alice, bob, roots = roots, heldRootTags = { setOf(1L, 2L) }, resealMarks = marks)
+            first.sync.start(backgroundScope)
+            pump()
+            val reseal = resealOf(dmFrame(fid("dm"), alice, bob))
+            first.sync.onReseal(bob, listOf(Resealed(reseal, setScope(alice, bob, 1).idHex, sessionTag = 1L)))
+            pump()
+            assertEquals("one scope took it", listOf(1), spool.scopesHolding(alice, bob, listOf(1), reseal))
+            assertEquals("the other scope can't take it yet: the mark stays", setOf(fid("dm")), marks.ids.toSet())
+            first.sync.stop()
+
+            // A kill between the scopes: the mark is still there for the next start, whose push the other scope takes.
+            spool.releaseSubscriptions(other)
+            val next = member(spool, alice, bob, roots = roots, heldRootTags = { setOf(1L, 2L) }, resealMarks = marks)
+            assertEquals(setOf(fid("dm")), next.sync.markedReseals())
+            next.sync.start(backgroundScope)
+            pump()
+            next.sync.onReseal(bob, listOf(Resealed(reseal, setScope(alice, bob, 1).idHex, sessionTag = 1L)))
+            pump()
+            assertEquals(listOf(1, 2), spool.scopesHolding(alice, bob, listOf(1, 2), reseal))
+            assertEquals("every scope took it", emptySet<String>(), marks.ids.toSet())
+            next.sync.stop()
+        }
+
+    /** The same mark, with the peer's other scope parked (`quota`): a parked scope is owed nothing, and the mark goes. */
+    @Test
+    fun `a set re-seal's mark goes once the peer's only other scope is parked`() =
+        runTest {
+            val spool = FakeSpool()
+            val marks = MemoryMarks()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { listOf(setRoots(bob, listOf(1, 2))) },
+                    heldRootTags = { setOf(1L, 2L) },
+                    resealMarks = marks,
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            spool.pushQuota += setScope(alice, bob, 2).idHex
+            val reseal = resealOf(dmFrame(fid("dm"), alice, bob))
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, setScope(alice, bob, 1).idHex, sessionTag = 1L)))
+            pump()
+            assertEquals(listOf(1), spool.scopesHolding(alice, bob, listOf(1, 2), reseal))
+            assertEquals("the parked scope is owed nothing", emptySet<String>(), marks.ids.toSet())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a set re-seal rides every scope through a second pass, and leaves with its session`() =
+        runTest {
+            val spool = FakeSpool()
+            var tags: Set<Long> = setOf(1L, 2L, 3L)
+            val sender = member(spool, alice, bob, roots = { listOf(setRoots(bob, listOf(1, 2, 3))) }, heldRootTags = { tags })
+            sender.sync.start(backgroundScope)
+            pump()
+            val dm = dmFrame(fid("dm"), alice, bob)
+            val first = resealOf(dm, byteArrayOf(1))
+            sender.sync.onReseal(bob, listOf(Resealed(first, setScope(alice, bob, 2).idHex, sessionTag = 2L)))
+            pump()
+            assertEquals(listOf(1, 2, 3), spool.scopesHolding(alice, bob, listOf(1, 2, 3), first))
+            // The second pass seals again under session 3: its new bytes replace the first in the hold, into every scope.
+            val second = resealOf(dm, byteArrayOf(2))
+            sender.sync.onReseal(bob, listOf(Resealed(second, setScope(alice, bob, 3).idHex, sessionTag = 3L)))
+            pump()
+            assertEquals(listOf(1, 2, 3), spool.scopesHolding(alice, bob, listOf(1, 2, 3), second))
+            assertEquals(1, sender.sync.heldReseals())
+            // Session 3 leaves the set: its re-seal leaves the hold.
+            tags = setOf(1L, 2L)
+            sender.sync.onCustodyChanged()
+            pump()
+            assertEquals(0, sender.sync.heldReseals())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a re-seal run refunds the pushes a frame spent, and a heard loss opens the new session's scope`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            val dm = dmFrame(fid("dm"), alice, bob)
+            custody.store(dm, ForwardStore.ORIGIN_SELF, now)
+            var sessions = listOf(1, 2, 3, 4)
+            val sender = member(spool, alice, bob, custody = custody, roots = { listOf(setRoots(bob, sessions)) })
+            sender.sync.start(backgroundScope)
+            pump()
+            assertEquals(listOf(1, 2, 3, 4), spool.scopesHolding(alice, bob, listOf(1, 2, 3, 4), dm))
+            // A heard loss: the peer's new session 5 joins, and the run's re-seal is sealed under it.
+            sessions = listOf(1, 2, 3, 4, 5)
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertEquals("no place left for a fifth scope", emptyList<Int>(), spool.scopesHolding(alice, bob, listOf(5), dm))
+            sender.sync.onResealRun(bob, lossSessionTag = 5L)
+            val reseal = resealOf(dm)
+            sender.sync.onReseal(bob, listOf(Resealed(reseal, setScope(alice, bob, 5).idHex, sessionTag = 5L)))
+            pump()
+            assertEquals("the new session's scope takes the original", listOf(5), spool.scopesHolding(alice, bob, listOf(5), dm))
+            assertEquals("and the re-seal", listOf(1, 2, 3, 4, 5), spool.scopesHolding(alice, bob, listOf(1, 2, 3, 4, 5), reseal))
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a set peer subscribes only once accepted`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            custody.store(profileFrame(fid("profile"), alice), ForwardStore.ORIGIN_SELF, now)
+            custody.store(dmFrame(fid("dm"), alice, bob), ForwardStore.ORIGIN_SELF, now)
+            // The ratchet's export lists a set peer only once it is accepted (revision 113); before that, nothing.
+            var accepted = false
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    custody = custody,
+                    roots = { if (accepted) listOf(setRoots(bob, listOf(1, 2))) else emptyList() },
+                    pqCapable = { true },
+                    ownPqKeys = { pqKeysFrame(fid("pq"), alice) },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            assertTrue("no subscription", spool.subAttempts.isEmpty())
+            assertTrue("no push", spool.pushed.isEmpty())
+            accepted = true
+            sender.sync.onScopeTableChanged()
+            pump()
+            listOf(1, 2).forEach { i ->
+                val scope = setScope(alice, bob, i)
+                assertTrue(spool.subAttempts.containsKey(scope.idHex))
+                assertEquals(3, spool.pushedTo(scope.idHex).size)
+                assertTrue(sender.scopeStatus(scope.idHex).converged)
+            }
+            sender.sync.stop()
+        }
+
+    /**
+     * A scope whose digests stay apart for a reason no round can mend (our own frame tombstoned there) lists once a tick, not
+     * back to back, while it also holds aside a frame of the peer's that it accounted.
+     */
+    @Test
+    fun `a set scope that cannot converge lists once a tick, with a frame held aside`() =
+        runTest {
+            val spool = FakeSpool()
+            val theirs = FakeCustody()
+            val bobsDm = dmFrame(fid("from-bob"), bob, alice)
+            theirs.store(bobsDm, ForwardStore.ORIGIN_SELF, now)
+            val bobs = member(spool, bob, alice, custody = theirs, roots = { listOf(setRoots(alice, listOf(1, 2))) })
+            bobs.sync.start(backgroundScope)
+            pump()
+            bobs.sync.stop()
+
+            assertTrue("bob's DM sits in the second scope", 2 in spool.scopesHolding(bob, alice, listOf(1, 2), bobsDm))
+
+            val ours = FakeCustody()
+            val alicesDm = dmFrame(fid("from-alice"), alice, bob)
+            ours.store(alicesDm, ForwardStore.ORIGIN_SELF, now)
+            val alices = member(spool, alice, bob, custody = ours, roots = { listOf(setRoots(bob, listOf(1, 2))) })
+            alices.sync.start(backgroundScope)
+            pump()
+            val second = setScope(alice, bob, 2)
+            assertEquals(listOf(2), spool.scopesHolding(alice, bob, listOf(2), alicesDm))
+            // The spool ages Alice's DM out of the second scope: she still holds it, so that scope's digests never meet.
+            spool.expire(second.idHex, blobOf(second, alicesDm))
+            pump()
+            val lists = spool.listsFor(second.idHex)
+            val pushes = spool.pushedTo(second.idHex).size
+            repeat(10) { pump(rounds = 60) }
+            assertTrue("listed ${spool.listsFor(second.idHex) - lists} times in 10 ticks", spool.listsFor(second.idHex) - lists <= 10)
+            assertTrue(
+                "pushed ${spool.pushedTo(second.idHex).size - pushes} times in 10 ticks",
+                spool.pushedTo(second.idHex).size - pushes <= 10,
+            )
+            // Bob's DM sits in the second scope, which isn't his unit anchor for Alice: held aside there, never pulled from it.
+            assertFalse("the frame held aside is never pulled", blobOf(second, bobsDm) in spool.pulled)
+            assertTrue("and delivered at most once", alices.delivered.count { it.id == bobsDm.envelope.id } <= 1)
+            alices.sync.stop()
+        }
+
+    @Test
+    fun `a unit move re-ranks only a peer in the table, with no re-derivation`() =
+        runTest {
+            val spool = FakeSpool()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { listOf(setRoots(bob, listOf(1, 2))) },
+                    unitOf = { peer -> if (peer == bob) mapOf(1L to 1, 2L to 0) else mapOf(9L to 0) },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            val derived = sender.metrics.spool().spoolTablesDerived
+            val first = setScope(alice, bob, 1).idHex
+            val second = setScope(alice, bob, 2).idHex
+            assertEquals(mapOf(first to 0, second to 1), sender.sync.unitRanks())
+
+            val launches = sender.sync.unitMoves.launches()
+            sender.sync.onUnitMoved(carol)
+            assertEquals("a peer outside the table launches nothing", launches, sender.sync.unitMoves.launches())
+            pump()
+            assertEquals("a peer outside the table moves nothing", derived, sender.metrics.spool().spoolTablesDerived)
+            assertEquals(mapOf(first to 0, second to 1), sender.sync.unitRanks())
+
+            sender.sync.onUnitMoved(bob)
+            pump()
+            assertEquals("re-ranked in place", mapOf(first to 1, second to 0), sender.sync.unitRanks())
+            assertEquals("never re-derived", derived, sender.metrics.spool().spoolTablesDerived)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a burst of unit moves leaves one pending re-rank and reads the unit once`() =
+        runTest {
+            val spool = FakeSpool()
+            var reads = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { listOf(setRoots(bob, listOf(1, 2))) },
+                    unitOf = { peer ->
+                        reads++
+                        if (peer == bob) mapOf(1L to 1, 2L to 0) else null
+                    },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            val launches = sender.sync.unitMoves.launches()
+            // A thousand moves before the drain gets its turn: one job, one pending peer.
+            repeat(1_000) { sender.sync.onUnitMoved(bob) }
+            assertEquals(1, sender.sync.unitMoves.launches() - launches)
+            assertEquals(1, sender.sync.unitMoves.pendingCount())
+            pump()
+            assertEquals("the unit read once", 1, reads)
+            assertEquals(0, sender.sync.unitMoves.pendingCount())
+            assertEquals(mapOf(setScope(alice, bob, 1).idHex to 1, setScope(alice, bob, 2).idHex to 0), sender.sync.unitRanks())
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a refund asked for before the first table is applied once it is derived`() =
+        runTest {
+            val spool = FakeSpool()
+            val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val sender = member(spool, alice, bob, roots = { listOf(setRoots(bob, listOf(1, 2))) }, log = { logged += it })
+            sender.sync.start(backgroundScope)
+            // Asked before the first derivation ran: it waits for the table rather than finding no scope.
+            val first = async(start = CoroutineStart.UNDISPATCHED) { sender.sync.onResealRun(bob, lossSessionTag = 2L) }
+            pump()
+            assertTrue("final once the table is derived", first.await())
+            assertTrue("a second inside the floor refunds nothing", sender.sync.onResealRun(bob, lossSessionTag = null))
+            assertEquals(1, logged.count { "inside its floor" in it })
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a set peer briefly missing from the table keeps its refund pending until it is back`() =
+        runTest {
+            val spool = FakeSpool()
+            val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var admitted = true
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { if (admitted) listOf(setRoots(bob, listOf(1, 2))) else emptyList() },
+                    heldRootTags = { setOf(1L, 2L) },
+                    log = { logged += it },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            admitted = false
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertFalse("missing for now: pending", sender.sync.onResealRun(bob, lossSessionTag = 2L))
+            admitted = true
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertTrue("back: refunded", sender.sync.onResealRun(bob, lossSessionTag = 2L))
+            assertTrue("and the floor holds the next", sender.sync.onResealRun(bob, lossSessionTag = null))
+            assertEquals(1, logged.count { "inside its floor" in it })
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a first derivation that throws leaves a set peer's refund pending, and the poll goes on`() =
+        runTest {
+            val spool = FakeSpool()
+            var calls = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = {
+                        calls++
+                        check(calls > 1) { "the first read fails" }
+                        listOf(setRoots(bob, listOf(1, 2)))
+                    },
+                    heldRootTags = { setOf(1L, 2L) },
+                )
+            sender.sync.start(backgroundScope)
+            val asked = async(start = CoroutineStart.UNDISPATCHED) { sender.sync.onResealRun(bob, lossSessionTag = 2L) }
+            // Long before the wait's bound: the failed first round alone ends the wait.
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue("answered once the failed first round ended", asked.isCompleted)
+            assertFalse("pending, not final", asked.await())
+            // The poll survived the throw: the next derivation, a minute on, holds the peer and the refund goes through.
+            advanceTimeBy(60_000)
+            runCurrent()
+            pump()
+            assertTrue(sender.sync.onResealRun(bob, lossSessionTag = 2L))
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a first derivation that never ends leaves the refund pending at the wait's bound`() =
+        runTest {
+            val spool = FakeSpool()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { listOf(setRoots(bob, listOf(1, 2))) },
+                    heldRootTags = { setOf(1L, 2L) },
+                    rootsGate = CompletableDeferred(),
+                )
+            sender.sync.start(backgroundScope)
+            val asked = async(start = CoroutineStart.UNDISPATCHED) { sender.sync.onResealRun(bob, lossSessionTag = 2L) }
+            advanceTimeBy(4_999)
+            runCurrent()
+            assertFalse("still waiting before the bound", asked.isCompleted)
+            advanceTimeBy(2)
+            runCurrent()
+            assertTrue("answered at the bound", asked.isCompleted)
+            assertFalse("pending, not final", asked.await())
+            sender.sync.stop()
+        }
+
+    /** [count] set peers of [self]'s, two sessions each: the many-scope table a first join brings to a relay. */
+    private fun manyPeers(count: Int): List<ScopeRoots> =
+        (0 until count).map { i ->
+            val peer = "p%04d".format(i) + "z".repeat(21)
+            ScopeRoots(
+                peer,
+                setRoot(i * 2 + 100),
+                sessions = listOf(SetSessionRoot(setRoot(i * 2 + 100), i * 2L, 0), SetSessionRoot(setRoot(i * 2 + 101), i * 2L + 1, 1)),
+            )
+        }
+
+    /**
+     * S-6.4-4: a 400-frame drain into one scope against the reference daemon's push bucket (10 a second, 40 at once). Paced,
+     * it strikes at most once and is never closed, and every frame reaches the relay; before, about every second push past
+     * the burst was refused, and each refused blob was stepped over.
+     */
+    @Test
+    fun `a paced drain of four hundred frames strikes a reference spool at most once`() =
+        runTest {
+            val spool = FakeSpool(recordLimits = FakeSpool.RecordLimits(clock = { testScheduler.currentTime }, pushesPerSecond = 10.0))
+            val sender = member(spool, alice, bob)
+            repeat(
+                drain,
+            ) { sender.custody.store(dmFrame(fid("d$it"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now) }
+            sender.sync.start(backgroundScope)
+            repeat(8) { pump(rounds = 10) }
+            assertTrue("at most one strike: ${spool.pushRateRefusals}", spool.pushRateRefusals <= 1)
+            assertEquals("never closed", 0, spool.abuseCloses)
+            assertEquals("every frame reached the relay", drain, spool.liveIds(scopeHex(alice, bob)).size)
+            sender.sync.stop()
+        }
+
+    /** The same bucket across a DM scope, a group scope and a photo's chunks: one connection, at most one strike, no close. */
+    @Test
+    fun `a paced drain across scopes and an attachment strikes a reference spool at most once`() =
+        runTest {
+            val spool = FakeSpool(recordLimits = FakeSpool.RecordLimits(clock = { testScheduler.currentTime }, pushesPerSecond = 10.0))
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val (photo, photoBytes) = image(size = 300_000)
+            val sender = member(spool, alice, bob, groups = listOf(group), blobs = FakeBlobs(photo to photoBytes))
+            repeat(drain / 4) {
+                sender.custody.store(dmFrame(fid("d$it"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+                sender.custody.store(
+                    groupChatFrame(fid("g$it"), from = alice, groupId = groupId, members = group.roster.toList(), sentAt = now),
+                    ForwardStore.ORIGIN_SELF,
+                    now,
+                )
+            }
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(8) { pump(rounds = 10) }
+            assertTrue("at most one strike: ${spool.pushRateRefusals}", spool.pushRateRefusals <= 1)
+            assertEquals("never closed", 0, spool.abuseCloses)
+            assertEquals(drain / 4 + 1, spool.liveIds(scopeHex(alice, bob)).size)
+            assertEquals(drain / 4, spool.liveIds(hex(ScopeCrypto.groupScopeId(groupRoot, groupId, 1))).size)
+            assertTrue("the photo went up", spool.aputs.any { it.startsWith(aidHex(alice, bob, photo)) })
+            sender.sync.stop()
+        }
+
+    /** Across two hours and four connections, each blob goes at most four times. */
+    @Test
+    fun eachFrameGoesAtMostFourTimesInTwoHours() =
+        runTest {
+            val spool = FakeSpool().apply { keepsNothing = true }
+            val sender = member(spool, alice, bob)
+            val frames = (0 until 5).map { dmFrame(fid("k$it"), from = alice, to = bob, sentAt = now) }
+            frames.forEach { sender.custody.store(it, ForwardStore.ORIGIN_SELF, now) }
+            sender.sync.start(backgroundScope)
+            twoHours(spool)
+            for (frame in frames) {
+                val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+                assertTrue("pushed $pushes times in two hours", pushes in 1..4)
+            }
+            val lists = spool.listsFor(scopeHex(alice, bob))
+            assertTrue("rounds bounded: $lists lists", lists <= 2 * roundsInAnHour)
+            sender.sync.stop()
+        }
+
+    /** A scope read as shed gets what it held back once. */
+    @Test
+    fun aShedScopeGetsItsFramesBackOnce() =
+        runTest {
+            val spool = FakeSpool()
+            val sender = member(spool, alice, bob)
+            val frames = (0 until 3).map { dmFrame(fid("s$it"), from = alice, to = bob, sentAt = now) }
+            frames.forEach { sender.custody.store(it, ForwardStore.ORIGIN_SELF, now) }
+            sender.sync.start(backgroundScope)
+            pump()
+            val scope = scopeHex(alice, bob)
+            assertEquals(3, spool.liveIds(scope).size)
+            spool.forget(scope)
+            spool.announce(scope)
+            pump()
+            assertEquals("each frame went back", 3, spool.liveIds(scope).size)
+            for (frame in frames) assertEquals(2, spool.pushesOf[blobOf(dmScope(), frame)])
+            sender.sync.stop()
+        }
+
+    /** An answer about the blob counts; each blob goes at most four times in two hours. */
+    @Test
+    fun aBlobAnswerCountsWithinFourInTwoHours() =
+        runTest {
+            for (code in listOf(SpoolErrCode.TOMBSTONED, SpoolErrCode.BAD_ID, SpoolErrCode.TOO_LARGE, SpoolErrCode.MALFORMED)) {
+                val (spool, frames) = refusingRelay(code)
+                for (frame in frames) {
+                    val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+                    assertTrue("$code: pushed $pushes times in two hours", pushes in 1..4)
+                }
+            }
+        }
+
+    /**
+     * An answer about the scope or the connection parks the scope and counts, a code nobody named among them, and a
+     * `ticket` or `conflict` on a push.
+     */
+    @Test
+    fun aScopeAnswerParksAndCounts() =
+        runTest {
+            for (code in listOf(SpoolErrCode.INTERNAL, "unheard-of", SpoolErrCode.TICKET, SpoolErrCode.CONFLICT)) {
+                val spool =
+                    FakeSpool().apply {
+                        keepsNothing = true
+                        keptRefusal = code
+                    }
+                val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+                val frames = (0 until 2).map { dmFrame(fid("$code-$it"), from = alice, to = bob, sentAt = now) }
+                frames.forEach { sender.custody.store(it, ForwardStore.ORIGIN_SELF, now) }
+                sender.sync.start(backgroundScope)
+                repeat(3) { minute() }
+                assertEquals("$code: parked after the first refusal", 1, frames.sumOf { spool.pushesOf[blobOf(dmScope(), it)] ?: 0 })
+                repeat(117) { minute() }
+                for (frame in frames) {
+                    val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+                    assertTrue("$code: pushed $pushes times in two hours", pushes <= 4)
+                }
+                sender.sync.stop()
+            }
+        }
+
+    /** `quota` and `pow` park the scope and don't count; the blob goes once the park ends. */
+    @Test
+    fun aComeBackLaterAnswerParksAndDoesNotCount() =
+        runTest {
+            for (code in listOf(SpoolErrCode.QUOTA, SpoolErrCode.POW)) {
+                val spool = FakeSpool().apply { refuseNextPushWith = code }
+                // The park ends on the member's own clock, so it runs with virtual time here.
+                val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+                val frame = dmFrame(fid("$code"), from = alice, to = bob, sentAt = now)
+                sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+                sender.sync.start(backgroundScope)
+                repeat(10) { minute() }
+                assertEquals("$code: stored once the park ended", 1, spool.liveIds(scopeHex(alice, bob)).size)
+                sender.sync.stop()
+            }
+        }
+
+    /** A lost subscription is re-subscribed once, uncounted, and the blob goes at once. */
+    @Test
+    fun aLostSubscriptionIsResubscribedAndTheBlobGoes() =
+        runTest {
+            val spool = FakeSpool().apply { unsubscribesNextPush = true }
+            val sender = member(spool, alice, bob)
+            val frame = dmFrame(fid("ns"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(3) { minute() }
+            assertEquals("stored after the re-sub", 1, spool.liveIds(scopeHex(alice, bob)).size)
+            sender.sync.stop()
+        }
+
+    /**
+     * With `not_subscribed` on every push, each blob goes at most five times in two hours, over four connections. The
+     * scope's first `not_subscribed` re-subscribes, uncounted, once: the mark stays across connections while nothing is stored.
+     * Each later one parks and counts, and the memo lets a blob go twice in its hour: two windows, four counted sends, plus
+     * that one uncounted push.
+     */
+    @Test
+    fun notSubscribedPushesStayWithinFiveInTwoHours() =
+        runTest {
+            val (spool, frames) = refusingRelay(SpoolErrCode.NOT_SUBSCRIBED)
+            for (frame in frames) {
+                val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+                assertTrue("pushed $pushes times in two hours", pushes in 1..5)
+            }
+        }
+
+    /** A single `rate` clears on the retry. */
+    @Test
+    fun aSingleRateClearsOnTheRetry() =
+        runTest {
+            val spool = FakeSpool().apply { refuseNextPushWith = SpoolErrCode.RATE }
+            val sender = member(spool, alice, bob)
+            val frame = dmFrame(fid("r"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            minute()
+            assertEquals("stored within the minute", 1, spool.liveIds(scopeHex(alice, bob)).size)
+            assertEquals(2, spool.pushesOf[blobOf(dmScope(), frame)])
+            sender.sync.stop()
+        }
+
+    /** With `rate` on every push, about ten go in the first hour, then about one an hour. */
+    @Test
+    fun rateBackOffReachesHourly() =
+        runTest {
+            val spool =
+                FakeSpool().apply {
+                    keepsNothing = true
+                    keptRefusal = SpoolErrCode.RATE
+                }
+            val sender = member(spool, alice, bob)
+            val frame = dmFrame(fid("rr"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(60) { minute() }
+            val firstHour = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+            assertTrue("first hour: $firstHour", firstHour in 8..12)
+            repeat(60) { minute() }
+            val secondHour = (spool.pushesOf[blobOf(dmScope(), frame)] ?: 0) - firstHour
+            assertTrue("second hour: $secondHour", secondHour in 0..2)
+            sender.sync.stop()
+        }
+
+    /**
+     * For an attachment whose last chunk always draws `rate`: backed off, not counted. The back-off ([RateBackoff])
+     * starts at 5 s and doubles with each `rate`; the first run's in-run retry (after its 5 s wait) takes the second
+     * step, and every later run waits its step out first, so runs start at about 0, 15, 40, 85, 170, 335, 660, 1305 and
+     * 2590 s, the next past the hour: at most 9 runs and 10 puts of the last chunk in the hour. Without the back-off it
+     * goes on every retry.
+     */
+    @Test
+    fun anAttachmentWhoseLastChunkIsRatedIsBackedOff() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val chunks = ScopeAttachments.chunkCount(photoBytes.size)
+            val spool =
+                FakeSpool().apply {
+                    keepsNothing = true
+                    refuseChunk = chunks - 1
+                    refuseChunkWith = SpoolErrCode.RATE
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(60) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            val runs = spool.aputs.count { it == "$aid:0" }
+            // The back-off allows two whole runs in the hour here; a run counted as sent allows one.
+            assertTrue("whole runs in the hour: $runs", runs in 2..12)
+            val last = spool.aputs.count { it == "$aid:${chunks - 1}" }
+            assertTrue("the rated last chunk went $last times in the hour", last in 1..lastChunkPutsAnHour)
+            sender.sync.stop()
+        }
+
+    /** A `not_subscribed` in the middle of an upload doesn't count it: the attachment is whole within minutes. */
+    @Test
+    fun anUploadCutByALostSubscriptionFinishesAfterTheResub() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val chunks = ScopeAttachments.chunkCount(photoBytes.size)
+            val spool =
+                FakeSpool().apply {
+                    refuseChunk = 1
+                    refuseChunkWith = SpoolErrCode.NOT_SUBSCRIBED
+                    refuseChunkOnce = true
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes), clock = { now + testScheduler.currentTime })
+            sender.custody.store(
+                dmFrame(fid("ns"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            val aid = aidHex(alice, bob, photo)
+            repeat(5) { minute() }
+            assertTrue("the second chunk was refused once", spool.refuseChunk == null)
+            assertEquals("whole within minutes", chunks, spool.chunkCount(scopeHex(alice, bob), aid))
+            sender.sync.stop()
+        }
+
+    /** Each chunk answered `ok` goes at most twice an hour, whatever the `ahave` says. */
+    @Test
+    fun eachChunkGoesAtMostTwiceAnHour() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val chunks = ScopeAttachments.chunkCount(photoBytes.size)
+            val spool =
+                FakeSpool().apply {
+                    keepsNothing = true
+                    refuseChunk = chunks - 1
+                    refuseChunkWith = SpoolErrCode.RATE
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(60) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            for (index in 0 until chunks - 1) {
+                val puts = spool.aputs.count { it == "$aid:$index" }
+                assertTrue("chunk $index went $puts times in the hour", puts in 1..2)
+            }
+            // The rated last chunk is never stored, so it is bound by the back-off, not this memo.
+            val last = spool.aputs.count { it == "$aid:${chunks - 1}" }
+            assertTrue("the rated last chunk went $last times in the hour", last in 1..lastChunkPutsAnHour)
+            sender.sync.stop()
+        }
+
+    /**
+     * Revision 166: an attachment's copy into the pair scope spends no place, so its bound there is the memos'. Against a relay
+     * that answers `ok` and then lists nothing, each chunk goes at most twice an hour, and none once `sentAt + ttl` has passed.
+     * Custody here keeps the frame past the scope's TTL so that stop is what ends the puts. In production custody drops the
+     * frame that names the attachment at `sentAt` + 24 h, which ends the puts first; the scope's 48 h is a second stop.
+     */
+    @Test
+    fun aPairScopeAttachmentAtARelayThatKeepsNothingIsPutTwiceAnHourAtMostAndNotPastItsTtl() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val chunks = ScopeAttachments.chunkCount(photoBytes.size)
+            val spool = FakeSpool().apply { keepsNothing = true }
+            val pairSecret = ByteArray(32) { (it + 110).toByte() }
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    roots = { emptyList() },
+                    pairs = { listOf(PairScopeRoots(bob, pairSecret)) },
+                    blobs = FakeBlobs(photo to photoBytes),
+                    clock = { now + testScheduler.currentTime },
+                    // Custody holds the frame past the scope's TTL, so the scope's own gate is what stops the chunks.
+                    custody = FakeCustody(ttlMs = 3 * ScopeRegistry.DEFAULT_BOUNDS.ttlMs),
+                )
+            sender.custody.store(
+                dmFrame(fid("pp"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            val pairId = ScopeCrypto.pairScopeId(pairSecret, alice, bob)
+            val aid =
+                hex(ScopeCrypto.attachmentId(ScopeCrypto.pairSealKeys(pairSecret, alice, bob), pairId, ScopeAttachments.hashBytes(photo)!!))
+
+            fun puts(index: Int) = spool.aputs.count { it == "$aid:$index" }
+            sender.sync.start(backgroundScope)
+            val hour = 60 * 60_000L
+            val ttlHours = ScopeRegistry.DEFAULT_BOUNDS.ttlMs / hour
+            var before = List(chunks) { 0 }
+            val byHour = ArrayList<List<Int>>()
+            for (h in 1..ttlHours) {
+                advanceTimeBy(hour)
+                runCurrent()
+                val after = (0 until chunks).map(::puts)
+                for (index in 0 until chunks) {
+                    val inHour = after[index] - before[index]
+                    assertTrue("chunk $index went $inHour times in hour $h", inHour <= 2)
+                }
+                byHour += after
+                before = after
+            }
+            // It still went in the last hours before the TTL, so the gate below has something to stop.
+            assertTrue(
+                "puts in the last two hours before the TTL; totals by hour ${byHour.map { it.sum() }}",
+                byHour[ttlHours.toInt() - 1].sum() > byHour[ttlHours.toInt() - 3].sum(),
+            )
+            val atTtl = (0 until chunks).map(::puts)
+            repeat(2) {
+                advanceTimeBy(hour)
+                runCurrent()
+            }
+            assertEquals("nothing past sentAt + ttl", atTtl, (0 until chunks).map(::puts))
+            sender.sync.stop()
+        }
+
+    /** For an attachment chunk refused `conflict`: counted, at most twice an hour across three connections. */
+    @Test
+    fun anAttachmentChunkInConflictCounts() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool =
+                FakeSpool().apply {
+                    refuseChunk = 1
+                    refuseChunkWith = SpoolErrCode.CONFLICT
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(3) {
+                repeat(15) { minute() }
+                spool.dropSockets()
+            }
+            val puts = spool.aputs.count { it == "${aidHex(alice, bob, photo)}:1" }
+            assertTrue("the chunk in conflict went $puts times in the hour", puts in 1..2)
+            sender.sync.stop()
+        }
+
+    /** For an attachment one of whose chunks is refused. */
+    @Test
+    fun anAttachmentWithARefusedChunkGoesAtMostTwiceAnHour() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool = FakeSpool().apply { refuseChunk = 1 }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(25) { minute() }
+            spool.dropSockets()
+            repeat(25) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            val puts = spool.aputs.count { it == "$aid:1" }
+            assertTrue("the refused chunk went $puts times in the hour", puts in 1..2)
+            sender.sync.stop()
+        }
+
+    /** An upload cut by a dropped socket goes again as soon as the next connection reads the scope. */
+    @Test
+    fun anUploadCutByADroppedSocketGoesAgainOnTheNextConnection() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool = FakeSpool().apply { dropSocketsAfterAputs = 1 }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(5) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("whole within minutes", ScopeAttachments.chunkCount(photoBytes.size), spool.chunkCount(scopeHex(alice, bob), aid))
+            sender.sync.stop()
+        }
+
+    /** An upload a stamp was demanded for goes again, with the stamp, on the next round. */
+    @Test
+    fun anUploadAStampWasDemandedForGoesAgainTheNextRound() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool = FakeSpool().apply { refuseNextAputWith = SpoolErrCode.POW }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(5) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("whole within minutes", ScopeAttachments.chunkCount(photoBytes.size), spool.chunkCount(scopeHex(alice, bob), aid))
+            sender.sync.stop()
+        }
+
+    @Test
+    fun eachAnswerIsReadByItsKind() {
+        fun failed(code: String) = SpoolReply.Failed(code, null)
+        assertEquals(PushAnswer.STORED, answerOf(SpoolReply.Ok(emptyList())))
+        assertEquals(PushAnswer.CLOSED, answerOf(SpoolReply.Closed))
+        assertEquals(PushAnswer.RATE, answerOf(failed(SpoolErrCode.RATE)))
+        for (code in listOf(SpoolErrCode.QUOTA, SpoolErrCode.POW)) assertEquals(code, PushAnswer.COME_BACK, answerOf(failed(code)))
+        for (code in listOf(SpoolErrCode.TOMBSTONED, SpoolErrCode.TOO_LARGE, SpoolErrCode.BAD_ID, SpoolErrCode.MALFORMED)) {
+            assertEquals(code, PushAnswer.BLOB, answerOf(failed(code)))
+        }
+        assertEquals(PushAnswer.RESUB, answerOf(failed(SpoolErrCode.NOT_SUBSCRIBED)))
+        for (code in listOf(SpoolErrCode.INTERNAL, SpoolErrCode.TICKET, SpoolErrCode.CONFLICT, "unheard-of")) {
+            assertEquals("$code on a push", PushAnswer.PARK, answerOf(failed(code)))
+        }
+        assertEquals("a ticket on an aput", PushAnswer.COME_BACK, answerOf(failed(SpoolErrCode.TICKET), aput = true))
+        assertEquals("a conflict on an aput", PushAnswer.BLOB, answerOf(failed(SpoolErrCode.CONFLICT), aput = true))
+        assertTrue(listOf(PushAnswer.STORED, PushAnswer.BLOB, PushAnswer.PARK, PushAnswer.CLOSED).all { it.counted })
+        assertFalse(listOf(PushAnswer.RATE, PushAnswer.COME_BACK, PushAnswer.RESUB).any { it.counted })
+    }
+
+    /**
+     * The memo and the copy count across a restart: a frame whose pushes on the relay are spent, and that the relay
+     * lists, folds there (no endless LIST), and two sheds each get it back, since the restart evicted nothing.
+     */
+    @Test
+    fun aFrameAtItsPushCapFoldsAfterARestartAndComesBackAfterEachShed() =
+        runTest {
+            // Bounded: a client that lists without end meets silence, and the assertion below names it.
+            val spool = FakeSpool().apply { answersListsUpTo = 10 * roundsInTenMinutes }
+            val frame = dmFrame(fid("cap"), from = alice, to = bob, sentAt = now)
+            val scope = scopeHex(alice, bob)
+            val first = member(spool, alice, bob)
+            first.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            first.sync.start(backgroundScope)
+            pump()
+            first.sync.stop()
+            assertEquals(1, spool.liveIds(scope).size)
+
+            // The persisted count says the frame's pushes on this relay are spent, its blob among those taken.
+            val ledger = MemoryCopyLedger()
+            val seed = SpoolCopies(ledger)
+            seed.load(now)
+            val key = SpoolCopies.key(frame.envelope, bob)
+            val relayKey = SpoolAccountedLedger.spoolKey(url)
+            val until = now + 100 * UploadMemo.WINDOW_MS
+            seed.onPushed(relayKey, key, bob, scope, blobOf(dmScope(), frame), until)
+            repeat(SpoolCopies.MAX_PUSHES - 1) { seed.onPushed(relayKey, key, bob, scope, "spent$it", until) }
+            seed.flush()
+
+            val next = member(spool, alice, bob, copyLedger = ledger)
+            next.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            next.sync.start(backgroundScope)
+            val listsBefore = spool.listsFor(scope)
+            repeat(10) { minute() }
+            val lists = spool.listsFor(scope) - listsBefore
+            assertTrue("listed and folded, not listed on: $lists", lists <= roundsInTenMinutes)
+
+            repeat(2) { shed ->
+                spool.forget(scope)
+                spool.announce(scope)
+                repeat(2) { minute() }
+                assertEquals("back after shed ${shed + 1}", 1, spool.liveIds(scope).size)
+            }
+            next.sync.stop()
+        }
+
+    /** An id the memo evicted, whose pushes on the relay are spent and which the relay lacks, folds as aside. */
+    @Test
+    fun anEvictedIdAtItsPushCapFoldsAsideAndTheScopeStopsListing() =
+        runTest {
+            val spool = FakeSpool().apply { answersListsUpTo = 200 }
+            val dm = scopeHex(alice, bob)
+            spool.dropPushes("alice") { it == dm }
+            val frame = dmFrame(fid("x"), from = alice, to = bob, sentAt = now)
+            val ledger = MemoryCopyLedger()
+            val seed = SpoolCopies(ledger)
+            seed.load(now)
+            val key = SpoolCopies.key(frame.envelope, bob)
+            val relayKey = SpoolAccountedLedger.spoolKey(url)
+            val until = now + 100 * UploadMemo.WINDOW_MS
+            seed.onPushed(relayKey, key, bob, dm, blobOf(dmScope(), frame), until)
+            repeat(SpoolCopies.MAX_PUSHES - 1) { seed.onPushed(relayKey, key, bob, dm, "spent$it", until) }
+            seed.flush()
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    dialer = spool.dialerFor("alice"),
+                    copyLedger = ledger,
+                    uploadMemoCap = 1,
+                    groups = listOf(group),
+                )
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            pump()
+            // A frame into the group's scope takes the memo's one place: the DM frame's entry is evicted.
+            sender.custody.store(
+                groupChatFrame(fid("g"), from = alice, groupId = groupId, members = group.roster.toList(), sentAt = now),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.onCustodyChanged()
+            pump()
+            // The spool's own digest, which lacks the dropped frame: what the scope must agree with.
+            spool.announce(dm)
+            pump()
+            val before = spool.listsFor(dm)
+            repeat(5) { minute() }
+            val lists = spool.listsFor(dm) - before
+            assertTrue("the scope listed $lists times in five minutes", lists <= 2)
+            val scope =
+                sender.sync
+                    .status()
+                    .single()
+                    .scopes
+                    .single { it.scopeHex == dm }
+            assertTrue("held aside, the scope converges", scope.converged)
+            sender.sync.stop()
+        }
+
+    /** A ticket accepted after a round locked the upload doesn't free what was already sent. */
+    @Test
+    fun aLateTicketDoesNotSendAnAttachmentAgain() =
+        runTest {
+            val spool =
+                FakeSpool(ent = true, entGates = SpoolTicket.FL_FILES).apply {
+                    holdEnts = true
+                    keepsNothing = true
+                }
+            val (photo, photoBytes) = image()
+            val tickets = filesTickets(SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES))
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes), urls = listOf(filesUrl), tickets = tickets)
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(4) {
+                repeat(2) { minute() }
+                spool.releaseEnts()
+                repeat(10) { minute() }
+                spool.dropSockets()
+            }
+            val runs = spool.aputs.count { it == "${aidHex(alice, bob, photo)}:0" }
+            assertTrue("whole runs in the hour: $runs", runs in 1..2)
+            sender.sync.stop()
+        }
+
+    /**
+     * With `pow` on every push, the scope parks at the second, at most four pushes a blob in two hours. In each window
+     * of the memo a blob goes at most twice: the push a first demand answers (counted, and freed once) and the stamped one
+     * after it (a repeat: counted, and parked). Two windows in two hours: four.
+     */
+    @Test
+    fun stampDemandsStayWithinFourPushesInTwoHours() =
+        runTest {
+            for (bits in listOf(0, 4)) {
+                val spool =
+                    FakeSpool(powBits = bits).apply {
+                        keepsNothing = true
+                        keptRefusal = SpoolErrCode.POW
+                    }
+                val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+                val frames = (0 until 3).map { dmFrame(fid("pow$bits-$it"), from = alice, to = bob, sentAt = now) }
+                frames.forEach { sender.custody.store(it, ForwardStore.ORIGIN_SELF, now) }
+                sender.sync.start(backgroundScope)
+                repeat(3) { minute() }
+                val early = frames.sumOf { spool.pushesOf[blobOf(dmScope(), it)] ?: 0 }
+                assertTrue("bits $bits: parked after the second demand: $early", early <= 2)
+                // Two hours, their last instant left out: a demand's hour starts again on the hour, at 0, 1 h and 2 h.
+                repeat(116) { minute() }
+                for (frame in frames) {
+                    val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+                    assertTrue("bits $bits: pushed $pushes times in two hours", pushes <= 4)
+                }
+                sender.sync.stop()
+            }
+        }
+
+    /** For an attachment: with `pow` on every `aput`, at most five runs in two hours. */
+    @Test
+    fun attachmentStampDemandsStayWithinFiveRunsInTwoHours() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool =
+                FakeSpool().apply {
+                    keepsNothing = true
+                    refuseChunk = 0
+                    refuseChunkWith = SpoolErrCode.POW
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes), clock = { now + testScheduler.currentTime })
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(120) { minute() }
+            val runs = spool.aputs.count { it == "${aidHex(alice, bob, photo)}:0" }
+            assertTrue("runs in two hours: $runs", runs in 1..5)
+            sender.sync.stop()
+        }
+
+    /**
+     * With a connection every 31 s and `pow` on every unstamped request, at most one push and one `aput` without a
+     * stamp go per scope an hour.
+     */
+    @Test
+    fun unstampedRequestsStayWithinOnePerScopePerHour() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    keepsNothing = true
+                }
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes), clock = { now + testScheduler.currentTime })
+            sender.custody.store(
+                dmFrame(fid("cy-photo"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            (0 until 3).forEach {
+                sender.custody.store(
+                    dmFrame(fid("cy$it"), from = alice, to = bob, sentAt = now),
+                    ForwardStore.ORIGIN_SELF,
+                    now,
+                )
+            }
+            sender.sync.start(backgroundScope)
+            val dm = scopeHex(alice, bob)
+            repeat(2) { hour ->
+                val pushesBefore = spool.unstampedPushes[dm] ?: 0
+                val aputsBefore = spool.unstampedAputs[dm] ?: 0
+                repeat(116) {
+                    advanceTimeBy(31_000)
+                    runCurrent()
+                    spool.dropSockets()
+                }
+                val pushes = (spool.unstampedPushes[dm] ?: 0) - pushesBefore
+                val aputs = (spool.unstampedAputs[dm] ?: 0) - aputsBefore
+                assertTrue("hour $hour: $pushes pushes without a stamp", pushes <= 1)
+                assertTrue("hour $hour: $aputs aputs without a stamp", aputs <= 1)
+            }
+            assertTrue("stamped pushes went", (spool.pushAttempts[dm] ?: 0) > (spool.unstampedPushes[dm] ?: 0))
+            assertTrue("chunks went", spool.aputs.isNotEmpty())
+            sender.sync.stop()
+        }
+
+    /** With a stamp asked for and none to be found, no push or `aput` goes without one, and the scope parks. */
+    @Test
+    fun aStampThatCannotBeMinedHoldsThePushBackAndParks() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            val (photo, photoBytes) = image()
+            val lines = mutableListOf<String>()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ -> Mined.Exhausted },
+                    log = { lines += it },
+                )
+            sender.custody.store(
+                dmFrame(fid("nm"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            // Inside the demand's hour: past it, one more push may go without a stamp. A reconnect just after a push was held
+            // back: the scope's SUB goes at once.
+            repeat(30) { minute() }
+            val heldSoFar = lines.count { "its request held back" in it }
+            var waited = 0
+            while (lines.count { "its request held back" in it } == heldSoFar && waited < 600) {
+                advanceTimeBy(1_000)
+                runCurrent()
+                waited++
+            }
+            assertTrue("a push held back within 10 min", waited < 600)
+            val subs = spool.subAttempts[dm] ?: 0
+            spool.dropSockets()
+            pump()
+            assertTrue("the scope's SUB went while its pushes were held", (spool.subAttempts[dm] ?: 0) > subs)
+            repeat(15) { minute() }
+            assertTrue("at most the push a demand answered went", (spool.pushAttempts[dm] ?: 0) <= 1)
+            assertEquals("no chunk went without a stamp", 0, spool.unstampedAputs[dm] ?: 0)
+            val held = lines.count { "its request held back" in it }
+            assertTrue("held back $held times in the hour, across park ends", held in 3..15)
+            assertEquals("the demand stands: one push without a stamp", 1, spool.unstampedPushes[dm] ?: 0)
+            sender.sync.stop()
+        }
+
+    /** A reconnect inside the hour of a demand sends the held stamp, with no demand first. */
+    @Test
+    fun aReconnectInsideTheHourSendsTheHeldStamp() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    // Not empty, so no digest reads as shed: the stamp goes only on a demand.
+                    plantGarbage(dm, byteArrayOf(1, 2, 3))
+                }
+            val lines = mutableListOf<String>()
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime }, log = { lines += it })
+            sender.custody.store(dmFrame(fid("hs0"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(3) { minute() }
+            assertEquals("stored after the demand", 2, spool.liveIds(dm).size)
+            spool.dropSockets()
+            repeat(2) { minute() }
+            sender.custody.store(dmFrame(fid("hs1"), from = alice, to = bob, sentAt = now + 1), ForwardStore.ORIGIN_SELF, now)
+            repeat(3) { minute() }
+            assertEquals("stored on the new connection", 3, spool.liveIds(dm).size)
+            assertEquals("one push without a stamp", 1, spool.unstampedPushes[dm] ?: 0)
+            assertEquals("one stamp mined", 1, lines.count { "mined a" in it })
+            sender.sync.stop()
+        }
+
+    /** With `err ticket` on each connection's first `aput` and a connection every 31 s, an attachment goes once an hour. */
+    @Test
+    fun aTicketRefusalLocksUploadsForTheHour() =
+        runTest {
+            val spool = FakeSpool(ent = true, entGates = SpoolTicket.FL_FILES).apply { ticketFirstAputWith = SpoolUploads.MISSING }
+            val (photo, photoBytes) = image()
+            val tickets = filesTickets(SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES))
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    urls = listOf(filesUrl),
+                    tickets = tickets,
+                    clock = { now + testScheduler.currentTime },
+                )
+            sender.custody.store(
+                dmFrame(fid("tk"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(116) {
+                advanceTimeBy(31_000)
+                runCurrent()
+                spool.dropSockets()
+            }
+            val runs = spool.aputs.count { it == "${aidHex(alice, bob, photo)}:0" }
+            assertEquals("first chunk put once in the hour: the lock holds across connections", 1, runs)
+            sender.sync.stop()
+        }
+
+    /** A files ticket of other bytes accepted lifts the upload lock; one every ten minutes, and the bound holds. */
+    @Test
+    fun aNewTicketLiftsTheUploadLockWithinTheSameBound() =
+        runTest {
+            val spool = FakeSpool(ent = true, entGates = SpoolTicket.FL_FILES).apply { ticketFirstAputWith = SpoolUploads.EXPIRED }
+            val (photo, photoBytes) = image()
+            val tickets = filesTickets(SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES))
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    urls = listOf(filesUrl),
+                    tickets = tickets,
+                    clock = { now + testScheduler.currentTime },
+                )
+            sender.custody.store(
+                dmFrame(fid("tn"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(116) {
+                val renewed = SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES, sigByte = (2 + it / 20).toByte())
+                if (it % 20 == 19) tickets.import(filesUrl, renewed.text)
+                advanceTimeBy(31_000)
+                runCurrent()
+                spool.dropSockets()
+            }
+            val runs = spool.aputs.count { it == "${aidHex(alice, bob, photo)}:0" }
+            assertTrue("first chunk put $runs times in the hour", runs in 1..2)
+            sender.sync.stop()
+        }
+
+    /** An `aput` with a stamp asked for and none to be found sends nothing without one, and the scope parks. */
+    @Test
+    fun anAputWithNoStampIsHeldBack() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    aputsDemandStamps = true
+                    plantGarbage(dm, byteArrayOf(1, 2, 3))
+                }
+            val (photo, photoBytes) = image()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ -> Mined.Exhausted },
+                )
+            sender.custody.store(
+                dmFrame(fid("ah"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(59) { minute() }
+            assertEquals("only the `aput` the demand answered went without a stamp", 1, spool.unstampedAputs[dm] ?: 0)
+            sender.sync.stop()
+        }
+
+    /** After an empty digest for a scope the relay digested before, a push carries the stamp already held, mining none. */
+    @Test
+    fun aShedScopesPushCarriesTheHeldStamp() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { id, day, bits, alive ->
+                        mines++
+                        mineStamp(id, day, bits, alive)
+                    },
+                )
+            sender.custody.store(dmFrame(fid("hd0"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            assertEquals("one stamp, for the demand", 1, mines)
+            // Past the demand's hour, a digest ends its mark; the stamp is still the day's.
+            repeat(61) { minute() }
+            spool.dropSockets()
+            pump()
+            spool.shed(dm)
+            pump()
+            sender.custody.store(dmFrame(fid("hd1"), from = alice, to = bob, sentAt = now + 1), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            pump()
+            assertEquals("both back at the relay", 2, spool.liveIds(dm).size)
+            assertEquals("the held stamp went: no push without one since the demand", 1, spool.unstampedPushes[dm] ?: 0)
+            assertEquals("and none was mined", 1, mines)
+            sender.sync.stop()
+        }
+
+    /**
+     * After an empty digest for a scope the relay digested before, with no stamp held, a push goes without one and
+     * nothing is mined; the relay's `pow` on it is a first demand: mined, sent again stamped, no park.
+     */
+    @Test
+    fun aShedScopesPushWithNoStampHeldGoesBareThenStamped() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { hold(dm) }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { id, day, bits, alive ->
+                        mines++
+                        mineStamp(id, day, bits, alive)
+                    },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            spool.dropSockets()
+            pump()
+            assertEquals("nothing mined on the shed", 0, mines)
+            spool.demandsStamps = true
+            sender.custody.store(dmFrame(fid("hb"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            // Two minutes: well inside the shortest park.
+            repeat(2) { minute() }
+            assertEquals("one push without a stamp", 1, spool.unstampedPushes[dm] ?: 0)
+            assertEquals("then mined once", 1, mines)
+            assertEquals("and stored inside two minutes, unparked", 1, spool.liveIds(dm).size)
+            sender.sync.stop()
+        }
+
+    /** A count-0 digest from an expiry mines nothing and holds no push back. */
+    @Test
+    fun anExpiryThatEmptiesAScopeMinesNothing() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { hold(dm) }
+            var mines = 0
+            val lines = mutableListOf<String>()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ ->
+                        mines++
+                        Mined.Exhausted
+                    },
+                    log = { lines += it },
+                )
+            val frame = dmFrame(fid("ex0"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            spool.expire(dm, blobOf(dmScope(), frame))
+            pump()
+            sender.custody.store(dmFrame(fid("ex1"), from = alice, to = bob, sentAt = now + 1), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            repeat(2) { minute() }
+            assertEquals("nothing mined", 0, mines)
+            assertTrue("the new frame went", spool.liveIds(dm).isNotEmpty())
+            assertEquals("nothing held back", 0, lines.count { "its request held back" in it })
+            sender.sync.stop()
+        }
+
+    /** A scope whose first digest is empty is not marked: its push goes without a stamp, and nothing is mined. */
+    @Test
+    fun aFirstEmptyDigestMarksNothing() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { hold(dm) }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ ->
+                        mines++
+                        Mined.Found(0L)
+                    },
+                )
+            sender.custody.store(dmFrame(fid("fe"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            assertEquals("stored", 1, spool.liveIds(dm).size)
+            assertEquals("nothing mined", 0, mines)
+            sender.sync.stop()
+        }
+
+    /**
+     * A shed that lands while a push without a stamp is on its way leaves that push's `pow` a first demand: no park,
+     * and the push goes again stamped inside two minutes.
+     */
+    @Test
+    fun aDemandOnAPushSentBeforeTheMarkIsAFirst() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            sender.sync.start(backgroundScope)
+            pump()
+            var shedOnce = true
+            spool.pushSeen = {
+                if (shedOnce) {
+                    shedOnce = false
+                    spool.shed(dm)
+                }
+            }
+            val frame = dmFrame(fid("if"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            // Two minutes: well inside the shortest park.
+            repeat(2) { minute() }
+            assertEquals("one push went without a stamp", 1, spool.unstampedPushes[dm] ?: 0)
+            assertEquals("not parked: stored stamped inside two minutes", 1, spool.liveIds(dm).size)
+            sender.sync.stop()
+        }
+
+    /** A SUB sent before a push's stamp demand is judged a first demand when its `pow` lands: no park, it goes again. */
+    @Test
+    fun aSubSentBeforeAPushsDemandIsAFirst() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { subPow.hold(dm) }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime }, miner = { _, _, _, _ -> Mined.Exhausted })
+            sender.sync.start(backgroundScope)
+            pump()
+            val tick = dmFrame(fid("sb"), from = alice, to = bob, sentAt = now)
+            assertFalse(sender.sync.pushDirect(bob, tick.envelope, tickWire(tick)))
+            spool.subPow.release()
+            pump()
+            assertEquals("a second SUB went, unparked", 2, spool.subStamped.stampedFor(dm).size)
+            sender.sync.stop()
+        }
+
+    /**
+     * Past a demand's hour, a re-SUB after a bare SUB's `pow` carries the stamp already held, and nothing is mined.
+     * This doesn't guard the drop of a held stamp on a bare SUB's `pow`: no SUB reaches that with a stamp held.
+     */
+    @Test
+    fun aStampedReSubAfterTheHourReusesTheHeldStamp() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { id, day, bits, alive ->
+                        mines++
+                        mineStamp(id, day, bits, alive)
+                    },
+                )
+            sender.custody.store(dmFrame(fid("bs0"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            assertEquals("one stamp, for the push's demand", 1, mines)
+            // Past the demand's hour; then the relay loses the scope, and the reconnect's bare SUB draws `pow`.
+            repeat(61) { minute() }
+            spool.dropSockets()
+            pump()
+            spool.forget(dm)
+            spool.dropSockets()
+            repeat(2) { minute() }
+            assertTrue("the SUB went bare, then stamped", spool.subStamped.stampedFor(dm).takeLast(2) == listOf(false, true))
+            assertEquals("with the stamp held: none mined", 1, mines)
+            sender.sync.stop()
+        }
+
+    /** A push whose stamp the relay refuses for its day goes again after the park, not an hour later. */
+    @Test
+    fun aRefusedStampsFrameGoesAgainAfterThePark() =
+        runTest {
+            val spool = FakeSpool(powBits = 4)
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            sender.sync.start(backgroundScope)
+            // The scope's creation takes a stamp, held for the day; the reconnect's empty digest reads as a shed.
+            pump()
+            spool.dropSockets()
+            pump()
+            spool.stampDay = -1L
+            val frame = dmFrame(fid("sd"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            repeat(8) { minute() }
+            assertEquals("refused for its day, then again after the park", 2, spool.pushesOf[blobOf(dmScope(), frame)] ?: 0)
+            sender.sync.stop()
+        }
+
+    /** An `aput` whose stamp the relay refuses for its day counts: at most two puts of it in the hour. */
+    @Test
+    fun aRefusedStampsAputCounts() =
+        runTest {
+            val (photo, photoBytes) = image()
+            val spool = FakeSpool(powBits = 4)
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes), clock = { now + testScheduler.currentTime })
+            sender.sync.start(backgroundScope)
+            pump()
+            spool.dropSockets()
+            pump()
+            spool.aputStampDay = -1L
+            sender.custody.store(
+                dmFrame(fid("sa"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.onCustodyChanged()
+            repeat(10) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("refused for its day, then once more", 2, spool.aputs.count { it == "$aid:0" })
+            // A shed frees what went once; what went twice stays held for the hour.
+            spool.shed(scopeHex(alice, bob))
+            repeat(30) { minute() }
+            assertEquals("still twice in the hour", 2, spool.aputs.count { it == "$aid:0" })
+            sender.sync.stop()
+        }
+
+    /** After an `err ticket`, a files ticket of other bytes accepted on the same connection lets the chunk go again at once. */
+    @Test
+    fun aRenewedTicketLetsALockedAttachmentGoAgain() =
+        runTest {
+            val spool = FakeSpool(ent = true, entGates = SpoolTicket.FL_FILES).apply { ticketFirstAputWith = SpoolUploads.EXPIRED }
+            val (photo, photoBytes) = image()
+            val tickets = filesTickets(SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES))
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    urls = listOf(filesUrl),
+                    tickets = tickets,
+                    clock = { now + testScheduler.currentTime },
+                )
+            sender.custody.store(
+                dmFrame(fid("rt"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("refused once", 1, spool.aputs.count { it == "$aid:0" })
+            tickets.import(filesUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES, sigByte = 2).text)
+            pump()
+            assertEquals("put again on the same connection", 2, spool.aputs.count { it == "$aid:0" })
+            sender.sync.stop()
+        }
+
+    /**
+     * The lock an `aput` draws names the ticket accepted when it went, not one presented and still unanswered: that
+     * ticket's acceptance lifts it.
+     */
+    @Test
+    fun aTicketAcceptedAfterARefusedAputLiftsTheLock() =
+        runTest {
+            val spool = FakeSpool(ent = true, entGates = SpoolTicket.FL_FILES).apply { ticketFirstAputWith = SpoolUploads.EXPIRED }
+            val (photo, photoBytes) = image()
+            val tickets = filesTickets(SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES))
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    blobs = FakeBlobs(photo to photoBytes),
+                    urls = listOf(filesUrl),
+                    tickets = tickets,
+                    clock = { now + testScheduler.currentTime },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            // A renewed ticket goes out, its answer held, and an `aput` under the first one is refused meanwhile.
+            spool.holdEnts = true
+            tickets.import(filesUrl, SpoolTicketsTest.ticket(fl = SpoolTicket.FL_FILES, sigByte = 2).text)
+            pump()
+            sender.custody.store(
+                dmFrame(fid("ta"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.onCustodyChanged()
+            pump()
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("refused once", 1, spool.aputs.count { it == "$aid:0" })
+            spool.releaseEnts()
+            pump()
+            assertEquals("the renewed ticket's acceptance lifted the lock", 2, spool.aputs.count { it == "$aid:0" })
+            sender.sync.stop()
+        }
+
+    /**
+     * A frame stored, then shed after the relay's UTC day rolled past the stamp held, lands again within the memo's
+     * window and two ticks. Its push after the shed (on the next tick) is its second send in the window, and the relay
+     * refuses its stamp; a refused stamp's retry frees only a first send, so its next push waits out
+     * [UploadMemo.WINDOW_MS] from that send, then goes on the next tick.
+     */
+    @Test
+    fun aShedAfterTheRelaysDayRolledConvergesWithinTheHour() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4)
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            val frame = dmFrame(fid("sm"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(10) { minute() }
+            assertEquals("stored, under the stamp the scope's creation took", 1, spool.liveIds(dm).size)
+            spool.stampDay = -1L
+            val before = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+            spool.shed(dm)
+            val shedAt = testScheduler.currentTime
+            // The push after the shed carries the held stamp and is refused; then our day catches up with the relay's.
+            repeat(2) { minute() }
+            assertTrue("pushed again after the shed", (spool.pushesOf[blobOf(dmScope(), frame)] ?: 0) > before)
+            spool.stampDay = null
+            var landedAt: Long? = null
+            repeat(90) {
+                if (landedAt == null) {
+                    minute()
+                    if (spool.liveIds(dm).isNotEmpty()) landedAt = testScheduler.currentTime
+                }
+            }
+            val after = landedAt?.let { it - shedAt }
+            assertTrue("back after $after ms", after != null && after <= UploadMemo.WINDOW_MS + 2 * ScopeSync.TICK_INTERVAL_MS)
+            sender.sync.stop()
+        }
+
+    /**
+     * A frame stored in a scope another member created on the relay, so that we never held a stamp for it,
+     * then shed and asked a stamp, lands again within the memo's window and two ticks. Its push after the shed
+     * (on the next tick) goes without a stamp and is its second send in the window; the relay's `pow` on it is
+     * a first demand, whose retry frees only a first send, so its stamped push waits out
+     * [UploadMemo.WINDOW_MS] from that send, then goes on the next tick.
+     */
+    @Test
+    fun aShedOfAScopeWeNeverStampedConvergesWithinTheHour() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { hold(dm) }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            val frame = dmFrame(fid("sn"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(10) { minute() }
+            assertEquals("stored with no stamp", 1, spool.liveIds(dm).size)
+            spool.shed(dm)
+            val shedAt = testScheduler.currentTime
+            var landedAt: Long? = null
+            repeat(90) {
+                if (landedAt == null) {
+                    minute()
+                    if (spool.liveIds(dm).isNotEmpty()) landedAt = testScheduler.currentTime
+                }
+            }
+            val after = landedAt?.let { it - shedAt }
+            assertTrue("back after $after ms", after != null && after <= UploadMemo.WINDOW_MS + 2 * ScopeSync.TICK_INTERVAL_MS)
+            sender.sync.stop()
+        }
+
+    /**
+     * After a restart the memo of what a relay was sent is empty, so a frame's push after a shed is its first send: the
+     * relay's `pow` on it is a first demand, and the stamped push lands within minutes.
+     */
+    @Test
+    fun aShedAfterARestartConvergesWithinMinutes() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4).apply { hold(dm) }
+            val before = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            val frame = dmFrame(fid("sr"), from = alice, to = bob, sentAt = now)
+            before.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            before.sync.start(backgroundScope)
+            repeat(10) { minute() }
+            assertEquals(1, spool.liveIds(dm).size)
+            before.sync.stop()
+            val after = member(spool, alice, bob, custody = before.custody, clock = { now + testScheduler.currentTime })
+            after.sync.start(backgroundScope)
+            pump()
+            spool.shed(dm)
+            repeat(3) { minute() }
+            assertEquals("back within minutes", 1, spool.liveIds(dm).size)
+            after.sync.stop()
+        }
+
+    /** A search that found no stamp isn't run again that day for the scope at those bits, on any relay. */
+    @Test
+    fun aSearchThatFoundNothingRunsOnceADayAcrossRelays() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val one =
+                FakeSpool(powBits = 8).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            val two =
+                FakeSpool(powBits = 8).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            val urls = listOf("ws://one.test/spool/v1", "ws://two.test/spool/v1")
+            var mines = 0
+            val sender =
+                member(
+                    one,
+                    alice,
+                    bob,
+                    dialer = Relays(mapOf(urls[0] to one, urls[1] to two)),
+                    urls = urls,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ ->
+                        mines++
+                        Mined.Exhausted
+                    },
+                )
+            sender.custody.store(dmFrame(fid("fs"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(59) { minute() }
+            assertEquals("one search for the scope, day and bits, across both relays and every hold", 1, mines)
+            sender.sync.stop()
+        }
+
+    /** A search stopped before it ran its budget records nothing: the next ask searches again. */
+    @Test
+    fun aStoppedSearchIsSearchedAgain() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 8).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ ->
+                        mines++
+                        Mined.Stopped
+                    },
+                )
+            sender.custody.store(dmFrame(fid("ss"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(15) { minute() }
+            assertTrue("searched again after the hold: $mines", mines >= 2)
+            sender.sync.stop()
+        }
+
+    /**
+     * A SUB that went without a stamp under a demand, its `pow` arriving after a push found one, leaves that stamp
+     * held: the next stamped request carries it, and nothing more is mined.
+     */
+    @Test
+    fun aBareSubsPowLeavesAStampFoundMeanwhile() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4)
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { id, day, bits, alive ->
+                        mines++
+                        // The SUB under the demand finds none and goes bare; its `pow` is held until a push has found one.
+                        if (mines == 1) {
+                            spool.subPow.hold(dm)
+                            Mined.Stopped
+                        } else {
+                            mineStamp(id, day, bits, alive)
+                        }
+                    },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            val tick = dmFrame(fid("bp"), from = alice, to = bob, sentAt = now)
+            assertTrue("the push found a stamp and went", sender.sync.pushDirect(bob, tick.envelope, tickWire(tick)))
+            assertEquals(2, mines)
+            spool.subPow.release()
+            repeat(6) { minute() }
+            val next = dmFrame(fid("bp2"), from = alice, to = bob, sentAt = now)
+            sender.sync.pushDirect(bob, next.envelope, tickWire(next))
+            pump()
+            assertEquals("the stamp found was kept: none mined since", 2, mines)
+            sender.sync.stop()
+        }
+
+    /** A stamp the relay turned down is dropped, and the next ask at the same bits takes the one found that day. */
+    @Test
+    fun aFoundStampIsNotMinedAgainForItsDay() =
+        runTest {
+            val spool = FakeSpool(powBits = 4)
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { id, day, bits, alive ->
+                        mines++
+                        mineStamp(id, day, bits, alive)
+                    },
+                )
+            sender.sync.start(backgroundScope)
+            // The scope's creation takes a stamp; the reconnect's empty digest reads as a shed.
+            pump()
+            spool.dropSockets()
+            pump()
+            assertEquals("one search, for the scope's creation", 1, mines)
+            spool.stampDay = -1L
+            val frame = dmFrame(fid("fm"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.onCustodyChanged()
+            repeat(8) { minute() }
+            assertEquals("refused, then again after the park", 2, spool.pushesOf[blobOf(dmScope(), frame)] ?: 0)
+            assertEquals("the stamp found that day answered the second ask", 1, mines)
+            assertEquals("both pushes stamped", 0, spool.unstampedPushes[scopeHex(alice, bob)] ?: 0)
+            sender.sync.stop()
+        }
+
+    /** A direct push sends nothing into a parked scope. */
+    @Test
+    fun aDirectPushSkipsAParkedScope() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool().apply { pushQuota += dm }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            sender.custody.store(dmFrame(fid("dq"), from = alice, to = bob, sentAt = now), ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            val before = spool.pushAttempts[dm] ?: 0
+            assertTrue("the round's push was refused", before >= 1)
+            val tick = dmFrame(fid("dq-t"), from = alice, to = bob, sentAt = now)
+            assertFalse(sender.sync.pushDirect(bob, tick.envelope, tickWire(tick)))
+            assertEquals("nothing went into the parked scope", before, spool.pushAttempts[dm] ?: 0)
+            sender.sync.stop()
+        }
+
+    /** A direct push with a stamp asked for and none to be found sends nothing without one, and the scope parks. */
+    @Test
+    fun aDirectPushWithNoStampIsHeldBack() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    demandsStamps = true
+                    hold(dm)
+                }
+            val lines = mutableListOf<String>()
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ -> Mined.Exhausted },
+                    log = { lines += it },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            repeat(2) {
+                val tick = dmFrame(fid("dh$it"), from = alice, to = bob, sentAt = now)
+                assertFalse(sender.sync.pushDirect(bob, tick.envelope, tickWire(tick)))
+            }
+            assertTrue("at most the push a demand answered went", (spool.pushAttempts[dm] ?: 0) <= 1)
+            assertEquals(1, lines.count { "its request held back" in it })
+            sender.sync.stop()
+        }
+
+    /** A second `pow` inside the hour on a direct push keeps the stamp and parks the scope. */
+    @Test
+    fun aRepeatDemandOnADirectPushKeepsTheStampAndParks() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool =
+                FakeSpool(powBits = 4).apply {
+                    hold(dm)
+                    keepsNothing = true
+                    keptRefusal = SpoolErrCode.POW
+                }
+            var mines = 0
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    clock = { now + testScheduler.currentTime },
+                    miner = { _, _, _, _ ->
+                        mines++
+                        Mined.Found(0L)
+                    },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+
+            suspend fun direct(tag: String) =
+                dmFrame(fid(tag), from = alice, to = bob, sentAt = now).let {
+                    sender.sync.pushDirect(bob, it.envelope, tickWire(it))
+                }
+            assertFalse(direct("dr0"))
+            assertEquals("without a stamp, then with one", 2, spool.pushAttempts[dm] ?: 0)
+            assertFalse(direct("dr1"))
+            assertEquals("parked", 2, spool.pushAttempts[dm] ?: 0)
+            repeat(6) { minute() }
+            assertFalse(direct("dr2"))
+            assertEquals(3, spool.pushAttempts[dm] ?: 0)
+            assertFalse(direct("dr2b"))
+            assertEquals("parked again", 3, spool.pushAttempts[dm] ?: 0)
+            assertEquals("the stamp was kept", 1, mines)
+            sender.sync.stop()
+        }
+
+    /** A direct push's counted refusal counts against the frame: no round sends it again in the hour. */
+    @Test
+    fun aDirectPushRefusalCountsAgainstTheFrame() =
+        runTest {
+            val spool =
+                FakeSpool().apply {
+                    keepsNothing = true
+                    refuseNextPushWith = SpoolErrCode.MALFORMED
+                }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            sender.sync.start(backgroundScope)
+            pump()
+            val frame = dmFrame(fid("dc"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            assertFalse(sender.sync.pushDirect(bob, frame.envelope, WireEnvelope(sig = frame.sig, signed = frame.signed)))
+            repeat(59) { minute() }
+            val pushes = spool.pushesOf[blobOf(dmScope(), frame)] ?: 0
+            assertEquals("counted: no round pushes it again in the hour", 1, pushes)
+            sender.sync.stop()
+        }
+
+    /** A group leave whose scope is parked at a relay goes there when the park ends. */
+    @Test
+    fun aGroupLeaveIntoAParkedScopeGoesWhenTheParkEnds() =
+        runTest {
+            val spool = FakeSpool()
+            val groupId = "g-00112233445566778899aabb"
+            val group = GroupScopeRoots(groupId, setOf(alice, bob, carol), groupRoot, rootVersion = 1)
+            var groups = listOf(group)
+            val member =
+                member(spool, alice, bob, groups = emptyList(), groupsLive = { groups }, clock = { now + testScheduler.currentTime })
+            member.sync.start(backgroundScope)
+            pump()
+            val scope = hex(ScopeCrypto.groupScopeId(groupRoot, groupId, 1))
+            spool.pushQuota += scope
+            val chat = groupChatFrame(fid("gq"), from = alice, groupId = groupId, members = group.roster.toList(), sentAt = now)
+            member.custody.store(chat, ForwardStore.ORIGIN_SELF, now)
+            member.sync.onCustodyChanged()
+            pump()
+            spool.pushQuota -= scope
+            val leave = groupLeaveFrame(fid("gq-l"), from = alice, groupId = groupId, sentAt = now)
+            member.custody.store(leave, ForwardStore.ORIGIN_SELF, now)
+            assertFalse(
+                "parked: not inside the bound",
+                member.sync.pushGroupLeave(groupId, leave.envelope, WireEnvelope(sig = leave.sig, signed = leave.signed)),
+            )
+            groups = emptyList()
+            member.sync.onScopeTableChanged()
+            pump()
+            assertFalse(groupBlob(groupId, leave) in spool.liveIds(scope))
+            repeat(6) { minute() }
+            assertTrue("the relay holds the leave", groupBlob(groupId, leave) in spool.liveIds(scope))
+            member.sync.stop()
+        }
+
+    /** A scope read as shed on a relay that asks stamps takes its frame back stamped, within two ticks. */
+    @Test
+    fun aShedScopeTakesItsFrameBackStamped() =
+        runTest {
+            val dm = scopeHex(alice, bob)
+            val spool = FakeSpool(powBits = 4)
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            val frame = dmFrame(fid("sx"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(2) { minute() }
+            assertEquals(1, spool.liveIds(dm).size)
+            repeat(8) { minute() }
+            spool.shed(dm)
+            repeat(2) { minute() }
+            assertEquals("back within two ticks", 1, spool.liveIds(dm).size)
+            sender.sync.stop()
+        }
+
+    /**
+     * With `pow` on every stamped request at 24 bits, twenty messages mine a bounded number of stamps and push nothing
+     * into a parked scope.
+     */
+    @Test
+    fun stampsAndDirectPushesStayBoundedUnderPowRefusals() =
+        runTest {
+            for (held in listOf(false, true)) {
+                val dm = scopeHex(alice, bob)
+                val spool =
+                    FakeSpool(powBits = 24, rejectStamps = true).apply {
+                        keepsNothing = true
+                        keptRefusal = SpoolErrCode.POW
+                        if (held) hold(dm)
+                    }
+                var mines = 0
+                val sender =
+                    member(
+                        spool,
+                        alice,
+                        bob,
+                        clock = { now + testScheduler.currentTime },
+                        miner = { _, _, _, _ ->
+                            mines++
+                            Mined.Found(0L)
+                        },
+                    )
+                sender.sync.start(backgroundScope)
+                val ticks = mutableListOf<String>()
+                repeat(20) {
+                    val message = dmFrame(fid("sm$held-$it"), from = alice, to = bob, sentAt = now)
+                    sender.custody.store(message, ForwardStore.ORIGIN_SELF, now)
+                    sender.sync.onCustodyChanged()
+                    val tick = dmFrame(fid("st$held-$it"), from = alice, to = bob, sentAt = now)
+                    ticks += blobOf(dmScope(), tick)
+                    sender.sync.pushDirect(bob, tick.envelope, tickWire(tick))
+                    minute()
+                }
+                val direct = ticks.sumOf { spool.pushesOf[it] ?: 0 }
+                assertTrue("held $held: $mines stamps mined", mines <= 6)
+                assertTrue("held $held: $direct direct pushes", direct <= 6)
+                assertTrue("held $held: ${spool.pushAttempts[dm]} pushes", (spool.pushAttempts[dm] ?: 0) <= 12)
+                sender.sync.stop()
+            }
+        }
+
+    /** An answer about the scope parks it, and the refused id goes again once the park ends, not an hour later. */
+    @Test
+    fun aParkedScopesRefusedIdGoesAgainWhenTheParkEnds() =
+        runTest {
+            val spool = FakeSpool().apply { refuseNextPushWith = SpoolErrCode.INTERNAL }
+            val sender = member(spool, alice, bob, clock = { now + testScheduler.currentTime })
+            val frame = dmFrame(fid("pk"), from = alice, to = bob, sentAt = now)
+            sender.custody.store(frame, ForwardStore.ORIGIN_SELF, now)
+            sender.sync.start(backgroundScope)
+            repeat(8) { minute() }
+            assertEquals("stored once the park ended", 1, spool.liveIds(scopeHex(alice, bob)).size)
+            sender.sync.stop()
+        }
+
+    /** An attachment goes at most twice an hour. */
+    @Test
+    fun eachAttachmentGoesAtMostTwiceAnHour() =
+        runTest {
+            val spool = FakeSpool().apply { keepsNothing = true }
+            val (photo, photoBytes) = image()
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            // Three connections in the hour: the second's first digest frees the photo once, the third's not again.
+            repeat(15) { minute() }
+            spool.dropSockets()
+            repeat(15) { minute() }
+            spool.dropSockets()
+            repeat(15) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            val chunks = ScopeAttachments.chunkCount(photoBytes.size)
+            val puts = spool.aputs.count { it.startsWith(aid) }
+            assertTrue("at most two whole uploads in the hour: $puts puts of $chunks chunks", puts in chunks..2 * chunks)
+            sender.sync.stop()
+        }
+
+    /** An attachment refused for good is put once in the hour. */
+    @Test
+    fun aRefusedAttachmentIsNotPutAgainEachRetry() =
+        runTest {
+            val spool = FakeSpool().apply { refuseAputsWith = SpoolErrCode.INTERNAL }
+            val (photo, photoBytes) = image()
+            val sender = member(spool, alice, bob, blobs = FakeBlobs(photo to photoBytes))
+            sender.custody.store(
+                dmFrame(fid("p"), from = alice, to = bob, sentAt = now, attachmentHash = photo),
+                ForwardStore.ORIGIN_SELF,
+                now,
+            )
+            sender.sync.start(backgroundScope)
+            repeat(50) { minute() }
+            val aid = aidHex(alice, bob, photo)
+            assertEquals("one refused put in the hour", 1, spool.aputs.count { it.startsWith(aid) })
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a paced client subscribes a large table without striking out a reference spool`() =
+        runTest {
+            val spool = FakeSpool(recordLimits = FakeSpool.RecordLimits(clock = { testScheduler.currentTime }))
+            val roots = manyPeers(200)
+            val sender = member(spool, alice, bob, roots = { roots })
+            sender.sync.start(backgroundScope)
+            repeat(12) { pump(rounds = 10) }
+            assertEquals("never closed", 0, spool.abuseCloses)
+            assertEquals("never refused", 0, spool.rateRefusedRecords)
+            assertEquals("every scope subscribed", 400, spool.subscribedScopes.size)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a spool tuned lower holds what it refuses rate and never strikes the client out`() =
+        runTest {
+            val spool =
+                FakeSpool(recordLimits = FakeSpool.RecordLimits(perSecond = 2.0, burst = 8.0, clock = { testScheduler.currentTime }))
+            val roots = manyPeers(30)
+            val sender = member(spool, alice, bob, roots = { roots })
+            sender.sync.start(backgroundScope)
+            pump(rounds = 2)
+            assertTrue("the spool refused some", spool.rateRefusedRecords > 0)
+            val attempts = spool.subAttempts.values.sum()
+            val refused = spool.rateRefusedRecords
+            // Inside the 5 s hold (refused at the first pass, two seconds in) nothing refused is asked again.
+            advanceTimeBy(2_500)
+            runCurrent()
+            assertEquals(attempts, spool.subAttempts.values.sum())
+            assertEquals(refused, spool.rateRefusedRecords)
+            repeat(20) { pump(rounds = 10) }
+            assertEquals("never closed", 0, spool.abuseCloses)
+            assertEquals("every scope subscribed in the end", 60, spool.subscribedScopes.size)
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a push refused quota parks the scope's pushes`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            custody.store(dmFrame(fid("dm"), alice, bob), ForwardStore.ORIGIN_SELF, now)
+            custody.store(dmFrame(fid("dm2"), alice, bob), ForwardStore.ORIGIN_SELF, now)
+            spool.pushQuota += scopeHex(alice, bob)
+            // The park is measured on the member's own clock, so it moves with virtual time here.
+            val sender = member(spool, alice, bob, custody = custody, clock = { now + testScheduler.currentTime })
+            sender.sync.start(backgroundScope)
+            pump()
+            assertEquals("the round stopped at the refusal", 1, spool.pushAttempts[scopeHex(alice, bob)])
+            repeat(3) { pump(rounds = 60) }
+            assertEquals("parked: three timed rounds push nothing", 1, spool.pushAttempts[scopeHex(alice, bob)])
+            // Past the park's floor (5 min) and a round, the scope is pushed to again.
+            advanceTimeBy(5 * 60_000L + 60_000L)
+            runCurrent()
+            assertEquals("asked again once the park ends", 2, spool.pushAttempts[scopeHex(alice, bob)])
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a refund recorded over two days ago lapses and spends no floor`() =
+        runTest {
+            val spool = FakeSpool()
+            val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val sender =
+                member(spool, alice, bob, roots = { listOf(setRoots(bob, listOf(1, 2))) }, heldRootTags = { setOf(1L, 2L) }, log = {
+                    logged +=
+                        it
+                })
+            sender.sync.start(backgroundScope)
+            pump()
+            val old = now - 48 * 60 * 60_000L - 1
+            assertTrue("final", sender.sync.onResealRun(bob, lossSessionTag = 2L, recordedAt = old))
+            assertTrue(sender.sync.onResealRun(bob, lossSessionTag = 2L, recordedAt = now))
+            assertEquals("the lapsed one spent no floor", 0, logged.count { "inside its floor" in it })
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a refund whose loss's session is no longer held lapses and spends no floor`() =
+        runTest {
+            val spool = FakeSpool()
+            val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val sender =
+                member(spool, alice, bob, roots = { listOf(setRoots(bob, listOf(1, 2))) }, heldRootTags = { setOf(1L, 2L) }, log = {
+                    logged +=
+                        it
+                })
+            sender.sync.start(backgroundScope)
+            pump()
+            assertTrue("final", sender.sync.onResealRun(bob, lossSessionTag = 9L, recordedAt = now))
+            assertTrue(sender.sync.onResealRun(bob, lossSessionTag = 2L, recordedAt = now))
+            assertEquals("the lapsed one spent no floor", 0, logged.count { "inside its floor" in it })
+            sender.sync.stop()
+        }
+
+    /**
+     * Revision 133's sequence: a refund left pending while the relays were off lapses once its loss's session is gone, so a
+     * real loss inside the next 6 h still refunds, and its owed place reaches the new session's scope.
+     */
+    @Test
+    fun `a stale pending refund lapses and a later real loss's owed place reaches its new scope`() =
+        runTest {
+            val spool = FakeSpool()
+            val custody = FakeCustody()
+            val dm = dmFrame(fid("dm"), alice, bob)
+            custody.store(dm, ForwardStore.ORIGIN_SELF, now)
+            var on = false
+            var sessions = listOf(1, 2, 4, 5)
+            // Session 7 is the stale loss's: held while the relays are off, gone once they are on.
+            var held = setOf(1L, 2L, 4L, 5L, 7L)
+            val sender =
+                member(
+                    spool,
+                    alice,
+                    bob,
+                    custody = custody,
+                    liveUrls = { if (on) listOf(url) else emptyList() },
+                    roots = { listOf(setRoots(bob, sessions)) },
+                    heldRootTags = { held },
+                )
+            sender.sync.start(backgroundScope)
+            pump()
+            assertFalse("relays off: pending", sender.sync.onResealRun(bob, lossSessionTag = 7L, recordedAt = now))
+            on = true
+            held = setOf(1L, 2L, 4L, 5L)
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertEquals(listOf(1, 2, 4, 5), spool.scopesHolding(alice, bob, listOf(1, 2, 4, 5), dm))
+            assertTrue("its session is gone: lapsed", sender.sync.onResealRun(bob, lossSessionTag = 7L, recordedAt = now))
+            // A real loss: the peer's new session 3 joins, and its refund owes that scope a place beyond the four.
+            sessions = listOf(1, 2, 3, 4, 5)
+            held = setOf(1L, 2L, 3L, 4L, 5L)
+            sender.sync.onScopeTableChanged()
+            pump()
+            assertTrue(sender.sync.onResealRun(bob, lossSessionTag = 3L, recordedAt = now))
+            pump()
+            assertEquals("the new session's scope takes it", listOf(3), spool.scopesHolding(alice, bob, listOf(3), dm))
+            sender.sync.stop()
+        }
+
+    @Test
+    fun `a sub refused whole by a rate with no q is subscribed again on the same connection`() =
+        runTest {
+            val spool = FakeSpool(subClock = { testScheduler.currentTime })
+            val logged = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var sessions = listOf(1, 2)
+            val sender = member(spool, alice, bob, roots = { listOf(setRoots(bob, sessions)) }, log = { logged += it })
+            sender.sync.start(backgroundScope)
+            pump()
+            // The bucket runs dry under the round's other records: the next `sub` is refused whole, with no `q`.
+            spool.refuseSubRecords = SpoolErrCode.RATE to 2_000L
+            sessions = listOf(1, 2, 3)
+            sender.sync.onScopeTableChanged()
+            pump(rounds = 2)
+            val third = setScope(alice, bob, 3).idHex
+            assertFalse("refused", third in spool.subscribedScopes)
+            spool.refuseSubRecords = null
+            pump(rounds = 10)
+            assertTrue("subscribed again", third in spool.subscribedScopes)
+            assertEquals("on the same connection", 0, logged.count { "disconnected" in it })
+            sender.sync.stop()
+        }
+
+    /**
+     * Every whole-record refusal, each `retryMs` a spool might send. A `rate` is held exactly its clamped hint (5 s for -1, 0
+     * or none, 60 s for the maximum); a `quota` parks for its clamped hint (5 min, or 60 min for the maximum), an unknown
+     * code for the park's floor, and a `pow` the same as a `quota` once the stamp it first demands has been sent; each park
+     * ends with the next 60 s round. No ten seconds carry more than seven `sub` records.
+     */
+    @Test
+    fun `whole sub refusals hold or park for exactly their clamped hint, whatever the retryMs`() {
+        val minute = 60_000L
+        for (code in listOf(SpoolErrCode.RATE, SpoolErrCode.QUOTA, "frobnicated", SpoolErrCode.POW)) {
+            for (retryMs in listOf(-1L, 0L, Long.MAX_VALUE, null)) {
+                val max = retryMs == Long.MAX_VALUE
+                val expected =
+                    when (code) {
+                        SpoolErrCode.RATE -> if (max) minute else 5_000L
+                        SpoolErrCode.QUOTA, SpoolErrCode.POW -> if (max) 60 * minute else 5 * minute
+                        else -> 5 * minute
+                    }
+                runTest {
+                    val spool = FakeSpool(subClock = { testScheduler.currentTime })
+                    spool.refuseSubRecords = code to retryMs
+                    // A park is measured on the member's own clock, so it moves with virtual time here.
+                    val sender =
+                        member(
+                            spool,
+                            alice,
+                            bob,
+                            roots = { listOf(setRoots(bob, listOf(1, 2))) },
+                            clock = { now + testScheduler.currentTime },
+                        )
+                    sender.sync.start(backgroundScope)
+                    advanceTimeBy(1)
+                    runCurrent()
+                    // A `pow` is first a demand for a stamp, asked again at once; the park follows the stamped refusal.
+                    if (code == SpoolErrCode.POW) {
+                        advanceTimeBy(1_000)
+                        runCurrent()
+                    }
+                    advanceTimeBy(expected + 2 * minute)
+                    runCurrent()
+                    val times = spool.subTimes.toList()
+                    val from = if (code == SpoolErrCode.POW) 1 else 0
+                    assertTrue("$code/$retryMs: asked again: $times", times.size > from + 1)
+                    val gap = times[from + 1] - times[from]
+                    if (code == SpoolErrCode.RATE) {
+                        assertEquals("$code/$retryMs: held its hint: $times", expected, gap)
+                    } else {
+                        assertTrue("$code/$retryMs: parked $expected to a round more: $times", gap in expected..expected + minute)
+                    }
+                    for (t in times) {
+                        assertTrue("$code/$retryMs: seven a window", times.count { it in t..t + 10_000 } <= SubPacer.MAX_RECORDS)
+                    }
+                    sender.sync.stop()
+                }
+            }
+        }
+    }
+
+    /**
+     * A record bucket that runs dry under pushes while a `sub` waits: a `rate` with no `q` is the oldest record still
+     * unanswered, so a push refused that way fails its own request, and a `sub` the spool took stays marked. Every scope
+     * ends subscribed once, with no `sub` entry asked twice but the ones truly refused.
+     */
+    @Test
+    fun `a rate with no q refuses only the record it cut, and accepted subs stay marked`() =
+        runTest {
+            val spool =
+                FakeSpool(
+                    recordLimits =
+                        FakeSpool.RecordLimits(
+                            perSecond = 5.0,
+                            burst = 12.0,
+                            strikes = 1_000,
+                            clock = { testScheduler.currentTime },
+                        ),
+                )
+            val custody = FakeCustody()
+            (0 until 6).forEach { custody.store(dmFrame(fid("dm$it"), alice, bob), ForwardStore.ORIGIN_SELF, now) }
+            var sessions = (1..5).toList()
+            val sender = member(spool, alice, bob, custody = custody, roots = { listOf(setRoots(bob, sessions)) })
+            sender.sync.start(backgroundScope)
+            pump(rounds = 2)
+            // Five more scopes while the first five's pushes drain the bucket: their `sub` interleaves with the pushes.
+            sessions = (1..10).toList()
+            sender.sync.onScopeTableChanged()
+            repeat(30) { pump(rounds = 10) }
+            assertTrue("the bucket ran dry", spool.rateRefusedRecords > 0)
+            assertTrue("a push was cut: ${spool.refusedByType}", (spool.refusedByType[SpoolRecordType.PUSH] ?: 0) > 0)
+            assertEquals("never closed", 0, spool.abuseCloses)
+            val all = (1..10).map { setScope(alice, bob, it).idHex }
+            assertTrue("every scope subscribed", all.all { it in spool.subscribedScopes })
+            assertTrue("each answered once", all.all { spool.subAttempts[it] == 1 })
+            assertTrue(
+                "no entry asked twice but the refused: ${spool.subRecordSizes} against ${spool.refusedSubEntries} refused",
+                spool.subRecordSizes.sum() <= 10 + spool.refusedSubEntries,
+            )
+            sender.sync.stop()
+        }
 }
+
+/** `ScopeSync.BLOB_SET_MAX` (private to its companion): the held-back set's bound per scope, which these cases mirror. */
+private const val HELD_BACK_SET_MAX = 512

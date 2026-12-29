@@ -2,6 +2,7 @@
 
 package app.getknit.knit.ui.blocked
 
+import app.getknit.knit.R
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.settings.SettingsStore
@@ -69,5 +70,23 @@ class BlockedUsersViewModelTest {
             advanceUntilIdle()
 
             coVerify { settings.unblock("a", "tag-a") }
+        }
+
+    /** `SettingsStore.unblock` answering false shows `R.string.unblock_failed` (revision 180); true shows nothing. */
+    @Test
+    fun unblockFailedShowsOnlyWhenSettingsStoreAnswersFalse() =
+        runTest {
+            val vm = BlockedUsersViewModel(settings, peers)
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+            coEvery { settings.unblock(any(), any()) } returns false
+            vm.unblock("a")
+            advanceUntilIdle()
+            assertEquals(listOf(R.string.unblock_failed), events)
+
+            coEvery { settings.unblock(any(), any()) } returns true
+            vm.unblock("a")
+            advanceUntilIdle()
+            assertEquals(listOf(R.string.unblock_failed), events)
         }
 }

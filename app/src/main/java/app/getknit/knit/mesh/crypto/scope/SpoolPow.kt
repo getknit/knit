@@ -31,6 +31,9 @@ object SpoolPow {
      */
     const val REUSE_MARGIN_MS = 3_600_000L
 
+    /** How many attempts [stamp] makes between asks of its `alive` check: about a millisecond's hashing. */
+    const val ALIVE_EVERY = 4_096L
+
     /** The UTC day bucket a stamp is minted for. */
     fun utcDay(nowMs: Long): Long = Math.floorDiv(nowMs, DAY_MS)
 
@@ -76,6 +79,8 @@ object SpoolPow {
         bits: Int,
         maxAttempts: Long,
         startN: Long = 0L,
+        // Asked every [ALIVE_EVERY] attempts; false gives up with null, so a stopped caller stops mining.
+        alive: () -> Boolean = { true },
     ): Long? {
         if (maxAttempts <= 0) return null
         if (bits <= 0) return startN
@@ -83,6 +88,7 @@ object SpoolPow {
         var n = startN
         var attempts = 0L
         while (attempts < maxAttempts) {
+            if (attempts % ALIVE_EVERY == 0L && attempts > 0 && !alive()) return null
             if (miner.leadingZeroBits(n) >= bits) return n
             n++
             attempts++

@@ -55,7 +55,55 @@ class Scope(
     // The relays a DM, pair or group scope is synced at (ADR 2026-10.8kfx, `ScopeSpools`), or null for every relay
     // this phone dials: a registry built without placement, as every test that predates homes is.
     val spools: Set<String>? = null,
+    // A session-set peer's scope (the session-set contract §11, revision 100): one per held session, never retiring, and
+    // every own frame goes into it ([ScopeFrames.mayRefill]). False for a classical, pair, restored, group or commons scope.
+    val set: Boolean = false,
+    // The root tag of the session a [set] scope derives from: what a held re-seal is matched against (relay-reroot rule 3
+    // by session). Null on every other scope.
+    val sessionTag: Long? = null,
+    // Where a [set] scope stands among the scopes a relay cap keeps ([RelayRank]); null on every other scope.
+    val rank: RelayRank? = null,
+    // A restore's carried anchor (spec C-3.1-6, ADR 2026-11.dgj2): its peer's unit leads with it ([SubscriptionPlan]).
+    val restoreAnchor: Boolean = false,
+    // A set peer's carried anchor takes these frames alone, by id: the restore's declaration and each §6 retry's, each
+    // posted once (the session-set contract §11, revisions 153 and 154). Null on every other scope, a classical anchor's
+    // included ([ScopeFrames.mayRefill]).
+    val anchorFrameIds: Set<String>? = null,
 ) {
+    /** This scope with [rank] in place of its own, everything else the same: a unit move ([ScopeSync.onUnitMoved]). */
+    fun reranked(rank: RelayRank): Scope =
+        Scope(
+            id,
+            keys,
+            bounds,
+            retiring,
+            peerId,
+            groupId,
+            roster,
+            commonsId,
+            spoolUrl,
+            pair,
+            resetInit,
+            spools,
+            set,
+            sessionTag,
+            rank,
+            restoreAnchor,
+            anchorFrameIds,
+        )
+
+    /** This scope re-ranked by [units] (root tag → unit place) when it is one of [peer]'s set scopes whose place moved. */
+    fun rankedIn(
+        peer: String,
+        units: Map<Long, Int?>,
+    ): Scope? {
+        if (peerId != peer || !set) return null
+        val current = rank ?: return null
+        val tag = sessionTag?.takeIf { it in units } ?: return null
+        val unit = units[tag]
+        return if (unit == current.unit) null else reranked(RelayRank(current.peerId, unit, current.activityAt))
+    }
+
     /** The spec's display form — lowercase hex — and this scope's identity in maps/logs/diagnostics. */
     val idHex: String = hex(id)
 
@@ -71,6 +119,85 @@ class Scope(
     override fun equals(other: Any?): Boolean = other is Scope && other.idHex == idHex
 
     override fun hashCode(): Int = idHex.hashCode()
+}
+
+/**
+ * Where one set scope stands under a relay cap (the session-set contract §11, revisions 104, 108, 116 and 117): its
+ * [peerId], its place in that peer's relay unit ([unit], the anchor 0, null outside the unit), and the peer's thread
+ * activity on this phone's clock ([activityAt], `ThreadActivity`; null with none to read). Units go newest activity
+ * first, ties by node id ascending ([UNIT_ORDER]); the subscription plan that consumes it is the next stage's.
+ */
+class RelayRank(
+    val peerId: String,
+    val unit: Int?,
+    val activityAt: Long?,
+) {
+    companion object {
+        /** Anchors before second members, then newest activity first (none last), then node id ascending. */
+        val UNIT_ORDER: Comparator<RelayRank> =
+            compareBy<RelayRank> { it.unit ?: Int.MAX_VALUE }
+                .thenByDescending { it.activityAt ?: Long.MIN_VALUE }
+                .thenBy { it.peerId }
+
+        /**
+         * [peerId]'s live DM scopes in [table], the ones a cast, a sig or an upload check rides: never a retiring one, never
+         * the pair scope. A classical peer has one. A set peer has one per held session, and a cast goes into every one (the
+         * session-set contract §11, revision 107), since the peer's relay cap may leave any of them out: its unit first, at
+         * most [SpoolCopies.MAX_PLACES] per peer (revision 119's per-peer count).
+         */
+        fun liveDmScopes(
+            table: List<Scope>,
+            peerId: String,
+        ): List<Scope> =
+            table
+                .filter { it.peerId == peerId && !it.retiring && !it.pair }
+                .sortedWith(compareBy(nullsLast(UNIT_ORDER)) { it.rank })
+                .take(SpoolCopies.MAX_PLACES)
+
+        /**
+         * [table] with each of [peers]' set scopes re-ranked by its unit ([unitOf]: root tag → unit place, null when it can't
+         * be read, which leaves that peer as it was), and the ids of the scopes that moved.
+         */
+        suspend fun rerankAll(
+            table: List<Scope>,
+            peers: Set<String>,
+            unitOf: suspend (String) -> Map<Long, Int?>?,
+        ): Pair<List<Scope>, Set<String>> {
+            var ranked = table
+            val moved = LinkedHashSet<String>()
+            for (peer in peers) {
+                val units = unitOf(peer) ?: continue
+                val (next, ids) = rerank(ranked, peer, units)
+                ranked = next
+                moved += ids
+            }
+            return ranked to moved
+        }
+
+        /**
+         * The scopes a sig of [conversationId]'s rides: the DM peer's live scopes ([liveDmScopes], every session's for a set
+         * peer, revision 107) or the group's current one, never a retiring one, a pair scope or a commons (C-7.8-13). A DM's
+         * conversation id is its peer's node id, which no group id can equal.
+         */
+        fun sigScopes(
+            table: List<Scope>,
+            conversationId: String,
+        ): List<Scope> =
+            liveDmScopes(table, conversationId).ifEmpty {
+                listOfNotNull(table.firstOrNull { !it.retiring && !it.pair && it.commonsId == null && it.groupId == conversationId })
+            }
+
+        /** [table] with [peerId]'s set scopes re-ranked by [units] (root tag → unit place), and the ids of those that moved. */
+        fun rerank(
+            table: List<Scope>,
+            peerId: String,
+            units: Map<Long, Int?>,
+        ): Pair<List<Scope>, List<String>> {
+            val moved = ArrayList<String>()
+            val ranked = table.map { scope -> scope.rankedIn(peerId, units)?.also { moved += scope.idHex } ?: scope }
+            return ranked to moved
+        }
+    }
 }
 
 /**
@@ -125,6 +252,7 @@ object ScopeFrames {
      *   into a scope the peer pulls after it has confirmed us hands it a fresh-looking `FLAG_RESET` init it adopts
      *   as a replacement: a pair on two roots. A pair scope (§3.5) is not the ratchet's and keeps the plain rule.
      * - **Anything else** goes into a live scope, never into a retiring one (C-3.1-3).
+     * - **A set scope** ([Scope.set]) takes everything, tested before the reset gate (revision 108).
      *
      * So a retiring scope takes exactly one frame, the pending reset — and only the flagged one. Every frame
      * sealed on the unanswered session carries the same init (#90), but only the flagged one is adopted under the
@@ -137,7 +265,15 @@ object ScopeFrames {
         selfId: String,
         scope: Scope,
     ): Boolean {
+        // A set scope (the session-set contract §11, revision 108) takes every own frame, our flagged inits too, older ones
+        // included: it has no reset init, and asked after the gate below it would refuse a standing declaration.
+        if (scope.set) return true
         val reset = if (scope.pair) null else ownResetInit(env, selfId, scope)
+        // A set peer's carried anchor (revisions 153 and 154): the standing declaration, named by id. A DM, a ✓✓ or a
+        // re-sealed DM under it carries the same flagged init, at any place in its chain (a new epoch's first is `n = 0`
+        // too), so neither the init nor the header tells them apart. A classical anchor, whose DMs under a pending reset
+        // carry no flag (#90) and whose 20 h marker is a new frame under the same init, keeps the init rule below.
+        scope.anchorFrameIds?.let { ids -> return reset?.contentEquals(scope.resetInit) == true && env.id in ids }
         return reset?.contentEquals(scope.resetInit) ?: !scope.retiring
     }
 

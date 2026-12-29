@@ -128,3 +128,18 @@ person's face at each start and prune. An unblock has no such backstop, so it st
 next start's diff runs it again. Rejected: running hooks and record under `NonCancellable` (closes a stop, not a process
 death, and makes a stop wait on the hooks). A port with the watch wants the same order. Regression:
 `BlockListWatchTest.aStopInsideABlocksHookKeepsTheBlockRecordedSoTheUnblockMadeWhileDownIsActedOn`.
+
+## Amendment (2026-12-20): `reapplyHeldProfile` comes first
+
+`InboundPipeline.reapplyIfUnblockOwed` runs `reapplyHeldProfile` ahead of any profile from that peer while
+`InboundPipeline.unblockOwed` holds: what a block hides stays hidden, whichever path brings the profile, and a change
+made after it writes its line as usual. Kept true by `InboundPipelineTest.whatABlockHidesStaysHiddenSeventeen` and
+`aRenameAfterTheReApplyWritesItsLine`.
+
+`InboundPipeline.onBlocked` re-reads `blockedNodeIds` (2026-12-20): it does nothing for a peer not in it now, and
+`restoreFaceAfterUnblock` puts the face back, bytes kept, when the list moves during its write and the row still
+advertises a photo. `BlockListWatch.actingOnBlock` holds an id from its record until its hook ends (#270), and
+`InboundPipeline.unblockOwed` reads it; the next change is acted on after that hook. Kept true by
+`InboundPipelineTest.aLateHookKeepsTheFaceShownSince`, `aListMoveWhileTheWatchsHookRunsWaitsForIt` and
+`aListMoveInsideTheHooksWriteLeavesNoFaceOnceThePhotoIsRemoved`,
+and `BlockListWatchTest.actingOnBlockHoldsFromTheRecordUntilTheHookEnds`.

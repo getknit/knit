@@ -11,6 +11,8 @@ import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.crypto.KeystoreSecret
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
+import app.getknit.knit.mesh.crypto.ratchet.AnsweredInitWriter
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionId
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
@@ -92,6 +94,40 @@ class BackupWriterKeystoreTest {
             assertEquals(1, dbCipher.generated)
         }
 
+    /**
+     * The session set's answered-init record (contract §3): an answer still pending in the writer's coalescing window is
+     * flushed into `identity.key` before the backup reads that file, so it is in the snapshot. The bytes the snapshot
+     * read are captured at that read (the next open after the flush), so a flush after the read would leave nothing
+     * captured, or bytes without the answer.
+     */
+    @Test
+    fun anAnswerPendingInTheWritersWindowIsInTheSnapshot() =
+        runTest {
+            livePhone()
+            val store = IdentityKeyStore(identitySecret())
+            val answers = AnsweredInitWriter(backgroundScope, store::recordAnsweredInits, clock = { NOW })
+            answers.record("peer", SessionId.of(ByteArray(SessionId.SIZE) { 1 }))
+            assertTrue("still pending", IdentityKeyStore(identitySecret()).answeredInits(NOW).isEmpty())
+            var snapshot: ByteArray? = null
+            val writer =
+                BackupWriter(
+                    context,
+                    identity,
+                    identitySecret(),
+                    databaseKey,
+                    mockk<SettingsStore>(),
+                    mockk(),
+                    beforeSnapshot = {
+                        answers.flush()
+                        // Armed after the flush's own open: the next open is the snapshot's read of the file.
+                        identityCipher.alterScript += { plain -> plain.also { snapshot = it.copyOf() } }
+                    },
+                )
+            val _ = runCatching { writer.write(ByteArrayOutputStream(), BackupKeys.generate()) }
+            val read = checkNotNull(snapshot) { "the snapshot read the identity file before the flush" }
+            assertTrue("the answer is in the bytes the snapshot read", String(read, Charsets.ISO_8859_1).contains("answered"))
+        }
+
     @Test
     fun aRefusedIdentityFailsTheBackup() =
         runTest {
@@ -139,4 +175,8 @@ class BackupWriterKeystoreTest {
             assertFalse(File(context.filesDir, DatabaseKey.KEY_FILE).exists())
             assertTrue(failure.message!!.contains("database passphrase"))
         }
+
+    private companion object {
+        const val NOW = 1_700_000_000_000L
+    }
 }

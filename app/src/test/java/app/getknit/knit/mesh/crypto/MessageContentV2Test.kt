@@ -427,6 +427,30 @@ class MessageContentV2Test {
         assertEquals(huge, checkNotNull(named).ed)
     }
 
+    /**
+     * Label 24, a later copy's written time (the session-set contract §6, revisions 69 and 80): a CBOR uint, the layout's
+     * last label, absent unless set. Labels 22 and 23 are left unwritten here. Hand-written hex.
+     */
+    @Test
+    fun aWrittenTimeTakesLabelTwentyFourAsAUintAfterEveryOtherLabel() {
+        val image = MessageContent(body = "", attachmentHash = hash, attachmentMime = "image/jpeg", attachmentKey = key)
+        val thumbed = image.copy(thumb = TestThumbs.LARGEST)
+        val resent = thumbed.copy(ot = 1_000L)
+        val bytes = checkNotNull(MessageContentV2.encodeOrNull(resent))
+        assertEquals(0xA5, bytes[0].toInt() and 0xFF)
+        // ... 21: thumb, then 24: 1000 — last. Label 24 is itself two bytes (0x18 0x18).
+        val tail = byteArrayOf(0x18, 0x18, 0x19, 0x03, 0xE8.toByte())
+        assertArrayEquals(tail, bytes.copyOfRange(bytes.size - tail.size, bytes.size))
+        assertEquals(5, bytes.size - checkNotNull(MessageContentV2.encodeOrNull(thumbed)).size)
+        assertEquals(resent, roundTrip(resent))
+        // {1: "hi"} stays itself; {1: "hi", 24: 1} adds three bytes.
+        assertEquals("a1" + "01" + "626869", hex(checkNotNull(MessageContentV2.encodeOrNull(MessageContent(body = "hi")))))
+        assertEquals(
+            "a2" + "01" + "626869" + "1818" + "01",
+            hex(checkNotNull(MessageContentV2.encodeOrNull(MessageContent(body = "hi", ot = 1L)))),
+        )
+    }
+
     /** A name is normalized on the way out of the codec, not trusted from whoever encoded it. */
     @Test
     fun aHostileNameIsRepairedOnDecode() {
@@ -494,6 +518,7 @@ class MessageContentV2Test {
                 thumb = TestThumbs.LANDSCAPE,
                 ed = 3L,
                 al = checkNotNull(Album.of(id = 5, index = 0, count = 2)).toWire(),
+                ot = 1_756_100_005_000L,
             )
         val set = JSON.encodeToJsonElement(MessageContent.serializer(), full).jsonObject.keys
         val fields =

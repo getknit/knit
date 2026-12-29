@@ -38,6 +38,8 @@ class DmScopeAnchors(
     /**
      * Our own unanswered flagged reset to [peerId], as `RatchetSessions.ownPendingResets` exports it: its root, its init,
      * and the root its slot drains until [prevRootExpiresAt] (the restore's own root once a second reset re-rooted over it).
+     * [anchorFrameIds] are a set peer's declarations by frame id, the restore's and each §6 retry's (the session-set
+     * contract §11, revisions 153 and 154): null for a classical reset.
      */
     class Pending(
         val peerId: String,
@@ -45,6 +47,7 @@ class DmScopeAnchors(
         val resetInit: ByteArray,
         val prevPairwiseRoot: ByteArray? = null,
         val prevRootExpiresAt: Long = 0L,
+        val anchorFrameIds: Set<String>? = null,
     )
 
     private val lock = Mutex()
@@ -131,11 +134,25 @@ class DmScopeAnchors(
 
     /**
      * Whether a restore armed [peerId]'s anchor and its window is still open: `MeshManager`'s prekey trigger asks before
-     * it re-sends a restore's reset (ADR 2026-11.dgj2). The same test as [restored].
+     * it re-sends a restore's reset (ADR 2026-11.dgj2). The same test as [restored], judged at [now]: a caller that
+     * judges something else on the same pass (the re-send's due time) passes its one reading, so the two never straddle
+     * a clock step.
      */
-    suspend fun isArmed(peerId: String): Boolean {
+    suspend fun isArmed(
+        peerId: String,
+        now: Long = clock(),
+    ): Boolean = lock.withLock { dao.all() }.any { it.peerId == peerId && armed(it, now) && wellFormed(it) }
+
+    /**
+     * Whether a restore armed [peerId]'s anchor and the peer hasn't answered it yet: the persisted mark that this phone
+     * lost its state toward the peer, which the session set's entry reads (contract §10, revision 4) across a restart.
+     * [isArmed]'s test, but one read deliberately without [lock]: its caller holds the ratchet lock inside a write
+     * transaction, and a [reconcile] holding [lock] waits on that transaction's one connection, so taking [lock] here
+     * could deadlock the two.
+     */
+    suspend fun armedUnlocked(peerId: String): Boolean {
         val now = clock()
-        return lock.withLock { dao.all() }.any { it.peerId == peerId && armed(it, now) && wellFormed(it) }
+        return dao.all().any { it.peerId == peerId && armed(it, now) && wellFormed(it) }
     }
 
     /** Drops [peerId]'s anchor at once: the contact was removed (ADR 2026-09.adgd). */
@@ -144,12 +161,32 @@ class DmScopeAnchors(
     /**
      * The restore's scope inputs: each armed anchor joined with our [pending] reset to its peer. A row of the wrong
      * shape, or armed further ahead than any restore arms one, is skipped: a restore file is hostile input.
+     *
+     * [anchorOnlyPeers] (the session-set contract §11, revision 156): an armed anchor of one of these peers with no
+     * [pending] entry is listed on its own, with no root, no init and an empty id list, so it is subscribed from the
+     * restore itself and takes nothing until a minted declaration's entry replaces it. Which peers is the caller's.
      */
-    suspend fun restored(pending: List<Pending>): List<RestoredDmRoots> {
-        if (pending.isEmpty()) return emptyList()
+    suspend fun restored(
+        pending: List<Pending>,
+        anchorOnlyPeers: Set<String> = emptySet(),
+    ): List<RestoredDmRoots> {
+        if (pending.isEmpty() && anchorOnlyPeers.isEmpty()) return emptyList()
         val now = clock()
         val rows = lock.withLock { dao.all() }
         val armed = rows.filter { armed(it, now) && wellFormed(it) }.associateBy { it.peerId }
+        val withPending = pending.mapTo(HashSet()) { it.peerId }
+        val anchorOnly =
+            anchorOnlyPeers.filter { it !in withPending }.sorted().mapNotNull { peerId ->
+                val anchor = armed[peerId] ?: return@mapNotNull null
+                RestoredDmRoots(
+                    peerId = peerId,
+                    pairwiseRoot = null,
+                    resetInit = null,
+                    anchorId = anchor.scopeId,
+                    anchorKeys = ScopeCrypto.SealKeys(anchor.sealKey, anchor.nonceKey),
+                    anchorFrameIds = emptySet(),
+                )
+            }
         return pending.mapNotNull { reset ->
             val anchor = armed[reset.peerId] ?: return@mapNotNull null
             RestoredDmRoots(
@@ -160,8 +197,9 @@ class DmScopeAnchors(
                 anchorKeys = ScopeCrypto.SealKeys(anchor.sealKey, anchor.nonceKey),
                 prevPairwiseRoot = reset.prevPairwiseRoot,
                 prevRootExpiresAt = reset.prevRootExpiresAt,
+                anchorFrameIds = reset.anchorFrameIds,
             )
-        }
+        } + anchorOnly
     }
 
     private fun armed(

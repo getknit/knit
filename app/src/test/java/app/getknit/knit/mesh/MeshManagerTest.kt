@@ -2,7 +2,10 @@ package app.getknit.knit.mesh
 
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.room3.Room
+import androidx.room3.useReaderConnection
+import androidx.room3.withWriteTransaction
 import androidx.test.core.app.ApplicationProvider
+import app.getknit.knit.TempFiles
 import app.getknit.knit.call.GroupCallManager
 import app.getknit.knit.contacts.DirectContacts
 import app.getknit.knit.data.AttachmentIdentities
@@ -18,7 +21,11 @@ import app.getknit.knit.data.PinRepository
 import app.getknit.knit.data.ReactionRepository
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.blob.RequestOnlyBlob
+import app.getknit.knit.data.crypto.AnsweredInit
+import app.getknit.knit.data.crypto.DatabaseLossMark
+import app.getknit.knit.data.crypto.FakeKeystoreCipher
 import app.getknit.knit.data.crypto.IdentityKeyStore
+import app.getknit.knit.data.crypto.KeystoreSecret
 import app.getknit.knit.data.crypto.KeystoreUnavailableException
 import app.getknit.knit.data.crypto.PqSignedPrekey
 import app.getknit.knit.data.crypto.PublishedPqKeys
@@ -34,6 +41,8 @@ import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MissingAttachment
+import app.getknit.knit.data.message.ResendPassEntity
+import app.getknit.knit.data.message.ResendWaitEntity
 import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.replyRef
 import app.getknit.knit.data.peer.MetPeerRepository
@@ -43,6 +52,9 @@ import app.getknit.knit.data.pin.PinEntity
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
 import app.getknit.knit.data.ratchet.GroupRatchetRepository
 import app.getknit.knit.data.ratchet.GroupRootRepository
+import app.getknit.knit.data.ratchet.HeldReceiptEntity
+import app.getknit.knit.data.ratchet.HeldReceiptRepository
+import app.getknit.knit.data.ratchet.HeldReceiptStore
 import app.getknit.knit.data.ratchet.RatchetRepository
 import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.receipt.ReadMarkEntity
@@ -66,13 +78,20 @@ import app.getknit.knit.mesh.crypto.TinkInit
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
-import app.getknit.knit.mesh.crypto.pq.PqOwedResets
-import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.ratchet.AnsweredInitWriter
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.SessionKeys
+import app.getknit.knit.mesh.crypto.ratchet.SessionSetRecord
+import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.ratchet.set.Kind
+import app.getknit.knit.mesh.crypto.ratchet.set.PeerSessions
+import app.getknit.knit.mesh.crypto.ratchet.set.Session
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionId
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionState
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.inet.LinkSignalLanes
 import app.getknit.knit.mesh.link.FileIntake
@@ -145,7 +164,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -158,10 +181,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
@@ -178,14 +203,15 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -206,6 +232,10 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @Suppress("LargeClass") // cohesive single-SUT suite over one shared Rig; splitting would scatter it, as InboundPipelineTest
 class MeshManagerTest {
+    // Every temp dir a rig makes is deleted after its test, failed or not (they had gathered in /tmp by the thousand).
+    @get:Rule
+    val temps = TempFiles()
+
     /** A device identity: its cipher (private keys) + its published bundle; nodeId derives from the bundle. */
     private class Party(
         val crypto: MessageCrypto,
@@ -283,7 +313,10 @@ class MeshManagerTest {
         override val inbound = MutableSharedFlow<InboundFrame>().asSharedFlow()
         override val incomingFiles = emptyFlow<ReceivedFile>()
 
-        override fun start() = Unit
+        /** Runs as the manager starts this transport: what a test reads at the moment frames could first arrive. */
+        var onStart: () -> Unit = {}
+
+        override fun start() = onStart()
 
         override fun stop() = Unit
 
@@ -477,7 +510,13 @@ class MeshManagerTest {
 
         override suspend fun recipientOf(id: String): String? = synchronized(frames) { frames[id]?.envelope?.recipientId }
 
-        override suspend fun has(id: String): Boolean = synchronized(frames) { frames.containsKey(id) }
+        // No expiry is modelled here, so every row is live.
+        override suspend fun has(
+            id: String,
+            now: Long,
+        ): Boolean = has(id)
+
+        fun has(id: String): Boolean = synchronized(frames) { frames.containsKey(id) }
 
         override suspend fun remove(id: String) {
             synchronized(frames) { frames.remove(id) }
@@ -573,12 +612,16 @@ class MeshManagerTest {
         private val directContacts: DirectContacts? = null,
         // When set, the manager keeps its sealed MeshCore claim here (ADR 2026-11.gsqu, Stage 4); null reads none, as before.
         private val meshcoreClaims: MeshcoreClaimJournal? = null,
+        // True: [messages] is a spy over the real repository on [db], for a case about the database's own locking.
+        private val realMessages: Boolean = false,
     ) {
         val me = party()
         val bob = party()
         val transport = RecordingTransport(scope)
         val forwardStore = FakeForwardStore()
-        val messages = mockk<MessageRepository>(relaxed = true)
+        val messages: MessageRepository by lazy {
+            if (realMessages) spyk(MessageRepository(db.messageDao())) else mockk<MessageRepository>(relaxed = true)
+        }
         val receipts = mockk<MessageReceiptRepository>(relaxed = true)
         val peers = mockk<PeerRepository>(relaxed = true)
         val blobs = mockk<BlobRepository>(relaxed = true)
@@ -654,7 +697,7 @@ class MeshManagerTest {
 
         // Hoisted so a test can pre-shape group-ratchet state (e.g. a stale outbox ack) around the
         // manager's own send/flush paths — same instance the manager is wired with below.
-        val groupRatchet = GroupRatchetSessions(store = GroupRatchetRepository(db.groupRatchetDao()))
+        val groupRatchet = GroupRatchetSessions(store = GroupRatchetRepository(db.groupRatchetDao()), transact = db.sessionTransactor())
 
         /** The group-root store with its retention sweep counted; the manager is wired with this instance. */
         val groupRoots = CountingGroupRoots(GroupRootRepository(db.groupRootDao()))
@@ -686,7 +729,7 @@ class MeshManagerTest {
         val manager: MeshManager
 
         /** The manager's kept prefixes and per-hash caps: where a photo want's ceiling shows (#234, #282). */
-        val partials = PartialBlobs(Files.createTempDirectory("mm-parts").toFile())
+        val partials = PartialBlobs(temps.dir("mm-parts"))
 
         init {
             coEvery { identity.nodeId() } returns me.nodeId
@@ -738,6 +781,7 @@ class MeshManagerTest {
             ratchet: RatchetSessions =
                 RatchetSessions(
                     store = RatchetRepository(db.ratchetDao(), clock = { now }),
+                    transact = db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } }, // send-path tests never derive
                     spkPrivFor = { null },
                 ).let { real ->
@@ -745,6 +789,12 @@ class MeshManagerTest {
                     spyk(real).also { every { it.rootChanges } returns tap }
                 },
             dmReAcks: DmReAckLedger = DmReAckLedger(),
+            // The session set's answered-init writer (§3); null keeps none, as before.
+            answeredInits: AnsweredInitWriter? = null,
+            // The held ✓✓'s store; null keeps the manager's own over [db].
+            heldReceiptStore: HeldReceiptStore? = null,
+            // A lost database key's mark (revision 176); null keeps none, as before.
+            databaseLoss: DatabaseLossMark? = null,
         ): MeshManager =
             MeshManager(
                 transport = transport,
@@ -792,13 +842,16 @@ class MeshManagerTest {
                 hereTicketed = hereTicketed,
                 postQuantum = postQuantum,
                 dmReAcks = dmReAcks,
+                answeredInits = answeredInits,
+                heldReceiptStore = heldReceiptStore ?: HeldReceiptRepository(db),
+                databaseLoss = databaseLoss,
             )
 
         /**
          * Binds the compact-DM seams as `di/MeshModule` does on a build with the LoRa plane: a sink recording every offer
          * into [loraOffers], and a pair seal (whose index the send path only tops up). Unbound, nothing is offered.
          */
-        fun bindLora() {
+        fun bindLora(target: MeshManager = manager) {
             val sink =
                 object : LoraDirectSink {
                     override fun offer(
@@ -812,7 +865,7 @@ class MeshManagerTest {
                         loraOffers += LoraOffer(recipientId, frameId, sentAtMs, plaintext, kind)
                     }
                 }
-            manager.bindLoraDirect(sink = { sink }, seal = LoraDirectSeal(ownDhPrivate = { ByteArray(32) { 1 } }, clock = { clockNow }))
+            target.bindLoraDirect(sink = { sink }, seal = LoraDirectSeal(ownDhPrivate = { ByteArray(32) { 1 } }, clock = { clockNow }))
         }
 
         /**
@@ -1035,6 +1088,61 @@ class MeshManagerTest {
     }
 
     // --- their LoRa radio has it (ADR 040's 2026-10-31 amendment) ---
+
+    @Test
+    fun aSeenCopyFromASenderOutsideTheSetIsNeverQueuedWhileASetSendersIs() =
+        runTest(UnconfinedTestDispatcher()) {
+            // The router's dedup hook (the session-set contract §4): a slot only for a set sender's copy, read off the
+            // non-waiting snapshot, so a stranger's duplicates can't fill the queue ahead of a set peer's re-seal.
+            val rig = Rig(backgroundScope)
+            val stranger = party()
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { 0L }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                ).also { every { it.setPeersNow() } returns setOf(rig.bob.nodeId) }
+            val manager = rig.build(ratchet = ratchet)
+
+            fun field(name: String) = MeshManager::class.java.getDeclaredField(name).apply { isAccessible = true }
+            field("seenCopiesOwnId").set(manager, rig.me.nodeId)
+            field("seenCopies").set(manager, kotlinx.coroutines.channels.Channel<Any>(SEEN_COPY_BOUND))
+            val queue =
+                MeshManager::class.java
+                    .getDeclaredMethod(
+                        "queueSeenCopy",
+                        WireEnvelope::class.java,
+                        RelayEnvelope::class.java,
+                        String::class.java,
+                        TransportKind::class.java,
+                    ).apply { isAccessible = true }
+            val wire = WireEnvelope(relay = false, sig = ByteArray(64), signed = ByteArray(1))
+
+            fun copy(from: String) =
+                RelayEnvelope(
+                    type = FrameType.CHAT,
+                    id = "dm1",
+                    senderId = from,
+                    sentAt = 10L,
+                    recipientId = rig.me.nodeId,
+                    payload = ByteArray(1),
+                )
+
+            fun offer(from: String): Any? = queue.invoke(manager, wire, copy(from), "radio-peer", TransportKind.Other)
+
+            assertEquals("a stranger's copy is not one to queue", true, offer(stranger.nodeId))
+            assertEquals(1L, rig.metrics.seenCopyCounts().notSet)
+            assertEquals(0L, rig.metrics.seenCopyCounts().queued)
+            assertEquals("a set sender's copy is queued", true, offer(rig.bob.nodeId))
+            assertEquals(1L, rig.metrics.seenCopyCounts().queued)
+            repeat(100) { offer(stranger.nodeId) }
+            assertEquals("a stranger's flood fills nothing", 0L, rig.metrics.seenCopyCounts().dropped)
+            assertEquals(101L, rig.metrics.seenCopyCounts().notSet)
+            assertEquals(1L, rig.metrics.seenCopyCounts().queued)
+        }
 
     @Test
     fun theLoraPlanesRadioReachedEdgeIsStampedOnTheWallClockAnOnTimeAckWinsAndEmits() =
@@ -2875,6 +2983,152 @@ class MeshManagerTest {
             assertEquals("one compact copy in all", 1, rig.loraOffers.size)
         }
 
+    /**
+     * Revision 147, §8: a held reaction toward a set peer goes as the reactor's current state under the seal's own stamp,
+     * never as the held copy at its held time; our own row takes that stamp in the same unit, so the frame echoed back is
+     * a tie that changes nothing. The echo half replays our row into a real repository: it shows the repository's tie,
+     * not the pipeline's handling of our own frame.
+     */
+    @Test
+    fun aHeldReactionFlushesTheCurrentStateUnderTheSealsStamp() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery { ratchet.sealsInSet(any()) } returns true
+            // The stamp source's draw: a burst past the clock, as a set seal under the lock returns it.
+            val draws = CopyOnWriteArrayList<Long>()
+            val sealedPlain = CopyOnWriteArrayList<ByteArray>()
+            coEvery {
+                ratchet.sealAnswer(any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any())
+            } coAnswers {
+                when (val out = callOriginal()) {
+                    is RatchetSessions.AnswerSeal.Sealed -> {
+                        sealedPlain += arg<ByteArray>(3)
+                        RatchetSessions.AnswerSeal.Sealed(out.env, out.rootTag, rig.clockNow + 7L).also { drawn -> draws += drawn.sentAt }
+                    }
+
+                    else -> {
+                        out
+                    }
+                }
+            }
+            val manager = rig.build(ratchet = ratchet)
+            coEvery { rig.reactions.currentEmoji("m1", rig.me.nodeId) } returns null
+            manager.sendReaction("m1", "👍", recipientId = rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("held: no session Bob holds yet", rig.sentChatFrames().isEmpty())
+
+            // Changed meanwhile: the row holds ❤️ now, and the held copy still names 👍.
+            coEvery { rig.reactions.currentEmoji("m1", rig.me.nodeId) } returns "❤️"
+            rig.clockNow += 60_000L
+            rig.answered(rig.bob)
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+
+            val frame = rig.sentChatFrames().single()
+            val draw = draws.single()
+            assertEquals("the frame goes on the seal's stamp", draw, frame.sentAt)
+            val content = checkNotNull(MessageContent.decode(sealedPlain.single()))
+            assertEquals("the current state, not the held copy", ReactionPayload("m1", "❤️"), content.rp)
+            val ours = ReactionEntity("m1", rig.me.nodeId, "❤️", draw)
+            coVerify(exactly = 1) { rig.reactions.apply(ours) }
+
+            // Our row and the echo of our frame carry one stamp: the echo is a tie, and a tie changes nothing.
+            val rows = ReactionRepository(rig.db.reactionDao(), rig.db)
+            assertTrue(rows.apply(ours))
+            assertFalse("the echo changes nothing", rows.apply(ours.copy()))
+            assertEquals("❤️", rows.currentEmoji("m1", rig.me.nodeId))
+        }
+
+    /**
+     * Revision 147, §8: a held reaction's flush whose draw equals the clock still writes the draw into our row, which holds
+     * the earlier tap time: the frame and our row keep one stamp. The echo half shows the repository's tie only.
+     */
+    @Test
+    fun aHeldReactionFlushedOnADrawEqualToTheClockStillMovesOurRow() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery { ratchet.sealsInSet(any()) } returns true
+            // The stamp source's draw: the clock itself, as a set seal under the lock returns it when nothing leads.
+            val draws = CopyOnWriteArrayList<Long>()
+            val sealedPlain = CopyOnWriteArrayList<ByteArray>()
+            coEvery {
+                ratchet.sealAnswer(any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any())
+            } coAnswers {
+                when (val out = callOriginal()) {
+                    is RatchetSessions.AnswerSeal.Sealed -> {
+                        sealedPlain += arg<ByteArray>(3)
+                        RatchetSessions.AnswerSeal.Sealed(out.env, out.rootTag, rig.clockNow).also { drawn -> draws += drawn.sentAt }
+                    }
+
+                    else -> {
+                        out
+                    }
+                }
+            }
+            val manager = rig.build(ratchet = ratchet)
+            coEvery { rig.reactions.currentEmoji("m1", rig.me.nodeId) } returns null
+            manager.sendReaction("m1", "👍", recipientId = rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("held: no session Bob holds yet", rig.sentChatFrames().isEmpty())
+
+            // Changed meanwhile: the row holds ❤️ now, and the held copy still names 👍.
+            coEvery { rig.reactions.currentEmoji("m1", rig.me.nodeId) } returns "❤️"
+            rig.clockNow += 60_000L
+            rig.answered(rig.bob)
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+
+            val frame = rig.sentChatFrames().single()
+            val draw = draws.single()
+            assertEquals("the frame goes on the seal's stamp", draw, frame.sentAt)
+            val content = checkNotNull(MessageContent.decode(sealedPlain.single()))
+            assertEquals("the current state, not the held copy", ReactionPayload("m1", "❤️"), content.rp)
+            val ours = ReactionEntity("m1", rig.me.nodeId, "❤️", draw)
+            coVerify(exactly = 1) { rig.reactions.apply(ours) }
+
+            // Our row and the echo of our frame carry one stamp: the echo is a tie, and a tie changes nothing.
+            val rows = ReactionRepository(rig.db.reactionDao(), rig.db)
+            assertTrue(rows.apply(ours))
+            assertFalse("the echo changes nothing", rows.apply(ours.copy()))
+            assertEquals("❤️", rows.currentEmoji("m1", rig.me.nodeId))
+        }
+
+    /**
+     * Revision 147, §8: our own row can hold a draw ahead of the clock (a set seal stamped it). A change made inside that
+     * stamps above it, so it wins over the state it replaces.
+     */
+    @Test
+    fun aReactionChangedWhileOurRowIsStampedAheadStillWins() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val drawn = rig.clockNow + 5_000L
+            coEvery { rig.reactions.currentEmoji("m1", rig.me.nodeId) } returns "👍"
+            coEvery { rig.reactions.updatedAt("m1", rig.me.nodeId) } returns drawn
+            rig.manager.sendReaction("m1", "❤️", recipientId = rig.bob.nodeId)
+            advanceUntilIdle()
+            coVerify(exactly = 1) { rig.reactions.apply(ReactionEntity("m1", rig.me.nodeId, "❤️", drawn + 1)) }
+        }
+
     /** The compact ✓✓ carries the DM ids alone: room ticks riding the signed tick never air (rp3s). */
     @Test
     fun theCompactTickCarriesNoRoomRiders() =
@@ -3110,6 +3364,1150 @@ class MeshManagerTest {
                 rig.metrics.receipts().receiptsDmSealedBy,
             )
             assertEquals(mapOf(DmReSealCause.FLOOR_ELAPSED to 1L), rig.metrics.receipts().receiptsReSealedBy)
+        }
+
+    /**
+     * A sealed-again answer and the held flush never both seal a ✓✓ for one id (step 3a's diagnosis): the pipeline's
+     * re-answer takes its ids out of the hold before it seals. Driven through a tick that never seals (the author lost the
+     * ratchet bit: CANNOT_SEAL, sent cleartext), so the seal path's own release can't stand in: the id left the hold, and
+     * a later flush sends nothing more for it.
+     */
+    @Test
+    fun aSealedAgainAnswerTakesItsIdOutOfTheHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val id = FrameId.new()
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            rig.manager.answerSealedAgain(rig.bob.nodeId, listOf(id))
+            advanceUntilIdle()
+            assertFalse("out of the hold", id in rig.manager.heldTicksFor(rig.bob.nodeId))
+            val receipts = { rig.sentFrames().count { it.type == FrameType.RECEIPT } }
+            val sent = receipts()
+            rig.manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("the held flush sends nothing more for it", sent, receipts())
+        }
+
+    /**
+     * The held flush takes its ids out of the pipeline's pacer (unit-test review, step 3a), driven through the real flush:
+     * an id the pacer owes Bob is held, the held flush seals it, and the pacer no longer owes it.
+     */
+    @Test
+    fun theHeldFlushTakesItsIdsOutOfThePipelinesPacer() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val pipeline =
+                MeshManager::class.java
+                    .getDeclaredField("pipeline")
+                    .apply { isAccessible = true }
+                    .get(rig.manager) as InboundPipeline
+            val id = FrameId.new()
+            // The minute's first id goes at once; the next is owed to its end.
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            assertEquals(setOf(id), pipeline.reAnswersOwedTo(rig.bob.nodeId))
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            rig.manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("the flush took it out of the pacer", pipeline.reAnswersOwedTo(rig.bob.nodeId).isEmpty())
+        }
+
+    /**
+     * Crypto review of step 3a, revision 65 §5 on the held flush: a heal's flush of a set peer's held answer that comes
+     * back NOT_SENT (no live session) puts it back in the hold, rather than dropping it with the detached set.
+     */
+    @Test
+    fun aHealFlushNotSentKeepsTheAnswerHeld() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery {
+                ratchet.sealCtl(any(), any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any(), any())
+            } returns RatchetSessions.AnswerSeal.NotSent
+            val manager = rig.build(ratchet = ratchet)
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            // What the heal runs for every peer with a hold.
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("still held", id in manager.heldTicksFor(rig.bob.nodeId))
+        }
+
+    /**
+     * The 60 s pass's held flush guards each peer alone (the supervisor's round 5): a peer whose read throws doesn't end the
+     * walk, so Bob, whose held ✓✓ a live session takes, still has it flushed. Bob reads no sealed receipt, so it goes in the
+     * clear, where a test sees it.
+     */
+    @Test
+    fun theHeldPassGoesOnPastPeersWhoseReadThrows() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            coEvery { ratchet.answerSessionOf(any()) } throws IllegalStateException("the set store threw")
+            coEvery { ratchet.answerSessionOf(rig.bob.nodeId) } returns "live"
+            coEvery { ratchet.sealsInSet(any()) } returns false
+            val manager = rig.build(ratchet = ratchet)
+            (1..THROWING_PEERS).forEach { manager.holdDeclinedTicks("peer$it", listOf(FrameId.new())) }
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            // The walk's order isn't fixed: every throwing peer was still read, whichever came before Bob.
+            (1..THROWING_PEERS).forEach { coVerify { ratchet.answerSessionOf("peer$it") } }
+            assertFalse("bob's held ✓✓ went", id in manager.heldTicksFor(rig.bob.nodeId))
+            assertEquals("in the clear: bob reads no sealed one", 1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+        }
+
+    /**
+     * A ✓✓ held only because the set store's read failed is released once it answers (the supervisor's round 5, revision
+     * 177): toward a peer the set doesn't govern it goes by today's classical path at the next pass, never waiting for a
+     * set session that won't exist. Bob reads no sealed receipt, so that path is the cleartext receipt.
+     */
+    @Test
+    fun aTickHeldOnAFailedSetReadGoesByTheClassicalPathOnceTheReadSucceeds() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            val receipts = { rig.sentFrames().count { it.type == FrameType.RECEIPT } }
+            assertTrue("held on the fault, never in the clear", id in manager.heldTicksFor(rig.bob.nodeId))
+            assertEquals(0, receipts())
+
+            fault = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertFalse("released", id in manager.heldTicksFor(rig.bob.nodeId))
+            assertEquals("by the classical path: the cleartext receipt bob reads", 1, receipts())
+        }
+
+    /**
+     * The same release for a first delivery's ✓✓ held for consent on a failed read (crypto's round 5 finding C): once the
+     * read says the set doesn't govern Bob, it goes by the classical path, and Bob, who can't take a sealed tick, gets the
+     * cleartext receipt rather than a hold renewed at every heal.
+     */
+    @Test
+    fun aWithheldTickHeldOnAFailedSetReadGoesInTheClearToAPeerThatCantReadASealedOne() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            // Routed on the failed read: held for consent, the fault noted.
+            val id = FrameId.new()
+            assertTrue("read as the set's", pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(id)))
+            manager.holdWithheldTick(rig.bob.nodeId, id)
+
+            fault = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("released", manager.withheldTicksFor(rig.bob.nodeId).isEmpty())
+            assertEquals("in the clear: bob reads no sealed tick", 1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+        }
+
+    /**
+     * Crypto's round 5 finding A: the heal is still the backstop of a classical pair's held answers. Bob, outside the keep
+     * set and no set peer, has a ✓✓ held (our own init unanswered when it was due) and no open's flush took it; the heal
+     * flushes it as before the set, in the clear since Bob reads no sealed one.
+     */
+    @Test
+    fun theHealStillFlushesAClassicalAuthorsHeldAnswers() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val manager = rig.build(ratchet = heldPassRatchet(rig))
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            manager.flushHeldOnHeal()
+            advanceUntilIdle()
+            assertFalse("the heal flushed it", id in manager.heldTicksFor(rig.bob.nodeId))
+            assertEquals(1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+        }
+
+    /**
+     * Crypto's round 5 finding B: the re-answer pacer's gate read throwing gives the due batch back, owed, rather than
+     * losing it with the detached batch (§4: owed ids are never dropped).
+     */
+    @Test
+    fun aReAnswerBatchWhoseGateReadThrowsStaysOwed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES)
+            val ratchet = heldPassRatchet(rig)
+            // A set peer, so the pass's sweep of gone peers leaves its debt alone.
+            coEvery { ratchet.isInSet(rig.bob.nodeId) } returns true
+            coEvery { ratchet.answerSessionOf(any()) } throws IllegalStateException("the set store threw")
+            val pipeline = pipelineOf(rig.build(ratchet = ratchet))
+            val id = FrameId.new()
+            // The minute's first id goes at once; the next is owed to its end.
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            pipeline.stepSetTimers(rig.now + 2 * MINUTE_MS, restarted = false)
+            advanceUntilIdle()
+            assertEquals("still owed", setOf(id), pipeline.reAnswersOwedTo(rig.bob.nodeId))
+        }
+
+    /**
+     * Round 6 (the security review): the release after a failed set read sends the ids held on the fault alone. A ✓✓
+     * withheld for Bob's consent beside them stays held when the read then says the set doesn't govern Bob.
+     */
+    @Test
+    fun theReleaseSendsOnlyTheIdsHeldOnTheFault() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val consent = FrameId.new()
+            manager.holdWithheldTick(rig.bob.nodeId, consent)
+            val onFault = FrameId.new()
+            assertTrue(pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(onFault)))
+            manager.holdWithheldTick(rig.bob.nodeId, onFault)
+
+            fault = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertEquals("the consent hold stays, the fault's id went", setOf(consent), manager.withheldTicksFor(rig.bob.nodeId))
+            assertEquals("one receipt, the fault's", 1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+        }
+
+    /**
+     * Round 6 (crypto and security): a release whose seal throws loses nothing. The id goes back to the hold, noted again,
+     * and the next pass releases it.
+     */
+    @Test
+    fun aReleaseWhoseSealThrowsHoldsTheIdAgainAndRetriesIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            var sealThrows = true
+            coEvery {
+                ratchet.sealCtl(any(), any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any(), any())
+            } answers {
+                check(!sealThrows) { "the seal threw" }
+                // Bob takes no sealed tick here: the classical fallback is the cleartext receipt.
+                RatchetSessions.AnswerSeal.CannotSeal
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val id = FrameId.new()
+            assertTrue(pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(id)))
+            manager.holdWithheldTick(rig.bob.nodeId, id)
+
+            fault = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertEquals("held again", setOf(id), manager.withheldTicksFor(rig.bob.nodeId))
+
+            sealThrows = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("released at the next pass", manager.withheldTicksFor(rig.bob.nodeId).isEmpty())
+            assertEquals("by the classical fallback", 1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+        }
+
+    /**
+     * Round 6 (crypto): a re-answer batch whose row read throws inside its send stays owed (§4: owed ids are never
+     * dropped), though the gate had already handed it on.
+     */
+    @Test
+    fun aReAnswerBatchWhoseRowReadThrowsStaysOwed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES)
+            val ratchet = heldPassRatchet(rig)
+            coEvery { ratchet.isInSet(rig.bob.nodeId) } returns true
+            coEvery { ratchet.answerSessionOf(rig.bob.nodeId) } returns "live"
+            val pipeline = pipelineOf(rig.build(ratchet = ratchet))
+            coEvery { rig.messages.find(any()) } throws IllegalStateException("the row read threw")
+            val id = FrameId.new()
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            pipeline.stepSetTimers(rig.now + 2 * MINUTE_MS, restarted = false)
+            advanceUntilIdle()
+            assertEquals("still owed", setOf(id), pipeline.reAnswersOwedTo(rig.bob.nodeId))
+        }
+
+    // --- The session-set contract §8, revision 177: a blocked peer receives nothing held ---
+
+    /** [heldPassRatchet], with Bob's answer session read as live by the passes' reads that seal nothing. */
+    private fun liveAnswerRatchet(rig: Rig): RatchetSessions =
+        heldPassRatchet(rig).also { coEvery { it.answerSessionOf(rig.bob.nodeId) } returns "live" }
+
+    /** A DM of [p]'s to this phone, as a row in the rig's database: what a held ✓✓ answers. */
+    private suspend fun Rig.dmRowFrom(p: Party): String =
+        FrameId.new().also { id ->
+            db.messageDao().upsert(MessageEntity(id = id, senderId = p.nodeId, conversationId = p.nodeId, body = "hi", sentAt = 1L))
+        }
+
+    /**
+     * A blocked peer receives nothing held ([MeshManager.flushHeldReactions]).
+     */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldOne() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val manager = rig.build(ratchet = liveAnswerRatchet(rig))
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            rig.blockList().value = setOf(rig.bob.nodeId)
+            manager.flushHeldOnHeal()
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("nothing sent toward bob", rig.sentFrames().none { it.recipientId == rig.bob.nodeId })
+            assertEquals("still held", setOf(id), manager.heldTicksFor(rig.bob.nodeId))
+
+            rig.blockList().value = emptySet()
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("one frame toward bob", 1, rig.sentChatFrames().count { it.recipientId == rig.bob.nodeId })
+            assertTrue(manager.heldTicksFor(rig.bob.nodeId).isEmpty())
+        }
+
+    /** A blocked peer receives nothing held ([MeshManager.flushHeldReactions]). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldTwo() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+            val manager = rig.build(ratchet = liveAnswerRatchet(rig))
+            manager.sendReaction("m1", "👍", recipientId = rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("held: no session Bob holds yet", manager.holdsReactionFor(rig.bob.nodeId))
+            rig.answered(rig.bob)
+            rig.blockList().value = setOf(rig.bob.nodeId)
+            manager.flushHeldOnHeal()
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("nothing sent toward bob", rig.sentChatFrames().isEmpty())
+            assertTrue("still held", manager.holdsReactionFor(rig.bob.nodeId))
+
+            rig.blockList().value = emptySet()
+            manager.flushHeldReactions(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("one frame toward bob", 1, rig.sentChatFrames().count { it.recipientId == rig.bob.nodeId })
+            assertFalse(manager.holdsReactionFor(rig.bob.nodeId))
+        }
+
+    /**
+     * A blocked peer receives nothing held ([InboundPipeline.dropReAnswersAtBlock], revision 68 §4).
+     */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldThree() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES)
+            val ratchet = heldPassRatchet(rig)
+            coEvery { ratchet.isInSet(rig.bob.nodeId) } returns true
+            coEvery { ratchet.answerSessionOf(rig.bob.nodeId) } returns "live"
+            val pipeline = pipelineOf(rig.build(ratchet = ratchet))
+            val id = FrameId.new()
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            rig.blockList().value = setOf(rig.bob.nodeId)
+            // What [BlockListWatch] runs.
+            pipeline.onBlocked(rig.bob.nodeId)
+            pipeline.dropReAnswersAtBlock(rig.bob.nodeId)
+            assertTrue("nothing owed", pipeline.reAnswersOwedTo(rig.bob.nodeId).isEmpty())
+
+            rig.blockList().value = emptySet()
+            pipeline.stepSetTimers(rig.now + 2 * MINUTE_MS, restarted = true)
+            advanceUntilIdle()
+            assertTrue("nothing owed again", pipeline.reAnswersOwedTo(rig.bob.nodeId).isEmpty())
+            assertTrue("and nothing sent", rig.sentFrames().none { it.recipientId == rig.bob.nodeId })
+        }
+
+    /**
+     * A blocked peer receives nothing held ([MeshManager.flushHeldTicksNowLive]).
+     */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldFour() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val id = FrameId.new()
+            assertTrue("read as the set's", pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(id)))
+            manager.holdWithheldTick(rig.bob.nodeId, id)
+            val receipts = { rig.sentFrames().count { it.type == FrameType.RECEIPT } }
+
+            rig.blockList().value = setOf(rig.bob.nodeId)
+            fault = false
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertEquals("still held", setOf(id), manager.withheldTicksFor(rig.bob.nodeId))
+            assertEquals("nothing sent", 0, receipts())
+
+            rig.blockList().value = emptySet()
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("released", manager.withheldTicksFor(rig.bob.nodeId).isEmpty())
+            assertEquals("by the classical path", 1, receipts())
+        }
+
+    /** A blocked peer receives nothing held ([HeldReceipts.MAX_OUTSIDE_AUTHORS], revision 177). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldFive() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val carol = party()
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId, carol.nodeId))
+            rig.blockList().value = setOf(rig.bob.nodeId)
+            val manager = rig.manager
+            manager.holdDeclinedTicks(carol.nodeId, listOf(FrameId.new()))
+            rig.clockNow += 1
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(FrameId.new()))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            advanceUntilIdle()
+            // The bound is applied off the hold's path (a hold inside a DM's claim can't read the keep set).
+            awaitTrue("bob, held longest outside, evicted") { manager.heldTicksFor(rig.bob.nodeId).isEmpty() }
+            assertEquals("the kept contact lost nothing", 1, manager.heldTicksFor(carol.nodeId).size)
+            assertEquals(
+                "every stranger kept",
+                OUTSIDE_AUTHORS,
+                (1..OUTSIDE_AUTHORS).count { manager.heldTicksFor("stranger$it").isNotEmpty() },
+            )
+        }
+
+    /**
+     * Revision 177's outside budget over a group route out of the keep set: a co-member's departure from an accepted
+     * group's roster counts its holds as outside at once, so past the budget they go with no further hold to wake a trim.
+     */
+    @Test
+    fun aCoMemberWhoDepartsTheRosterCountsAsOutsideAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(rig.now))
+            rig.stubHealState()
+            val carol = party()
+
+            fun roster(vararg members: String) =
+                GroupEntity(
+                    groupId = "g-roster",
+                    name = "",
+                    members = GroupMembersStore.encode(listOf(rig.me.nodeId) + members),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 0L,
+                )
+            val rows = MutableStateFlow(listOf(roster(carol.nodeId)))
+            coEvery { rig.groups.observeGroups() } returns rows
+            coEvery { rig.groups.active() } answers { rows.value }
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf("g-roster"))
+            val manager = rig.manager
+            manager.start()
+            // The start's first acceptance pass, which flushes what waits toward a kept peer, before anything is held.
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            // The roster watch's first read, so the departure below is its diff and not its first read.
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .rosterPasses
+                    .toInt()
+            }
+            manager.holdDeclinedTicks(carol.nodeId, listOf(FrameId.new()))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            advanceUntilIdle()
+            awaitTrue("the last stranger's trim kept carol") { !manager.heldOverBound() }
+            assertEquals("carol held, a kept co-member", 1, manager.heldTicksFor(carol.nodeId).size)
+
+            rows.value = listOf(roster())
+            awaitTrue("carol, held longest outside, evicted") { manager.heldTicksFor(carol.nodeId).isEmpty() }
+            assertEquals(
+                "every stranger kept",
+                OUTSIDE_AUTHORS,
+                (1..OUTSIDE_AUTHORS).count { manager.heldTicksFor("stranger$it").isNotEmpty() },
+            )
+            manager.stop()
+        }
+
+    /**
+     * Revision 177's outside budget over the delete route out of the keep set: Bob, kept only because this phone wrote to
+     * him, leaves it when that DM goes, and past the budget his holds go with no further hold to wake a trim.
+     */
+    @Test
+    fun aPeerKeptByOurOwnDmCountsAsOutsideOnceItIsDeleted() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope, realMessages = true)
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(emptySet())
+            val mine = FrameId.new()
+            rig.db.messageDao().upsert(
+                MessageEntity(id = mine, senderId = rig.me.nodeId, conversationId = rig.bob.nodeId, body = "mine", sentAt = 1L),
+            )
+            val manager = rig.manager
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(rig.dmRowFrom(rig.bob)))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            advanceUntilIdle()
+            awaitTrue("the last stranger's trim kept bob") { !manager.heldOverBound() }
+            assertEquals("bob held, kept by our DM", 1, manager.heldTicksFor(rig.bob.nodeId).size)
+
+            rig.messages.delete(mine)
+            awaitTrue("bob, held longest outside, evicted") { manager.heldTicksFor(rig.bob.nodeId).isEmpty() }
+            assertEquals(
+                "every stranger kept",
+                OUTSIDE_AUTHORS,
+                (1..OUTSIDE_AUTHORS).count { manager.heldTicksFor("stranger$it").isNotEmpty() },
+            )
+        }
+
+    /**
+     * Revision 177's outside budget when the roster watch never sees a member: Room's flow keeps only the latest roster, so a
+     * co-member added and gone between two emissions is in neither, while a trim between them reads him as kept. Every
+     * roster emission makes the held bounds read the keep set again, so past the budget he goes all the same.
+     */
+    @Test
+    fun aCoMemberTheRosterWatchNeverSawCountsAsOutsideAtTheNextRoster() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(rig.now))
+            rig.stubHealState()
+            val carol = party()
+
+            fun roster(vararg members: String) =
+                GroupEntity(
+                    groupId = "g-roster",
+                    name = "",
+                    members = GroupMembersStore.encode(listOf(rig.me.nodeId) + members),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 0L,
+                )
+            // What the watch's flow emits, and what the keep set's own read finds: apart, as a conflated flow leaves them.
+            val emitted = MutableStateFlow(emptyList<GroupEntity>())
+            var active = emptyList<GroupEntity>()
+            coEvery { rig.groups.observeGroups() } returns emitted
+            coEvery { rig.groups.active() } answers { active }
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf("g-roster"))
+            val manager = rig.manager
+            manager.start()
+            // The start's first acceptance pass sends what waits toward a kept peer, and the watch's first read forgets: both
+            // before anything is held.
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .rosterPasses
+                    .toInt()
+            }
+
+            // Carol is a co-member only in the roster no emission carries.
+            active = listOf(roster(carol.nodeId))
+            manager.holdDeclinedTicks(carol.nodeId, listOf(FrameId.new()))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            awaitTrue("the last stranger's trim kept carol") { !manager.heldOverBound() }
+            assertEquals("carol held, a kept co-member", 1, manager.heldTicksFor(carol.nodeId).size)
+
+            active = listOf(roster())
+            emitted.value = listOf(roster())
+            rig.await(2) {
+                rig.metrics
+                    .keys()
+                    .rosterPasses
+                    .toInt()
+            }
+            awaitTrue("carol, held longest outside, evicted") { manager.heldTicksFor(carol.nodeId).isEmpty() }
+            assertEquals(
+                "every stranger kept",
+                OUTSIDE_AUTHORS,
+                (1..OUTSIDE_AUTHORS).count { manager.heldTicksFor("stranger$it").isNotEmpty() },
+            )
+            manager.stop()
+        }
+
+    /**
+     * As [aCoMemberTheRosterWatchNeverSawCountsAsOutsideAtTheNextRoster], with the roster the same before and after: Carol
+     * joins and leaves between two emissions, so the second equals the first (Room emits it all the same, once per
+     * invalidation). A trim between them reads her as kept; the second emission makes the bounds read the keep set again.
+     */
+    @Test
+    fun aCoMemberWhoCameAndWentBetweenEqualRostersCountsAsOutside() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(rig.now))
+            rig.stubHealState()
+            val alice = party()
+            val carol = party()
+
+            fun roster(vararg members: String) =
+                GroupEntity(
+                    groupId = "g-roster",
+                    name = "",
+                    members = GroupMembersStore.encode(listOf(rig.me.nodeId) + members),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 0L,
+                )
+            // Room's flow emits after every invalidation, equal rows or not: a shared flow keeps both equal values.
+            val emitted = MutableSharedFlow<List<GroupEntity>>(replay = 1)
+            emitted.emit(listOf(roster(alice.nodeId)))
+            var active = listOf(roster(alice.nodeId))
+            coEvery { rig.groups.observeGroups() } returns emitted
+            coEvery { rig.groups.active() } answers { active }
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf("g-roster"))
+            val manager = rig.manager
+            manager.start()
+            // The start's first acceptance pass and the watch's first read, before anything is held.
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .rosterPasses
+                    .toInt()
+            }
+
+            // Carol joins, held for and read as kept by the strangers' trim, and leaves again: no emission carries her.
+            active = listOf(roster(alice.nodeId, carol.nodeId))
+            manager.holdDeclinedTicks(carol.nodeId, listOf(FrameId.new()))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            awaitTrue("the last stranger's trim kept carol") { !manager.heldOverBound() }
+            assertEquals("carol held, a kept co-member", 1, manager.heldTicksFor(carol.nodeId).size)
+
+            active = listOf(roster(alice.nodeId))
+            emitted.emit(listOf(roster(alice.nodeId)))
+            awaitTrue("carol, held longest outside, evicted") { manager.heldTicksFor(carol.nodeId).isEmpty() }
+            assertEquals(
+                "every stranger kept",
+                OUTSIDE_AUTHORS,
+                (1..OUTSIDE_AUTHORS).count { manager.heldTicksFor("stranger$it").isNotEmpty() },
+            )
+            manager.stop()
+        }
+
+    /**
+     * A roster read that fails fails closed: every author counts as outside until a trim reads the keep set, so a co-member
+     * gone meanwhile is evicted past the budget, and the watch reads again rather than ending for the session.
+     */
+    @Test
+    fun aRosterReadThatFailsCountsEveryAuthorAsOutside() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(rig.now))
+            rig.stubHealState()
+            val carol = party()
+            val row =
+                GroupEntity(
+                    groupId = "g-roster",
+                    name = "",
+                    members = GroupMembersStore.encode(listOf(rig.me.nodeId, carol.nodeId)),
+                    createdBy = rig.me.nodeId,
+                    createdAt = 0L,
+                )
+            // The watch's rows, null while the read fails; the keep set's own read, apart.
+            val watched = MutableStateFlow<List<GroupEntity>?>(listOf(row))
+            var active = listOf(row)
+            coEvery { rig.groups.observeGroups() } returns watched.map { it ?: error("the rosters can't be read") }
+            coEvery { rig.groups.active() } answers { active }
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf("g-roster"))
+            val manager = rig.manager
+            manager.start()
+            rig.await(1) {
+                rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            manager.holdDeclinedTicks(carol.nodeId, listOf(FrameId.new()))
+            (1..OUTSIDE_AUTHORS).forEach {
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("stranger$it", listOf(FrameId.new()))
+            }
+            awaitTrue("the last stranger's trim kept carol") { !manager.heldOverBound() }
+            assertEquals("carol held, a kept co-member", 1, manager.heldTicksFor(carol.nodeId).size)
+
+            active = emptyList()
+            watched.value = null
+            awaitTrue("carol, held longest outside, evicted") { manager.heldTicksFor(carol.nodeId).isEmpty() }
+            watched.value = listOf(row)
+            manager.stop()
+        }
+
+    /**
+     * Revision 177's total of 4,096 still holds while the keep set can't be read: the author holding the most loses its
+     * oldest, whoever it is, rather than the store growing for as long as the read fails.
+     */
+    @Test
+    fun pastTheTotalWithTheKeepSetUnreadableTheLargestHolderGivesWay() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            coEvery { rig.settings.acceptedConversations } returns flow { throw IllegalStateException("the keep set can't be read") }
+            val manager = rig.manager
+            (1..TOTAL_AUTHORS).forEach { author ->
+                rig.clockNow += 1
+                manager.holdDeclinedTicks("author$author", (1..PER_AUTHOR).map { FrameId.new() })
+            }
+            advanceUntilIdle()
+            awaitTrue("the total holds") { manager.heldTickCount() == TOTAL_HELD }
+            assertEquals(TOTAL_HELD, (1..TOTAL_AUTHORS).sumOf { manager.heldTicksFor("author$it").size })
+        }
+
+    /** Held ✓✓, an answer and a first delivery's, survive a restart. */
+    @Test
+    fun heldTicksSurviveARestart() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val answer = rig.dmRowFrom(rig.bob)
+            val first = rig.dmRowFrom(rig.bob)
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(answer))
+            rig.manager.holdWithheldTick(rig.bob.nodeId, first)
+            advanceUntilIdle()
+            // Written off the hold's path.
+            awaitTrue("both written") {
+                rig.db
+                    .heldReceiptDao()
+                    .readable()
+                    .size == 2
+            }
+
+            rig.stubProfileState(MutableStateFlow(0L))
+            val again = rig.build()
+            again.start()
+            try {
+                assertEquals("the answer held", setOf(answer), again.heldTicksFor(rig.bob.nodeId))
+                assertEquals("the first delivery's held", setOf(first), again.withheldTicksFor(rig.bob.nodeId))
+            } finally {
+                again.stop()
+            }
+        }
+
+    /**
+     * The mark of a ✓✓ held on a failed set read survives a restart: after it, the read succeeds and the classical path
+     * releases that id alone, while the id held for Bob's consent beside it stays held.
+     */
+    @Test
+    fun theFaultMarkSurvivesARestartAndTheConsentHoldStaysHeld() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val consent = rig.dmRowFrom(rig.bob)
+            manager.holdWithheldTick(rig.bob.nodeId, consent)
+            val onFault = rig.dmRowFrom(rig.bob)
+            assertTrue(pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(onFault)))
+            manager.holdWithheldTick(rig.bob.nodeId, onFault)
+            advanceUntilIdle()
+            awaitTrue("both written, the fault's marked") {
+                rig.db
+                    .heldReceiptDao()
+                    .readable()
+                    .map { it.messageId to it.onFault }
+                    .toSet() == setOf(consent to false, onFault to true)
+            }
+
+            fault = false
+            rig.stubProfileState(MutableStateFlow(0L))
+            val again = rig.build(ratchet = ratchet)
+            again.start()
+            try {
+                again.flushHeldTicksNowLive()
+                advanceUntilIdle()
+                awaitTrue("the fault's id released") { again.withheldTicksFor(rig.bob.nodeId) == setOf(consent) }
+                assertEquals("one receipt, the fault's", 1, rig.sentFrames().count { it.type == FrameType.RECEIPT })
+            } finally {
+                again.stop()
+            }
+        }
+
+    /**
+     * Revision 177's periodic passes toward a classical author outside the keep set: its held answer goes at the heal, as
+     * before the set, while its first delivery's ✓✓, held only because the check failed, goes at the next 60 s pass by the
+     * classical path once the check reads. Bob reads no sealed receipt, so both go in the clear.
+     */
+    @Test
+    fun aClassicalOutsideAuthorsAnswerGoesAtTheHealAndItsFaultHeldFirstDeliveryAtThePass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+            val ratchet = heldPassRatchet(rig)
+            var fault = true
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                check(!fault) { "the set store threw" }
+                false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            val first = FrameId.new()
+            assertTrue("read as the set's", pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(first)))
+            manager.holdWithheldTick(rig.bob.nodeId, first)
+            val answer = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(answer))
+            val receipts = { rig.sentFrames().count { it.type == FrameType.RECEIPT } }
+            fault = false
+
+            manager.flushHeldOnHeal()
+            advanceUntilIdle()
+            assertTrue("the answer went at the heal", manager.heldTicksFor(rig.bob.nodeId).isEmpty())
+            assertEquals("the first delivery waits for the pass", setOf(first), manager.withheldTicksFor(rig.bob.nodeId))
+            assertEquals(1, receipts())
+
+            manager.flushHeldTicksNowLive()
+            advanceUntilIdle()
+            assertTrue("the first delivery went at the pass", manager.withheldTicksFor(rig.bob.nodeId).isEmpty())
+            assertEquals("by the classical path", 2, receipts())
+        }
+
+    /**
+     * A blocked peer receives nothing held ([InboundPipeline.sendReAnswers], revisions 68 and 177).
+     */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldSix() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES)
+            val ratchet = heldPassRatchet(rig)
+            coEvery { ratchet.isInSet(rig.bob.nodeId) } returns true
+            coEvery { ratchet.answerSessionOf(rig.bob.nodeId) } returns "live"
+            val pipeline = pipelineOf(rig.build(ratchet = ratchet))
+            val id = FrameId.new()
+            coEvery { rig.messages.find(id) } returns
+                MessageEntity(id = id, senderId = rig.bob.nodeId, conversationId = rig.bob.nodeId, body = "hi", sentAt = 1L)
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            val frames = pipeline.reAnswerFrames
+            // [InboundSettings.blockedNodeIds] by read: the pass's first, the sweep's ([InboundPipeline.dropGoneReAnswerPeers]),
+            // reads an empty set, so the batch reaches the send; the later three, [InboundPipeline.dropGoneAnswerTags]', the
+            // keep set's and the send's, read `blocked`.
+            val reads = AtomicInteger()
+            val blocked = MutableStateFlow(setOf(rig.bob.nodeId))
+            coEvery { rig.settings.blockedNodeIds } answers {
+                if (reads.incrementAndGet() == 1) MutableStateFlow(emptySet()) else blocked
+            }
+
+            pipeline.stepSetTimers(rig.now + 2 * MINUTE_MS, restarted = false)
+            advanceUntilIdle()
+            assertEquals("the sweep's, dropGoneAnswerTags', the keep set's and the send's reads", 4, reads.get())
+            assertEquals("nothing sealed toward bob", frames, pipeline.reAnswerFrames)
+            assertTrue("dropped, not owed", pipeline.reAnswersOwedTo(rig.bob.nodeId).isEmpty())
+        }
+
+    /** Every `held_receipts` row's message id, read raw: no join with the messages. */
+    private suspend fun Rig.heldRowIds(): List<String> =
+        db.useReaderConnection { connection ->
+            connection.usePrepared("SELECT messageId FROM held_receipts") { statement ->
+                buildList { while (statement.step()) add(statement.getText(0)) }
+            }
+        }
+
+    /** A store in memory that records every author's rows as each write leaves them. */
+    private class RecordingHeldStore : HeldReceiptStore {
+        val writes = CopyOnWriteArrayList<List<HeldReceiptEntity>>()
+
+        override suspend fun load(): List<HeldReceiptEntity> = emptyList()
+
+        override suspend fun replace(
+            peerId: String,
+            rows: () -> List<HeldReceiptEntity>,
+        ) {
+            writes += rows()
+        }
+    }
+
+    /**
+     * The classical release takes a fault-held first delivery with its mark in one step: no write between leaves it held
+     * unmarked, which a restart would read as held for consent and never release.
+     */
+    @Test
+    fun theClassicalReleaseNeverWritesAFaultHeldFirstDeliveryUnmarked() =
+        runTest(UnconfinedTestDispatcher()) {
+            // The store's writer runs inline at each change, always dispatched (an inline executor), never queued behind the
+            // test body as `Dispatchers.Unconfined`'s event loop queues it: a write between two steps shows.
+            val writes = CoroutineScope(SupervisorJob() + Executor(Runnable::run).asCoroutineDispatcher())
+            try {
+                val rig = Rig(writes)
+                rig.bindLora()
+                rig.pinLoraDirect(rig.bob)
+                rig.answered(rig.bob)
+                rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES and Protocol.CAP_RATCHET.inv())
+                val ratchet = heldPassRatchet(rig)
+                var fault = true
+                coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                    check(!fault) { "the set store threw" }
+                    false
+                }
+                val store = RecordingHeldStore()
+                val manager = rig.build(ratchet = ratchet, heldReceiptStore = store)
+                val first = FrameId.new()
+                assertTrue(pipelineOf(manager).readsSealedInSet(rig.bob.nodeId, holding = listOf(first)))
+                manager.holdWithheldTick(rig.bob.nodeId, first)
+                manager.holdDeclinedTicks(rig.bob.nodeId, listOf(FrameId.new()))
+                advanceUntilIdle()
+                fault = false
+                manager.flushHeldTicksNowLive()
+                advanceUntilIdle()
+                assertTrue("released", manager.withheldTicksFor(rig.bob.nodeId).isEmpty())
+                val unmarked = store.writes.flatten().filter { it.messageId == first && !it.onFault }
+                assertTrue("written marked: ${store.writes}", store.writes.flatten().any { it.messageId == first && it.onFault })
+                assertEquals("never written held and unmarked", emptyList<HeldReceiptEntity>(), unmarked)
+            } finally {
+                writes.cancel()
+            }
+        }
+
+    /** The store's write never takes an id whose DM row from that author is gone: a deleted DM's id isn't written back. */
+    @Test
+    fun aHeldIdWithNoRowIsNotWritten() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val kept = rig.dmRowFrom(rig.bob)
+            val gone = FrameId.new()
+            HeldReceiptRepository(rig.db).replace(rig.bob.nodeId) {
+                listOf(kept, gone).map { HeldReceiptEntity(rig.bob.nodeId, it, firstDelivery = false, onFault = false, heldAt = 1L) }
+            }
+            assertEquals("nothing unreadable was written", 0, rig.db.heldReceiptDao().deleteUnreadable())
+            assertEquals(
+                listOf(kept),
+                rig.db
+                    .heldReceiptDao()
+                    .readable()
+                    .map { it.messageId },
+            )
+        }
+
+    /**
+     * A whole-thread delete lets go only of the ids whose rows went: a ✓✓ held for a DM that arrived after the delete, before
+     * the delete's own drop ran, stays held.
+     */
+    @Test
+    fun aHoldThatLandsAfterAThreadDeleteStays() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope, realMessages = true)
+            val old = rig.dmRowFrom(rig.bob)
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(old))
+            // The delete's drop, held back until the new DM's ✓✓ is held.
+            val drop = checkNotNull(rig.messages.heldReceiptsDropped)
+            val owed = CopyOnWriteArrayList<Pair<String, Boolean>>()
+            rig.messages.heldReceiptsDropped = { peer, whole -> owed += peer to whole }
+            rig.messages.deleteByConversation(rig.bob.nodeId)
+            val fresh = rig.dmRowFrom(rig.bob)
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(fresh))
+            owed.forEach { (peer, whole) -> drop(peer, whole) }
+            advanceUntilIdle()
+            awaitTrue("the old one went") { old !in rig.manager.heldTicksFor(rig.bob.nodeId) }
+            assertEquals("the new one stays", setOf(fresh), rig.manager.heldTicksFor(rig.bob.nodeId))
+        }
+
+    /** A held ✓✓ goes with its DM: deleting the DM drops it, in memory and on disk. */
+    @Test
+    fun deletingTheDmDropsItsHeldTick() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope, realMessages = true)
+            val id = rig.dmRowFrom(rig.bob)
+            val other = rig.dmRowFrom(rig.bob)
+            rig.manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id, other))
+            advanceUntilIdle()
+            rig.messages.delete(id)
+            advanceUntilIdle()
+            awaitTrue("dropped in memory") { rig.manager.heldTicksFor(rig.bob.nodeId) == setOf(other) }
+            // The table itself, not the read-back that leaves out a row with no DM.
+            awaitTrue("dropped on disk") { rig.heldRowIds() == listOf(other) }
+
+            rig.stubProfileState(MutableStateFlow(0L))
+            val again = rig.build()
+            again.start()
+            try {
+                assertEquals("the other survives a restart", setOf(other), again.heldTicksFor(rig.bob.nodeId))
+            } finally {
+                again.stop()
+            }
+        }
+
+    /** The manager's pipeline, for a case that drives it. */
+    private fun pipelineOf(manager: MeshManager): InboundPipeline =
+        MeshManager::class.java
+            .getDeclaredField("pipeline")
+            .apply { isAccessible = true }
+            .get(manager) as InboundPipeline
+
+    /** A real facade over the rig's store, spied so a case can make its reads throw. */
+    private fun heldPassRatchet(rig: Rig) =
+        spyk(
+            RatchetSessions(
+                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                transact = rig.db.sessionTransactor(),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+            ),
+        )
+
+    /**
+     * Crypto review of step 3a, through the real flush: a held id the pacer owes is taken from it for the flush, and a
+     * seal that throws gives it back, so the pacer (and the disk beside it) still owes it rather than neither.
+     */
+    @Test
+    fun aHeldFlushWhoseSealThrowsGivesItsIdsBackToThePacer() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery {
+                ratchet.sealCtl(any(), any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any(), any())
+            } throws IllegalStateException("the seal failed")
+            val manager = rig.build(ratchet = ratchet)
+            val pipeline =
+                MeshManager::class.java
+                    .getDeclaredField("pipeline")
+                    .apply { isAccessible = true }
+                    .get(manager) as InboundPipeline
+            val id = FrameId.new()
+            assertNotNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, FrameId.new(), rig.now))
+            assertNull(pipeline.oweReAnswerForTest(rig.bob.nodeId, id, rig.now))
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            val thrown = runCatching { manager.flushHeldReactions(rig.bob.nodeId) }.exceptionOrNull()
+            advanceUntilIdle()
+            assertEquals("given back to the pacer", setOf(id), pipeline.reAnswersOwedTo(rig.bob.nodeId))
+            assertTrue("and held again", id in manager.heldTicksFor(rig.bob.nodeId))
+            // The flush's round may catch the throw or pass it on; either way the id is owed.
+            thrown?.let { assertTrue(it.message.orEmpty(), it is IllegalStateException) }
+        }
+
+    /**
+     * Revision 65 §5 on the re-answer: an answer is held, never dropped. A sealed-again re-answer that comes back NOT_SENT
+     * (no live session) after its pre-release took it out of the hold goes back to the hold.
+     */
+    @Test
+    fun aReAnswerNotSentGoesBackToTheHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.bindLora()
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery {
+                ratchet.sealCtl(any(), any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any(), any(), any(), any())
+            } returns RatchetSessions.AnswerSeal.NotSent
+            val manager = rig.build(ratchet = ratchet)
+            val id = FrameId.new()
+            manager.holdDeclinedTicks(rig.bob.nodeId, listOf(id))
+            manager.answerSealedAgain(rig.bob.nodeId, listOf(id))
+            advanceUntilIdle()
+            assertTrue("held again", id in manager.heldTicksFor(rig.bob.nodeId))
         }
 
     /**
@@ -3920,7 +5318,7 @@ class MeshManagerTest {
         }
 
     /**
-     * #301: a DM's row says whether every copy of it was sealed inside a session its recipient had confirmed. The first
+     * A DM's row says whether every copy of it was sealed inside a session its recipient had confirmed. The first
      * contact's DM carries our init, so it is false; one sealed once the peer answered is true. A re-seal under the
      * confirmed session leaves both as they are, never raising the first, and one under a fresh init of ours (a reset
      * still unanswered) clears the second before it floods.
@@ -3968,6 +5366,36 @@ class MeshManagerTest {
             coVerify(exactly = 0) { rig.messages.clearSealedConfirmed(first.id) }
         }
 
+    /**
+     * The session set's re-seal has no window (contract §6, revision 64): a heard loss re-seals every DM to the peer still
+     * unacked, one older than 48 h included, and so does its second pass. FSR §7's keeps its 24 h.
+     */
+    @Test
+    fun theSetsResealTakesEveryUnackedDmWithNoWindow() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            rig.pin(rig.bob)
+            assertTrue(manager.sendChat("three days old", recipientId = rig.bob.nodeId))
+            advanceUntilIdle()
+            val old = rig.saved.single().copy(sentAt = rig.now - 72 * 60 * 60_000L)
+            val since = mutableListOf<Long>()
+            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } answers {
+                since += thirdArg<Long>()
+                listOf(old)
+            }
+            val sent = rig.transport.sent.size
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("no window: every unacked DM", listOf(Long.MIN_VALUE), since)
+            assertTrue("the pass sent a frame (the stubbed re-seal's)", rig.transport.sent.size > sent)
+
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("its second pass too", listOf(Long.MIN_VALUE, Long.MIN_VALUE), since)
+        }
+
     /** The second pass honours a block that landed after the reset, as the first pass does. */
     @Test
     fun aResetsSecondResealSkipsAPeerBlockedSince() =
@@ -3987,6 +5415,1405 @@ class MeshManagerTest {
             rig.manager.reofferToNeighbors()
             advanceUntilIdle()
             assertEquals("nothing sealed to a blocked peer", sealsAfterReset, rig.transport.sent.size)
+        }
+
+    /**
+     * The session set's re-seal runs in batches (contract §6, revisions 68 and 71): [count] unacked DMs to Bob, oldest
+     * first, a second apart, backed by [unacked] and [acked] so a test moves them between the two; and how many distinct
+     * seals of each id went out (a re-seal keeps the id, so count by payload).
+     */
+    private inner class RunRig(
+        val rig: Rig,
+        count: Int,
+    ) {
+        val rows =
+            (1..count).map { i ->
+                MessageEntity(
+                    id = "run-$i",
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "dm $i",
+                    sentAt = rig.now - (count - i) * 1_000L,
+                )
+            }
+        val unacked = rows.toMutableList()
+        val acked = mutableSetOf<String>()
+
+        init {
+            rig.pin(rig.bob)
+            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } answers { unacked.toList() }
+            coEvery { rig.messages.ackedAmong(any(), rig.me.nodeId, rig.bob.nodeId) } answers
+                { firstArg<Collection<String>>().filter { id -> id in acked }.toSet() }
+        }
+
+        fun seals(id: String): Int =
+            rig.transport.sent
+                .mapNotNull { WireCodec.decodeEnvelope(it.first.signed) }
+                .filter { it.type == FrameType.CHAT && it.id == id }
+                .distinctBy { it.payload.toList() }
+                .size
+
+        fun sealsOf(range: IntRange): List<Int> = range.map { seals("run-$it") }
+
+        /** Bob's ✓✓ for DM [i] arrived. */
+        fun ack(i: Int) {
+            unacked.removeAll { it.id == "run-$i" }
+            acked += "run-$i"
+        }
+    }
+
+    /**
+     * Revision 68: a run of more than 50 unacked DMs seals the newest 50 at once, and the rest only at the first pass after
+     * a ✓✓ for one of that batch arrives; a pass with no ✓✓ seals nothing more.
+     */
+    @Test
+    fun aSetRunOfMoreThanFiftyDmsGoesInBatchesEachReleasedByATick() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            val run = RunRig(rig, ResealRuns.BATCH + 10)
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("the newest 50 go", List(ResealRuns.BATCH) { 1 }, run.sealsOf(11..60))
+            assertEquals("the oldest 10 wait", List(10) { 0 }, run.sealsOf(1..10))
+
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("no ✓✓, no next batch", List(10) { 0 }, run.sealsOf(1..10))
+
+            run.ack(42)
+            rig.clockNow += 1
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("a ✓✓ released the rest", List(10) { 1 }, run.sealsOf(1..10))
+            assertEquals("and only the rest", List(ResealRuns.BATCH) { 1 }, run.sealsOf(11..60))
+
+            run.ack(5)
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertFalse("nothing left: the run ended", manager.resealRunGoing(rig.bob.nodeId))
+        }
+
+    /** Revision 71: deleting a DM takes it out of the run and releases nothing; only a ✓✓ does. */
+    @Test
+    fun aDeletedDmLeavesTheRunAndReleasesNothing() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            val run = RunRig(rig, ResealRuns.BATCH + 10)
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+
+            // Two deletes: one in the batch that went, one still waiting. A deleted row is neither unacked nor ticked.
+            run.unacked.removeAll { it.id == "run-30" || it.id == "run-3" }
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("a delete releases nothing", List(10) { 0 }, run.sealsOf(1..10))
+
+            run.ack(31)
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the ✓✓ released the rest, the deleted one left out", listOf(1, 1, 0, 1, 1, 1, 1, 1, 1, 1), run.sealsOf(1..10))
+        }
+
+    /**
+     * Revision 75: each batch has its own second pass, due 11 min after its own batch went, and a later batch never replaces
+     * a pending one. The second batch's DMs went at a ✓✓ five minutes into the run, inside a relay's seen window if one had
+     * back-filled them in the ten minutes before; their pass still comes, after the first batch's, and re-seals them.
+     */
+    @Test
+    fun aSecondBatchsDmsGetTheirOwnSecondPassAfterTheFirstBatchsOne() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            val run = RunRig(rig, ResealRuns.BATCH + 10)
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            val firstWent = rig.clockNow
+
+            rig.clockNow = firstWent + 5 * 60_000L
+            run.ack(60)
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the second batch went", List(10) { 1 }, run.sealsOf(1..10))
+            assertEquals("two passes owed, neither replaced", 2, manager.secondPassesPending(rig.bob.nodeId).size)
+
+            rig.clockNow = firstWent + ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the first batch's pass: its still-unacked ids", List(ResealRuns.BATCH - 1) { 2 } + 1, run.sealsOf(11..60))
+            assertEquals("the second batch's is not due yet", List(10) { 1 }, run.sealsOf(1..10))
+
+            rig.clockNow = firstWent + 5 * 60_000L + ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the second batch's own pass", List(10) { 2 }, run.sealsOf(1..10))
+            assertTrue(manager.secondPassesPending(rig.bob.nodeId).isEmpty())
+        }
+
+    /**
+     * A manager whose ratchet reads every peer as a set peer at the seal (so a re-send travels) while v1 still seals to a
+     * pinned one, and reads [readiness] for whether a peer's re-sends can go (revision 92).
+     */
+    private fun Rig.setSealing(
+        readiness: (peer: String) -> RatchetSessions.ResendReadiness = { RatchetSessions.ResendReadiness.GOES },
+    ): MeshManager {
+        val ratchet =
+            spyk(
+                RatchetSessions(
+                    store = RatchetRepository(db.ratchetDao(), clock = { now }),
+                    transact = db.sessionTransactor(),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                ),
+            )
+        coEvery { ratchet.sealsInSet(any()) } returns true
+        coEvery { ratchet.resendReadiness(any(), any()) } answers { readiness(firstArg()) }
+        return build(ratchet = ratchet)
+    }
+
+    /** [ids] as the quota ledger tags them, for [rig]'s own node. */
+    private fun tags(
+        rig: Rig,
+        ids: List<String>,
+    ): Set<String> = ids.mapTo(HashSet()) { ResendQuota.tag(rig.me.nodeId, it) }
+
+    /**
+     * Revisions 86 and 90: a run's first batch quota holds whole goes at a later pass once the copies holding the room age
+     * out, with no ✓✓, since nothing of it reached the peer.
+     */
+    @Test
+    fun aRunsFirstBatchHeldAtTheQuotaGoesOnceCopiesAgeOutWithNoTick() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("held whole", List(10) { 0 }, run.sealsOf(1..10))
+            assertTrue(manager.resealRunGoing(rig.bob.nodeId))
+
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("still no room", List(10) { 0 }, run.sealsOf(1..10))
+
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the copies aged out: it goes, with no ✓✓", List(10) { 1 }, run.sealsOf(1..10))
+        }
+
+    /** D8: the last batch's ✓✓'d DMs were deleted; the sealed ✓✓ noted for one still releases the next batch. */
+    @Test
+    fun aTickForADeletedDmOfTheLastBatchReleasesTheNext() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            val run = RunRig(rig, ResealRuns.BATCH + 10)
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            // The last batch's DMs are deleted: neither unacked nor ticked in the database.
+            run.unacked.removeAll { row -> row.id in (11..60).map { "run-$it" } }
+            manager.noteSealedTick(rig.bob.nodeId, "run-42")
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the next batch went", List(10) { 1 }, run.sealsOf(1..10))
+        }
+
+    /** Revision 68: a ✓✓ for a DM of an earlier batch, not the last, releases nothing. */
+    @Test
+    fun aTickOnAnEarlierBatchReleasesNothing() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val manager = rig.setSealing()
+            val run = RunRig(rig, 2 * ResealRuns.BATCH + 10)
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            run.ack(100)
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("batch 2 went", List(ResealRuns.BATCH) { 1 }, run.sealsOf(11..60))
+
+            run.ack(110)
+            rig.clockNow += 1
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("a ✓✓ on batch 1 releases nothing", List(10) { 0 }, run.sealsOf(1..10))
+        }
+
+    /**
+     * Revision 69's `servable` filter is the set's: a set second pass skips an id whose latest copy is past custody's DM TTL
+     * plus the skew, and a classical reset's second pass still seals it, as FSR §7 always has.
+     */
+    @Test
+    fun onlyASetSecondPassSkipsAnIdPastTheTtlPlusTheSkew() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            val old = rig.clockNow - ForwardRepository.DEFAULT_TTL_MS - Protocol.MAX_FUTURE_SKEW_MS - 60 * 60_000L
+            run.unacked[0] = run.rows[0].copy(sentAt = old, frameSentAt = old)
+
+            val setManager = rig.setSealing()
+            setManager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            setManager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the set pass skipped it", 1, run.seals("run-1"))
+
+            rig.manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            rig.manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the classical pass sealed it twice", 3, run.seals("run-1"))
+        }
+
+    /** Revisions 68 and 87: a set re-seal travels on our clock, raises its row's latest-copy stamp and counts toward the hold. */
+    @Test
+    fun aSetReSealRaisesItsRowsStampAndCountsTowardTheHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 1)
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            coVerify { rig.messages.raiseFrameSentAt("run-1", rig.me.nodeId, rig.clockNow) }
+            coVerify { rig.messages.recordResentCopy(ResendQuota.tag(rig.me.nodeId, "run-1"), rig.clockNow) }
+        }
+
+    /** Revision 87: a classical peer's re-seal keeps its written time and counts toward nothing. */
+    @Test
+    fun aClassicalReSealCountsTowardNothing() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 1)
+            rig.manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            coVerify(exactly = 0) { rig.messages.recordResentCopy(any(), any()) }
+        }
+
+    /**
+     * Revision 147, §8: a DM that waited from before a declaration and is flushed now goes out on the stamp its seal
+     * returns, never its written time or the clock: the frame, the row's latest-copy stamp and the compact copy all take
+     * the seal's draw, here one that leads the clock as a burst's does.
+     */
+    @Test
+    fun aWaitedDmFlushedNowGoesOnItsSealsStamp() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pinLoraDirect(rig.bob)
+            rig.answered(rig.bob)
+            val written = rig.clockNow - 30_000L
+            val waited =
+                MessageEntity(
+                    id = "waited",
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "it waited for keys",
+                    sentAt = written,
+                    pendingKey = true,
+                )
+            coEvery { rig.messages.pendingForRecipient(rig.bob.nodeId) } returns listOf(waited)
+            val draw = rig.clockNow + 7L
+            val ratchet = rig.drawingRatchet(draw)
+            val manager = rig.build(ratchet = ratchet)
+            rig.bindLora(manager)
+            manager.flushPendingFor(rig.bob.nodeId)
+            advanceUntilIdle()
+            val frame = rig.sentChatFrames().single()
+            assertEquals("the seal's stamp, not the written time or the clock", draw, frame.sentAt)
+            coVerify { rig.messages.raiseFrameSentAt("waited", rig.me.nodeId, draw) }
+            assertEquals("the compact copy shares it", draw, rig.loraOffers.single { it.frameId == "waited" }.sentAt)
+        }
+
+    /**
+     * A ratchet whose DM seals go out on [draw], as a set seal's stamp source returns it, leading the clock: each seal runs
+     * on a real facade over this rig's store, and the spy hands back its result on the draw.
+     */
+    private fun Rig.drawingRatchet(draw: Long): RatchetSessions {
+        val real =
+            RatchetSessions(
+                store = RatchetRepository(db.ratchetDao(), clock = { now }),
+                transact = db.sessionTransactor(),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+            )
+        val ratchet = spyk(real)
+        coEvery { ratchet.sealsInSet(any()) } returns true
+        coEvery {
+            ratchet.sealDmTagged(
+                any(),
+                any(),
+                any(),
+                any(),
+                any<RatchetSessions.SealAad>(),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } coAnswers {
+            real
+                .sealDmTagged(
+                    arg<String>(0),
+                    arg<ByteArray>(1),
+                    arg<RatchetEngine.PeerPrekey?>(2),
+                    arg<ByteArray>(3),
+                    arg<RatchetSessions.SealAad>(4),
+                    arg<Long>(5),
+                    arg<Int>(6),
+                    arg<Boolean>(7),
+                    arg<(() -> ByteArray)?>(8),
+                    arg<Boolean>(9),
+                    arg<(suspend () -> Boolean)?>(10),
+                    arg<Boolean>(11),
+                )?.let { sealed -> RatchetSessions.TaggedSeal(sealed.envelope, sealed.rootTag, sealed.confirmed, draw) }
+        }
+        return ratchet
+    }
+
+    /**
+     * Revisions 86, 87 and 147: a first send toward a set peer that waited a few seconds for keys carries `ot` (its draw is
+     * not its written time) but is no late first send, so it doesn't count toward the quota.
+     */
+    @Test
+    fun aFirstSendThatWaitedSecondsDoesNotCount() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pin(rig.bob)
+            val waited =
+                MessageEntity(
+                    id = "waited",
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "it waited a moment",
+                    sentAt = rig.clockNow - 3_000L,
+                    pendingKey = true,
+                )
+            coEvery { rig.messages.pendingForRecipient(rig.bob.nodeId) } returns listOf(waited)
+            val manager = rig.setSealing()
+            manager.flushPendingFor(rig.bob.nodeId)
+            advanceUntilIdle()
+            coVerify { rig.messages.clearPending("waited") }
+            coVerify(exactly = 0) { rig.messages.recordResentCopy(any(), any()) }
+        }
+
+    /** Revision 87: a late first send toward a set peer counts toward the hold, and is never held by it. */
+    @Test
+    fun aLateFirstSendCountsAndIsNeverHeld() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.pin(rig.bob)
+            coEvery { rig.messages.liveResentCopies(any()) } returns tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            val waited =
+                MessageEntity(
+                    id = "waited",
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "it waited for keys",
+                    sentAt = rig.now - 60 * 60_000L,
+                    pendingKey = true,
+                )
+            coEvery { rig.messages.pendingForRecipient(rig.bob.nodeId) } returns listOf(waited)
+            val manager = rig.setSealing()
+            manager.flushPendingFor(rig.bob.nodeId)
+            advanceUntilIdle()
+            coVerify { rig.messages.clearPending("waited") }
+            coVerify { rig.messages.recordResentCopy(ResendQuota.tag(rig.me.nodeId, "waited"), rig.clockNow) }
+        }
+
+    /**
+     * The start pass (spec C-4.4-19, revision 68): a set peer's own unacked DM older than the scope's TTL is re-sealed once,
+     * under the quota hold; the same row toward a classical peer seals nothing and its mark clears.
+     */
+    @Test
+    fun theStartPassReSealsASetPeersOldDmAndClearsAClassicalPeers() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            val old = run.rows[0].copy(sentAt = rig.clockNow - ScopeRegistry.DEFAULT_TTL_MS - 60_000L)
+            coEvery { rig.messages.find("run-1") } returns old
+            val unmarked = mutableListOf<String>()
+            var ended = 0
+            val marks =
+                object : MeshManager.StartMarks {
+                    override suspend fun unmark(ids: Collection<String>) {
+                        unmarked += ids
+                    }
+
+                    override suspend fun endPass() {
+                        ended++
+                    }
+                }
+
+            val setManager = rig.setSealing()
+            setManager.resealStartIds(setOf("run-1"), marks)
+            advanceUntilIdle()
+            assertEquals("one seal", 1, run.seals("run-1"))
+            assertTrue(unmarked.isEmpty())
+            assertEquals(1, ended)
+
+            rig.manager.resealStartIds(setOf("run-1"), marks)
+            advanceUntilIdle()
+            assertEquals("nothing more sealed", 1, run.seals("run-1"))
+            assertEquals("its mark cleared", listOf("run-1"), unmarked)
+        }
+
+    /** The quota hold's waits ([MessageRepository.resendWaits] and the rest) backed by a list, as the table keeps them. */
+    private fun Rig.backWaits(): MutableList<ResendWaitEntity> {
+        val rows = java.util.Collections.synchronizedList(mutableListOf<ResendWaitEntity>())
+        var seq = 0L
+        coEvery { messages.resendWaits() } answers { rows.toList() }
+        coEvery { messages.addResendWait(any(), any(), any(), any()) } answers {
+            val next = ++seq
+            rows += ResendWaitEntity(next, firstArg(), secondArg(), thirdArg<List<String>>().joinToString(","), arg(3))
+            next
+        }
+        coEvery { messages.updateResendWait(any(), any()) } answers {
+            val at = firstArg<Long>()
+            val ids = secondArg<List<String>>().joinToString(",")
+            rows.replaceAll { row -> if (row.seq == at) row.copy(ids = ids) else row }
+        }
+        coEvery { messages.removeResendWait(any()) } answers {
+            val gone = firstArg<Long>()
+            rows.removeAll { row -> row.seq == gone }
+        }
+        coEvery { messages.forgetResendWaitsOf(any()) } answers {
+            val peer = firstArg<String>()
+            rows.removeAll { row -> row.peerId == peer }
+        }
+        return rows
+    }
+
+    /** The set's pending second passes ([MessageRepository.resendPasses] and the rest) backed by a list, as the table keeps them. */
+    private fun Rig.backPasses(): MutableList<ResendPassEntity> {
+        val rows = java.util.Collections.synchronizedList(mutableListOf<ResendPassEntity>())
+        var seq = 0L
+        coEvery { messages.resendPasses() } answers { rows.toList() }
+        coEvery { messages.addResendPass(any(), any(), any(), any()) } answers {
+            val next = ++seq
+            rows +=
+                ResendPassEntity(
+                    next,
+                    firstArg(),
+                    secondArg(),
+                    thirdArg<Collection<String>>().joinToString(","),
+                    arg<Collection<String>>(3).joinToString(","),
+                )
+            next
+        }
+        coEvery { messages.updateResendPass(any(), any(), any()) } answers {
+            val at = firstArg<Long>()
+            val ids = secondArg<Collection<String>>()
+            val unsealed = thirdArg<Collection<String>>().joinToString(",")
+            if (ids.isEmpty()) {
+                rows.removeAll { row -> row.seq == at }
+            } else {
+                rows.replaceAll { row -> if (row.seq == at) row.copy(ids = ids.joinToString(","), unsealed = unsealed) else row }
+            }
+        }
+        coEvery { messages.removeResendPass(any()) } answers {
+            val gone = firstArg<Long>()
+            rows.removeAll { row -> row.seq == gone }
+        }
+        coEvery { messages.forgetResendPassesOf(any()) } answers {
+            val peer = firstArg<String>()
+            rows.removeAll { row -> row.peerId == peer }
+        }
+        return rows
+    }
+
+    /** Revision 95: a set second pass is stored; after a restart before it falls due it still goes, at the first pass after. */
+    @Test
+    fun aSecondPassStoredBeforeARestartStillGoes() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            val passes = rig.backPasses()
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, run.seals("run-1"))
+            assertEquals(listOf("run-1"), passes.map { it.ids })
+
+            val restarted = rig.setSealing()
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            restarted.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("its second pass, after the restart", 2, run.seals("run-1"))
+            assertTrue(passes.isEmpty())
+        }
+
+    /**
+     * Revision 94 after a restart: a stored pass for an id the start pass seals again lets go of it, so the id gets the start
+     * seal and one second pass, never a third copy.
+     */
+    @Test
+    fun aStartSealAfterARestartTakesItsIdsOutOfARestoredPass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            val passes = rig.backPasses()
+            coEvery { rig.messages.find("run-1") } returns run.rows[0]
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, passes.size)
+            val before = run.seals("run-1")
+
+            val restarted = rig.setSealing()
+            rig.clockNow += 60_000L
+            restarted.resealStartIds(setOf("run-1"), RecordingMarks())
+            advanceUntilIdle()
+            repeat(3) {
+                rig.clockNow += ResetReseal.SECOND_PASS_MS
+                restarted.reofferToNeighbors()
+                advanceUntilIdle()
+            }
+            assertEquals("the start seal and one second pass", 2, run.seals("run-1") - before)
+        }
+
+    /** Revision 95: a delete handled before the first tick of a new process still reaches the stored passes. */
+    @Test
+    fun aDeleteBeforeTheFirstTickStripsTheStoredPasses() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 2)
+            rig.backWaits()
+            val passes = rig.backPasses()
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(
+                setOf("run-1", "run-2"),
+                passes
+                    .single()
+                    .ids
+                    .split(",")
+                    .toSet(),
+            )
+
+            val restarted = rig.setSealing()
+            restarted.onDmsDeleted(rig.bob.nodeId, listOf("run-1"))
+            assertEquals(listOf("run-2"), passes.map { it.ids })
+            rig.setSealing().onDmsDeleted(rig.bob.nodeId, null)
+            assertTrue("a whole-thread delete", passes.isEmpty())
+        }
+
+    /**
+     * Revision 95 with FSR §7: a classical reset whose standing read failed took the set's route; when the run's first
+     * batch then reads the peer out of the set, the classical re-seal still goes.
+     */
+    @Test
+    fun aClassicalResetWhoseStandingReadRecoversStillReSeals() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            rig.backPasses()
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            var reads = 0
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } answers {
+                if (reads++ == 0) error("unreadable") else false
+            }
+            val manager = rig.build(ratchet = ratchet)
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("the classical re-seal went", 1, run.seals("run-1"))
+            assertFalse("no set run", manager.resealRunGoing(rig.bob.nodeId))
+            assertEquals("its classical second pass", 1, manager.secondPassesPending(rig.bob.nodeId).size)
+        }
+
+    /** [Rig.build]'s manager over a ratchet whose `sealsInSet` read fails, reading [readiness] for Bob's re-sends. */
+    private fun Rig.unreadableStanding(readiness: () -> RatchetSessions.ResendReadiness): MeshManager {
+        val ratchet =
+            spyk(
+                RatchetSessions(
+                    store = RatchetRepository(db.ratchetDao(), clock = { now }),
+                    transact = db.sessionTransactor(),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                ),
+            )
+        coEvery { ratchet.sealsInSet(bob.nodeId) } answers { error("unreadable") }
+        coEvery { ratchet.resendReadiness(bob.nodeId, any()) } answers { readiness() }
+        return build(ratchet = ratchet)
+    }
+
+    /**
+     * Revision 95 with FSR §7: a classical reset on the set's route only because the standing couldn't be read keeps that as
+     * its run's state; when a later pass reads the peer out of the set, FSR §7's re-seal goes, once.
+     */
+    @Test
+    fun aFellBackRunReadOutOfTheSetOnALaterPassReSealsClassicallyOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            rig.backPasses()
+            var ready = RatchetSessions.ResendReadiness.WAITS
+            val manager = rig.unreadableStanding { ready }
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("the set's first batch", 1, run.seals("run-1"))
+
+            ready = RatchetSessions.ResendReadiness.GONE
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("FSR section 7's re-seal", 2, run.seals("run-1"))
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("once", 2, run.seals("run-1"))
+        }
+
+    /** A blocked peer receives nothing held ([MeshManager.endGonePeer]). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldSeven() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            rig.backPasses()
+            var ready = RatchetSessions.ResendReadiness.WAITS
+            val manager = rig.unreadableStanding { ready }
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, run.seals("run-1"))
+
+            coEvery { rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            ready = RatchetSessions.ResendReadiness.GONE
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("nothing more", 1, run.seals("run-1"))
+        }
+
+    /** A set run that didn't fall back, later read out of the set, ends with no classical re-seal. */
+    @Test
+    fun aSetRunReadOutOfTheSetLaterReSealsNothingClassically() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            rig.backPasses()
+            var ready = RatchetSessions.ResendReadiness.GOES
+            val manager = rig.setSealing { ready }
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, run.seals("run-1"))
+
+            ready = RatchetSessions.ResendReadiness.GONE
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("nothing more", 1, run.seals("run-1"))
+            assertTrue(manager.secondPassesPending(rig.bob.nodeId).isEmpty())
+        }
+
+    /** Revision 95: a stored second pass toward a peer gone from the set ends unsent. */
+    @Test
+    fun aSecondPassTowardAGonePeerEnds() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            val passes = rig.backPasses()
+            var ready = RatchetSessions.ResendReadiness.GOES
+            val manager = rig.setSealing { ready }
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, passes.size)
+
+            // Read out of the set before the pass is due: the run's next batch, released by a ✓✓, ends it, its pass with it.
+            ready = RatchetSessions.ResendReadiness.GONE
+            run.ack(1)
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue("the stored pass went with the peer", passes.isEmpty())
+
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("never sealed again", 1, run.seals("run-1"))
+        }
+
+    /** Revision 95: a user's delete strips its ids from a stored second pass, which then seals nothing. */
+    @Test
+    fun aDeleteStripsItsIdsFromAStoredSecondPass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 2)
+            rig.backWaits()
+            val passes = rig.backPasses()
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(
+                setOf("run-1", "run-2"),
+                passes
+                    .single()
+                    .ids
+                    .split(",")
+                    .toSet(),
+            )
+
+            manager.onDmsDeleted(rig.bob.nodeId, listOf("run-1"))
+            assertEquals(listOf("run-2"), passes.map { it.ids })
+            manager.onDmsDeleted(rig.bob.nodeId, listOf("run-2"))
+            assertTrue(passes.isEmpty())
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("nothing more sealed", listOf(1, 1), run.sealsOf(1..2))
+        }
+
+    /** Revision 95: a peer whose standing can't be read takes the set's route on a classical reset, never the whole-day one. */
+    @Test
+    fun aClassicalResetWithAnUnreadableStandingTakesTheSetRoute() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 1)
+            rig.backWaits()
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } throws IllegalStateException("unreadable")
+            // The same unreadable standing reads WAITS (revision 95), so the run keeps going.
+            coEvery { ratchet.resendReadiness(rig.bob.nodeId, any()) } returns RatchetSessions.ResendReadiness.WAITS
+            val manager = rig.build(ratchet = ratchet)
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertTrue("a set run", manager.resealRunGoing(rig.bob.nodeId))
+        }
+
+    /** Revision 92: with no run going, a peer gone from the set takes its retry and start waits with it, sealing nothing. */
+    @Test
+    fun aGonePeersWaitsGoWithNoRunGoing() = runTest(UnconfinedTestDispatcher()) { waitsGoWithNoRun(blocked = false) }
+
+    /** A blocked peer receives nothing held ([ResendQuota]). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldEight() = runTest(UnconfinedTestDispatcher()) { waitsGoWithNoRun(blocked = true) }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.waitsGoWithNoRun(blocked: Boolean) {
+        val rig = Rig(backgroundScope)
+        val run = RunRig(rig, 2)
+        val waits = rig.backWaits()
+        waits += ResendWaitEntity(1, rig.bob.nodeId, ResendQuota.WaitKind.RETRY.code, "run-1", rig.now)
+        waits += ResendWaitEntity(2, rig.bob.nodeId, ResendQuota.WaitKind.START.code, "run-2", rig.now)
+        coEvery { rig.messages.find(any()) } answers { run.rows.firstOrNull { row -> row.id == firstArg<String>() } }
+        coEvery { rig.messages.liveResentCopies(any()) } returns emptySet()
+        if (blocked) coEvery { rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(rig.bob.nodeId))
+        val manager =
+            rig.setSealing {
+                if (blocked) RatchetSessions.ResendReadiness.GOES else RatchetSessions.ResendReadiness.GONE
+            }
+        manager.reofferToNeighbors()
+        advanceUntilIdle()
+        assertTrue(waits.isEmpty())
+        assertEquals(listOf(0, 0), run.sealsOf(1..2))
+    }
+
+    /**
+     * The pass store takes the transaction before its own lock (crypto review, the lock order): a delete handled inside a
+     * caller's write transaction, and a classical reset whose pass reads the stored passes back under that lock, both
+     * finish. The reset reaches the pass store with nothing ahead of it that would open the transaction first.
+     */
+    @Test
+    fun aDeleteInsideAWriteTransactionAndAPassReadingTheStoreBackBothFinish() =
+        runBlocking {
+            val rig = Rig(this, realMessages = true)
+            val run = RunRig(rig, 1)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            // A classical peer, read with no database access, so the reset goes straight to the pass store.
+            coEvery { ratchet.sealsInSet(rig.bob.nodeId) } returns false
+            val manager = rig.build(ratchet = ratchet)
+            val inLock = CompletableDeferred<Unit>()
+            coEvery { rig.messages.resendPasses() } coAnswers {
+                inLock.complete(Unit)
+                callOriginal()
+            }
+            val inTx = CompletableDeferred<Unit>()
+            withTimeout(DEADLOCK_MS) {
+                val delete =
+                    launch(Dispatchers.IO) {
+                        rig.db.withWriteTransaction {
+                            inTx.complete(Unit)
+                            // Gives the reset every chance to hold the pass store's lock first, as the reversed order allowed.
+                            withTimeoutOrNull(GRACE_MS) { inLock.await() }
+                            manager.onDmsDeleted(rig.bob.nodeId, listOf("other"))
+                        }
+                    }
+                val reset =
+                    launch(Dispatchers.IO) {
+                        inTx.await()
+                        manager.resealRecentDmsTo(rig.bob.nodeId)
+                    }
+                joinAll(delete, reset)
+            }
+            assertEquals(1, run.seals("run-1"))
+            coroutineContext.cancelChildren()
+        }
+
+    /**
+     * A delete whose drain never ran (the process died first): at the next process's first read of the waits and the stored
+     * passes, before any tick, neither names the deleted id.
+     */
+    @Test
+    fun aRestartReadsBackOnlyIdsStillPresentAndUnacked() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 2)
+            val waits = rig.backWaits()
+            val passes = rig.backPasses()
+            waits += ResendWaitEntity(1, rig.bob.nodeId, ResendQuota.WaitKind.RETRY.code, "run-1,run-2", rig.now)
+            passes += ResendPassEntity(1, rig.bob.nodeId, rig.now + ResetReseal.SECOND_PASS_MS, "run-1,run-2", "")
+            run.unacked.removeAll { it.id == "run-1" }
+            val manager = rig.setSealing()
+            // Any first use reads both back; this one touches no peer of theirs.
+            manager.onDmsDeleted("nobody", listOf("none"))
+            assertEquals(listOf("run-2"), waits.map { it.ids })
+            assertEquals(listOf("run-2"), passes.map { it.ids })
+        }
+
+    /** Start marks that record what the pass does with them. */
+    private class RecordingMarks : MeshManager.StartMarks {
+        val unmarked = mutableListOf<String>()
+        var ended = 0
+
+        override suspend fun unmark(ids: Collection<String>) {
+            unmarked += ids
+        }
+
+        override suspend fun endPass() {
+            ended++
+        }
+    }
+
+    /**
+     * Revision 91: second-pass ids quota couldn't fit stay waiting after their run has ended, and go once they fit, with no
+     * ✓✓ and no run.
+     */
+    @Test
+    fun idsASecondPassCouldNotFitStillGoAfterTheirRunEnds() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 2)
+            val waits = rig.backWaits()
+            var live = emptySet<String>()
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(listOf(1, 1), run.sealsOf(1..2))
+
+            live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the second pass couldn't fit them", listOf(1, 1), run.sealsOf(1..2))
+            assertEquals(listOf(ResendQuota.WaitKind.RETRY.code), waits.map { it.kind })
+
+            run.ack(1)
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertFalse("the run ended", manager.resealRunGoing(rig.bob.nodeId))
+            assertEquals("run-2 still waits", listOf("run-2"), waits.single().ids.split(","))
+
+            // A new run doesn't take it either (revision 92): its own batch waits behind it.
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(
+                listOf(ResendQuota.WaitKind.RETRY.code, ResendQuota.WaitKind.BATCH.code),
+                waits.map { it.kind },
+            )
+
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("it went", 2, run.seals("run-2"))
+            assertTrue(waits.isEmpty())
+        }
+
+    /**
+     * Revision 91: every pass visits every wait. A start chunk toward a peer with no run owed still goes once it fits, and a
+     * held batch whose run ended since leaves the head of the queue rather than hold it up.
+     */
+    @Test
+    fun aWaitWithNoRunDueStillGoesAndAnEndedRunsBatchLeavesTheQueue() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            val waits = rig.backWaits()
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            val marked =
+                MessageEntity(
+                    id = "marked",
+                    senderId = rig.me.nodeId,
+                    recipientId = rig.bob.nodeId,
+                    conversationId = rig.bob.nodeId,
+                    body = "marked",
+                    sentAt = rig.now - 1_000L,
+                )
+            coEvery { rig.messages.find("marked") } returns marked
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            manager.resealStartIds(setOf("marked"), RecordingMarks())
+            advanceUntilIdle()
+            assertEquals(
+                listOf(ResendQuota.WaitKind.BATCH.code, ResendQuota.WaitKind.START.code),
+                waits.map { it.kind },
+            )
+
+            (1..10).forEach { run.ack(it) }
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertFalse("the run ended with nothing left", manager.resealRunGoing(rig.bob.nodeId))
+            assertEquals("the start chunk went", 1, run.seals("marked"))
+            assertTrue(waits.isEmpty())
+        }
+
+    /** Revision 91: a batch held before a restart keeps its place and goes from the store once it fits. */
+    @Test
+    fun aBatchHeldBeforeARestartGoesFromTheStoreOnceItFits() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            val waits = rig.backWaits()
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, waits.size)
+
+            val restarted = rig.setSealing()
+            live = emptySet()
+            rig.clockNow += 60_000L
+            restarted.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("the held batch went", List(10) { 1 }, run.sealsOf(1..10))
+            assertTrue(waits.isEmpty())
+
+            // Revision 93: its second pass, 11 min after that seal.
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            restarted.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("its second pass", List(10) { 2 }, run.sealsOf(1..10))
+        }
+
+    /** Revision 92: a wait whose peer's seal would wait keeps its place and is passed over, and goes once it can. */
+    @Test
+    fun aWaitWhosePeersSealWouldWaitIsPassedOverAndGoesOnceItCan() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            val waits = rig.backWaits()
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            var ready = RatchetSessions.ResendReadiness.WAITS
+            val manager = rig.setSealing { ready }
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, waits.size)
+
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("passed over, in place", List(10) { 0 }, run.sealsOf(1..10))
+            assertEquals(1, waits.size)
+
+            ready = RatchetSessions.ResendReadiness.GOES
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("it went", List(10) { 1 }, run.sealsOf(1..10))
+            assertTrue(waits.isEmpty())
+        }
+
+    /** Revision 93: an id first sealed off a retry gets its own second pass, 11 min after that seal. */
+    @Test
+    fun anIdFirstSealedOffARetryGetsItsOwnSecondPass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            val waits = rig.backWaits()
+            waits += ResendWaitEntity(1, rig.bob.nodeId, ResendQuota.WaitKind.RETRY.code, "run-1", rig.now)
+            coEvery { rig.messages.liveResentCopies(any()) } returns emptySet()
+            val manager = rig.setSealing()
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("sealed off the retry", 1, run.seals("run-1"))
+            assertTrue(waits.isEmpty())
+
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("and its second pass", 2, run.seals("run-1"))
+        }
+
+    /** Revision 94: a start-pass chunk that seals on its first try gets its second pass 11 min later. */
+    @Test
+    fun aStartChunkSealedOnItsFirstTryGetsItsSecondPass() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            rig.backWaits()
+            coEvery { rig.messages.find("run-1") } returns run.rows[0]
+            coEvery { rig.messages.liveResentCopies(any()) } returns emptySet()
+            val manager = rig.setSealing()
+            manager.resealStartIds(setOf("run-1"), RecordingMarks())
+            advanceUntilIdle()
+            assertEquals(1, run.seals("run-1"))
+            assertEquals(listOf(setOf("run-1")), manager.secondPassesPending(rig.bob.nodeId))
+
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("its second pass", 2, run.seals("run-1"))
+        }
+
+    /**
+     * Revision 93: an id whose first seal failed goes off a retry, and gets exactly one second pass, the retry's: the
+     * failed batch's pending pass leaves it alone.
+     */
+    @Test
+    fun anIdWhoseFirstSealFailedGoesTwiceInAll() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            val waits = rig.backWaits()
+            coEvery { rig.messages.liveResentCopies(any()) } returns emptySet()
+            val manager = rig.setSealing()
+            coEvery { rig.peers.find(rig.bob.nodeId) } returns null
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("no key: nothing sealed", 0, run.seals("run-1"))
+            assertEquals(listOf(ResendQuota.WaitKind.RETRY.code), waits.map { it.kind })
+
+            rig.pin(rig.bob)
+            val start = rig.clockNow
+            rig.clockNow = start + 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("off the retry", 1, run.seals("run-1"))
+            for (at in listOf(
+                start + ResetReseal.SECOND_PASS_MS,
+                start + 60_000L + ResetReseal.SECOND_PASS_MS,
+                start + 3 * ResetReseal.SECOND_PASS_MS,
+            )) {
+                rig.clockNow = at
+                manager.reofferToNeighbors()
+                advanceUntilIdle()
+            }
+            assertEquals("the retry and its one second pass", 2, run.seals("run-1"))
+        }
+
+    /** Revision 90: a batch held before a restart whose seal fails when it goes waits on as a retry, its ids unsent. */
+    @Test
+    fun aStoredBatchsUnsealedIdsWaitAsARetry() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 3)
+            val waits = rig.backWaits()
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(listOf(ResendQuota.WaitKind.BATCH.code), waits.map { it.kind })
+
+            // After a restart, with no key toward Bob: nothing can seal.
+            coEvery { rig.peers.find(rig.bob.nodeId) } returns null
+            val restarted = rig.setSealing()
+            live = emptySet()
+            rig.clockNow += 60_000L
+            restarted.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals(listOf(ResendQuota.WaitKind.RETRY.code), waits.map { it.kind })
+            assertEquals(
+                setOf("run-1", "run-2", "run-3"),
+                waits
+                    .single()
+                    .ids
+                    .split(",")
+                    .toSet(),
+            )
+        }
+
+    /**
+     * Revision 92: a passed-over peer's waits keep only ids still present and unacked. With every DM they named deleted,
+     * the waits go at the next pass, and another peer's wait goes in that same pass.
+     */
+    @Test
+    fun aPassedOverPeersWaitsGoOnceEveryDmTheyNamedIsDeleted() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 3)
+            val carol = party()
+            rig.pin(carol)
+            val toCarol =
+                MessageEntity(
+                    id = "to-carol",
+                    senderId = rig.me.nodeId,
+                    recipientId = carol.nodeId,
+                    conversationId = carol.nodeId,
+                    body = "to carol",
+                    sentAt = rig.now - 1_000L,
+                )
+            coEvery { rig.messages.unackedDmsTo(carol.nodeId, rig.me.nodeId, any()) } returns listOf(toCarol)
+            val waits = rig.backWaits()
+            waits += ResendWaitEntity(1, rig.bob.nodeId, ResendQuota.WaitKind.BATCH.code, "run-1,run-2", rig.now)
+            waits += ResendWaitEntity(2, rig.bob.nodeId, ResendQuota.WaitKind.RETRY.code, "run-3", rig.now)
+            waits += ResendWaitEntity(3, carol.nodeId, ResendQuota.WaitKind.RETRY.code, "to-carol", rig.now)
+            coEvery { rig.messages.liveResentCopies(any()) } returns emptySet()
+            val manager =
+                rig.setSealing { peer ->
+                    if (peer == rig.bob.nodeId) RatchetSessions.ResendReadiness.WAITS else RatchetSessions.ResendReadiness.GOES
+                }
+            run.unacked.clear()
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue("no wait left toward bob", waits.none { it.peerId == rig.bob.nodeId })
+            assertEquals("carol's went in the same pass", 1, run.seals("to-carol"))
+            assertTrue(waits.isEmpty())
+        }
+
+    /** A classical reset toward a peer whose seal goes through the set re-seals as the set's run does, under the hold. */
+    @Test
+    fun aClassicalResetTowardAPeerSealingInTheSetStaysUnderTheHold() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 20)
+            rig.backWaits()
+            coEvery { rig.messages.liveResentCopies(any()) } returns tags(rig, (1..90).map { "elsewhere-$it" })
+            val manager = rig.setSealing()
+            manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("90 live and 20 more would pass 100: held", List(20) { 0 }, run.sealsOf(1..20))
+            assertTrue(manager.resealRunGoing(rig.bob.nodeId))
+        }
+
+    /** Revision 92: a run toward a peer that reads GONE seals nothing at its next batch and ends, its waits with it. */
+    @Test
+    fun aRunTowardAGonePeerSealsNothingAndEnds() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            val waits = rig.backWaits()
+            // A wait toward bob held before the run: the run's end must take it too.
+            waits += ResendWaitEntity(1, rig.bob.nodeId, ResendQuota.WaitKind.RETRY.code, "run-1", rig.now)
+            val manager = rig.setSealing { RatchetSessions.ResendReadiness.GONE }
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(List(10) { 0 }, run.sealsOf(1..10))
+            assertFalse(manager.resealRunGoing(rig.bob.nodeId))
+            assertTrue(waits.isEmpty())
+        }
+
+    /** A blocked peer receives nothing held ([MeshManager.sealOwedBatch]). */
+    @Test
+    fun aBlockedPeerReceivesNothingHeldNine() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 10)
+            val waits = rig.backWaits()
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            val manager = rig.setSealing()
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals("held", listOf(rig.bob.nodeId), waits.map { it.peerId })
+
+            coEvery { rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("nothing sealed", List(10) { 0 }, run.sealsOf(1..10))
+            assertTrue("no wait toward bob", waits.none { it.peerId == rig.bob.nodeId })
+            assertFalse(manager.resealRunGoing(rig.bob.nodeId))
+        }
+
+    /** Revision 92: a peer out of the set takes its waits and its run with it. */
+    @Test
+    fun aPeerOutOfTheSetTakesItsWaitsWithIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            RunRig(rig, 10)
+            val waits = rig.backWaits()
+            coEvery { rig.messages.liveResentCopies(any()) } returns tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            var ready = RatchetSessions.ResendReadiness.GOES
+            val manager = rig.setSealing { ready }
+            manager.resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, waits.size)
+
+            ready = RatchetSessions.ResendReadiness.GONE
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue("pruned", waits.isEmpty())
+            assertFalse(manager.resealRunGoing(rig.bob.nodeId))
+        }
+
+    /** Revision 92: a held batch whose ids all went another way since (acked, deleted) is released from the queue. */
+    @Test
+    fun aHeldBatchWhoseIdsAreAllGoneIsReleased() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 3)
+            val waits = rig.backWaits()
+            coEvery { rig.messages.liveResentCopies(any()) } returns tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            rig.setSealing().resealSetDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            assertEquals(1, waits.size)
+
+            // After a restart, with no run in memory: the stored batch's DMs were deleted meanwhile.
+            run.unacked.clear()
+            val restarted = rig.setSealing()
+            rig.clockNow += 60_000L
+            restarted.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue("released", waits.isEmpty())
+        }
+
+    /** Revision 91's two crash rules: a start wait with no ids left is dropped; marks with no wait are claimed again. */
+    @Test
+    fun anEmptyStartWaitIsDroppedAndMarksWithNoWaitAreClaimedAgain() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            val waits = rig.backWaits()
+            waits += ResendWaitEntity(seq = 99, peerId = rig.bob.nodeId, kind = ResendQuota.WaitKind.START.code, ids = "", heldAt = rig.now)
+            coEvery { rig.messages.find("run-1") } returns run.rows[0]
+            coEvery { rig.messages.liveResentCopies(any()) } returns tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            val manager = rig.setSealing()
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue("the empty wait dropped", waits.isEmpty())
+
+            val marks = RecordingMarks()
+            manager.resealStartIds(setOf("run-1"), marks)
+            advanceUntilIdle()
+            assertEquals("the mark claimed again, held", listOf("run-1"), waits.single().ids.split(","))
+            assertTrue(marks.unmarked.isEmpty())
+        }
+
+    /**
+     * Revision 91, the start pass's marks: a chunk quota holds keeps every mark it still owes, and the pass ends only once a
+     * later pass has sealed it.
+     */
+    @Test
+    fun aHeldStartChunkKeepsEveryMarkItStillOwes() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, ResealRuns.BATCH + 10)
+            rig.backWaits()
+            coEvery { rig.messages.find(any()) } answers { run.rows.firstOrNull { row -> row.id == firstArg<String>() } }
+            var live = tags(rig, (1..ResealRuns.BATCH).map { "elsewhere-$it" })
+            val recorded = java.util.Collections.synchronizedSet(HashSet<String>())
+            coEvery { rig.messages.recordResentCopy(any(), any()) } answers { recorded += firstArg<String>() }
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live + recorded }
+            val marks = RecordingMarks()
+            val manager = rig.setSealing()
+            manager.resealStartIds(run.rows.mapTo(LinkedHashSet()) { it.id }, marks)
+            advanceUntilIdle()
+            assertEquals("the first chunk went", List(ResealRuns.BATCH) { 1 }, run.sealsOf(1..ResealRuns.BATCH))
+            assertEquals("the second waits", List(10) { 0 }, run.sealsOf(ResealRuns.BATCH + 1..ResealRuns.BATCH + 10))
+            assertTrue("no mark dropped", marks.unmarked.isEmpty())
+            assertEquals("the pass stays open", 0, marks.ended)
+
+            // A restart: the held chunk comes back from the waits, its marks with the start pass's; it seals once, and that
+            // process's start pass ends then.
+            val restarted = rig.setSealing()
+            live = emptySet()
+            rig.clockNow += ResendQuota.RESERVE_MS
+            val marks2 = RecordingMarks()
+            restarted.resealStartIds(run.rows.drop(ResealRuns.BATCH).mapTo(LinkedHashSet()) { it.id }, marks2)
+            advanceUntilIdle()
+            assertEquals(List(10) { 1 }, run.sealsOf(ResealRuns.BATCH + 1..ResealRuns.BATCH + 10))
+            assertTrue("no mark dropped", marks2.unmarked.isEmpty())
+            assertEquals(1, marks2.ended)
+        }
+
+    /** Revision 87: start-pass ids quota holds keep their marks until a later pass seals them, and the pass ends then. */
+    @Test
+    fun aStartBatchQuotaHoldsKeepsItsMarkUntilALaterPassSealsIt() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val run = RunRig(rig, 1)
+            coEvery { rig.messages.find("run-1") } returns run.rows[0]
+            var live = tags(rig, (1..ResendQuota.LIMIT).map { "elsewhere-$it" })
+            coEvery { rig.messages.liveResentCopies(any()) } answers { live }
+            val unmarked = mutableListOf<String>()
+            var ended = 0
+            val marks =
+                object : MeshManager.StartMarks {
+                    override suspend fun unmark(ids: Collection<String>) {
+                        unmarked += ids
+                    }
+
+                    override suspend fun endPass() {
+                        ended++
+                    }
+                }
+            val manager = rig.setSealing()
+            manager.resealStartIds(setOf("run-1"), marks)
+            advanceUntilIdle()
+            assertEquals("held", 0, run.seals("run-1"))
+            assertEquals("the pass stays open: its mark stays on file", 0, ended)
+
+            live = emptySet()
+            rig.clockNow += 60_000L
+            manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals("a later pass sealed it", 1, run.seals("run-1"))
+            assertEquals(1, ended)
+            assertTrue(unmarked.isEmpty())
         }
 
     // --- DM: deferred (pendingKey) when the recipient's key is not yet known ---
@@ -4614,15 +7441,18 @@ class MeshManagerTest {
     private inner class LinkPair(
         val rig: Rig,
         extraCapabilities: Long = Protocol.CAP_INET_LINK,
+        // Spies our facade, so a test can see what the manager asks of it.
+        spyRatchet: Boolean = false,
     ) {
         val myIk = RatchetCrypto.generateKeyPair()
         private val mySpk = RatchetCrypto.generateKeyPair()
         val ratchet =
             RatchetSessions(
                 store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                transact = rig.db.sessionTransactor(),
                 dhIdentityPriv = { myIk.priv },
                 spkPrivFor = { if (it == 1) mySpk.priv else null },
-            )
+            ).let { if (spyRatchet) spyk(it) else it }
         val manager = rig.build(extraCapabilities = extraCapabilities, ratchet = ratchet)
         val me = rig.me.nodeId
         val bob = rig.bob.nodeId
@@ -4635,6 +7465,7 @@ class MeshManagerTest {
         val bobSide =
             RatchetSessions(
                 store = RatchetRepository(bobDb.ratchetDao(), clock = { rig.now }),
+                transact = bobDb.sessionTransactor(),
                 dhIdentityPriv = { bobIk.priv },
                 spkPrivFor = { null },
             )
@@ -4953,6 +7784,7 @@ class MeshManagerTest {
             val ratchet =
                 RatchetSessions(
                     store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } },
                     spkPrivFor = { null },
                 )
@@ -4999,6 +7831,7 @@ class MeshManagerTest {
             val ratchet =
                 RatchetSessions(
                     store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } },
                     spkPrivFor = { null },
                 )
@@ -6338,6 +9171,203 @@ class MeshManagerTest {
             pair.close()
         }
 
+    /**
+     * The session-set contract §6, revision 143: every way a peer becomes kept is an accept, so a declaration owed toward it
+     * is asked for at once. A group accepted while the mesh runs makes its co-members kept (revision 140), and the pass asks
+     * for each one's owed declaration; a peer leaving `blockedNodeIds` does the same.
+     */
+    @Test
+    fun aGroupAcceptAndAListRemovalAskForTheOwedDeclarationAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope), spyRatchet = true)
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            val accepted = MutableStateFlow(emptySet<String>())
+            val blocked = MutableStateFlow(emptySet<String>())
+            pair.rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { pair.rig.groups.observeGroups() } returns flowOf(pair.rig.groups.active())
+            coEvery { pair.rig.settings.acceptedConversations } returns accepted
+            coEvery { pair.rig.settings.blockedNodeIds } returns blocked
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 0) { pair.ratchet.declarationDue(pair.bob) }
+
+            accepted.value = setOf(gid)
+            pair.rig.await(2) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+
+            blocked.value = setOf(pair.bob)
+            pair.rig.await(3) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+            blocked.value = emptySet()
+            pair.rig.await(4) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 2) { pair.ratchet.declarationDue(pair.bob) }
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
+     * The session-set contract §6, revision 145: this phone creating a group is an accept of its co-members. The created
+     * line `createGroup` writes is ours ([MessageRepository.observeConversationsIAuthoredIn]), so the group becomes newly
+     * accepted and the pass asks for each co-member's owed declaration at once.
+     */
+    @Test
+    fun creatingAGroupAsksForItsCoMembersOwedDeclarationAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope), spyRatchet = true)
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            val rows = pair.rig.groups.active()
+            val held = MutableStateFlow(emptyList<GroupEntity>())
+            val authored = MutableStateFlow(emptyList<String>())
+            pair.rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { pair.rig.groups.observeGroups() } returns held
+            coEvery { pair.rig.messages.observeConversationsIAuthoredIn(any()) } returns authored
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 0) { pair.ratchet.declarationDue(pair.bob) }
+
+            // The row, then the created line `createGroup` writes under our own id.
+            held.value = rows
+            authored.value = listOf(gid)
+            awaitTrue(
+                "declarationDue(bob) never asked",
+            ) { runCatching { coVerify(atLeast = 1) { pair.ratchet.declarationDue(pair.bob) } }.isSuccess }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
+     * The session-set contract §6, revision 145: this phone's own first post in a group it held as a request accepts it, and
+     * the pass asks for each co-member's owed declaration at once.
+     */
+    @Test
+    fun ourOwnFirstPostInAGroupAsksForItsCoMembersOwedDeclarationAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope), spyRatchet = true)
+            pair.pinBob()
+            pair.confirm()
+            val gid = pair.groupWithBobsSeeds(2)
+            val authored = MutableStateFlow(emptyList<String>())
+            pair.rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { pair.rig.groups.observeGroups() } returns flowOf(pair.rig.groups.active())
+            coEvery { pair.rig.messages.observeConversationsIAuthoredIn(any()) } returns authored
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 0) { pair.ratchet.declarationDue(pair.bob) }
+
+            authored.value = listOf(gid)
+            awaitTrue(
+                "declarationDue(bob) never asked",
+            ) { runCatching { coVerify(atLeast = 1) { pair.ratchet.declarationDue(pair.bob) } }.isSuccess }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
+     * The session-set contract §6, revisions 145 and 146: verifying a peer is an accept. The verified set is one of the
+     * acceptance pass's inputs, a verified peer is added, and the pass asks for its owed declaration at once.
+     */
+    @Test
+    fun verifyingAPeerAsksForItsOwedDeclarationAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope), spyRatchet = true)
+            pair.pinBob()
+            pair.confirm()
+            val verified = MutableStateFlow(emptyList<String>())
+            pair.rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { pair.rig.peers.observeVerifiedNodeIds() } returns verified
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 0) { pair.ratchet.declarationDue(pair.bob) }
+
+            verified.value = listOf(pair.bob)
+            awaitTrue(
+                "declarationDue(bob) never asked",
+            ) { runCatching { coVerify(atLeast = 1) { pair.ratchet.declarationDue(pair.bob) } }.isSuccess }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+            pair.manager.stop()
+            pair.close()
+        }
+
+    /**
+     * The session-set contract §6, revisions 145 and 146: a group a verified peer posted in is accepted (the Message
+     * Requests rule), so verifying that peer makes the group's co-members kept, and the pass asks for each one's owed
+     * declaration at once.
+     */
+    @Test
+    fun verifyingAPeerWhoPostedInAGroupAsksForItsCoMembersOwedDeclarationAtOnce() =
+        runTest(UnconfinedTestDispatcher()) {
+            val pair = LinkPair(Rig(backgroundScope), spyRatchet = true)
+            pair.pinBob()
+            pair.confirm()
+            val carol = "carol-node"
+            val gid = Conversations.groupIdFor(listOf(pair.me, pair.bob, carol))
+            val row = GroupEntity(gid, "G", GroupMembersStore.encode(listOf(pair.me, pair.bob, carol)), carol, 0L)
+            val verified = MutableStateFlow(emptyList<String>())
+            pair.rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { pair.rig.groups.find(gid) } returns row
+            coEvery { pair.rig.groups.active() } returns listOf(row)
+            coEvery { pair.rig.groups.observeGroups() } returns flowOf(listOf(row))
+            coEvery { pair.rig.messages.observeGroupSenders(any()) } returns flowOf(mapOf(gid to setOf(carol)))
+            coEvery { pair.rig.peers.observeVerifiedNodeIds() } returns verified
+            pair.manager.start()
+            pair.rig.await(1) {
+                pair.rig.metrics
+                    .keys()
+                    .acceptancePasses
+                    .toInt()
+            }
+            coVerify(exactly = 0) { pair.ratchet.declarationDue(pair.bob) }
+
+            verified.value = listOf(carol)
+            awaitTrue(
+                "declarationDue(bob) never asked",
+            ) { runCatching { coVerify(atLeast = 1) { pair.ratchet.declarationDue(pair.bob) } }.isSuccess }
+            coVerify(exactly = 1) { pair.ratchet.declarationDue(pair.bob) }
+            pair.manager.stop()
+            pair.close()
+        }
+
     /** Under a session this phone started, nothing is quiet: the tick seals with no acceptance read, unaccepted or not. */
     @Test
     fun aRoomTickUnderASessionWeStartedSeals() =
@@ -6585,7 +9615,8 @@ class MeshManagerTest {
                     .inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), KnitDatabase::class.java)
                     .allowMainThreadQueries()
                     .build()
-            val member = GroupRatchetSessions(store = GroupRatchetRepository(memberDb.groupRatchetDao()))
+            val member =
+                GroupRatchetSessions(store = GroupRatchetRepository(memberDb.groupRatchetDao()), transact = memberDb.sessionTransactor())
 
             suspend fun sent(send: suspend () -> Boolean): RelayEnvelope {
                 val before = rig.sentFrames().map { it.id }.toSet()
@@ -7002,7 +10033,10 @@ class MeshManagerTest {
             assertEquals(EncEnvelope.VERSION_RATCHET, enc.v)
             assertTrue("the DM form carries the epoch-ratchet header", enc.r != null)
             // The local row applied optimistically with the same LWW clock the frame carries.
-            coVerify(exactly = 1) { rig.reactions.apply(ReactionEntity("m1", rig.me.nodeId, "👍", rig.now)) }
+            // Every write of our row carries the frame's stamp: the tap's, and the seal's own unit's, last-writer-wins.
+            val ours = ReactionEntity("m1", rig.me.nodeId, "👍", rig.now)
+            coVerify(atLeast = 1) { rig.reactions.apply(ours) }
+            coVerify(exactly = 0) { rig.reactions.apply(match { it.messageId == "m1" && it != ours }) }
             assertEquals(1L, rig.metrics.seals().reactionsSealed)
         }
 
@@ -7081,7 +10115,10 @@ class MeshManagerTest {
             rig.manager.sendReaction("m1", "👍", recipientId = rig.bob.nodeId)
             advanceUntilIdle()
 
-            coVerify(exactly = 1) { rig.reactions.apply(ReactionEntity("m1", rig.me.nodeId, null, rig.now)) }
+            // Every write of our row carries the frame's stamp: the tap's, and the seal's own unit's, last-writer-wins.
+            val ours = ReactionEntity("m1", rig.me.nodeId, null, rig.now)
+            coVerify(atLeast = 1) { rig.reactions.apply(ours) }
+            coVerify(exactly = 0) { rig.reactions.apply(match { it.messageId == "m1" && it != ours }) }
             assertTrue(rig.sentReactionFrames().isEmpty())
             assertEquals(1L, rig.metrics.seals().reactionsSealed)
         }
@@ -7167,7 +10204,10 @@ class MeshManagerTest {
             rig.manager.sendReaction("m1", kiss, recipientId = rig.bob.nodeId)
             advanceUntilIdle()
 
-            coVerify(exactly = 1) { rig.reactions.apply(ReactionEntity("m1", rig.me.nodeId, kiss, rig.now)) }
+            // Every write of our row carries the frame's stamp: the tap's, and the seal's own unit's, last-writer-wins.
+            val ours = ReactionEntity("m1", rig.me.nodeId, kiss, rig.now)
+            coVerify(atLeast = 1) { rig.reactions.apply(ours) }
+            coVerify(exactly = 0) { rig.reactions.apply(match { it.messageId == "m1" && it != ours }) }
             assertTrue(rig.sentReactionFrames().isEmpty())
             assertEquals(1, rig.sentChatFrames().size)
             assertEquals(1L, rig.metrics.seals().reactionsSealed)
@@ -7776,7 +10816,9 @@ class MeshManagerTest {
                     MissingAttachment(
                         "dm",
                         author,
-                        listOf(AttachmentFetchRow("dm", author, null, false, false, sentAt = sentAt, dm = true, conversationId = author)),
+                        listOf(
+                            AttachmentFetchRow("dm", author, null, false, false, frameSentAt = sentAt, dm = true, conversationId = author),
+                        ),
                     ),
                     MissingAttachment(
                         "group",
@@ -7788,7 +10830,7 @@ class MeshManagerTest {
                                 null,
                                 false,
                                 false,
-                                sentAt = sentAt,
+                                frameSentAt = sentAt,
                                 dm = false,
                                 conversationId = GROUP_THREAD,
                             ),
@@ -8096,6 +11138,29 @@ class MeshManagerTest {
             coVerify(exactly = 0) { rig.blobs.dropRequestOnly(any(), match { stranger in it }, any()) }
         }
 
+    /**
+     * The session set's answered-init record (contract §3): a request thread the retention sweep drops whole is a request
+     * discarded, so the sweep has the writer forget that peer, a DM's id being its peer's node id. A group's id names no
+     * peer and is left out. The writer is the real one over a recording store, whose forget predicate is read back.
+     */
+    @Test
+    fun aSweepForgetsTheAnsweredInitsOfTheDmRequestThreadsItDroppedOnly() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            val forgets = CopyOnWriteArrayList<(String) -> Boolean>()
+            val writer = AnsweredInitWriter(backgroundScope, { _, _ -> }, { drop -> forgets += drop }, clock = { rig.now })
+            val manager = rig.build(answeredInits = writer)
+            coEvery { rig.groups.observeGroups() } returns flowOf(emptyList())
+            coEvery { rig.messages.sweepRetention(any(), any(), any()) } returns setOf("stranger-node", "g-strangers")
+
+            manager.sweepLocalStorage()
+
+            val drop = forgets.single()
+            assertTrue("the dropped DM thread's peer is forgotten", drop("stranger-node"))
+            assertFalse("a group id names no peer", drop("g-strangers"))
+            assertFalse("nor anyone the sweep kept", drop(rig.bob.nodeId))
+        }
+
     @Test
     fun acceptingARequestFetchesItsAttachmentWithoutATick() =
         runTest(UnconfinedTestDispatcher()) {
@@ -8218,7 +11283,7 @@ class MeshManagerTest {
         sender: String,
         sentAt: Long,
         approved: Boolean = false,
-    ) = AttachmentFetchRow(hash, sender, null, approved, own = false, sentAt = sentAt, dm = true, conversationId = sender)
+    ) = AttachmentFetchRow(hash, sender, null, approved, own = false, frameSentAt = sentAt, dm = true, conversationId = sender)
 
     @Test
     fun aTapAsksTheContactAndArmsNoLinkTowardAHeldStrangerWhoseRowsNameTheSameFile() =
@@ -8457,11 +11522,27 @@ class MeshManagerTest {
         }
 
     private companion object {
+        const val DEADLOCK_MS = 20_000L
+
+        /** How long before the rig's clock [lostKeyRig]'s key was lost, and its in-window init answered before that. */
+        const val LOST_AT_OFFSET = 60 * 60_000L
+        val ANSWERED_IN: SessionId = SessionId.of(ByteArray(SessionId.SIZE) { 0x31 })
+        val ANSWERED_BEFORE: SessionId = SessionId.of(ByteArray(SessionId.SIZE) { 0x32 })
+        val ANSWERED_AHEAD: SessionId = SessionId.of(ByteArray(SessionId.SIZE) { 0x33 })
+        const val GRACE_MS = 3_000L
         const val HYBRID_TEMPLATE = "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM_RAW"
 
         /** Real-time budget for work the manager's session runs off the test dispatcher (see awaitCustodiedProfiles). */
         const val AWAIT_MS = 10_000L
         const val POLL_MS = 5L
+
+        /**
+         * Peers whose read throws in [theHeldPassGoesOnPastPeersWhoseReadThrows]. The walk's order is the hold map's, so the
+         * case asserts every one of them was read, rather than counting on one walking before Bob.
+         */
+        const val THROWING_PEERS = 8
+
+        const val MINUTE_MS = 60_000L
 
         /** How many prekey-moving profiles [aNeverAnsweringPeerMovingItsPrekeyGetsAtMostTheCapOfReRoots] pins. */
         const val PROFILES_PINNED = 50
@@ -8473,6 +11554,16 @@ class MeshManagerTest {
 
         /** A group thread's id, as `Conversations.groupIdFor` shapes one. */
         const val GROUP_THREAD = "g-thread"
+
+        /** Revision 177's budget of authors outside the keep set with a ✓✓ held. */
+        const val OUTSIDE_AUTHORS = 128
+
+        /** Revision 177's ✓✓ held per author, and in all. */
+        const val PER_AUTHOR = 64
+        const val TOTAL_HELD = 4_096
+
+        /** Authors holding [PER_AUTHOR] each, one more than [TOTAL_HELD] takes. */
+        const val TOTAL_AUTHORS = TOTAL_HELD / PER_AUTHOR + 1
     }
 
     // --- self hygiene at start ---
@@ -8749,7 +11840,10 @@ class MeshManagerTest {
                     ),
                 )
 
+            // Revision 53: the restore's marks are written inside start(), ahead of the transport, for every wiped peer.
+            val markedAtTransportStart = rig.marksAtTransportStart(listOf(rig.bob, carol, dave))
             rig.manager.start()
+            assertEquals("every wiped peer marked before the transport started", listOf(true), markedAtTransportStart.take(1))
             rig.await(1) { if (restorePending.value) 0 else 1 }
 
             val sent =
@@ -8774,6 +11868,250 @@ class MeshManagerTest {
             val bump = sent.indexOfFirst { it.type == FrameType.PROFILE }
             assertTrue("the profile bump went out", bump >= 0)
             assertTrue("every reset precedes the profile bump", resets.all { sent.indexOf(it) < bump })
+        }
+
+    /**
+     * Revision 53 makes a restore's marks law: a start whose mark write failed writes them when the restore finishes,
+     * ahead of its resets, rather than clearing the restore with the marks lost for good.
+     */
+    @Test
+    fun aRestoreMarkWriteThatFailedAtStartIsWrittenWhenTheRestoreFinishes() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, restorePending) = restoreRig()
+            val calls = AtomicInteger()
+            val ratchet = markRefusingRatchet(rig) { calls.incrementAndGet() == 1 }
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.start()
+            rig.await(1) { if (restorePending.value) 0 else 1 }
+
+            assertEquals("tried at start, then again at the finish", 2, calls.get())
+            assertTrue("the mark landed", RatchetRepository(rig.db.ratchetDao(), clock = { 0L }).restoredMark(rig.bob.nodeId, 0L))
+            manager.stop()
+        }
+
+    /** [aRestoreMarkWriteThatFailedAtStartIsWrittenWhenTheRestoreFinishes] when the write fails again: the restore stays pending. */
+    @Test
+    fun aRestoreWhoseMarksFailAgainStaysPendingAndResetsNobody() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, restorePending) = restoreRig()
+            val calls = AtomicInteger()
+            val ratchet = markRefusingRatchet(rig) { calls.incrementAndGet() > 0 }
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.start()
+            rig.await(2) { calls.get() }
+            // The start's key sweep runs after the restore's finish has returned.
+            rig.await(1) { rig.groupRoots.sweeps.get() }
+
+            assertTrue("the restore stays pending for the next start", restorePending.value)
+            val resets =
+                rig.transport.sent
+                    .mapNotNull { WireCodec.decodeEnvelope(it.first.signed) }
+                    .filter {
+                        WireCodec
+                            .decodePayload<ChatContent>(it.payload)
+                            ?.enc
+                            ?.r
+                            ?.flags == RatchetHeader.FLAG_RESET
+                    }
+            assertTrue("no reset went without the marks", resets.isEmpty())
+            manager.stop()
+        }
+
+    /**
+     * Whether every one of [wiped] holds its restore mark at each start of the rig's transport, the first moment an inbound
+     * frame could arrive: read in the transport's own start.
+     */
+    private fun Rig.marksAtTransportStart(wiped: List<Party>): List<Boolean> {
+        val marks = RatchetRepository(db.ratchetDao(), clock = { 0L })
+        val seen = CopyOnWriteArrayList<Boolean>()
+        transport.onStart = { seen += runBlocking { wiped.all { marks.restoredMark(it.nodeId, 0L) } } }
+        return seen
+    }
+
+    /** A rig mid-restore with one wiped DM peer (Bob), and the restore flag it clears. */
+    private fun TestScope.restoreRig(): Pair<Rig, MutableStateFlow<Boolean>> {
+        val rig = Rig(backgroundScope)
+        rig.stubProfileState(MutableStateFlow(0L))
+        rig.stubHealState()
+        val restorePending = MutableStateFlow(true)
+        coEvery { rig.settings.restorePending } returns restorePending
+        coEvery { rig.settings.clearRestorePending() } answers {
+            restorePending.value = false
+            mockk(relaxed = true)
+        }
+        rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
+        coEvery { rig.messages.distinctConversations() } returns listOf(rig.bob.nodeId)
+        coEvery { rig.groups.active() } returns emptyList()
+        return rig to restorePending
+    }
+
+    /** The rig's ratchet facade, its restore-mark write refused while [refuses] says so (a failing set store). */
+    private fun markRefusingRatchet(
+        rig: Rig,
+        refuses: () -> Boolean,
+    ): RatchetSessions {
+        val real =
+            RatchetSessions(
+                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                transact = rig.db.sessionTransactor(),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+            )
+        val ratchet = spyk(real)
+        coEvery { ratchet.markRestored(any(), any(), any()) } coAnswers {
+            if (refuses()) error("the set store refused")
+            real.markRestored(firstArg(), secondArg(), thirdArg())
+        }
+        return ratchet
+    }
+
+    // --- the first start after a lost database key (the session-set contract §3, revision 176) ---
+
+    /**
+     * Revisions 176 and 183: a lost database key's marks are written inside start(), ahead of the transport. Of the record
+     * `identity.key` kept, the inits answered within 48 h before the loss are marked, by peer, with a state loss; one
+     * answered earlier isn't. The loss's mark clears once they are in, and nothing is reset.
+     */
+    @Test
+    fun aLostDatabaseKeysMarksAreWrittenBeforeTheTransportAndItsMarkClears() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, loss) = lostKeyRig()
+            val store = RatchetRepository(rig.db.ratchetDao(), clock = { 0L })
+            val atTransportStart = CopyOnWriteArrayList<List<SessionId>>()
+            rig.transport.onStart = { atTransportStart += runBlocking { store.restoredAnswered(rig.bob.nodeId, rig.clockNow) } }
+            val manager = rig.build(databaseLoss = loss)
+
+            manager.start()
+            assertEquals("marked before the transport started", listOf(listOf(ANSWERED_IN)), atTransportStart.take(1))
+            assertTrue("a state loss (revision 183)", store.restoredMark(rig.bob.nodeId, rig.clockNow))
+            assertTrue("of the lost key's kind", store.lostKeyMark(rig.bob.nodeId, rig.clockNow))
+            assertNull("the loss's mark cleared", loss.lostAt())
+            val resets =
+                rig.transport.sent
+                    .mapNotNull { WireCodec.decodeEnvelope(it.first.signed) }
+                    .filter {
+                        WireCodec
+                            .decodePayload<ChatContent>(it.payload)
+                            ?.enc
+                            ?.r
+                            ?.flags == RatchetHeader.FLAG_RESET
+                    }
+            assertTrue("no reset after the wipe", resets.isEmpty())
+            manager.stop()
+        }
+
+    /** Revision 176: a start whose mark write failed keeps the loss's mark, and the next start writes the marks. */
+    @Test
+    fun aLostDatabaseKeysMarkOutlivesAFailedWriteForTheNextStart() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, loss) = lostKeyRig()
+            val real =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                )
+            val refusing = spyk(real)
+            coEvery { refusing.markAnsweredBeforeLoss(any(), any()) } throws IllegalStateException("the set store refused")
+            val first = rig.build(ratchet = refusing, databaseLoss = loss)
+            first.start()
+            first.stop()
+            assertEquals("kept for the next start", LOST_AT_OFFSET, rig.clockNow - checkNotNull(loss.lostAt()))
+
+            val second = rig.build(databaseLoss = loss)
+            second.start()
+            assertEquals(
+                listOf(ANSWERED_IN),
+                RatchetRepository(rig.db.ratchetDao(), clock = { 0L }).restoredAnswered(rig.bob.nodeId, rig.clockNow),
+            )
+            assertNull(loss.lostAt())
+            second.stop()
+        }
+
+    /**
+     * A clock stepped back by more than the skew bound between an answer and the wipe stamps the answer an hour after the
+     * loss. The start's read of the real `identity.key` record still marks it: the record keeps an entry stamped ahead
+     * (`IdentityKeyStore.answeredInWindow`, the session-set contract §8).
+     */
+    @Test
+    fun aLostDatabaseKeyMarksAnInitStampedAfterTheLossByAClockSteppedBack() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, loss) = lostKeyRig(ahead = true)
+            val manager = rig.build(databaseLoss = loss)
+            manager.start()
+            val store = RatchetRepository(rig.db.ratchetDao(), clock = { 0L })
+            assertEquals(
+                "the init stamped after the loss is marked",
+                listOf(ANSWERED_AHEAD),
+                store.restoredAnswered(rig.bob.nodeId, rig.clockNow),
+            )
+            manager.stop()
+        }
+
+    /**
+     * A rig on its first start after a lost database key an hour ago: the loss's mark recorded, and a real `identity.key`
+     * whose record holds two inits of Bob's, one answered within 48 h before the loss ([ANSWERED_IN]) and one before that;
+     * with [ahead], instead one stamped an hour after the loss by a clock stepped back since ([ANSWERED_AHEAD]). The rig's
+     * identity reads its record from that store.
+     */
+    private fun TestScope.lostKeyRig(ahead: Boolean = false): Pair<Rig, DatabaseLossMark> {
+        val rig = Rig(backgroundScope)
+        rig.stubProfileState(MutableStateFlow(0L))
+        rig.stubHealState()
+        coEvery { rig.settings.restorePending } returns MutableStateFlow(false)
+        val lostAt = rig.clockNow - LOST_AT_OFFSET
+        val loss = DatabaseLossMark(File(temps.dir("mm-loss"), DatabaseLossMark.FILE)).apply { record(lostAt) }
+        rig.readsAnsweredRecord(
+            if (ahead) {
+                listOf(ANSWERED_AHEAD to lostAt + LOST_AT_OFFSET)
+            } else {
+                listOf(ANSWERED_BEFORE to lostAt - IdentityKeyStore.ANSWERED_TTL_MS - 1, ANSWERED_IN to lostAt - LOST_AT_OFFSET)
+            },
+        )
+        return rig to loss
+    }
+
+    /**
+     * The rig's identity reads option (d)'s record from a real `IdentityKeyStore` (a fake Keystore, a temp dir) holding
+     * Bob's [answers], each written on the clock it was answered by, as `AnsweredInitWriter` writes it.
+     */
+    private fun Rig.readsAnsweredRecord(answers: List<Pair<SessionId, Long>>) {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val secret =
+            KeystoreSecret(
+                context,
+                IdentityKeyStore.KEYSTORE_ALIAS,
+                IdentityKeyStore.FILE_NAME,
+                dir = temps.dir("mm-identity"),
+                cipher = FakeKeystoreCipher(),
+                sleep = {},
+            )
+        val keyStore = IdentityKeyStore(secret, sleep = {})
+        answers.forEach { (id, at) -> keyStore.recordAnsweredInits(listOf(AnsweredInit(bob.nodeId, id.toByteArray(), at)), at) }
+        every { identity.answeredInits(any()) } answers { keyStore.answeredInits(firstArg()) }
+    }
+
+    /**
+     * The session-set contract §8 (revisions 63 and 65): the answered record keeps an entry stamped ahead of the clock. An
+     * answer stamped an hour after the restore, by a clock stepped back since, is still marked with the restore's record.
+     */
+    @Test
+    fun aRestoreMarksAnInitStampedAheadOfTheClockByAStepBack() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, restorePending) = restoreRig()
+            rig.readsAnsweredRecord(listOf(ANSWERED_AHEAD to rig.clockNow + LOST_AT_OFFSET))
+            val manager = rig.build()
+            manager.start()
+            rig.await(1) { if (restorePending.value) 0 else 1 }
+            assertEquals(
+                "the init stamped ahead is marked",
+                listOf(ANSWERED_AHEAD),
+                RatchetRepository(rig.db.ratchetDao(), clock = { 0L }).restoredAnswered(rig.bob.nodeId, rig.clockNow),
+            )
+            manager.stop()
         }
 
     /**
@@ -8806,12 +12144,13 @@ class MeshManagerTest {
             val real =
                 RatchetSessions(
                     store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } },
                     spkPrivFor = { null },
                 )
             val ratchet = spyk(real)
             val armedAtSeal = CopyOnWriteArrayList<Map<String, Long>>()
-            coEvery { ratchet.sealResetDm(any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            coEvery { ratchet.sealResetDm(any(), any(), any(), any(), any<RatchetSessions.SealAad>(), any(), any(), any()) } coAnswers {
                 armedAtSeal += anchors.all().associate { row -> row.peerId to row.armedUntil }
                 callOriginal()
             }
@@ -9027,6 +12366,7 @@ class MeshManagerTest {
             val ratchet =
                 RatchetSessions(
                     store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } },
                     spkPrivFor = { null },
                 )
@@ -9051,6 +12391,431 @@ class MeshManagerTest {
         }
 
     /**
+     * The session-set contract §11, revisions 153 and 154: a set peer's restore declaration gives its anchor only its own
+     * frame id, and a declaration with none recorded gives an empty set, never null; a classical reset's anchor keeps
+     * null, its flagged frames taken by init as before.
+     */
+    @Test
+    fun aSetPeersAnchorTakesOnlyItsDeclarationsFrameIdAndNoneWhenNoneWasRecorded() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { rig.settings.restorePending } returns MutableStateFlow(false)
+            val ratchet =
+                spyk(
+                    RatchetSessions(
+                        store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
+                        dhIdentityPriv = { ByteArray(32) { 1 } },
+                        spkPrivFor = { null },
+                    ),
+                )
+            val prekey = RatchetEngine.PeerPrekey(1, RatchetCrypto.generateKeyPair().pub)
+            val sealed =
+                ratchet.sealResetDm(
+                    rig.bob.nodeId,
+                    rig.bob.bundle.dhPublicKey(),
+                    prekey,
+                    "reset".toByteArray(),
+                    "aad".toByteArray(),
+                    rig.clockNow,
+                    RatchetSessions.ResetCause.AFTER_WIPE,
+                )
+            assertTrue(sealed is RatchetSessions.ResetSeal.Sealed)
+            val unrecorded = "c".repeat(32)
+            val recorded = "d".repeat(32)
+            coEvery { ratchet.ownPendingDeclarations() } returns
+                listOf(
+                    RatchetSessions.PendingDeclaration(unrecorded, ByteArray(32) { 5 }, ByteArray(32) { 6 }),
+                    RatchetSessions.PendingDeclaration(recorded, ByteArray(32) { 7 }, ByteArray(32) { 8 }, frameId = "f1"),
+                )
+            listOf(rig.bob.nodeId, unrecorded, recorded).forEach {
+                rig.db.dmScopeAnchorDao().put(anchorRow(it, armedUntil = rig.clockNow + DAY_MS))
+            }
+            val manager = rig.build(ratchet = ratchet)
+
+            val byPeer = manager.restoredDmRoots().associateBy { it.peerId }
+            assertEquals(setOf(rig.bob.nodeId, unrecorded, recorded), byPeer.keys)
+            assertNull("a classical reset's anchor", checkNotNull(byPeer[rig.bob.nodeId]).anchorFrameIds)
+            assertEquals("no frame id recorded: nothing admitted", emptySet<String>(), checkNotNull(byPeer[unrecorded]).anchorFrameIds)
+            assertEquals("the declaration's own frame", setOf("f1"), checkNotNull(byPeer[recorded]).anchorFrameIds)
+        }
+
+    /**
+     * The session-set contract §11, revision 156: an armed anchor of a contact with nothing of ours pending is listed on its
+     * own from the restore itself, with no root, no init and an empty id list; a contact with a pending reset keeps that
+     * entry as before; an unaccepted request's armed row and a contact's unarmed row list nothing.
+     */
+    @Test
+    fun anArmedAnchorWithNothingPendingIsListedOnItsOwn() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope)
+            rig.stubProfileState(MutableStateFlow(0L))
+            coEvery { rig.settings.restorePending } returns MutableStateFlow(false)
+            val carol = party()
+            val dave = party()
+            val stranger = party()
+            coEvery { rig.messages.distinctConversations() } returns
+                listOf(rig.bob.nodeId, carol.nodeId, dave.nodeId, stranger.nodeId)
+            coEvery { rig.groups.active() } returns emptyList()
+            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId, carol.nodeId, dave.nodeId))
+            val ratchet =
+                RatchetSessions(
+                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                    transact = rig.db.sessionTransactor(),
+                    dhIdentityPriv = { ByteArray(32) { 1 } },
+                    spkPrivFor = { null },
+                )
+            val sealed =
+                ratchet.sealResetDm(
+                    rig.bob.nodeId,
+                    rig.bob.bundle.dhPublicKey(),
+                    RatchetEngine.PeerPrekey(1, RatchetCrypto.generateKeyPair().pub),
+                    "reset".toByteArray(),
+                    "aad".toByteArray(),
+                    rig.clockNow,
+                    RatchetSessions.ResetCause.AFTER_WIPE,
+                )
+            assertTrue(sealed is RatchetSessions.ResetSeal.Sealed)
+            listOf(rig.bob.nodeId, carol.nodeId, stranger.nodeId).forEach {
+                rig.db.dmScopeAnchorDao().put(anchorRow(it, armedUntil = rig.clockNow + DAY_MS))
+            }
+            rig.db.dmScopeAnchorDao().put(anchorRow(dave.nodeId, armedUntil = 0L))
+            val manager = rig.build(ratchet = ratchet)
+
+            val byPeer = manager.restoredDmRoots().associateBy { it.peerId }
+            assertEquals(setOf(rig.bob.nodeId, carol.nodeId), byPeer.keys)
+            val bob = checkNotNull(byPeer[rig.bob.nodeId])
+            assertNotNull("the pending reset's entry", bob.pairwiseRoot)
+            assertNotNull(bob.resetInit)
+            assertNull(bob.anchorFrameIds)
+            val carolsAnchor = checkNotNull(byPeer[carol.nodeId])
+            assertNull("no root", carolsAnchor.pairwiseRoot)
+            assertNull("no init", carolsAnchor.resetInit)
+            assertEquals("nothing admitted", emptySet<String>(), carolsAnchor.anchorFrameIds)
+        }
+
+    /**
+     * The session-set contract §11, revision 158: a set peer's anchor row names the first live session in §5's order (the
+     * session a frame with no init goes under), not the unit anchor. Two live sessions, and a late frame that opened under
+     * the one sent under less recently: the unit's anchor moves back to it, and the row stays on the first live one.
+     */
+    @Test
+    fun aSetPeersAnchorRowStaysOnTheFirstLiveSessionWhenALateFrameMovesTheUnitBack() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            rig.storeSetWith(
+                setSession(1, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = 1),
+                setSession(2, Kind.POST_QUANTUM, ours = true, SessionState.LIVE, openSeq = 2),
+            )
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            assertArrayEquals(
+                "the unit's anchor is the session the late frame opened under",
+                RatchetCrypto.exportRoot(setRoot(2)),
+                checkNotNull(ratchet.exportOf(rig.bob.nodeId)).pairwiseRoot,
+            )
+            assertEquals("the row: the first live session", 1, rig.anchorSession())
+        }
+
+    /** Revision 158: with a live classical session and our own pending upgrade, the row names the classical session. */
+    @Test
+    fun aSetPeersAnchorRowNamesTheLiveClassicalSessionBesideOurPendingUpgrade() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            rig.storeSetWith(
+                setSession(5, Kind.CLASSICAL, ours = false, SessionState.LIVE, openSeq = 1),
+                setSession(1, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null),
+            )
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            assertEquals(5, rig.anchorSession())
+        }
+
+    /**
+     * Revision 158: the row is rewritten when the first live session changes, here a newer live session of the peer's that
+     * comes first in §5's order, while the unit's anchor stays where the last frame opened.
+     */
+    @Test
+    fun aSetPeersAnchorRowMovesWhenTheFirstLiveSessionDoes() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val classical = setSession(7, Kind.CLASSICAL, ours = false, SessionState.LIVE, openSeq = 2)
+            val first = setSession(4, Kind.POST_QUANTUM, ours = true, SessionState.LIVE, openSeq = 1)
+            rig.storeSetWith(classical, first)
+            val manager = rig.build(ratchet = ratchet)
+            manager.reconcileScopeAnchors()
+            assertEquals(4, rig.anchorSession())
+
+            rig.storeSetWith(classical, first, setSession(2, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = null))
+            manager.reconcileScopeAnchors()
+
+            assertEquals("the row follows the new first live session", 2, rig.anchorSession())
+            assertArrayEquals(
+                "the unit's anchor stayed",
+                RatchetCrypto.exportRoot(setRoot(7)),
+                checkNotNull(ratchet.exportOf(rig.bob.nodeId)).pairwiseRoot,
+            )
+        }
+
+    /** Revision 158: while our declaration stands, the stored row stays as it is, armed or not. */
+    @Test
+    fun aSetPeersStoredAnchorRowStaysWhileOurDeclarationStands() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val declared = setSession(3, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null).copy(flagged = true)
+            rig.storeSetWith(
+                setSession(6, Kind.POST_QUANTUM, ours = false, SessionState.RECEIVE_ONLY, openSeq = 1),
+                declared,
+                declared = declared.id,
+            )
+            val stored = anchorRow(rig.bob.nodeId, armedUntil = rig.clockNow + DAY_MS)
+            rig.db.dmScopeAnchorDao().put(stored)
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            val row =
+                checkNotNull(
+                    rig.db
+                        .dmScopeAnchorDao()
+                        .all()
+                        .singleOrNull { it.peerId == rig.bob.nodeId },
+                ) { "the row was pruned" }
+            assertArrayEquals(stored.scopeId, row.scopeId)
+            assertArrayEquals(stored.sealKey, row.sealKey)
+            assertEquals("still armed", stored.armedUntil, row.armedUntil)
+        }
+
+    /**
+     * Revision 158 with §11's arm: a restore owes its state loss toward Bob, and his declaration has entered the set (his
+     * session, confirmed at adoption) before ours is minted. The restore's armed row stays as stored, still armed.
+     */
+    @Test
+    fun aRestoredSetPeersArmedRowStaysArmedWhileItsStateLossIsOwed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            rig.storeSetWith(setSession(4, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = null), stateLost = true)
+            val stored = anchorRow(rig.bob.nodeId, armedUntil = rig.clockNow + DAY_MS)
+            rig.db.dmScopeAnchorDao().put(stored)
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            val row =
+                checkNotNull(
+                    rig.db
+                        .dmScopeAnchorDao()
+                        .all()
+                        .singleOrNull { it.peerId == rig.bob.nodeId },
+                ) { "the row was pruned" }
+            assertArrayEquals(stored.scopeId, row.scopeId)
+            assertEquals("still armed", stored.armedUntil, row.armedUntil)
+        }
+
+    /**
+     * Revision 161 with no session confirmed: a state loss owed, Bob's one session not yet confirmed and none of ours to name
+     * a row by. The stored row, unarmed, stays as it is.
+     */
+    @Test
+    fun aStoredUnarmedRowStaysWhileAStateLossIsOwedWithNoSessionConfirmed() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val received = setSession(5, Kind.POST_QUANTUM, ours = false, SessionState.RECEIVE_ONLY, openSeq = null)
+            rig.storeSetWith(received, stateLost = true, unconfirmed = setOf(received.id))
+            val stored = anchorRow(rig.bob.nodeId, armedUntil = 0L)
+            rig.db.dmScopeAnchorDao().put(stored)
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            val row =
+                checkNotNull(
+                    rig.db
+                        .dmScopeAnchorDao()
+                        .all()
+                        .singleOrNull { it.peerId == rig.bob.nodeId },
+                ) { "the row was pruned" }
+            assertArrayEquals(stored.scopeId, row.scopeId)
+            assertEquals("unarmed", 0L, row.armedUntil)
+        }
+
+    /**
+     * Revision 162: with a declaration standing and no row stored, the pass writes one, unarmed, naming the peer's live
+     * session (the first live one as if no standing held).
+     */
+    @Test
+    fun aStandingWithNoRowStoredWritesOneNamingThePeersLiveSession() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val declared = setSession(3, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null).copy(flagged = true)
+            rig.storeSetWith(
+                setSession(6, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = 1),
+                declared,
+                declared = declared.id,
+            )
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            assertEquals(6, rig.anchorSession())
+            assertEquals("unarmed", 0L, rig.anchorArmedUntil())
+        }
+
+    /** Revision 162: a declaration standing with no live session and no row stored: the row names the declared session. */
+    @Test
+    fun aStandingWithNoLiveSessionAndNoRowStoredWritesOneNamingTheDeclaredSession() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val declared = setSession(3, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null).copy(flagged = true)
+            rig.storeSetWith(
+                setSession(6, Kind.POST_QUANTUM, ours = false, SessionState.RECEIVE_ONLY, openSeq = 1),
+                declared,
+                declared = declared.id,
+            )
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+
+            assertEquals(3, rig.anchorSession())
+        }
+
+    /** Revision 162: with only our own unconfirmed start held, the row names it, and the next pass keeps it. */
+    @Test
+    fun ourUnconfirmedStartAloneGetsARowThatTheNextPassKeeps() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            rig.storeSetWith(setSession(2, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null))
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+            assertEquals(2, rig.anchorSession())
+            manager.reconcileScopeAnchors()
+
+            assertEquals("kept", 2, rig.anchorSession())
+        }
+
+    /** Revision 162: a stored row stays as it is through a standing, and follows the first live session once it ends. */
+    @Test
+    fun aStoredRowStaysThroughAStandingAndFollowsTheFirstLiveSessionAfter() =
+        runTest(UnconfinedTestDispatcher()) {
+            val (rig, ratchet) = setAnchorRig()
+            val declared = setSession(3, Kind.POST_QUANTUM, ours = true, SessionState.PENDING, openSeq = null).copy(flagged = true)
+            rig.storeSetWith(
+                setSession(6, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = 1),
+                declared,
+                declared = declared.id,
+            )
+            val stored = anchorRow(rig.bob.nodeId, armedUntil = 0L)
+            rig.db.dmScopeAnchorDao().put(stored)
+            val manager = rig.build(ratchet = ratchet)
+
+            manager.reconcileScopeAnchors()
+            assertNull("the stored row, naming none of the sessions", rig.anchorSession())
+            assertEquals(
+                1,
+                rig.db
+                    .dmScopeAnchorDao()
+                    .all()
+                    .count { it.peerId == rig.bob.nodeId && it.scopeId.contentEquals(stored.scopeId) },
+            )
+
+            rig.storeSetWith(
+                setSession(6, Kind.POST_QUANTUM, ours = false, SessionState.LIVE, openSeq = 1),
+                declared.copy(state = SessionState.LIVE),
+            )
+            manager.reconcileScopeAnchors()
+
+            assertEquals("the first live session once the standing ended", 3, rig.anchorSession())
+        }
+
+    private suspend fun Rig.anchorArmedUntil(): Long? =
+        db
+            .dmScopeAnchorDao()
+            .all()
+            .singleOrNull { it.peerId == bob.nodeId }
+            ?.armedUntil
+
+    /** A rig whose one DM contact, Bob, is a set peer of a real [RatchetSessions] that exports his scopes. */
+    private fun TestScope.setAnchorRig(): Pair<Rig, RatchetSessions> {
+        val rig = Rig(backgroundScope)
+        rig.stubProfileState(MutableStateFlow(0L))
+        rig.stubHealState()
+        coEvery { rig.messages.distinctConversations() } returns listOf(rig.bob.nodeId)
+        coEvery { rig.groups.active() } returns emptyList()
+        coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
+        val ratchet =
+            RatchetSessions(
+                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                transact = rig.db.sessionTransactor(),
+                dhIdentityPriv = { ByteArray(32) { 1 } },
+                spkPrivFor = { null },
+                exportsSet = { it },
+            )
+        return rig to ratchet
+    }
+
+    // One stored set session, named by its fill byte; [openSeq] is its place in the open order (the unit's anchor reads it).
+    private fun setSession(
+        fill: Int,
+        kind: Kind,
+        ours: Boolean,
+        state: SessionState,
+        openSeq: Long?,
+    ) = Session(
+        id = SessionId.of(ByteArray(SessionId.SIZE) { fill.toByte() }),
+        kind = kind,
+        ours = ours,
+        state = state,
+        flagged = false,
+        initAt = 1L,
+        arrivedAt = 1L,
+        addedAt = 1L,
+        lastActivityAt = 1L,
+        agingSince = null,
+        prekeys = null,
+        rootTag = null,
+        migrated = false,
+        lastOpenSeq = openSeq,
+    )
+
+    private fun setRoot(fill: Int) = ByteArray(32) { (fill * 13 + it).toByte() }
+
+    // Stores [sessions] as the set toward Bob, each keyed by its fill's root; our pending ones unconfirmed with an init.
+    private suspend fun Rig.storeSetWith(
+        vararg sessions: Session,
+        declared: SessionId? = null,
+        stateLost: Boolean = false,
+        unconfirmed: Set<SessionId> = emptySet(),
+    ) {
+        val keys =
+            sessions.associate {
+                val pending = it.ours && it.state == SessionState.PENDING
+                it.id to
+                    SessionKeys(
+                        root = setRoot(it.id.toByteArray()[0].toInt()),
+                        confirmed = !pending && it.id !in unconfirmed,
+                        initEphPub = if (pending) ByteArray(32) { 9 } else null,
+                    )
+            }
+        val record =
+            SessionSetRecord(PeerSessions(sessions = sessions.toList(), declared = declared, stateLost = stateLost), keys, enteredAt = 1L)
+        RatchetRepository(db.ratchetDao(), clock = { now }).storeSet(bob.nodeId, record)
+    }
+
+    // The fill of the session Bob's anchor row names, or null with no row or a row naming none of [setRoot]'s.
+    private suspend fun Rig.anchorSession(): Int? {
+        val row = db.dmScopeAnchorDao().all().singleOrNull { it.peerId == bob.nodeId } ?: return null
+        return (0..Byte.MAX_VALUE).firstOrNull {
+            ScopeCrypto.dmScopeId(RatchetCrypto.exportRoot(setRoot(it)), me.nodeId, bob.nodeId).contentEquals(row.scopeId)
+        }
+    }
+
+    /**
      * Round-4 finding 1: two keeper passes overlapping a confirmation. The stale one read the sessions before Bob
      * answered (nothing confirmed) and is held between its reads; the fresh one, after, writes Bob's new scope unarmed.
      * Were the stale one to prune after that write, `deleteUnarmed` would delete the fresh row (no session confirmed, no
@@ -9069,6 +12834,7 @@ class MeshManagerTest {
                 spyk(
                     RatchetSessions(
                         store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.now }),
+                        transact = rig.db.sessionTransactor(),
                         dhIdentityPriv = { ByteArray(32) { 1 } },
                         spkPrivFor = { null },
                     ),
@@ -10019,98 +13785,6 @@ class MeshManagerTest {
         }
 
     /**
-     * The stage 3 lab's F2, at the seal (the pqxdh contract §8 (A)): a re-root at our next seal over our own pending
-     * classical first contact re-acks the ✓✓ that rode that init. The ledger's entry under the abandoned init's root reaches
-     * the hold through `floodPqReRoot`'s re-ack, and the flush leaves it held, since the peer has not answered our new init.
-     */
-    @Test
-    fun aReRootAtTheSealOverOurClassicalInitReAcksTheTicksThatRodeIt() =
-        runTest(UnconfinedTestDispatcher()) {
-            val rig = Rig(backgroundScope)
-            rig.stubProfileState(MutableStateFlow(0L))
-            rig.stubHealState()
-            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
-            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            var ready = false
-            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
-            val ratchet =
-                RatchetSessions(
-                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
-                    dhIdentityPriv = { ByteArray(32) { 1 } },
-                    spkPrivFor = { null },
-                    pqPeer = { if (ready) readyPeer else RatchetSessions.PqPeer.CLASSICAL },
-                )
-            val ledger = DmReAckLedger()
-            val manager = rig.build(ratchet = ratchet, dmReAcks = ledger)
-            manager.start()
-
-            assertTrue(manager.sendChat("our classical first contact", recipientId = rig.bob.nodeId))
-            val ours = checkNotNull(ratchet.rootTagFor(rig.bob.nodeId))
-            ledger.record(rig.bob.nodeId, "bobs-dm", ours, "tick-under-our-init", rig.clockNow)
-            ready = true
-            assertTrue(manager.sendChat("the re-root's seal", recipientId = rig.bob.nodeId))
-            assertTrue("re-rooted", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
-
-            rig.await(1) { if ("bobs-dm" in manager.heldTicksFor(rig.bob.nodeId)) 1 else 0 }
-            manager.stop()
-        }
-
-    /**
-     * The pqxdh contract §9 (revision 10): the next-seal re-root rides the next DM the user sends, the flush of a DM that
-     * waited included, and never a re-seal. A reset's 24 h re-seal toward a peer we are ready toward, over a classical root,
-     * seals on that root: no `CTL_PQ_ROOT` re-root goes out and the root stays classical. The flush of a DM that waited still
-     * re-roots first. Before the fix the re-seal went through the same seal and re-rooted.
-     */
-    @Test
-    fun aResetsResealNeverReRootsAndTheFlushOfAWaitingDmStillDoes() =
-        runTest(UnconfinedTestDispatcher()) {
-            val rig = Rig(backgroundScope)
-            rig.stubProfileState(MutableStateFlow(0L))
-            rig.stubHealState()
-            rig.pinRatchetCapable(rig.bob, RatchetCrypto.generateKeyPair().pub)
-            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            var ready = false
-            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
-            val ratchet =
-                RatchetSessions(
-                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
-                    dhIdentityPriv = { ByteArray(32) { 1 } },
-                    spkPrivFor = { null },
-                    pqPeer = { if (ready) readyPeer else RatchetSessions.PqPeer.CLASSICAL },
-                )
-            val manager = rig.build(ratchet = ratchet)
-            manager.start()
-
-            assertTrue(manager.sendChat("before we were ready", recipientId = rig.bob.nodeId))
-            assertFalse(checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
-            ready = true
-
-            // The reset's re-seal (and its second pass, and the kind-loss re-seal, which share it).
-            val unacked = rig.dmRow("unacked", sentAt = rig.clockNow)
-            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } returns listOf(unacked)
-            manager.resealRecentDmsTo(rig.bob.nodeId)
-            assertTrue("the re-seal flew", rig.sentChatFrames().any { it.id == unacked.id })
-            assertTrue("no re-root rode the re-seal", rig.resetInitsTo(rig.bob).isEmpty())
-            assertTrue("nothing went v4", rig.dmV4FramesTo(rig.bob).isEmpty())
-            assertFalse("the root stays classical", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
-
-            // The flush of a DM that waited is the user's next DM: it re-roots first.
-            val waiting = rig.dmRow("waited for its key", sentAt = rig.clockNow)
-            coEvery { rig.messages.pendingForRecipient(rig.bob.nodeId) } returns listOf(waiting)
-            manager.flushPendingFor(rig.bob.nodeId)
-            assertTrue("the waiting DM flew", rig.sentChatFrames().any { it.id == waiting.id })
-            assertEquals("the re-root went first", 1, rig.resetInitsTo(rig.bob).size)
-            assertTrue("re-rooted", checkNotNull(ratchet.sessionFor(rig.bob.nodeId)).rootIsPq)
-            manager.stop()
-        }
-
-    /** The DM frames this rig sent [p] in the post-quantum form (v4), one per frame id, in send order. */
-    private fun Rig.dmV4FramesTo(p: Party): List<RelayEnvelope> =
-        sentChatFrames().filter { env ->
-            env.recipientId == p.nodeId && WireCodec.decodePayload<ChatContent>(env.payload)?.enc?.v == EncEnvelope.VERSION_DM_PQ
-        }
-
-    /**
      * The stage 3 reviews (#329's shape, and main's restore re-seal kept): a restore's reset held for our readiness goes at
      * the pin toward a kept peer or a group co-member, blocked or not (ADR 010); a peer blocked, or only a request, keeps
      * its hold, which goes once it is unblocked or accepted.
@@ -10168,6 +13842,7 @@ class MeshManagerTest {
             val ratchet =
                 RatchetSessions(
                     store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                    transact = rig.db.sessionTransactor(),
                     dhIdentityPriv = { ByteArray(32) { 1 } },
                     spkPrivFor = { null },
                     pqPeer = { readyPeer },
@@ -10208,6 +13883,7 @@ class MeshManagerTest {
         val ratchet =
             RatchetSessions(
                 store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
+                transact = rig.db.sessionTransactor(),
                 dhIdentityPriv = { ByteArray(32) { 1 } },
                 spkPrivFor = { null },
                 pqPeer = {
@@ -10262,10 +13938,10 @@ class MeshManagerTest {
             assertTrue(h.manager.releaseRestoreReset(h.bob))
             assertEquals("declined inside the floor: nothing more sent", 1, h.rig.resetInitsTo(h.rig.bob).size)
             assertTrue("still held", h.bob in h.manager.restoreResetsAwaitingPq)
-            assertEquals(h.rig.clockNow + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            assertEquals(h.rig.clockNow + MeshManager.RestoreRetry.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
 
             h.rig.clockNow += RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
-            h.manager.pqReRootTick()
+            h.manager.pqRetryTick()
             val frames = h.rig.resetFramesTo(h.rig.bob)
             assertEquals("the pass after the floor sends it", 2, frames.size)
             assertEquals(EncEnvelope.VERSION_DM_PQ, checkNotNull(WireCodec.decodePayload<ChatContent>(frames.last().payload)?.enc).v)
@@ -10288,8 +13964,8 @@ class MeshManagerTest {
             assertTrue(h.manager.releaseRestoreReset(h.bob))
             assertTrue("dropped", h.manager.restoreResetsAwaitingPq.isEmpty())
             assertNull("no retry owed", h.manager.restoreResetRetryAt(h.bob))
-            h.rig.clockNow += PqOwedResets.MAX_RETRY_MS
-            h.manager.pqReRootTick()
+            h.rig.clockNow += MeshManager.RestoreRetry.MAX_RETRY_MS
+            h.manager.pqRetryTick()
             assertEquals("only our own reset ever went", 1, h.rig.resetInitsTo(h.rig.bob).size)
         }
 
@@ -10304,9 +13980,9 @@ class MeshManagerTest {
             h.pinBob()
             h.manager.restoreResetsAwaitingPq += h.bob
 
-            h.manager.pqReRootTick()
-            h.rig.clockNow += PqOwedResets.MAX_RETRY_MS
-            h.manager.pqReRootTick()
+            h.manager.pqRetryTick()
+            h.rig.clockNow += MeshManager.RestoreRetry.MAX_RETRY_MS
+            h.manager.pqRetryTick()
             assertTrue("nothing sent", h.rig.resetInitsTo(h.rig.bob).isEmpty())
             assertTrue("still held for a trigger", h.bob in h.manager.restoreResetsAwaitingPq)
         }
@@ -10324,290 +14000,19 @@ class MeshManagerTest {
             val t = h.rig.clockNow
 
             h.manager.releaseRestoreReset(h.bob)
-            assertEquals("no prekey: held, a minute on", t + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
-            h.rig.clockNow = t + PqOwedResets.FIRST_RETRY_MS / 2
-            h.manager.pqReRootTick()
-            assertEquals("not yet due: untouched", t + PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
-            h.rig.clockNow = t + PqOwedResets.FIRST_RETRY_MS
-            h.manager.pqReRootTick()
-            assertEquals("then two", t + 3 * PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
-            h.rig.clockNow = t + 3 * PqOwedResets.FIRST_RETRY_MS
-            h.manager.pqReRootTick()
-            assertEquals("then four", t + 7 * PqOwedResets.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            assertEquals("no prekey: held, a minute on", t + MeshManager.RestoreRetry.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + MeshManager.RestoreRetry.FIRST_RETRY_MS / 2
+            h.manager.pqRetryTick()
+            assertEquals("not yet due: untouched", t + MeshManager.RestoreRetry.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + MeshManager.RestoreRetry.FIRST_RETRY_MS
+            h.manager.pqRetryTick()
+            assertEquals("then two", t + 3 * MeshManager.RestoreRetry.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
+            h.rig.clockNow = t + 3 * MeshManager.RestoreRetry.FIRST_RETRY_MS
+            h.manager.pqRetryTick()
+            assertEquals("then four", t + 7 * MeshManager.RestoreRetry.FIRST_RETRY_MS, h.manager.restoreResetRetryAt(h.bob))
             assertTrue(h.bob in h.manager.restoreResetsAwaitingPq)
             assertTrue(h.rig.resetInitsTo(h.rig.bob).isEmpty())
         }
-
-    /**
-     * The release's order (the lab writer's and the mesh-lab review's finding, contract revision 23's rule at the pin): a
-     * restore's reset held for Bob and a downgrade reset owed to him, both waiting on our readiness. Bob, accepted and
-     * locked, wrote a v1 DM while we were not ready toward him: refused, the v4 reset owed. We become ready, and the accept
-     * pass's release ([MeshManager.releaseRestoreReset]) runs before the pin's own retry could. The owed reset goes first,
-     * and the restore's reset then declines ("a reset already went since the restore"): one reset on the wire, the debt
-     * paid. In the other order the restore's marker went first, and over a confirmed classical session it floors the owed
-     * reset for six hours.
-     */
-    @Test
-    fun aReleasedRestoreResetLetsTheOwedDowngradeResetGoFirst() =
-        runTest(UnconfinedTestDispatcher()) {
-            val rig = Rig(backgroundScope)
-            rig.stubProfileState(MutableStateFlow(0L))
-            rig.stubHealState()
-            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
-            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
-            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
-            coEvery { rig.groups.active() } returns emptyList()
-            val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-            val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
-            val ratchet =
-                RatchetSessions(
-                    store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
-                    dhIdentityPriv = { ByteArray(32) { 1 } },
-                    spkPrivFor = { null },
-                    pqPeer = { readyPeer },
-                )
-            val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
-            val pipeline =
-                MeshManager::class.java
-                    .getDeclaredField("pipeline")
-                    .apply { isAccessible = true }
-                    .get(manager) as InboundPipeline
-            val idk = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }
-
-            suspend fun storeBobsKeys(version: Long) =
-                manager.pqKeys.store(rig.bob.nodeId, idk, version, 1, bobKem, ByteArray(8), ByteArray(64), now = 1L)
-            // Pinned (locked), but his frame is older than a prekey may be: not ready toward him.
-            storeBobsKeys(rig.clockNow - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            assertFalse("not ready toward Bob yet", manager.pqReady(rig.bob.nodeId))
-
-            // His v1 DM, signed on the wall clock the owed entry's day is judged on: refused, and the reset owed.
-            val sentAt = System.currentTimeMillis()
-            val header = MessageCrypto.header("bobs-v1", rig.bob.nodeId, sentAt, rig.me.nodeId)
-            val enc = checkNotNull(rig.bob.crypto.seal(MessageContent(body = "v1").encode(), header, mapOf(rig.me.nodeId to rig.me.bundle)))
-            val dm =
-                RelayEnvelope(
-                    type = FrameType.CHAT,
-                    id = "bobs-v1",
-                    senderId = rig.bob.nodeId,
-                    sentAt = sentAt,
-                    recipientId = rig.me.nodeId,
-                    payload = WireCodec.encodePayload(ChatContent(enc = enc)),
-                )
-            val signed = WireCodec.encodeEnvelope(dm)
-            pipeline.onDeliver(WireEnvelope(sig = rig.bob.crypto.signRaw(signed), signed = signed), dm, rig.bob.nodeId)
-            assertTrue("a downgrade reset is owed to Bob", pipeline.owesDowngradeReset(rig.bob.nodeId))
-            assertTrue("nothing sent while not ready", rig.resetInitsTo(rig.bob).isEmpty())
-
-            // The restore's reset waits for the same readiness; the pin makes us ready, and the accept pass releases it.
-            manager.restoreResetsAwaitingPq += rig.bob.nodeId
-            storeBobsKeys(rig.clockNow)
-            assertTrue("ready toward Bob", manager.pqReady(rig.bob.nodeId))
-            assertTrue("released", manager.releaseRestoreReset(rig.bob.nodeId))
-
-            assertFalse("the owed reset went first and paid the debt", pipeline.owesDowngradeReset(rig.bob.nodeId))
-            assertEquals("one reset: the restore's declined after the owed one", 1, rig.resetInitsTo(rig.bob).size)
-            // Which one: the owed retry stamps the pipeline's wall clock, the restore's reset the rig's `clockNow`.
-            assertNotEquals("the owed v4 reset, not the restore's marker", rig.clockNow, rig.resetFramesTo(rig.bob).single().sentAt)
-            assertTrue("the hold ended", manager.restoreResetsAwaitingPq.isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §8, revision 42: a sealed re-ask ends the restore hold. Our reset's ask went again under a root we
-     * adopted (the pipeline's `onResetAskedAgain`, wired to [MeshManager.endRestoreHold]): the peer runs the same reset arm, so the
-     * held reset ends with its declined-retry state, and the periodic pass past the floor sends nothing. (A re-ask that
-     * fails to seal never calls it: `InboundPipelineTest.aReAskThatFailsToSealKeepsTheRestoreHold`.)
-     */
-    @Test
-    fun aSealedReAskEndsTheRestoreHold() =
-        runTest(UnconfinedTestDispatcher()) {
-            val h = RestoreHoldRig(Rig(backgroundScope))
-            h.ready = false
-            assertNull("our classical reset goes", h.manager.forceRatchetReset(h.bob))
-            h.ready = true
-            h.pinBob()
-            h.manager.restoreResetsAwaitingPq += h.bob
-            assertTrue(h.manager.releaseRestoreReset(h.bob))
-            assertTrue("declined inside the floor: held", h.bob in h.manager.restoreResetsAwaitingPq)
-            assertNotNull(h.manager.restoreResetRetryAt(h.bob))
-
-            // Through the pipeline's own hook, as `askResetAgain` fires it once the ask sealed and went: the wiring is under test.
-            pipelineHook(h.manager, "onResetAskedAgain")(h.bob)
-            assertTrue("the hold ended", h.manager.restoreResetsAwaitingPq.isEmpty())
-            assertNull("and its retry", h.manager.restoreResetRetryAt(h.bob))
-            h.rig.clockNow += RatchetSessions.RESET_REPLACEMENT_MIN_INTERVAL_MS
-            h.manager.pqReRootTick()
-            assertEquals("only our own classical reset ever went", 1, h.rig.resetInitsTo(h.rig.bob).size)
-        }
-
-    /**
-     * The pqxdh contract §8, revision 42: at a DM accept (or verify, or an unblock) the owed downgrade retry toward that
-     * peer runs forced, past its back-off, whether or not a restore hold exists. Bob is kept only through a group roster
-     * and locked; his v1 DM is refused while we are ready, and the v4 reset declines (no X25519 prekey pinned yet), so it
-     * is owed, backed off a minute. His prekey lands, and the user accepts Bob's DM: the reset goes at once, inside the
-     * back-off, with no restore hold anywhere. Before the fix the accept ran the retry only inside a restore hold's release.
-     */
-    @Test
-    fun aDmAcceptRunsTheOwedDowngradeRetryForcedWithNoRestoreHold() =
-        runTest(UnconfinedTestDispatcher()) {
-            val rig = Rig(backgroundScope)
-            val me = rig.me.nodeId
-            val bob = rig.bob.nodeId
-            rig.stubProfileState(MutableStateFlow(0L))
-            rig.stubHealState()
-            coEvery { rig.groups.observeGroups() } returns flowOf(emptyList())
-            // Kept only through an accepted group (roster-only), with no X25519 prekey pinned: a reset to him declines.
-            coEvery { rig.peers.find(bob) } returns
-                PeerEntity(
-                    nodeId = bob,
-                    pubKey = rig.bob.bundle.encoded,
-                    capabilities = Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ,
-                    updatedAt = 1L,
-                )
-            val group =
-                GroupEntity(groupId = "g-1", name = "", members = GroupMembersStore.encode(listOf(me, bob)), createdBy = me, createdAt = 1L)
-            coEvery { rig.groups.active() } returns listOf(group)
-            val accepted = MutableStateFlow(setOf(group.groupId))
-            coEvery { rig.settings.acceptedConversations } returns accepted
-            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
-            val (manager, pipeline) = readyTowardBob(rig)
-
-            deliverBobsV1(rig, pipeline)
-            assertTrue("owed, backed off", pipeline.owesDowngradeReset(bob))
-            assertTrue("declined: nothing sent", rig.resetInitsTo(rig.bob).isEmpty())
-            assertTrue("no restore hold", manager.restoreResetsAwaitingPq.isEmpty())
-
-            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
-            manager.start()
-            // The watcher's own first pass, never a sibling collector's: a write before it would be its first snapshot.
-            rig.await(1) {
-                rig.metrics
-                    .keys()
-                    .acceptancePasses
-                    .toInt()
-            }
-            accepted.value = setOf(group.groupId, bob)
-            // The settle is the run's last write, after the reset's `originate`, on the session scope's thread: wait on it,
-            // never on the frame, which can be on the wire while the entry is still held.
-            rig.await(1) { if (pipeline.owesDowngradeReset(bob)) 0 else 1 }
-            val reset = checkNotNull(WireCodec.decodePayload<ChatContent>(rig.resetFramesTo(rig.bob).single().payload)?.enc)
-            assertEquals("the v4 reset, at once", EncEnvelope.VERSION_DM_PQ, reset.v)
-            manager.stop()
-        }
-
-    /**
-     * The pqxdh contract §5, revision 42: the want lives with its debt, MeshManager's half. Bob is locked and we are not
-     * ready toward him (his frame aged out); his v1 DM is refused and the reset owed. A want raised for him then survives
-     * its own ask (owed), and ends when the pipeline's `onDowngradeWantEnded` fires for him: the hook is taken from the
-     * pipeline, not called on the manager, so the wiring is under test.
-     */
-    @Test
-    fun thePipelinesWantEndedHookEndsTheManagersWant() =
-        runTest(UnconfinedTestDispatcher()) {
-            val rig = Rig(backgroundScope)
-            rig.stubProfileState(MutableStateFlow(0L))
-            rig.stubHealState()
-            rig.pinWithCaps(rig.bob, RatchetCrypto.generateKeyPair().pub, Protocol.LOCAL_CAPABILITIES or Protocol.CAP_PQ)
-            coEvery { rig.settings.acceptedConversations } returns MutableStateFlow(setOf(rig.bob.nodeId))
-            coEvery { rig.messages.observeConversationsIAuthoredIn(any()) } returns MutableStateFlow(emptyList())
-            coEvery { rig.groups.active() } returns emptyList()
-            val bob = rig.bob.nodeId
-            val (manager, pipeline) = towardBob(rig, version = rig.clockNow - PqReadiness.PQ_PREKEY_MAX_AGE_MS - 60_000L)
-            assertFalse("not ready toward Bob", manager.pqReady(bob))
-            deliverBobsV1(rig, pipeline)
-            assertTrue("owed", pipeline.owesDowngradeReset(bob))
-
-            manager.raiseDowngradeWant(bob)
-            assertEquals("owed: the want survives its own ask", listOf(bob), manager.downgradeWantPeers())
-            pipelineHook(manager, "onDowngradeWantEnded")(bob)
-            assertTrue("the want ended with its debt", manager.downgradeWantPeers().isEmpty())
-        }
-
-    /**
-     * The pqxdh contract §5, revision 42: a want whose peer is owed nothing is dropped when the want set is read, whatever
-     * raced its raise. Bob is kept and not ready, so only the owed check ends it, at the ask the raise itself starts.
-     * [thePipelinesWantEndedHookEndsTheManagersWant] is the control: owed, the same raise keeps its want.
-     */
-    @Test
-    fun aWantWithNoOwedResetIsDroppedWhenTheWantsAreRead() =
-        runTest(UnconfinedTestDispatcher()) {
-            val h = RestoreHoldRig(Rig(backgroundScope))
-            assertFalse("not ready toward Bob", h.manager.pqReady(h.bob))
-            assertTrue("kept", h.manager.pqKeepSet().keeps(h.bob))
-
-            h.manager.raiseDowngradeWant(h.bob)
-            assertTrue("nothing owed: dropped at the read", h.manager.downgradeWantPeers().isEmpty())
-            assertTrue("and never asked", h.manager.pqWants().none { it.n == h.bob })
-        }
-
-    /** [manager]'s pipeline's one-argument hook [name] (a constructor lambda), as MeshManager wired it. */
-    @Suppress("UNCHECKED_CAST") // the hook's declared type, `(nodeId: String) -> Unit`
-    private fun pipelineHook(
-        manager: MeshManager,
-        name: String,
-    ): (String) -> Unit {
-        val pipeline =
-            MeshManager::class.java
-                .getDeclaredField("pipeline")
-                .apply { isAccessible = true }
-                .get(manager) as InboundPipeline
-        return InboundPipeline::class.java
-            .getDeclaredField(name)
-            .apply { isAccessible = true }
-            .get(pipeline) as (String) -> Unit
-    }
-
-    /**
-     * A post-quantum manager over [rig] whose ratchet is ready toward Bob, Bob's `pqkeys` pinned (locked) at the rig's
-     * clock, and its pipeline.
-     */
-    private suspend fun readyTowardBob(rig: Rig): Pair<MeshManager, InboundPipeline> =
-        towardBob(rig, rig.clockNow).also { assertTrue("ready toward Bob", it.first.pqReady(rig.bob.nodeId)) }
-
-    /** [readyTowardBob]'s manager with Bob's `pqkeys` pinned at [version]: older than 28 days, Bob is locked and not ready. */
-    private suspend fun towardBob(
-        rig: Rig,
-        version: Long,
-    ): Pair<MeshManager, InboundPipeline> {
-        val bobKem = PqCrypto.mlKemPublicKey(PqCrypto.mlKemNewSeed())
-        val readyPeer = RatchetSessions.PqPeer(locked = true, kem = RatchetEngine.PeerKemPrekey(1, bobKem))
-        val ratchet =
-            RatchetSessions(
-                store = RatchetRepository(rig.db.ratchetDao(), clock = { rig.clockNow }),
-                dhIdentityPriv = { ByteArray(32) { 1 } },
-                spkPrivFor = { null },
-                pqPeer = { readyPeer },
-            )
-        val manager = rig.build(postQuantum = PostQuantumSwitch(buildDefault = true), ratchet = ratchet)
-        val pipeline =
-            MeshManager::class.java
-                .getDeclaredField("pipeline")
-                .apply { isAccessible = true }
-                .get(manager) as InboundPipeline
-        val idk = ByteArray(PqCrypto.MLDSA_PK_BYTES) { 7 }
-        manager.pqKeys.store(rig.bob.nodeId, idk, version, 1, bobKem, ByteArray(8), ByteArray(64), now = 1L)
-        return manager to pipeline
-    }
-
-    /** Bob's signed v1 DM to us, sealed and signed on the wall clock, delivered through [pipeline]. */
-    private suspend fun deliverBobsV1(
-        rig: Rig,
-        pipeline: InboundPipeline,
-    ) {
-        val sentAt = System.currentTimeMillis()
-        val header = MessageCrypto.header("bobs-v1", rig.bob.nodeId, sentAt, rig.me.nodeId)
-        val enc = checkNotNull(rig.bob.crypto.seal(MessageContent(body = "v1").encode(), header, mapOf(rig.me.nodeId to rig.me.bundle)))
-        val dm =
-            RelayEnvelope(
-                type = FrameType.CHAT,
-                id = "bobs-v1",
-                senderId = rig.bob.nodeId,
-                sentAt = sentAt,
-                recipientId = rig.me.nodeId,
-                payload = WireCodec.encodePayload(ChatContent(enc = enc)),
-            )
-        val signed = WireCodec.encodeEnvelope(dm)
-        pipeline.onDeliver(WireEnvelope(sig = rig.bob.crypto.signRaw(signed), signed = signed), dm, rig.bob.nodeId)
-    }
 
     private fun profileCarriesPq(
         env: RelayEnvelope,
@@ -10804,3 +14209,19 @@ private class FakeMeshcoreClaims : MeshcoreClaimJournal {
 
 /** RFC 8032 TEST 1's public key: a full-order Ed25519 point, as a MeshCore board's is. */
 private const val MESHCORE_KEY = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+
+/**
+ * The stand-in seen-copy queue's capacity in the set-sender case: below its 101-copy flood, so a stranger's copy that took a
+ * slot would show as a drop. Not a mirror of `MeshManager.SEEN_COPY_QUEUE`.
+ */
+private const val SEEN_COPY_BOUND = 64
+
+/**
+ * The production order for a facade over a rig's real database (`di/MeshModule`): its write transaction, then the facade's
+ * mutex. A pass-through over a real database inverts it against the decrypt path's `db.withWriteTransaction { commitOpen }`,
+ * the deadlock [SessionTransactor] records; it hung `InboundPipelineTest`'s rig.
+ */
+private fun KnitDatabase.sessionTransactor(): SessionTransactor =
+    object : SessionTransactor {
+        override suspend fun <T> transact(block: suspend () -> T): T = withWriteTransaction { block() }
+    }

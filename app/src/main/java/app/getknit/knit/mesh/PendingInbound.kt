@@ -18,6 +18,9 @@ class HeldFrame(
     val fromNodeId: String,
     val parkedAt: Long,
     val kind: TransportKind = TransportKind.Other,
+    // Its claimed sender was in `blockedNodeIds` when it was parked (the session-set contract §4, revision 180): what a
+    // block hides stays hidden. A claim until the release verifies it.
+    val blocked: Boolean = false,
 ) {
     /** What holding it costs, near enough: the signed unit and its signature ([env] is decoded from [WireEnvelope.signed]). */
     val bytes: Long get() = (wire.signed.size + wire.sig.size).toLong()
@@ -71,10 +74,11 @@ class PendingInbound(
         env: RelayEnvelope,
         fromNodeId: String,
         kind: TransportKind = TransportKind.Other,
+        blocked: Boolean = false,
     ) {
         if (held.containsKey(env.id)) return
         if (held.values.count { it.env.senderId == env.senderId } >= maxPerSender) return
-        val frame = HeldFrame(wire, env, fromNodeId, now(), kind)
+        val frame = HeldFrame(wire, env, fromNodeId, now(), kind, blocked)
         if (frame.bytes > maxBytes) return
         held[env.id] = frame
         heldBytes += frame.bytes

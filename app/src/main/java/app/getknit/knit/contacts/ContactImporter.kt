@@ -111,15 +111,16 @@ class ContactImporter(
 
     /**
      * Pins, accepts, and registers the intro. Every step is idempotent, so a re-tap after a crash
-     * converges. [unblock] lifts an existing block first (the user chose to add them back).
+     * converges. [unblock] runs first (the user chose to add them back). False, with nothing imported, when [unblock]
+     * answered false (revision 180); true otherwise.
      */
     suspend fun import(
         ready: Preview.Ready,
         unblock: Boolean = false,
-    ) {
+    ): Boolean {
         val card = ready.card
         val existing = peers.find(card.nodeId)
-        if (ready.blocked && unblock) settings.unblock(card.nodeId, existing?.deviceTag)
+        if (ready.blocked && unblock && !settings.unblock(card.nodeId, existing?.deviceTag)) return false
         peers.upsert(
             (existing ?: PeerEntity(card.nodeId)).copy(
                 pubKey = card.bundle,
@@ -130,6 +131,7 @@ class ContactImporter(
         )
         settings.accept(card.nodeId)
         mesh.importContact(card.nodeId)
+        return true
     }
 
     /**

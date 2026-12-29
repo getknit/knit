@@ -27,7 +27,8 @@ lines.
   would pay a 256,000-iteration derivation under the pool's lock (≈46 s of cold start on a 32-bit phone). The pool
   is capped at four. Regression: `SqlCipherKeyTest`, `SqlCipherRawKeyTest`.
 - **When touching `data/crypto/KeystoreSecret`, `KeystoreCipher`, `KeystoreFailure`, `StrongBoxFirst`,
-  `DatabaseKey.getOrCreate` / `current`, `IdentityKeyStore.loaded` / `generateAndStore`, the `.lost` slot,
+  `DatabaseKey.getOrCreate` / `current` / `wipeDatabase`, `DatabaseLossMark`, `IdentityKeyStore.loaded` /
+  `generateAndStore`, the `.lost` slot,
   `ui/StorageGate`, the `StorageGate` half of `MainActivity`, `ui/invite/ShareSigningKey`'s key generation, or anything
   else that reads a Keystore-wrapped secret or makes a Keystore key:** READ ADR 2026-10.47rw. Only
   proof a secret is gone may wipe or mint: a tag that fails, a key permanently invalidated, a key missing on
@@ -38,6 +39,12 @@ lines.
   answers null for a busy backend there); never generate under an alias a live wrap depends on without
   confirmed absence; read a mint back before using it; and a live reader (the backup writer) uses `current()` /
   `read()`, never `getOrCreate()`. Debug builds refuse on cue while `files/keystore-fault` holds a count.
+  A wipe of a database that existed first records the loss before it deletes anything (`DatabaseKey.wipeDatabase` →
+  `DatabaseLossMark.record`: `knit.db.lost` under `noBackupFilesDir`, written atomically, never in a backup), so a
+  crash after the delete still leaves it; a record that fails is logged, never fails the open, and costs that one
+  loss its marks. The mesh's first start after it reads the mark before the transport, marks
+  the answered-init record's ids per peer, and only then clears it (the session-set contract §3, revisions 176 and 183;
+  `crypto.md`'s answered-init entry, ADR 2026-12.p57z). Regression: `DatabaseKeyRecoveryTest`, `LostDatabaseKeyTest`.
   An identity that opens but does not parse is unwrapped again over the same waits before it fails, and the failure
   names each read's `CborShape` (the 2026-10-27 amendment), in its message and in its frames, the only part Play keeps
   (`crash/TraceText`, read back with `scripts/trace-text.py`). `CborShape` stops at the first head `Stored` could not
@@ -56,7 +63,9 @@ lines.
   `CborShapeTest`, `TraceTextTest`, `BackupWriterKeystoreTest`, `StorageGateTest`; on a device `DatabaseKeyTest`.
 - **When touching `data/backup/`, `ui/backup/`, `RestartActivity`, `KnitApplication.onCreate`'s pre-Koin
   block, `MeshManager.finishRestore`, `SeenSet.reopen`, `SettingsKeys.TRANSIENT_PREFIXES`, or adding a table
-  or a DataStore key:** READ `docs/BACKUP_FORMAT.md` and ADR 2026-09.6mj7. A backup is one file sealed by a
+  or a DataStore key:** READ `docs/BACKUP_FORMAT.md` and ADR 2026-09.6mj7. Transient keys include `spool_reseal_marks` and `spool_reseal_restarted`
+  (`SettingsStore.resealMarks`, the spool plane's re-seal marks: message ids only, never a peer id; `spool.md`'s re-seal
+  entry). A backup is one file sealed by a
   recovery key the app shows once and never keeps; custody and both ratchets are never carried
   (`BackupTables`, test-pinned to the schema — a new table must be classified), a restore is staged and
   verified in full before `READY` (both readers on the other side fail destructively), applied by the

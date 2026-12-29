@@ -1,6 +1,8 @@
 package app.getknit.knit.data.settings
 
+import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.byteArrayPreferencesKey
@@ -15,6 +17,7 @@ import app.getknit.knit.mesh.bluetooth.CodedPhyMode
 import app.getknit.knit.mesh.bluetooth.PromotionConfig
 import app.getknit.knit.mesh.lora.BoardKind
 import app.getknit.knit.mesh.protocol.WireEnvelope
+import app.getknit.knit.mesh.runCatchingUnlessCancelled
 import app.getknit.knit.mesh.spool.SpoolTicketJournal
 import app.getknit.knit.mesh.spool.StoredSpoolTicket
 import app.getknit.knit.ui.theme.Appearance
@@ -35,6 +38,11 @@ import kotlinx.coroutines.flow.map
 @Suppress("TooManyFunctions", "LargeClass") // one small setter per key, over the one DataStore file; splitting would relocate, not clarify
 class SettingsStore(
     private val dataStore: DataStore<Preferences>,
+    // Runs ahead of every [unblock], which writes only once it returns (`BlockedFrames.recordBeforeUnblock`, the
+    // session-set contract §4, revision 180): a throw changes nothing. None outside the app's wiring.
+    private val beforeUnblock: suspend (nodeId: String) -> Unit = {},
+    // [blockedSince]'s clock: this phone's, the one custody stamps what it takes in with.
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : InboundSettings,
     CloneWatchSettings,
     ContributionJournal,
@@ -818,26 +826,52 @@ class SettingsStore(
         nodeId: String,
         deviceTag: String?,
     ) {
+        val now = clock()
         dataStore.edit { prefs ->
-            prefs[KEY_BLOCKED] = (prefs[KEY_BLOCKED] ?: emptySet()) + nodeId
+            val blocked = prefs[KEY_BLOCKED] ?: emptySet()
+            // [KEY_BLOCKED_AT] (revision 180), for an id not yet in [KEY_BLOCKED]; one already there keeps its own.
+            if (nodeId !in blocked) prefs[KEY_BLOCKED_AT] = BlockStarts.put(prefs[KEY_BLOCKED_AT] ?: emptySet(), nodeId, now)
+            prefs[KEY_BLOCKED] = blocked + nodeId
             if (deviceTag != null) {
                 prefs[KEY_BLOCKED_TAGS] = (prefs[KEY_BLOCKED_TAGS] ?: emptySet()) + deviceTag
             }
         }
     }
 
+    /**
+     * [KEY_BLOCKED_AT]'s time for [nodeId], on this phone's clock, or null when [nodeId] is not in [KEY_BLOCKED] or has
+     * no kept time (read as [Long.MIN_VALUE] by `BlockedFrames.recordBeforeUnblock`).
+     */
+    override suspend fun blockedSince(nodeId: String): Long? {
+        val prefs = dataStore.data.first()
+        if (nodeId !in (prefs[KEY_BLOCKED] ?: emptySet())) return null
+        return BlockStarts.of(prefs[KEY_BLOCKED_AT] ?: emptySet(), nodeId)
+    }
+
     /** The block list's own state outside Room: the faces an unblock owes, the list last acted on (ADR 2026-11.nsbf). */
     val blockList: BlockListState by lazy { BlockListStore(dataStore) }
 
-    /** Unblocks [nodeId]; also clears its [deviceTag] (when known) so the device is no longer re-blocked. */
+    /**
+     * Unblocks [nodeId]; also clears its [deviceTag] (when known) so the device is no longer re-blocked. [beforeUnblock]
+     * runs first, and when it fails nothing changes: false (what a block hides stays hidden, revision 180). True once
+     * the lists are written.
+     */
     suspend fun unblock(
         nodeId: String,
         deviceTag: String? = null,
-    ) = dataStore.edit { prefs ->
-        prefs[KEY_BLOCKED] = (prefs[KEY_BLOCKED] ?: emptySet()) - nodeId
-        if (deviceTag != null) {
-            prefs[KEY_BLOCKED_TAGS] = (prefs[KEY_BLOCKED_TAGS] ?: emptySet()) - deviceTag
+    ): Boolean {
+        runCatchingUnlessCancelled { beforeUnblock(nodeId) }.onFailure {
+            Log.w(TAG, "beforeUnblock failed: ${it.javaClass.simpleName}")
+            return false
         }
+        dataStore.edit { prefs ->
+            prefs[KEY_BLOCKED] = (prefs[KEY_BLOCKED] ?: emptySet()) - nodeId
+            prefs[KEY_BLOCKED_AT] = BlockStarts.remove(prefs[KEY_BLOCKED_AT] ?: emptySet(), nodeId)
+            if (deviceTag != null) {
+                prefs[KEY_BLOCKED_TAGS] = (prefs[KEY_BLOCKED_TAGS] ?: emptySet()) - deviceTag
+            }
+        }
+        return true
     }
 
     /**
@@ -1414,7 +1448,53 @@ class SettingsStore(
     /** Dynamic per-conversation read-watermark key, e.g. "last_read_nearby" / "last_read_<nodeId>". */
     private fun lastReadKey(conversationId: String) = longPreferencesKey(LAST_READ_PREFIX + conversationId)
 
+    /**
+     * The spool plane's re-seal marks ([SettingsKeys.SPOOL_RESEAL_MARKS], `ScopeSync`'s `ResealMarks`): message ids whose
+     * re-seal is held and not yet taken by every relay of its placement. Ids only; phone-bound, never in a backup.
+     */
+    suspend fun resealMarks(): Set<String> = dataStore.data.first()[KEY_SPOOL_RESEAL_MARKS].orEmpty()
+
+    /** Adds [ids] to the re-seal marks, in one write. */
+    suspend fun addResealMarks(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        dataStore.edit { it[KEY_SPOOL_RESEAL_MARKS] = it[KEY_SPOOL_RESEAL_MARKS].orEmpty() + ids }
+    }
+
+    /** Removes [ids] from the re-seal marks and from the start-re-sealed set, in one write; a key goes once it is empty. */
+    suspend fun removeResealMarks(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        dataStore.edit {
+            it.removeFrom(KEY_SPOOL_RESEAL_MARKS, ids)
+            it.removeFrom(KEY_SPOOL_RESEAL_RESTARTED, ids)
+        }
+    }
+
+    /** The marked ids a start has re-sealed once ([SettingsKeys.SPOOL_RESEAL_RESTARTED]). */
+    suspend fun resealRestarted(): Set<String> = dataStore.data.first()[KEY_SPOOL_RESEAL_RESTARTED].orEmpty()
+
+    /** Adds [ids] to the start-re-sealed set, in one write. */
+    suspend fun addResealRestarted(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        dataStore.edit { it[KEY_SPOOL_RESEAL_RESTARTED] = it[KEY_SPOOL_RESEAL_RESTARTED].orEmpty() + ids }
+    }
+
+    /** Removes [ids] from the start-re-sealed set alone, in one write. */
+    suspend fun removeResealRestarted(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        dataStore.edit { it.removeFrom(KEY_SPOOL_RESEAL_RESTARTED, ids) }
+    }
+
+    private fun MutablePreferences.removeFrom(
+        key: Preferences.Key<Set<String>>,
+        ids: Collection<String>,
+    ) {
+        val left = this[key].orEmpty() - ids.toSet()
+        if (left.isEmpty()) remove(key) else this[key] = left
+    }
+
     private companion object {
+        const val TAG = "SettingsStore"
+
         const val LAST_READ_PREFIX = "last_read_"
 
         val KEY_NAME = stringPreferencesKey("display_name")
@@ -1431,6 +1511,9 @@ class SettingsStore(
         val KEY_OWN_AVATAR_HASH = stringPreferencesKey("own_avatar_hash")
         val KEY_BLOCKED = stringSetPreferencesKey("blocked_node_ids")
         val KEY_BLOCKED_TAGS = stringSetPreferencesKey("blocked_device_tags")
+
+        /** [blockedSince]'s store (revision 180), `<node id>=<millis>`; an id may have none. */
+        val KEY_BLOCKED_AT = stringSetPreferencesKey("blocked_since")
         val KEY_ACCEPTED = stringSetPreferencesKey("accepted_conversations")
         val KEY_COMMONS_ACCEPTS = stringSetPreferencesKey("commons_accepts")
         val KEY_COMMONS_ACCEPTS_BACKFILLED = booleanPreferencesKey("commons_accepts_backfilled")
@@ -1465,6 +1548,8 @@ class SettingsStore(
         val KEY_CONTRIB_SINCE = longPreferencesKey("contrib_since")
         val KEY_SPOOL_ENABLED = booleanPreferencesKey(SettingsKeys.SPOOL_ENABLED)
         val KEY_SPOOL_URLS = stringSetPreferencesKey(SettingsKeys.SPOOL_URLS)
+        val KEY_SPOOL_RESEAL_MARKS = stringSetPreferencesKey(SettingsKeys.SPOOL_RESEAL_MARKS)
+        val KEY_SPOOL_RESEAL_RESTARTED = stringSetPreferencesKey(SettingsKeys.SPOOL_RESEAL_RESTARTED)
         val KEY_SPOOL_DISABLED = stringSetPreferencesKey(SettingsKeys.SPOOL_URLS_DISABLED)
         val KEY_SPOOL_SEEDED = booleanPreferencesKey(SettingsKeys.SPOOL_DEFAULTS_SEEDED)
         val KEY_SPOOL_CONSENTED = booleanPreferencesKey(SettingsKeys.SPOOL_CONSENTED)
@@ -1516,4 +1601,25 @@ class SettingsStore(
         val KEY_MESHCORE_POST_CONSENT_CUSTOM_NAME = booleanPreferencesKey(SettingsKeys.MESHCORE_POST_CONSENT_CUSTOM_NAME)
         val KEY_RECENT_REACTIONS = stringPreferencesKey("recent_reactions")
     }
+}
+
+/** [SettingsStore.KEY_BLOCKED_AT]'s stored form ([SettingsStore.blockedSince]): one `<node id>=<millis>` string per id. */
+internal object BlockStarts {
+    private const val SEP = '='
+
+    fun put(
+        entries: Set<String>,
+        nodeId: String,
+        at: Long,
+    ): Set<String> = remove(entries, nodeId) + "$nodeId$SEP$at"
+
+    fun remove(
+        entries: Set<String>,
+        nodeId: String,
+    ): Set<String> = entries.filterNot { it.substringBefore(SEP) == nodeId }.toSet()
+
+    fun of(
+        entries: Set<String>,
+        nodeId: String,
+    ): Long? = entries.firstOrNull { it.substringBefore(SEP) == nodeId }?.substringAfter(SEP)?.toLongOrNull()
 }

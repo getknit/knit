@@ -30,6 +30,7 @@ import app.getknit.knit.notifications.ChatMuteHandle
 import app.getknit.knit.notifications.MuteFor
 import app.getknit.knit.ui.call.GroupWalkieEntry
 import app.getknit.knit.ui.util.computeAvatarCrop
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** One member row on the group-details screen, resolved to a display name + avatar + live presence. */
 data class GroupMemberRow(
@@ -238,13 +240,16 @@ class GroupDetailsViewModel(
      */
     fun leaveGroup() {
         viewModelScope.launch {
-            groupWalkie?.leaveGroup(groupId)
-            meshManager.sendGroupLeave(groupId)
-            groups.leave(groupId)
-            // Leaving deletes the thread's messages, and an unsent line in it is no different; a mute of a group
-            // this phone is no longer in goes with it.
-            drafts.clear(groupId)
-            mutes?.unmute(groupId)
+            // Whole or not at all: a screen closed mid-leave (the relay push waits a few seconds) must not leave the group
+            // told but kept here, with its thread, draft and mute.
+            withContext(NonCancellable) {
+                groupWalkie?.leaveGroup(groupId)
+                meshManager.leaveGroup(groupId)
+                // Leaving deletes the thread's messages, and an unsent line in it is no different; a mute of a group
+                // this phone is no longer in goes with it.
+                drafts.clear(groupId)
+                mutes?.unmute(groupId)
+            }
             _left.tryEmit(Unit)
         }
     }

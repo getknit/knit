@@ -178,12 +178,18 @@ doc). **Don't start a deferred item without explicit direction.**
   - the **slim APK**, which still wires no links though the radio now carries their offer;
   - a `FrameTranscoder` code for `link`, which crosses a radio link as text.
 
-- **A set of DM sessions for a pair, in place of one root** (2026-12-07; ADR 2026-12.p57z, Proposed). The race,
+- **A set of DM sessions for a pair, in place of one root** (2026-12-07; ADR 2026-12.p57z, Accepted 2026-12-08). The race,
   replacement, reset and re-root rules of FSR §7 and the pqxdh contract keep producing defects where two of them meet
   (#184, #392, #395). The proposal: a pair holds up to four sessions, a frame opens under any of them, the send
-  session is recomputed from the set, and only the peer's declared loss retires one. Nothing is built. It waits on a
+  session is recomputed from the set, and only the peer's declared loss retires one. It waited on a
   two-phone model of the rules and a knit-pair contract, and it is cheapest decided before a release turns
   post-quantum on. Handshake state read as consent (#387 and its siblings) is a separate decision it does not make.
+  - **Built on `feat/session-set`** (not merged, not pushed; knit-pair contract `session-set`): contract revision 175
+    with its one-minute fold (`4ef2296a1`, `33cdf677d`, `9f15a6e33`), 179 (`b1343df6d`), 178 (`00084a0ee`), 180
+    (`302a5c6db`) and 177 (`bf0209285`).
+  - Revisions 181 and 182, a heard loss leaves every owed declaration owed (`866b1f433`).
+  - Revisions 176, 183 and 184, a lost database key marks what it answered as a state loss, and the answered record's
+    caps rank a stamp ahead as now (`058d9b5e6`; Android only, save 184, which iOS builds after the handoff).
 
 - **A LoRa trunk between two pockets** (2026-12-07; ADR 2026-12.mkne, Proposed). Two paired boards carry room,
   DM-form and group frames for every member of two stationary pockets, as an acknowledged two-party queue over

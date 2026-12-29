@@ -69,7 +69,10 @@ class ContactRemover(
             // Before the thread goes, as the scope anchor below is for the same reason the other way round: a waiting
             // ask's lapse would otherwise write an `upd:` row into the thread just deleted.
             forgetUpdates(nodeId)
-            messages.deleteByConversation(nodeId)
+            // Their thread goes, and the record of DMs of theirs the user deleted goes with it (the session-set contract §4,
+            // revision 80): a removed contact's record is not kept. [BlockListWatch] doesn't drop it.
+            messages.deleteByConversation(nodeId, remember = false)
+            messages.forgetDeletedFrom(nodeId)
             // After the thread goes: a keeper pass starting before it would still see a DM target and write the row
             // back (ADR 2026-11.dgj2). One already running finishes before the drop (`MeshManager.anchorPass`).
             mesh.dropScopeAnchor(nodeId)

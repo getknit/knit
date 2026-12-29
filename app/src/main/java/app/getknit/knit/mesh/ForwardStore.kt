@@ -24,6 +24,7 @@ class CarriedFrame(
  * chat frames are stored (all signed, so a carrier authenticates without decrypting); a DM carries a
  * cleartext recipient to deliver toward, a group its roster, and a broadcast neither (offered to all).
  */
+@Suppress("TooManyFunctions") // custody's one seam: each read a caller needs bounded is its own query, a fake's default beside it
 interface ForwardStore {
     /**
      * The longest `signed` a `profile` frame may have (#234). Custody refuses a longer one, and the inbound door
@@ -112,6 +113,24 @@ interface ForwardStore {
         }
 
     /**
+     * The non-expired carried **DM chat** frames (at [now]) [senderId] addressed to [recipientId], oldest first by `sentAt`
+     * then id: what a replay after an adoption re-enters (`MeshManager.replayAnchoredInit`, the relay-reroot contract's
+     * rule 4). Bounded by the pair's own rows: the Room implementation selects on the indexed `recipientId` column with the
+     * sender beside it, and loads the bytes of those rows alone, never all of custody. The default derives it from
+     * [liveFrames].
+     */
+    suspend fun liveDmChatFrames(
+        senderId: String,
+        recipientId: String,
+        now: Long,
+    ): List<CarriedFrame> =
+        liveFrames(now)
+            .filter {
+                val env = it.envelope
+                env.type == FrameType.CHAT && env.group == null && env.senderId == senderId && env.recipientId == recipientId
+            }.sortedWith(OLDEST_FIRST)
+
+    /**
      * Content hashes referenced by a carried chat frame whose blob we don't yet hold — the carrier's side of
      * the "still-missing blobs" set. Re-requested on startup / neighbor-join so a carrier keeps pulling the
      * image it is custodying until it (or the frame's TTL) resolves. Each maps to the author of the earliest frame
@@ -141,7 +160,16 @@ interface ForwardStore {
     /** The carried frame [id]'s cleartext recipient, or null if not held. */
     suspend fun recipientOf(id: String): String?
 
-    suspend fun has(id: String): Boolean
+    /**
+     * Whether custody holds [id] by [now]: a live row only. A row past its frame-global expiry that the sweep has not
+     * reached is absent here, as it is to every live read, and a later copy under its id is stored over it (the
+     * session-set contract's §6, revision 95, knit-next #400): counting it held refused a re-send with a fresh `sentAt`
+     * until the next sweep, and the router's `SeenSet` then dropped the neighbours' re-serves of it.
+     */
+    suspend fun has(
+        id: String,
+        now: Long,
+    ): Boolean
 
     /**
      * The carried frame [id] as this store holds it — the bytes every plane must put on air for that id
@@ -171,6 +199,10 @@ interface ForwardStore {
 
         /** [store] origin: a frame this device authored. Diagnostic only, as [ORIGIN_RELAY]. */
         const val ORIGIN_SELF = 1
+
+        /** `sentAt ASC, id ASC` — [liveDmChatFrames]' order, as its Room query reads it. */
+        private val OLDEST_FIRST: Comparator<CarriedFrame> =
+            compareBy<CarriedFrame> { it.envelope.sentAt }.thenBy { it.envelope.id }
 
         /** `sentAt DESC, id DESC` — the Room queries' order, so a default and the database agree on a tie. */
         private val NEWEST_FIRST: Comparator<CarriedFrame> =

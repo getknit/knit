@@ -4,6 +4,7 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.mesh.protocol.FrameType
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.protocol.WireEnvelope
+import app.getknit.knit.mesh.spool.FakeSpool
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -239,4 +240,68 @@ class StrangerBacklogLabTest {
         /** `InboundPipeline.verifyInbound`'s warning for a frame refused for want of its sender's key. */
         val NO_KEY_DROP = Regex("drop chat (\\S+) from \\S+: no key to verify it")
     }
+
+    /**
+     * A set peer subscribes only once accepted (the session-set contract §11, revision 113). Bob, a stranger to Alice, writes
+     * her a post-quantum DM over the radio, which she receives as a request; then the radios part and the relay is the only
+     * path. Until Alice accepts Bob, her ratchet exports no scope for him: she holds no DM scope with him on the relay, so
+     * none of her own frames (her profile, her `pqkeys`) is pushed for him. Once she
+     * accepts, the scopes derive, subscribe, and the pair converges over the relay alone. [LabNode.block] takes the
+     * scopes away again.
+     */
+    @Test
+    fun aSetPeerSubscribesOnlyOnceAcceptedAndLeavesWhenNoLongerExported() =
+        runBlocking {
+            val spool = FakeSpool()
+            val alice = lab.pqNode("alice", spool).apply { setDisplayName("Alice") }
+            val bob = lab.pqNode("bob", spool).apply { setDisplayName("Bob") }
+            lab.link(alice, bob)
+            lab.awaitAcquainted(alice, bob)
+            assertTrue(bob.sendDm(alice, "hello from a stranger"))
+            lab.assertConverged(listOf(alice, bob), atLeast = 1) { it.dmWith(if (it === alice) bob else alice) }
+            assertTrue(
+                "alice never held bob in the set",
+                lab.tryAwait(1) { if (alice.sessionSetWith(bob) != null) 1 else 0 },
+            )
+            lab.unlink(alice, bob)
+
+            alice.manager.refreshRelays()
+            assertEquals("no exported scope before Accept", emptyList<ByteArray>(), alice.dmExportRoots(bob))
+            assertEquals("no DM scope on the relay before Accept", null, alice.dmScopeStatus(bob))
+            // A push goes only into a scope this phone holds, so with none for Bob none of Alice's frames goes out for him.
+            // (Bob's own scopes may carry Alice's profile: his custody pushes the peer's frames into his unit anchor.)
+            val aliceScopes =
+                alice.manager
+                    .spoolStatus()
+                    .flatMap { it.scopes }
+                    .filter { it.label == bob.nodeId && !it.pair }
+            assertEquals("no scope of alice's for bob before Accept", emptyList<String>(), aliceScopes.map { it.scopeHex })
+
+            alice.accept(bob.nodeId)
+            assertTrue(
+                "alice never derived a scope with bob after Accept",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) {
+                    alice.manager.refreshRelays()
+                    if (alice.dmScopeStatus(bob) != null) 1 else 0
+                },
+            )
+            assertTrue(alice.sendDm(bob, "accepted, over the relay"))
+            lab.assertConverged(listOf(alice, bob), atLeast = 2, timeoutMs = MeshLab.SPOOL_AWAIT_MS) {
+                it.dmWith(if (it === alice) bob else alice)
+            }
+            // Relay-only: the radios parted before Accept, so the DM above crossed on the relay alone.
+
+            alice.block(bob)
+            assertTrue(
+                "a set peer in blockedNodeIds still exports",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { if (alice.dmExportRoots(bob).isEmpty()) 1 else 0 },
+            )
+            assertTrue(
+                "a set peer in blockedNodeIds keeps its scope on the relay",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) {
+                    alice.manager.refreshRelays()
+                    if (alice.dmScopeStatus(bob) == null) 1 else 0
+                },
+            )
+        }
 }

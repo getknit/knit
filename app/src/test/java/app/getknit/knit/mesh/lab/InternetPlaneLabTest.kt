@@ -86,6 +86,17 @@ class InternetPlaneLabTest {
             lab.awaitGroupScope(alice, groupId, bob, carol)
             lab.awaitGroupScope(carol, groupId, alice, bob)
             assertTrue(carol.sendGroup(groupId, "from the far island"))
+            // The near island's ✓✓ for Carol's post take four relay steps, each of which may wait out one timed round
+            // ([LabLimits.spoolTickMs]) when its event misses: Carol pushes her post, Bob pulls it, Bob pushes his ✓✓ after
+            // [MeshLab.TICK_DEBOUNCE_MS] (a push whose wake is missed goes at the next round), and Carol pulls it. The ticker
+            // fires a round's length after the last, whatever the rounds do. Under chaos that runs past [MeshLab.SPOOL_AWAIT_MS],
+            // so the tick leg gets the whole path before the oracle reads it.
+            val tickPathMs = MeshLab.TICK_DEBOUNCE_MS + 4 * LabLimits().spoolTickMs
+            val trio = listOf(alice, bob, carol)
+            assertTrue(
+                "delivery ticks did not converge within ${tickPathMs}ms\n${lab.report(trio)}",
+                lab.tryAwait(1, tickPathMs) { if (trio.all { it.missingAcks(groupId, trio).isEmpty() }) 1 else 0 },
+            )
             // Custody parity is the near island's alone while Carol is away: the 60 s re-offer re-sends the
             // group root between Alice and Bob (a DM-form frame the relay never carries to Carol), and on a
             // slow runner this wait is still open when it fires. The re-link below settles Carol's custody.
@@ -159,7 +170,9 @@ class InternetPlaneLabTest {
 
     /**
      * ADR 032: a pair where only Alice ever wrote. Bob's side used to derive no scope because the thread was
-     * an unaccepted request there; now both derive the same one, and a DM crosses the relay alone.
+     * an unaccepted request there; now both derive the same one, and a DM crosses the relay alone. This covers an
+     * accepted receiver that never writes: Bob accepts before the relay (the session-set contract §11, revision 139). An
+     * unaccepted receiver is revision 139's rule, not this test's.
      */
     @Test
     fun aReceiveOnlyPeerDerivesTheSameDmScope() =
@@ -171,6 +184,7 @@ class InternetPlaneLabTest {
             lab.awaitAcquainted(alice, bob)
             assertTrue(alice.sendDm(bob, "a request bob never answers"))
             lab.assertConverged(listOf(alice, bob), atLeast = 1) { alice.dmThreadWith(bob)(it) }
+            bob.accept(bob.dmWith(alice))
             lab.unlink(alice, bob)
 
             lab.awaitDmScope(alice, bob)
@@ -697,8 +711,7 @@ class InternetPlaneLabTest {
                     ).toInt()
                 }
             assertTrue("a side never sent or answered an intro\n${lab.report(listOf(alice, bob))}", bothSpoke)
-            assertTrue(
-                "the sessions never confirmed",
+            val confirmed =
                 lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) {
                     if (alice.session(bob)?.confirmed == true &&
                         bob.session(alice)?.confirmed == true
@@ -707,8 +720,8 @@ class InternetPlaneLabTest {
                     } else {
                         0
                     }
-                },
-            )
+                }
+            assertTrue("the sessions never confirmed\n${lab.report(listOf(alice, bob))}", confirmed)
             lab.awaitDmScope(alice, bob)
             lab.awaitDmScope(bob, alice)
             assertEquals(alice.dmScopeStatus(bob)?.scopeHex, bob.dmScopeStatus(alice)?.scopeHex)

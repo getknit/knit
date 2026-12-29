@@ -2,6 +2,7 @@ package app.getknit.knit.mesh
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,6 +15,21 @@ import java.util.concurrent.atomic.AtomicInteger
  * parameter. The custody half of the rule, and who records, are `InboundPipelineTest`'s.
  */
 class DmReAckLedgerTest {
+    /**
+     * Revision 79: a full ledger never refuses. Filled to its cap with entries that then expire, it takes a new one (the
+     * oldest goes to make room), so it cannot stay full for the life of a session as iOS's did.
+     */
+    @Test
+    fun aFullLedgerNeverRefusesANewEntry() {
+        val ledger = DmReAckLedger(cap = 2, ttlMs = 1_000L)
+        ledger.record("p", "a", 1L, "r-a", 0)
+        ledger.record("p", "b", 1L, "r-b", 0)
+        ledger.record("p", "c", 1L, "r-c", 1_000)
+        assertNotNull("the new entry is kept", ledger.entry("p", "c"))
+        assertNull("the oldest made room", ledger.entry("p", "a"))
+        assertEquals(2, ledger.size)
+    }
+
     /** #300: a claim excludes a second sealer of one id, and of that id alone, until it is let go. */
     @Test
     fun aClaimIsOnePathsUntilItIsLetGo() {

@@ -35,7 +35,8 @@ interface RatchetStore {
 
     /**
      * The highest epoch number among our surviving local epoch privs for [peerId], whatever era minted it, or null when
-     * none survive: a post-quantum re-root numbers its epochs past it ([RatchetSessions], the pqxdh stage 3 review).
+     * none survive: a reset toward a post-quantum peer numbers its epochs past it ([RatchetSessions], F1, the pqxdh stage 3
+     * review).
      */
     suspend fun highestLocalEpoch(peerId: String): Int?
 
@@ -60,7 +61,9 @@ interface RatchetStore {
      * Persists everything a successful open changed: the session snapshot, the recv-epoch upsert, the
      * skipped-key inserts/consumption, and — on a session replacement — the purge of the peer's stale
      * receive state, first, sparing the one root [RatchetEngine.OpenDelta.keepRecvTag] names when it names one (a
-     * reclaim, ADR 2026-10.4mjm). [headerSe]/[headerN] locate the consumed skipped key; the delta names its root's tag.
+     * reclaim, ADR 2026-10.4mjm). [headerSe]/[headerN] locate the consumed skipped key; the delta names its root's tag
+     * and fingerprint. Then the storage bounds as stored, per root tag and per peer (`RatchetRepository`, the
+     * session-set contract's revisions 33 and 35).
      */
     suspend fun applyOpen(
         peerId: String,
@@ -98,8 +101,9 @@ interface RatchetStore {
 
     /**
      * Retention GC, riding the existing sweep loops (10-min forward sweep, 15-min heal, startup):
-     * skipped keys and recv epochs past 48 h, the skipped-key global cap, retired local epoch privs
-     * (superseded + acked + 48 h, keep newest 3, hard cap/TTL) — the PFS window's enforcement point.
+     * skipped keys and recv epochs past 48 h, the skipped-key table bound (largest peer first), retired local epoch
+     * privs (classical: superseded + acked + 48 h, keep newest 3, hard cap/TTL; a set session's from its supersession,
+     * `SessionSetStore`) — the PFS window's enforcement point.
      */
     suspend fun sweep(now: Long)
 }

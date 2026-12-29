@@ -50,15 +50,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 @Suppress("LargeClass") // one sync's whole contract: carry, digest, serve order, keys and the direct link's rounds
 @OptIn(ExperimentalCoroutinesApi::class)
 class ForwardSyncTest {
+    // Every temp dir a rig makes is deleted after its test, failed or not (they had gathered in /tmp by the thousand).
+    @get:Rule
+    val temps = TempFiles()
+
     /** In-memory [ForwardStore]; TTL/order mirror the real repository closely enough for the sync logic. */
     private class FakeForwardStore(
         private val ttlMs: Long = 60_000L,
@@ -91,10 +95,17 @@ class ForwardSyncTest {
             // guard) let a sentAt=0 receipt pass here while the real store refused it (work item #16).
             val expiresAt = frame.envelope.sentAt + ttlMs
             if (expiresAt < now) return false
-            rows.computeIfAbsent(frame.envelope.id) { Row(frame, origin, expiresAt, arrivals.incrementAndGet()) }
+            // Keep-first over a live row only: an expired one the sweep has not reached is replaced, as the repository's
+            // write does (#400).
+            rows.compute(frame.envelope.id) { _, held ->
+                held?.takeIf { it.expiresAt >= now } ?: Row(frame, origin, expiresAt, arrivals.incrementAndGet())
+            }
             carry?.onKept(frame.envelope.id, source)
             return true
         }
+
+        /** The row under [id] as the table holds it, live or not: what a case reads back of a write. */
+        fun row(id: String): CarriedFrame? = rows[id]?.frame
 
         // How many times custody's index was read: what a look that only reads its links must leave alone.
         var indexReads = 0
@@ -125,7 +136,14 @@ class ForwardSyncTest {
 
         override suspend fun recipientOf(id: String): String? = rows[id]?.frame?.envelope?.recipientId
 
-        override suspend fun has(id: String): Boolean = rows.containsKey(id)
+        // A live row only, as the repository reads it (#400).
+        override suspend fun has(
+            id: String,
+            now: Long,
+        ): Boolean = rows[id]?.let { it.expiresAt >= now } == true
+
+        /** Whether any row sits under [id], live or not: the cases' read of what was written, before any sweep. */
+        fun has(id: String): Boolean = rows.containsKey(id)
 
         override suspend fun remove(id: String) {
             rows.remove(id)
@@ -963,6 +981,61 @@ class ForwardSyncTest {
             assertFalse("expired DM reclaimed", store.has("m1"))
         }
 
+    /**
+     * Contract revision 95 (knit-next #400): only a live row holds an id. A later copy under the id of a row past its
+     * expiry, which no sweep has reached, is stored over it, from either origin: our own custody write of a re-send with
+     * a fresh stamp, and a carrier's copy of it.
+     */
+    @Test
+    fun aLaterCopyUnderTheIdOfAnExpiredUnsweptRowIsStored() =
+        runTest {
+            listOf(ForwardStore.ORIGIN_SELF, ForwardStore.ORIGIN_RELAY).forEach { origin ->
+                val store = FakeForwardStore(ttlMs = 100L)
+                var now = 0L
+                val sync = ForwardSync(RecordingTransport(), store, clock = { now })
+                sync.onSeen(wireOf(stamped("m1", sentAt = 0L)), stamped("m1", sentAt = 0L), origin)
+
+                now = 150L
+                assertTrue("origin $origin: the expired row is still there", store.has("m1"))
+                assertFalse("origin $origin: and not held", store.has("m1", now))
+
+                val later = stamped("m1", sentAt = 140L)
+                sync.onSeen(wireOf(later), later, origin)
+
+                assertTrue("origin $origin: the later copy is held", store.has("m1", now))
+                assertEquals("origin $origin: on its own stamp", 140L, store.row("m1")?.envelope?.sentAt)
+            }
+        }
+
+    /** Keep-first is unchanged over a live row: a later copy under its id is not stored over it. */
+    @Test
+    fun aLaterCopyUnderTheIdOfALiveRowLeavesTheFirst() =
+        runTest {
+            val store = FakeForwardStore(ttlMs = 100L)
+            var now = 0L
+            val sync = ForwardSync(RecordingTransport(), store, clock = { now })
+            sync.onSeen(wireOf(stamped("m1", sentAt = 0L)), stamped("m1", sentAt = 0L), ForwardStore.ORIGIN_RELAY)
+
+            now = 90L
+            val later = stamped("m1", sentAt = 80L)
+            sync.onSeen(wireOf(later), later, ForwardStore.ORIGIN_RELAY)
+
+            assertEquals("the first copy stays", 0L, store.row("m1")?.envelope?.sentAt)
+        }
+
+    /** A DM "a" to "b" under [id] stamped [sentAt]: one id's copies on different stamps, as a session-set re-send makes. */
+    private fun stamped(
+        id: String,
+        sentAt: Long,
+    ) = RelayEnvelope(
+        type = FrameType.CHAT,
+        id = id,
+        senderId = "a",
+        sentAt = sentAt,
+        recipientId = "b",
+        payload = WireCodec.encodePayload(ChatContent(body = "")),
+    )
+
     // --- integration: store-and-forward across a temporal gap ---
 
     /** In-memory, content-addressed [BlobStore] over a temp dir (mirrors BlobExchangeTest's fake). */
@@ -1003,20 +1076,20 @@ class ForwardSyncTest {
      * minimal MeshManager stand-in. The onCarried hook eager-pulls a carried chat frame's blob (so a late joiner
      * can pull it from this carrier); a delivered chat frame pulls its own blob (the recipient path).
      */
-    private class Node(
+    private inner class Node(
         val id: String,
         scope: CoroutineScope,
     ) {
         val transport = FakeLoopTransport(id)
         val store = FakeForwardStore()
-        val blobStore = FakeBlobStore(Files.createTempDirectory("fwd-blob-$id").toFile())
+        val blobStore = FakeBlobStore(temps.dir("fwd-blob-$id"))
         val blobExchange =
             BlobExchange(
                 transport,
                 blobStore,
                 selfId = { id },
                 onObtained = { _, _ -> },
-                partials = PartialBlobs(Files.createTempDirectory("fwd-parts-$id").toFile()),
+                partials = PartialBlobs(temps.dir("fwd-parts-$id")),
             )
         val delivered = mutableListOf<String>()
         val notified = mutableListOf<String>()

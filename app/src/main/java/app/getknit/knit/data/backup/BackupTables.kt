@@ -44,6 +44,11 @@ object BackupTables {
             "commons_members",
             "commons_outbox",
             "messages",
+            // The DMs the user deleted, by (sender, id) (the session-set contract §4, revision 68): the record goes with the
+            // messages, so a restored phone keeps them deleted.
+            "deleted_dms",
+            // What a block hides stays hidden, on a restored phone too (the session-set contract §4, revision 180).
+            "blocked_frames",
             "reactions",
             "pins",
             // The stickers saved to the composer's tray (ADR 2026-11.rk6d): the user's own collection, naming blobs this
@@ -70,10 +75,29 @@ object BackupTables {
             "spool_uploads",
             // §9.6's accounted set for DM and pair scopes (ADR 2026-11.p76f): a restored phone has pulled nothing.
             "spool_accounted",
+            // The copy count per relay and its refund floor (the session-set contract §11): a restored phone pushed nothing.
+            "spool_copies",
+            "spool_copy_refunds",
+            // The roster tier's tie key (the session-set contract §11): a restored phone draws a new one.
+            "spool_roster_key",
             "ratchet_sessions",
             "ratchet_local_epochs",
             "ratchet_recv_epochs",
             "ratchet_skipped_keys",
+            // The DM session set (ADR 2026-12.p57z, the session-set contract §10): sessions, roots, chains and our epoch
+            // keypairs, with the standing and the lock's records. A restore is a state loss the set declares (§6), and
+            // a carried chain would re-seal indices the peer already consumed.
+            "ratchet_set_peers",
+            "ratchet_set_sessions",
+            "ratchet_set_dropped",
+            "ratchet_set_local_epochs",
+            // A restore's own state-loss marks (§10), and a lost database key's (revisions 176 and 183, `lostKey`):
+            // each written after its event, about that event; a file carries none.
+            "ratchet_set_restored",
+            // The DM ✓✓ held toward their authors (the session-set contract §8, revision 177): owed under sessions a restore
+            // declares lost, as the owed re-answers beside the set's rows are. The peer re-seals each unacked DM after the
+            // loss, and that copy draws its ✓✓ again (§4).
+            "held_receipts",
             "group_send_chains",
             "group_recv_chains",
             "group_skipped_keys",
@@ -108,6 +132,13 @@ object BackupTables {
             // settings, and this phone's consent to touch it. About that board and this phone alone (`BoardKeys`' rule for
             // the setup records, ADR 2026-09.6mj7): a restored phone sets its board up again.
             "meshcore_setup",
+            // This phone's live re-sent DM copies (the session-set contract §6, revisions 86 and 87): what carriers may hold
+            // of this phone's own sends now, for its quota hold; nothing a restored phone sent.
+            "resent_copies",
+            // The hold's waits (revision 91): this phone's own re-sends still held back.
+            "resend_waits",
+            // And its pending second passes (revision 95).
+            "resend_passes",
         )
 
     /** Never copied: an index over `messages.body` that Room's content-sync triggers refill as the rows land. */

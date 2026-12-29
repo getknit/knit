@@ -118,3 +118,7 @@ pure rule), `KnitDatabaseMigrationTest`'s 27 → 28 case, `RestoreLabTest.aResto
 (fails without the swap), `RestoreLabTest.anAnswerSealedBeforeTheRestoreThatWonTheRaceNeverMovesTheLoserBack` (fails
 without the freshness half), and `LoraDirectLabTest.aLoraFirstContactLeavesNoInitInAnyTickAndSurvivesARestore`, no
 longer ignored (fails without the swap at "the restore's reset was never answered").
+
+## Amendment 2026-12-27 — pairs in the session set don't run this rule
+
+This rule is FSR §7's, and it stays the law for classical pairs, in the frozen §7 engine. A pair in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §9) doesn't run it: the set's own rules for adding, choosing and declaring a loss replace it there. Kept true by `RatchetSessionsSetTest`, which steps set pairs through the core alone, and by this rule's own tests, which still run on classical pairs.

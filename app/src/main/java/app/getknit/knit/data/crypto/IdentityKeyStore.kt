@@ -2,6 +2,7 @@ package app.getknit.knit.data.crypto
 
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import androidx.annotation.WorkerThread
 import app.getknit.knit.crash.TraceText
 import app.getknit.knit.identity.NodeId
 import app.getknit.knit.mesh.crypto.PublicKeyBundle
@@ -82,6 +83,28 @@ class PqSpoolWrapper(
     val sentAt: Long,
 ) {
     override fun toString(): String = "PqSpoolWrapper(sentAt=$sentAt, ${signed.size} B)"
+}
+
+/**
+ * One v4 init of [peerId]'s this phone answered in the session set (the session-set contract §3, option (d)): its alias
+ * ([alias], `SessionId.ofEphemeral` of the init's ephemeral, 16 bytes) and [at], this phone's clock when it was answered.
+ * After a restore, a re-served copy of it is dropped rather than added again, and it enters its peer (revision 48).
+ */
+class AnsweredInit(
+    val peerId: String,
+    val alias: ByteArray,
+    val at: Long,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is AnsweredInit && peerId == other.peerId && alias.contentEquals(other.alias) && at == other.at
+
+    override fun hashCode(): Int = (peerId.hashCode() * HASH_PRIME + alias.contentHashCode()) * HASH_PRIME + at.hashCode()
+
+    override fun toString(): String = "AnsweredInit($peerId, at=$at)"
+
+    private companion object {
+        const val HASH_PRIME = 31
+    }
 }
 
 /**
@@ -309,6 +332,61 @@ class IdentityKeyStore(
         val state = loaded()
         requireNotNull(state.stored.pqPublished) { "a spool wrapper wraps a published pqkeys frame" }
         store(state, state.stored.copy(pqSpoolWrap = StoredPqWrap(wrapper.signed.copyOf(), wrapper.sig.copyOf(), wrapper.sentAt)))
+    }
+
+    /**
+     * Option (d)'s record (the session-set contract §3, revision 5): the v4 inits this phone answered in the set, within
+     * [ANSWERED_TTL_MS] before [now] by this phone's clock, an entry stamped ahead of [now] included ([answeredInWindow]),
+     * as the file holds them now. A restore reads it from the restored file, and a lost database key for the loss's time.
+     * Empty while none was ever answered: release builds, where no pair is in the set, never write it.
+     */
+    @Synchronized
+    fun answeredInits(now: Long): List<AnsweredInit> =
+        loaded()
+            .stored.answered
+            .orEmpty()
+            .filter { answeredInWindow(it.at, now) }
+            .map { AnsweredInit(it.peerId, it.alias.copyOf(), it.at) }
+
+    /**
+     * Adds [answers] to the record and rewrites the file once ([boundAnswered]: entries past [ANSWERED_TTL_MS] at [now]
+     * pruned, at most [ANSWERED_PER_PEER] per peer and [ANSWERED_MAX] in all, the oldest out). The caller coalesces, so a
+     * peer can't force one rewrite per init. Nothing to add writes nothing.
+     */
+    @Synchronized
+    fun recordAnsweredInits(
+        answers: List<AnsweredInit>,
+        now: Long,
+    ) {
+        if (answers.isEmpty()) return
+        val state = loaded()
+        val held =
+            state.stored.answered
+                .orEmpty()
+                .map { AnsweredInit(it.peerId, it.alias, it.at) }
+        val kept = boundAnswered(held + answers, now).map { StoredAnswered(it.peerId, it.alias.copyOf(), it.at) }
+        store(state, state.stored.copy(answered = kept))
+    }
+
+    /**
+     * Drops [peerId]'s entries from option (d)'s record, in one write when it held any (`BlockListWatch`, a removal of
+     * the contact or a declined request). Nothing held for it writes nothing. A Keystore seal and a file rewrite under
+     * this store's monitor: never on the main thread (`AnsweredInitWriter` runs it on its own IO scope).
+     */
+    @WorkerThread
+    fun forgetAnswered(peerId: String) = forgetAnsweredWhere { it == peerId }
+
+    /**
+     * Drops every entry of option (d)'s record whose peer [drop] names, in one write when any goes; nothing to drop writes
+     * nothing. A restore keeps only its wiped peers' entries this way. Off the main thread, as [forgetAnswered].
+     */
+    @WorkerThread
+    @Synchronized
+    fun forgetAnsweredWhere(drop: (peerId: String) -> Boolean) {
+        val state = loaded()
+        val held = state.stored.answered ?: return
+        if (held.none { drop(it.peerId) }) return
+        store(state, state.stored.copy(answered = held.filterNot { drop(it.peerId) }))
     }
 
     /**
@@ -555,6 +633,10 @@ class IdentityKeyStore(
         val pqPublished: StoredPqPublished? = null,
         // The spool wrapper of [pqPublished] (contract §5, revision 5), additive the same way; null until the first wrap.
         val pqSpoolWrap: StoredPqWrap? = null,
+        // Option (d)'s answered-init record (the session-set contract §3), additive the same way: null until the first v4
+        // init answered in the set, so a release build's file is what it was. An older build that rewrites the file drops
+        // it, which only lets a later restore re-add a pre-wipe init (§13's edge).
+        val answered: List<StoredAnswered>? = null,
     )
 
     @Serializable
@@ -585,6 +667,14 @@ class IdentityKeyStore(
         val floodOwed: Boolean = false,
     )
 
+    /** [AnsweredInit] as stored. */
+    @Serializable
+    private class StoredAnswered(
+        val peerId: String,
+        val alias: ByteArray,
+        val at: Long,
+    )
+
     /** [PqSpoolWrapper] as stored. */
     @Serializable
     private class StoredPqWrap(
@@ -607,8 +697,66 @@ class IdentityKeyStore(
                     StoredPrekey.serializer().descriptor.elementNames +
                     StoredPqPrekey.serializer().descriptor.elementNames +
                     StoredPqPublished.serializer().descriptor.elementNames +
-                    StoredPqWrap.serializer().descriptor.elementNames
+                    StoredPqWrap.serializer().descriptor.elementNames +
+                    StoredAnswered.serializer().descriptor.elementNames
             ).toSet()
+
+        /** Option (d)'s window (contract §3): an answered init is kept, and read, for 48 h after its answer. */
+        const val ANSWERED_TTL_MS = 48 * 60 * 60_000L
+
+        /**
+         * Whether a record stamped [at] is inside option (d)'s window at [now], both this phone's clock: younger than
+         * [ANSWERED_TTL_MS], with no bound ahead. The session-set contract §8 (revisions 63 and 65): a list that suppresses
+         * repeats keeps an entry stamped ahead of the clock, since a step back only keeps it longer, which can suppress a
+         * repeat but never adds one; dropping it let a re-served answered init re-add its session after a restore or a lost
+         * key. An entry ages out once the clock has passed it by the TTL; [ANSWERED_PER_PEER] and [ANSWERED_MAX] bound the
+         * rest.
+         */
+        fun answeredInWindow(
+            at: Long,
+            now: Long,
+        ): Boolean = now - at < ANSWERED_TTL_MS
+
+        /** Option (d)'s per-peer bound (contract §3): the 8 newest answered inits of a peer. */
+        const val ANSWERED_PER_PEER = 8
+
+        /**
+         * The record's bound across peers: 256 entries, about 14 KB in the file (a peer id, a 16-byte alias and a stamp
+         * each). Thirty-two peers answering at the per-peer bound within 48 h is far past an honest phone's traffic, and a
+         * Sybil flood of fresh v4 inits from many identities only evicts the oldest entries: what that costs is a restore
+         * that re-adds a pre-wipe init (§13's known edge), never a message, and the file never grows past it.
+         */
+        const val ANSWERED_MAX = 256
+
+        /**
+         * The record's bounds over [entries] at [now] (contract §3): entries [ANSWERED_TTL_MS] old or older pruned (one
+         * stamped ahead of [now] is kept, [answeredInWindow]), one entry per (peer, alias) keeping the newest stamp, then
+         * [ANSWERED_PER_PEER] of each peer, then [ANSWERED_MAX] in all. Pure.
+         *
+         * The caps rank by the session-set contract §8, revision 184: an entry stamped ahead of [now] ranks as if stamped
+         * now (`minOf(at, now)`), so a clock stepped back can't let entries stamped ahead crowd out a real answer, and of
+         * two that rank alike the one written last is kept. Write order is [entries]' order: callers pass the stored
+         * record followed by the new answers (`recordAnsweredInits`, `AnsweredInitWriter`'s pending list in append order),
+         * and the result keeps that order, so the stored record stays in write order for the next call.
+         */
+        fun boundAnswered(
+            entries: List<AnsweredInit>,
+            now: Long,
+        ): List<AnsweredInit> {
+            val written = entries.withIndex().filter { answeredInWindow(it.value.at, now) }
+            val unique =
+                written
+                    .groupBy { it.value.peerId to it.value.alias.toList() }
+                    .values
+                    .map { same -> same.maxWith(compareBy({ it.value.at }, { it.index })) }
+            val byRank = compareByDescending<IndexedValue<AnsweredInit>> { minOf(it.value.at, now) }.thenByDescending { it.index }
+            val perPeer = unique.groupBy { it.value.peerId }.values.flatMap { it.sortedWith(byRank).take(ANSWERED_PER_PEER) }
+            return perPeer
+                .sortedWith(byRank)
+                .take(ANSWERED_MAX)
+                .sortedBy { it.index }
+                .map { it.value }
+        }
 
         /**
          * Whether the unparsed [reads] were the same bytes, and the shape of each different one: `3 reads, the same

@@ -24,6 +24,11 @@ import java.util.concurrent.atomic.AtomicLong
  * It can also fail the stack's custody id read ([failLiveIds]): the digest a link-up or a re-offer round sends throws
  * with it, so a scenario can make a session loop's round fail (#206). The scenario's own reads (`LabNode.custodyIds`)
  * go to the raw repository, untouched.
+ *
+ * And it can keep frames out of the stack's custody *reads* ([conceal]): a frame stored and held, but missing from the live
+ * set every reader of `liveFrames` gets — the Internet plane's push set above all — until [reveal]. A spool-only node then
+ * keeps the frame without pushing it, a pipe held on its way out, while everything else it pushes, and everything it pulls,
+ * moves as ever.
  */
 class LabCustodyGate {
     @Volatile
@@ -36,6 +41,22 @@ class LabCustodyGate {
 
     @Volatile
     private var liveIdsFail = false
+
+    @Volatile
+    private var concealing: ((RelayEnvelope) -> Boolean)? = null
+
+    @Volatile
+    private var refusing: ((RelayEnvelope) -> Boolean)? = null
+
+    /** The ids [refuse] has kept out of custody so far: a scenario waits on these to know a frame was delivered unkept. */
+    val refused: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap
+            .newKeySet()
+
+    /** The ids [conceal] has kept out of a custody read so far: a scenario waits on these to know a frame is held back. */
+    val concealed: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap
+            .newKeySet()
 
     /**
      * How many writes are waiting at the gate right now — the event a scenario holds its next step on. A write leaves
@@ -84,6 +105,36 @@ class LabCustodyGate {
         liveIdsFail = false
     }
 
+    /**
+     * From now on until [reveal], every frame [which] answers true for is left out of the stack's `liveFrames` reads (the
+     * spool's push set): stored, but never pushed. Each one left out is recorded in [concealed].
+     */
+    fun conceal(which: (RelayEnvelope) -> Boolean) {
+        check(concealing == null) { "the gate is already concealing: reveal first" }
+        concealing = which
+    }
+
+    /** Ends [conceal]: the next custody read returns every live frame. The caller wakes the relay (`refreshRelays`). */
+    fun reveal() {
+        concealing = null
+    }
+
+    /**
+     * From now on until [stopRefusing], a custody write of a frame [which] answers true for is refused, as the real store
+     * refuses one dead on arrival or over its quota: `store` answers false and keeps nothing, after the [hold] latch. The
+     * delivery itself goes on, so a spool copy is accounted unkept and only a re-pull brings it back. Each refused id is
+     * recorded in [refused].
+     */
+    fun refuse(which: (RelayEnvelope) -> Boolean) {
+        check(refusing == null) { "the gate is already refusing: stop first" }
+        refusing = which
+    }
+
+    /** Ends [refuse]: the next write of any frame is the store's own. */
+    fun stopRefusing() {
+        refusing = null
+    }
+
     /** Lets every waiting write through and stops holding. */
     fun release() {
         matches = null
@@ -108,9 +159,20 @@ class LabCustodyGate {
                         waiting.decrementAndGet()
                     }
                 }
-                val had = source != null && store.has(frame.envelope.id)
+                if (refusing?.invoke(frame.envelope) == true) {
+                    refused += frame.envelope.id
+                    return false
+                }
+                val had = source != null && store.has(frame.envelope.id, now)
                 return store.store(frame, origin, now, source).also { kept ->
                     if (kept && source != null && !had) keptFrom += KeptWrite(source, frame.envelope.id, order.incrementAndGet())
+                }
+            }
+
+            override suspend fun liveFrames(now: Long): List<CarriedFrame> {
+                val which = concealing ?: return store.liveFrames(now)
+                return store.liveFrames(now).filterNot { frame ->
+                    which(frame.envelope).also { if (it) concealed += frame.envelope.id }
                 }
             }
 

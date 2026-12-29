@@ -6,9 +6,12 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.room3.PooledConnection
 import androidx.room3.Room
+import androidx.room3.Transactor
 import androidx.room3.executeSQL
 import androidx.room3.useReaderConnection
+import androidx.room3.useWriterConnection
 import androidx.room3.withWriteTransaction
 import androidx.test.core.app.ApplicationProvider
 import app.getknit.knit.TextLimits
@@ -46,8 +49,11 @@ import app.getknit.knit.data.PinRepository
 import app.getknit.knit.data.ReactionRepository
 import app.getknit.knit.data.VoiceAudio
 import app.getknit.knit.data.backup.BackupTables
+import app.getknit.knit.data.backup.SettingsSnapshot
 import app.getknit.knit.data.commons.CommonsMemberEntity
 import app.getknit.knit.data.commons.CommonsRepository
+import app.getknit.knit.data.crypto.AnsweredInit
+import app.getknit.knit.data.crypto.DatabaseLossMark
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.crypto.KeystoreSecret
 import app.getknit.knit.data.crypto.PqSpoolWrapper
@@ -95,6 +101,7 @@ import app.getknit.knit.identity.Identity
 import app.getknit.knit.identity.NodeId
 import app.getknit.knit.mesh.AcceptanceSnapshot
 import app.getknit.knit.mesh.BlobExchange
+import app.getknit.knit.mesh.BlockedFrames
 import app.getknit.knit.mesh.CARRIER_BLOB_BUDGET_BYTES
 import app.getknit.knit.mesh.CarriedFrame
 import app.getknit.knit.mesh.CarryLedger
@@ -104,10 +111,12 @@ import app.getknit.knit.mesh.CompositeMeshTransport
 import app.getknit.knit.mesh.ContributionLedger
 import app.getknit.knit.mesh.CustodyPace
 import app.getknit.knit.mesh.DmAckCoalescer
+import app.getknit.knit.mesh.DmReSealCause
 import app.getknit.knit.mesh.DropReason
 import app.getknit.knit.mesh.EditOutcome
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.ForwardSync
+import app.getknit.knit.mesh.HeldReceipts
 import app.getknit.knit.mesh.InboundPipeline
 import app.getknit.knit.mesh.IngressBudget
 import app.getknit.knit.mesh.IntroState
@@ -140,11 +149,14 @@ import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.pq.PqResetBudget
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.SessionSetRecord
 import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.ratchet.pinnedPrekeyOf
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.inet.DirectLinkTransport
 import app.getknit.knit.mesh.inet.DirectLinks
@@ -211,6 +223,7 @@ import app.getknit.knit.mesh.spool.PublicSpool
 import app.getknit.knit.mesh.spool.PublicSpools
 import app.getknit.knit.mesh.spool.RelayInvite
 import app.getknit.knit.mesh.spool.ScopeConfig
+import app.getknit.knit.mesh.spool.ScopeRegistry
 import app.getknit.knit.mesh.spool.ScopeStatus
 import app.getknit.knit.mesh.spool.ScopeSync
 import app.getknit.knit.mesh.spool.hex
@@ -234,6 +247,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -243,6 +257,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -274,6 +289,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 /**
  * **Mesh in a box**: N complete, real Knit stacks in one JVM — the real [MeshManager] (and so the real
@@ -317,6 +333,13 @@ class MeshLab {
 
     /** The calendar every node reads; `clock.advance(ms)` moves it for all of them at once (see [LabClock]). */
     val clock = LabClock()
+
+    /**
+     * A relay whose store ages out what was pushed [lifeMs] ago on this lab's clock, as a real one does (spec §12's scope TTL,
+     * 48 h by default; iOS's fake relay expires on its own clock): for a scenario with a restore or a long absence, where a
+     * relay that keeps everything would hand a returning peer what no store still holds.
+     */
+    fun agingSpool(lifeMs: Long = ScopeRegistry.DEFAULT_TTL_MS): FakeSpool = FakeSpool(lifeMs = lifeMs, lifeClock = clock::now)
 
     /**
      * The seeded scheduling noise this scenario runs under ([LabChaos]), or null — the default — for a plain
@@ -613,8 +636,11 @@ class MeshLab {
         // and the scope join would wait out its bound on it and bury the scenario's own failure under that one.
         nodes.forEach {
             it.custodyGate.release()
+            it.custodyGate.reveal()
+            it.custodyGate.stopRefusing()
             it.linkFileGate.release()
             it.linkHelloGate.release()
+            it.releaseRelayPushes()
         }
         // What the boards-everywhere sweep exercised, so a green run says whether a DM ever went compact in it.
         if (boardsAir != null) {
@@ -732,6 +758,10 @@ class MeshLab {
      * ([LabNode.custodyCap]); every other part, the per-store checks of part 7 included, still runs. Only where the cap
      * binds: below it, stores that hold the same frames keep the same ones (ADR 006), and parity is the oracle.
      *
+     * [sessions] false leaves the one-session agreement out (and nothing else), for a pair whose end state is the session-set
+     * contract §13's clock-step split (revisions 5 and 147): each side seals under a session the other holds and opens
+     * the other's frames, so their active sessions differ for as long as the split lasts. The caller checks the split.
+     *
      * [sealedTo] is the profile leg's parity mode for a sender that spares sessions a sealed profile (ADR 2026-11.gsqu,
      * Stage 5b-1): given (holder, viewer), the newest copy the holder sealed the viewer ([SealedCopy]), or null to ask for the
      * holder's newest. A viewer that holds the holder's presentation at that version, every visible field equal, **and** the
@@ -747,6 +777,9 @@ class MeshLab {
         custodyAcross: List<LabNode> = nodes + carriers,
         sealedTo: (suspend (holder: LabNode, viewer: LabNode) -> SealedCopy?)? = null,
         custody: Boolean = true,
+        // False skips only the one-session agreement ([assertSessionsAgree]): for a pair whose end state is the session-set
+        // contract §13's clock-step split (revisions 5 and 147), each side sealing under a session the other holds.
+        sessions: Boolean = true,
         conversation: (LabNode) -> String,
     ) {
         val names = nodes.map { it.name }
@@ -790,7 +823,7 @@ class MeshLab {
         assertCustodyAgrees(stores, if (custody) custodyAcross else null, timeoutMs)
 
         assertProfilesAgree(nodes, timeoutMs, sealedTo)
-        assertSessionsAgree(nodes, timeoutMs)
+        if (sessions) assertSessionsAgree(nodes, timeoutMs)
 
         stores.forEach { n ->
             val snap = n.metrics.snapshot()
@@ -1315,6 +1348,8 @@ data class LabLimits(
     val roomMaxPerStranger: Int = 200,
     /** Newest rows a request thread keeps ([MessageRepository]'s `maxPerPendingThread`). */
     val maxPerPendingThread: Int = 50,
+    /** `blocked_frames` entries kept per bucket ([MessageRepository]'s `blockedPerEntry`, revision 180's 2,048). */
+    val blockedPerEntry: Int = MessageRepository.BLOCKED_KEPT_PER_ENTRY,
     /** Room posts one link may hand over at once ([IngressBudget]'s `burst`). */
     val ingressBurst: Int = IngressBudget.DEFAULT_BURST,
     /** Room posts per minute one link may sustain ([IngressBudget]'s `perMinute`). */
@@ -1513,17 +1548,23 @@ data class LabLimits(
     val postQuantum: Boolean = false,
     /**
      * Whether the node's downgrade gates read its lab clock (ADR 2026-11.d97g, the pqxdh contract §8): the clock
-     * `InboundPipeline` takes as `downgradeClock`, on which an owed downgrade reset's retry-not-before, its decline backoff
-     * and its 24 h expiry, the 6 h reset floor as a refusal reads it, qerd's decline as the retry seals, and F4's
-     * once-per-peer-per-6 h (`PqRemnantResets`) all run. `MeshManager` leaves it at the wall clock, its production value,
+     * `InboundPipeline` takes as `downgradeClock`, on which a refused v1 DM's claim and the group-only budget run (the owed
+     * downgrade reset and F4 that once ran on it went with the session-set contract's §9, revision 57). `MeshManager`
+     * leaves it at the wall clock, its production value,
      * while every reset the manager seals itself (`resetSession`, a restore's) stamps the floor on the lab clock, so a lab
      * jump moves none of those timers, and a floor a manager-side reset stamped ahead of the wall never opens. On, the boot
      * sets the pipeline's clock to [LabNode.now] by reflection before the start (there is no constructor seam on the
-     * manager), so a jump and a poke ([LabNode.reoffer], the 60 s tick) move them. The open path's own floors stay on the
-     * wall clock (qerd's answer stamps, the one-minute replacement floor, [resetFloorMs]), and a jump past one reads as its
-     * end. Off by default: the post-quantum scenarios written before it keep the wall clock they were written against.
+     * manager), so a jump and a poke ([LabNode.reoffer], the 60 s tick) move them. The open path's own floors (qerd's answer
+     * stamps, the one-minute replacement floor, [resetFloorMs]) read the pipeline's injected clock (`InboundPipeline`'s
+     * `openClock`), so they move with the lab clock whatever this says. Off by default: the post-quantum scenarios written
+     * before it keep the wall clock they were written against.
      */
     val downgradeOnLabClock: Boolean = false,
+    /**
+     * Whether a scenario may fail this node's set-store check ([LabNode.failSetReads]): the facade is then a spy whose
+     * `sealsInSet` throws while the fault is set. Off by default, so every other scenario runs the facade unwrapped.
+     */
+    val setReadFaults: Boolean = false,
 ) {
     /** These limits with the Internet plane's timed waits cut to [MeshLab.CALENDAR_ROUND_MS] (see [spoolTickMs]). */
     fun calendarRounds(): LabLimits = copy(spoolTickMs = MeshLab.CALENDAR_ROUND_MS, spoolAttachmentRetryMs = MeshLab.CALENDAR_ROUND_MS)
@@ -1668,6 +1709,15 @@ class LabNode internal constructor(
     @Volatile
     var presenceSkewMs: Long = 0L
 
+    /**
+     * Test seam: told of each ratchet critical section's result (the DM facade's and the group facade's, which share the
+     * transactor) once its transaction has returned, with the caller's coroutine context. For a scenario that must know a
+     * coroutine of its own did not run a section: a run refused on the seal effects' collector, which leaves nothing in
+     * the store or the log. Read at each call, so a [restart] keeps it. Null unless a scenario sets it.
+     */
+    @Volatile
+    internal var onRatchetSection: ((result: Any?, context: CoroutineContext) -> Unit)? = null
+
     /** This node's DM ratchet facade, rebuilt at each boot: what a scenario reads a session's root tag through. */
     private lateinit var ratchetSessions: RatchetSessions
 
@@ -1689,6 +1739,12 @@ class LabNode internal constructor(
                 val acceptance = AcceptanceSnapshot.of(settings, peers, messages, nodeId)
                 ids.filterTo(HashSet()) { acceptance.isAccepted(it) }
             },
+            // As `di/MeshModule` wires it (the session-set contract §11, revision 113): a set peer exports once accepted.
+            exportsSet = { ids ->
+                val acceptance = AcceptanceSnapshot.of(settings, peers, messages, nodeId)
+                val active = db.groupDao().allActive()
+                acceptance.admitsSetExport(ids, settings.blockedNodeIds.first()) { active }
+            },
             // Post-quantum (ADR 2026-11.d97g), as `di/MeshModule` wires it: our KEM prekeys' seeds, the peer's lock and
             // readiness from the pin table, the `pqRoots` counter, and the keep set the lock binds. On this node's clock.
             kemSeedFor = keyStore::pqPrekeySeedFor,
@@ -1704,10 +1760,52 @@ class LabNode internal constructor(
             },
             onPqRoot = { metrics.onPqRoot() },
             pqKept = { peerId -> manager.pqKeepSet().keeps(peerId) },
-        ).also { ratchetSessions = it }
+            // As `di/MeshModule` wires them: the group-only budget drawn at a lock declaration's mint toward a peer whose DM
+            // isn't accepted (the session-set contract's revisions 189 and 190), one per boot.
+            groupOnlyBudget = PqResetBudget(RatchetSessions.GROUP_ONLY_RESETS_PER_HOUR),
+            drawsOnGroupBudget = { peerId -> !AcceptanceSnapshot.of(settings, peers, messages, nodeId).isAccepted(peerId) },
+            // Option (d)'s record (the session-set contract §3), as `di/MeshModule` wires it but written at once: the lab's
+            // scenarios restore right after an answer, and a coalescing window on the lab clock would hold it back.
+            onAnswered = { peerId, alias ->
+                keyStore.recordAnsweredInits(listOf(AnsweredInit(peerId, alias.toByteArray(), now())), now())
+            },
+            // The session set's seal path (contract §1, §5, §12), as `di/MeshModule` wires it: the pinned prekey id for §5's
+            // candidacy and the pinned signed prekey a seal decides on (both read under the lock, revision 175), our own
+            // post-quantum switch for §1's seal-side entry, and §12's counters.
+            peerSpkId = { peerId -> peers.find(peerId)?.prekeyId },
+            pinnedPrekey = { peerId -> peers.find(peerId)?.let(::pinnedPrekeyOf) },
+            pqOn = { pqSwitch?.isOn() == true },
+            onSetCounted = { metrics.onSessionSet(it) },
+            // One stamp per seal (the session-set contract §8, revision 147): on this node's clock, as the DI's on the phone's.
+            stampClock = { now() },
+        ).let { real ->
+            if (!limits.setReadFaults) return@let real
+            spyk(real).also { spy ->
+                coEvery { spy.sealsInSet(any()) } coAnswers {
+                    check(!failSetReads) { "a set store fault" }
+                    callOriginal()
+                }
+            }
+        }.also { ratchetSessions = it }
 
     /** The [app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto.rootTag] of the session this node holds with [peer] now. */
     suspend fun rootTagFor(peer: LabNode): Long? = ratchetSessions.rootTagFor(peer.nodeId)
+
+    /**
+     * One emission on the session facade's root changes for [peerId] ([RatchetSessions.exportPolicyChanged]), as an
+     * acceptance pass makes: a marker whose held flush ([MeshMetrics.onHeldRootPass]) ends after every earlier one's.
+     */
+    fun markRootChange(peerId: String) = ratchetSessions.exportPolicyChanged(peerId)
+
+    /** The held store's bound state, read from its private fields under its lock: whether [author] counts as kept now. */
+    fun heldBoundState(author: String): String {
+        val held = checkNotNull(HELD_FIELD.get(manager))
+        return synchronized(held) {
+            "keepSetUnread=${HELD_UNREAD_FIELD.get(
+                held,
+            )} keptAtTrim(${author.take(6)})=${(HELD_KEPT_FIELD.get(held) as Set<*>).contains(author)}"
+        }
+    }
 
     /**
      * The DM session row this node holds with [peerId] as the ratchet reads it under its lock, or null: what
@@ -1720,25 +1818,62 @@ class LabNode internal constructor(
     suspend fun ratchetRow(peer: LabNode): RatchetEngine.SessionState? = ratchetRowWith(peer.nodeId)
 
     /**
-     * The envelope id of each blob [spool] took into the live DM scope this node shares with [peer], by blob id, each
-     * opened with the pair's own keys (`ScopeRegistry`'s derivation from the exported root). The spool cannot say whose a
-     * blob is, so a scenario that must name one frame's blob opens them; a blob the keys do not open is left out.
+     * The session-set record this node holds with [peer] as stored (the session-set contract §1: its existence is
+     * membership), or null outside the set. Read-only, outside the ratchet lock: a scenario reads it once the inbound has
+     * drained.
+     */
+    suspend fun sessionSetWith(peer: LabNode): SessionSetRecord? = RatchetRepository(db.ratchetDao()).loadSet(peer.nodeId)
+
+    /** Whether this node's set re-seal run toward [peer] is in flight (`RatchetSessions.resealInFlight`). */
+    fun resealInFlight(peer: LabNode): Boolean = ratchetSessions.resealInFlight(peer.nodeId)
+
+    /**
+     * The envelope id of each blob [spool] took into the live DM scopes this node shares with [peer] (every held session's,
+     * for a set peer), by blob id, each opened with the pair's own keys (`ScopeRegistry`'s derivation from the exported root).
+     * The spool cannot say whose a blob is, so a scenario that must name one frame's blob opens them; a blob the keys do not
+     * open is left out. [dmScopeFrameIdsBySession] keeps them apart by scope.
      */
     suspend fun dmScopeFrameIds(
         peer: LabNode,
         spool: FakeSpool,
-    ): Map<String, String> {
-        val root = ratchetSessions.exportedRoots().firstOrNull { it.peerId == peer.nodeId }?.pairwiseRoot ?: return emptyMap()
-        val scopeId = ScopeCrypto.dmScopeId(root, nodeId, peer.nodeId)
-        val keys = ScopeCrypto.dmSealKeys(root, nodeId, peer.nodeId)
-        return spool
-            .pushedTo(hex(scopeId))
-            .toSet()
-            .mapNotNull { blobId ->
-                val blob = spool.pushedData[blobId] ?: return@mapNotNull null
-                val unsealed = runCatching { ScopeCrypto.open(keys, scopeId, blob) }.getOrNull() ?: return@mapNotNull null
-                WireCodec.decodeEnvelope(unsealed.signed)?.let { blobId to it.id }
-            }.toMap()
+    ): Map<String, String> = dmScopeFrameIdsBySession(peer, spool).values.fold(emptyMap()) { all, one -> all + one }
+
+    /**
+     * [dmScopeFrameIds] per session (the session-set contract §11: one scope a session): each live DM scope this node shares
+     * with [peer], by scope id hex, to the envelope id of each blob [spool] took into it, by blob id. A classical peer has its
+     * one root's scope.
+     */
+    suspend fun dmScopeFrameIdsBySession(
+        peer: LabNode,
+        spool: FakeSpool,
+    ): Map<String, Map<String, String>> =
+        dmExportRoots(peer).associate { root ->
+            val scopeId = ScopeCrypto.dmScopeId(root, nodeId, peer.nodeId)
+            val keys = ScopeCrypto.dmSealKeys(root, nodeId, peer.nodeId)
+            hex(scopeId) to
+                spool
+                    .pushedTo(hex(scopeId))
+                    .toSet()
+                    .mapNotNull { blobId ->
+                        val blob = spool.pushedData[blobId] ?: return@mapNotNull null
+                        val unsealed = runCatching { ScopeCrypto.open(keys, scopeId, blob) }.getOrNull() ?: return@mapNotNull null
+                        WireCodec.decodeEnvelope(unsealed.signed)?.let { blobId to it.id }
+                    }.toMap()
+        }
+
+    /**
+     * The pair scope this node shares with [peer] (spec §3.5): its id hex, and an opener for a blob of it that answers the
+     * envelope inside, or null when the keys do not open it. Keyed by the identity pair secret, as `ScopeRegistry` derives it,
+     * so it exists whatever the session is: what a scenario names one frame's blob in that scope by.
+     */
+    fun pairScopeOpener(peer: LabNode): Pair<String, (ByteArray) -> RelayEnvelope?> {
+        val peerIk = checkNotNull(PublicKeyBundle.decode(peer.identity.publicKeyBundle())).dhPublicKey()
+        val secret = ScopeCrypto.pairSecret(keyStore.dhIdentityPrivate(), peerIk)
+        val scopeId = ScopeCrypto.pairScopeId(secret, nodeId, peer.nodeId)
+        val keys = ScopeCrypto.pairSealKeys(secret, nodeId, peer.nodeId)
+        return hex(scopeId) to { blob ->
+            runCatching { ScopeCrypto.open(keys, scopeId, blob) }.getOrNull()?.let { WireCodec.decodeEnvelope(it.signed) }
+        }
     }
 
     /** Whether our session with [peer] is our own unanswered flagged reset (`RatchetSessions.ownPendingResets`). */
@@ -1829,6 +1964,9 @@ class LabNode internal constructor(
             every { store(any(), any()) } answers { secretBytes = firstArg<ByteArray>().copyOf() }
         }
 
+    // A lost database key's mark (`DatabaseKey`'s wipe writes it, the next start reads it), outside the database it outlives.
+    private val databaseLoss = DatabaseLossMark(File(dir, DatabaseLossMark.FILE))
+
     // Nothing post-quantum is minted while the switch is off (`di/AppModule`); read at each call, across restarts.
     private val keyStore = IdentityKeyStore(secret, pqOn = { pqSwitch?.isOn() == true })
     val identity = Identity(keyStore) { "device-$name" }
@@ -1842,7 +1980,13 @@ class LabNode internal constructor(
 
     private val settingsScope = CoroutineScope(SupervisorJob() + dispatcher(Dispatchers.IO))
     private val dataStore = PreferenceDataStoreFactory.create(scope = settingsScope) { File(dir, "settings.preferences_pb") }
-    val settings = SettingsStore(dataStore)
+
+    // As `di/AppModule` wires it: `BlockedFrames.recordBeforeUnblock` (revision 180), over this boot's stores.
+    val settings: SettingsStore =
+        SettingsStore(dataStore, beforeUnblock = { peer ->
+            BlockedFrames(messages, groups, peers, this.settings, selfId = { nodeId }, custody = forwardStore, clock = now)
+                .recordBeforeUnblock(peer)
+        }, clock = now)
 
     /** The ticket keys and the free half (docs/VOICE_CALLS.md §2.6), seeded with [freeIssuer] for its audience. */
     val ticketKeys = TicketKeyStore(dataStore, freeIssuer?.let { mapOf(it.aud to it.origin) }.orEmpty())
@@ -2332,6 +2476,19 @@ class LabNode internal constructor(
     /** The build this node runs as a peer update reads it; null (the default) serves and takes nothing. */
     @Volatile var appBuild: LocalBuild? = null
 
+    /**
+     * A store fault for the message repository's write units (`blocked_frames`' among them, revision 180): while set,
+     * each throws before it writes anything. A scenario sets it around the one write it means to fail.
+     */
+    @Volatile var failMessageWrites = false
+
+    /**
+     * A store fault for the set store's check of whether the set governs a peer (`RatchetSessions.sealsInSet`, the
+     * clear-or-sealed check the session-set contract §8 holds on error): while set, it throws. Needs
+     * [LabLimits.setReadFaults]; read at each call, so a [restart] keeps it.
+     */
+    @Volatile var failSetReads = false
+
     /** This boot's notifier — a relaxed mock, so a scenario can count what the person was shown (`coVerify`). */
     lateinit var notifier: Notifier
         private set
@@ -2408,6 +2565,12 @@ class LabNode internal constructor(
                 nearbyMaxMessages = limits.roomMaxMessages,
                 roomMaxPerStranger = limits.roomMaxPerStranger,
                 maxPerPendingThread = limits.maxPerPendingThread,
+                // As the app wires it: a delete and the owed re-answers it drops share one write (revision 69 §4).
+                writeTransaction = { block ->
+                    check(!failMessageWrites) { "a store fault" }
+                    db.withWriteTransaction { block() }
+                },
+                blockedPerEntry = limits.blockedPerEntry,
             )
         commons = if (withCommons) CommonsRepository(db.commonsDao(), messages, db) else null
         val reactions = ReactionRepository(db.reactionDao(), db).also { reactionStore = it }
@@ -2478,7 +2641,8 @@ class LabNode internal constructor(
         val ratchetMutex = Mutex()
         val transactor =
             object : SessionTransactor {
-                override suspend fun <T> transact(block: suspend () -> T): T = db.withWriteTransaction { block() }
+                override suspend fun <T> transact(block: suspend () -> T): T =
+                    db.withWriteTransaction { block() }.also { result -> onRatchetSection?.invoke(result, currentCoroutineContext()) }
             }
         // The LoRa child is built the way `di/MeshModule` builds it — the real transport over the fake air, its compact-DM
         // seams bound to the real pair seal and, late, to this node's manager (ADR 2026-10.x9fa) — and composed with the
@@ -2546,7 +2710,8 @@ class LabNode internal constructor(
                 blobPullBudgets = limits.pullBudgets,
                 sessionDispatcher = session,
                 ingressBudget = IngressBudget(burst = limits.ingressBurst, perMinute = limits.ingressPerMinute, clock = now),
-                spoolDialer = spool ?: publicRelays?.dialer,
+                // Tagged with the node, so a scenario can hold this node's pushes at the relay ([holdRelayPushes]).
+                spoolDialer = spool?.dialerFor(name) ?: publicRelays?.dialer,
                 commons = commons,
                 homes = homes,
                 ticketKeys = freeKeys,
@@ -2606,6 +2771,8 @@ class LabNode internal constructor(
                 // The MeshCore room's outbound half and its ended posts (Stage 6), as `di/MeshModule` wires them.
                 meshcorePublicChannel = ::postToOwnMeshcore,
                 meshcorePostsEnded = meshcorePostsEnded(),
+                // A lost database key's mark (the session-set contract §3, revision 176), kept across boots: [loseDatabaseKey].
+                databaseLoss = databaseLoss,
             )
         countDrainsDownstream()
         downgradeOnLabClock()
@@ -3235,6 +3402,125 @@ class LabNode internal constructor(
         timedBoot()
     }
 
+    /**
+     * This node's backup as the export would write it **now**, kept for a restore later ([restoreFromSnapshot]): the
+     * [BackupTables.CARRIED] tables' rows, read in one transaction as `DatabaseExport.export` reads them under one
+     * savepoint, and the settings less what a backup leaves out ([SettingsSnapshot.strip]). The live node runs on
+     * untouched. For a restore from a backup older than the node's state, as `restoreFromBackup` can't model: it
+     * snapshots at its own call. What the archive adds around these (blobs, keys) is not modelled.
+     */
+    suspend fun snapshotBackup(): BackupSnapshot {
+        val tables =
+            db.useReaderConnection { connection ->
+                connection.withTransaction(Transactor.SQLiteTransactionType.DEFERRED) {
+                    BackupTables.CARRIED.associateWith { table ->
+                        usePrepared("SELECT * FROM `$table`") { st ->
+                            val columns = st.getColumnNames()
+                            val rows = mutableListOf<List<Any?>>()
+                            while (st.step()) rows += columns.indices.map { cellOf(st, it) }
+                            columns to rows
+                        }
+                    }
+                }
+            }
+        return BackupSnapshot(tables, SettingsSnapshot.strip(dataStore.data.first()))
+    }
+
+    /**
+     * [restoreFromBackup] from [snapshot] instead of from the database as it stands, as `RestoreApplier` replaces the
+     * database and settings files: process death, then every [BackupTables.CARRIED], [BackupTables.TRANSIENT] and
+     * [BackupTables.DEVICE_LOCAL] table emptied and the snapshot's carried rows put back, the full-text index rebuilt over
+     * them, the settings file replaced by the snapshot's with the two keys `SettingsSnapshot.forRestore` sets, and a boot.
+     */
+    suspend fun restoreFromSnapshot(snapshot: BackupSnapshot) {
+        check(!meshPaused) { "$name's mesh is paused: resumeMesh() before a restore" }
+        checkNoAirLinks("a restore")
+        val peers = shutdownLive()
+        awaitPeersSettled(peers)
+        emptyDatabase {
+            snapshot.tables.forEach { (table, content) ->
+                val (columns, rows) = content
+                val sql = "INSERT INTO `$table` (${columns.joinToString { "`$it`" }}) VALUES (${columns.joinToString { "?" }})"
+                rows.forEach { row ->
+                    usePrepared(sql) { st ->
+                        row.forEachIndexed { i, v -> bindCell(st, i + 1, v) }
+                        st.step()
+                    }
+                }
+            }
+        }
+        val restored = snapshot.settings.toMutablePreferences()
+        restored[booleanPreferencesKey(SettingsKeys.ONBOARDING_SEEN)] = true
+        restored[booleanPreferencesKey(SettingsKeys.RESTORE_PENDING)] = true
+        dataStore.updateData { restored }
+        timedBoot()
+    }
+
+    /**
+     * Every table of this node's database emptied in one transaction ([BackupTables.CARRIED], [BackupTables.TRANSIENT] and
+     * [BackupTables.DEVICE_LOCAL]: every table there is), [fill] run on the same connection, and the full-text indexes
+     * rebuilt, since one follows its content table's triggers: each then reads what [fill] put back alone.
+     */
+    private suspend fun emptyDatabase(fill: suspend PooledConnection.() -> Unit = {}) {
+        db.useWriterConnection { connection ->
+            connection.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
+                usePrepared("PRAGMA defer_foreign_keys = ON") { it.step() }
+                val tables = BackupTables.CARRIED + BackupTables.TRANSIENT + BackupTables.DEVICE_LOCAL
+                tables.distinct().forEach { table -> usePrepared("DELETE FROM `$table`") { it.step() } }
+                fill()
+                ftsTables(this).forEach { fts -> usePrepared("INSERT INTO `$fts`(`$fts`) VALUES('rebuild')") { it.step() } }
+            }
+        }
+    }
+
+    /**
+     * Process death, a lost database key (`DatabaseKey`'s proven loss), and relaunch: `knit.db` is deleted whole, contacts,
+     * pins, messages, custody and both ratchets with it, and the loss is recorded first ([DatabaseLossMark]) as the phone's
+     * wipe records it. `identity.key` (identity, prekeys, option (d)'s answered record) and the settings file stay, so an
+     * explicit accept outlives the loss while one that stood on the database (DMs the user wrote) goes. [whileDown] runs
+     * after the delete, before the boot. The next start marks the record's ids (the session-set contract §3, revision 176).
+     */
+    suspend fun loseDatabaseKey(whileDown: suspend LabNode.() -> Unit = {}) {
+        check(!meshPaused) { "$name's mesh is paused: resumeMesh() before a lost key" }
+        checkNoAirLinks("a lost database key")
+        val peers = shutdownLive()
+        awaitPeersSettled(peers)
+        databaseLoss.record(now())
+        emptyDatabase()
+        whileDown()
+        timedBoot()
+    }
+
+    private suspend fun ftsTables(connection: PooledConnection): List<String> =
+        connection.usePrepared("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'") { st ->
+            buildList { while (st.step()) add(st.getText(0)) }
+        }
+
+    private fun cellOf(
+        st: androidx.sqlite.SQLiteStatement,
+        i: Int,
+    ): Any? =
+        when (st.getColumnType(i)) {
+            androidx.sqlite.SQLITE_DATA_INTEGER -> st.getLong(i)
+            androidx.sqlite.SQLITE_DATA_FLOAT -> st.getDouble(i)
+            androidx.sqlite.SQLITE_DATA_TEXT -> st.getText(i)
+            androidx.sqlite.SQLITE_DATA_BLOB -> st.getBlob(i)
+            else -> null
+        }
+
+    private fun bindCell(
+        st: androidx.sqlite.SQLiteStatement,
+        index: Int,
+        value: Any?,
+    ) = when (value) {
+        null -> st.bindNull(index)
+        is Long -> st.bindLong(index, value)
+        is Double -> st.bindDouble(index, value)
+        is String -> st.bindText(index, value)
+        is ByteArray -> st.bindBlob(index, value)
+        else -> error("no cell type for ${value.javaClass}")
+    }
+
     // [what] takes every link down and waits for its peers ([awaitPeersSettled]): on an air link whether a queued record
     // drains or is cut would be two threads' race, which no scenario pinned ([LinkAir]).
     private fun checkNoAirLinks(what: String) {
@@ -3795,10 +4081,9 @@ class LabNode internal constructor(
         text: String,
     ): EditOutcome = spaced { manager.editMessage(messageId, text) }
 
-    /** Leaves [groupId] as the group screen does: the signed leave floods first, then the local tombstone. */
+    /** Leaves [groupId] as the group screen does (`MeshController.leaveGroup`): the signed leave first, then the tombstone. */
     suspend fun leaveGroup(groupId: String) {
-        spaced { manager.sendGroupLeave(groupId) }
-        groups.leave(groupId)
+        spaced { manager.leaveGroup(groupId) }
     }
 
     /** Renames [groupId] as the group screen does; last writer wins on the frame's clock. */
@@ -3823,8 +4108,23 @@ class LabNode internal constructor(
         published { settings.setOpenToChat(value) }
     }
 
-    /** Blocks [peer] as every Block button does (the device tag rides along so a re-keyed peer stays blocked). */
-    suspend fun block(peer: LabNode) = settings.block(peer.nodeId, peers.find(peer.nodeId)?.deviceTag)
+    /**
+     * `SettingsStore.block` for [peer] as the app's button does (with its device tag), and returns once
+     * [BlockListWatch] has recorded it and its hook has finished
+     * (`BlockListWatch.actingOnBlock`). On a node that is down or paused the watch acts at the next start, so it returns
+     * after the write.
+     */
+    suspend fun block(peer: LabNode) {
+        settings.block(peer.nodeId, peers.find(peer.nodeId)?.deviceTag)
+        if (scope == null || meshPaused) return
+        withContext(Dispatchers.Default) {
+            withTimeout(MeshLab.AWAIT_MS) {
+                val record = settings.blockList.actedOn
+                val watch = manager.blockListWatch
+                while (peer.nodeId !in record.first().orEmpty() || watch.actingOnBlock(peer.nodeId)) delay(1)
+            }
+        }
+    }
 
     /**
      * Plays a build from before ADR 2026-11.xp6d's commons mark: [peer] accepted the way `onCommonsMember` used to — no
@@ -3837,7 +4137,13 @@ class LabNode internal constructor(
         dataStore.edit { it.remove(booleanPreferencesKey("commons_accepts_backfilled")) }
     }
 
-    suspend fun unblock(peer: LabNode) = settings.unblock(peer.nodeId, peers.find(peer.nodeId)?.deviceTag)
+    /** `SettingsStore.unblock` for [peer] as the app's button does; a scenario that means it to fail calls [tryUnblock]. */
+    suspend fun unblock(peer: LabNode) {
+        check(tryUnblock(peer)) { "$name: SettingsStore.unblock of ${peer.name} answered false" }
+    }
+
+    /** `SettingsStore.unblock` for [peer], answering what it answers (revision 180). */
+    suspend fun tryUnblock(peer: LabNode): Boolean = settings.unblock(peer.nodeId, peers.find(peer.nodeId)?.deviceTag)
 
     /** Accepts a message request — one settings write, the whole of what the Requests inbox does. */
     suspend fun accept(conversationId: String) = settings.accept(conversationId)
@@ -4110,7 +4416,10 @@ class LabNode internal constructor(
         text: String,
     ): Boolean = spaced { manager.sendCommons(conversationId, text, emptyList(), null) }
 
-    /** Forces a DM session reset toward [peer] (Diagnostics' button): null once it went out, else the refusal. */
+    /**
+     * The user's on-demand DM session reset toward [peer], as the debug bridge's forced reset makes it (no UI control makes
+     * one): null once it went out, else the refusal, or why it is held (`InboundPipeline.sendOnDemandReset`).
+     */
     suspend fun resetSession(peer: LabNode): String? = manager.forceRatchetReset(peer.nodeId)
 
     /**
@@ -4120,14 +4429,26 @@ class LabNode internal constructor(
      * whose digest exchange ran before that row existed left it for the 60 s re-offer, past every await
      * (`TimeLabTest`, three scenarios, on one slow core). The sealed `CTL_PROFILE` the basket sends after it
      * is custodied at origination, so once the basket is done a re-link's exchange carries both.
+     *
+     * A basket still active is waited out first, and this one's job after its count moves: `healsCompleted` moves one
+     * statement before the job ends, and `MeshManager.heal` launches nothing while a job is active, so a second heal
+     * right after the first returned could land on the old job, run nothing and never move the count
+     * (`MeshManagerTest.healAndAwait` joins for the same reason). Waited on `isActive`, the test `heal` itself makes
+     * before it launches one.
      */
     suspend fun heal() {
+        val idle =
+            withContext(Dispatchers.Default) {
+                withTimeoutOrNull(MeshLab.AWAIT_MS) { while (manager.healBasketJob?.isActive == true) delay(MeshLab.POLL_MS) }
+            } != null
+        check(idle) { "$name's earlier heal basket never ended" }
         val before = metrics.frames().healsCompleted
         manager.heal()
         val done =
             withContext(Dispatchers.Default) {
                 withTimeoutOrNull(MeshLab.AWAIT_MS) {
                     while (metrics.frames().healsCompleted <= before) delay(MeshLab.POLL_MS)
+                    while (manager.healBasketJob?.isActive == true) delay(MeshLab.POLL_MS)
                 }
             } != null
         check(done) { "$name's heal basket never finished (healsCompleted stayed at $before)" }
@@ -4322,6 +4643,27 @@ class LabNode internal constructor(
             .map { it.envelope.id }
             .toSet()
 
+    /**
+     * From now on until [releaseRelayPushes], the relay takes what this node pushes and answers it, but keeps it back from
+     * every other client ([FakeSpool.holdPushes]): the node's rounds and pulls run as ever, and nobody hears from it over the
+     * relay. A node without its own relay holds nothing.
+     */
+    fun holdRelayPushes() {
+        spool?.holdPushes(name)
+    }
+
+    /** Ends [holdRelayPushes]: what the node pushed meanwhile reaches the scope now, in push order. */
+    fun releaseRelayPushes() {
+        spool?.releasePushes(name)
+    }
+
+    /** The live frames this node's custody holds addressed to [recipient], as wires: what a scenario reads a header off. */
+    suspend fun custodiedTo(recipient: LabNode): List<WireEnvelope> =
+        forwardStore
+            .liveFrames(now())
+            .filter { it.envelope.recipientId == recipient.nodeId }
+            .map { WireEnvelope(relay = true, sig = it.sig, signed = it.signed) }
+
     /** Whether a frame this node carries names the attachment [hash] and the store lacks its bytes (ADR 2026-11.4ckq). */
     suspend fun carriesUnheld(hash: String): Boolean = forwardStore.attachmentsNeedingFetch(now()).containsKey(hash)
 
@@ -4477,19 +4819,81 @@ class LabNode internal constructor(
      * it when the peer is wanted again. The peer stays locked if it is kept, and this node is not ready toward it until a
      * frame at the floor or newer is pinned again.
      */
-    suspend fun evictPqKeysOf(peer: LabNode) {
+    suspend fun evictPqKeysOf(peer: LabNode) = evictPqKeysOf(peer.nodeId)
+
+    /** [evictPqKeysOf] by node id: for an identity no [LabNode] stands behind (a [LabSybil]). */
+    suspend fun evictPqKeysOf(peerId: String) {
         val dao = db.peerPqDao()
-        val evicted = dao.signedOf(listOf(peer.nodeId))
-        dao.deleteKeys(listOf(peer.nodeId))
+        val evicted = dao.signedOf(listOf(peerId))
+        dao.deleteKeys(listOf(peerId))
         (PIPELINE_FIELD.get(manager) as InboundPipeline).notePqEvicted(evicted, now())
     }
 
+    /** The peers this node holds the user's on-demand reset toward until it is ready (`InboundPipeline.heldOnDemandResets`). */
+    fun heldOnDemandResets(): Set<String> = (PIPELINE_FIELD.get(manager) as InboundPipeline).heldOnDemandResets.peers()
+
     /**
-     * Whether this node owes [peer] a downgrade reset now (`InboundPipeline.owesDowngradeReset`): a refusal or a remnant
-     * whose reset was deferred (not ready, inside the 6 h floor, declined) and not yet settled. qerd's declines move no
-     * counter (`pqDowngradeResetDeclined` counts the group-only budget's alone), so this is how a case names that deferral.
+     * This node's loss mark toward [peer] (`RatchetSessions.lossMark`), the count a held on-demand reset is judged against:
+     * a scenario that taps after a loss waits on this, not on the `dmLossesHeard` counter, which moves before the mark.
      */
-    fun owesDowngradeReset(peer: LabNode): Boolean = (PIPELINE_FIELD.get(manager) as InboundPipeline).owesDowngradeReset(peer.nodeId)
+    fun lossMark(peer: LabNode): Long = ratchetSessions.lossMark(peer.nodeId)
+
+    /** The ✓✓ this node sealed for [author]'s DM [dmId], as 8hn6's ledger filed it: (receipt frame id, root tag sealed under). */
+    fun dmReceiptOf(
+        author: LabNode,
+        dmId: String,
+    ): Pair<String, Long>? {
+        val field = InboundPipeline::class.java.getDeclaredField("dmReAcks").apply { isAccessible = true }
+        val ledger = field.get(PIPELINE_FIELD.get(manager)) as app.getknit.knit.mesh.DmReAckLedger
+        return ledger.entry(author.nodeId, dmId)?.let { it.receiptId to it.rootTag }
+    }
+
+    /** The sealed-again ✓✓ ids this node owes [peer], not yet sent (the session-set contract §4). */
+    fun reAnswersOwedTo(peer: LabNode): Set<String> = (PIPELINE_FIELD.get(manager) as InboundPipeline).reAnswersOwedTo(peer.nodeId)
+
+    /** Caps this node's answered record at [perPeer] ids a peer (revision 72), so a scenario can outnumber it. */
+    fun capAnsweredCopies(perPeer: Int) = (PIPELINE_FIELD.get(manager) as InboundPipeline).capAnsweredCopies(perPeer)
+
+    /** The sealed-again ✓✓ ids persisted as owed to [peer] (revision 68 §4). */
+    suspend fun persistedReAnswersOwedTo(peer: LabNode): String? = db.messageDao().owedReAnswersOf(peer.nodeId)
+
+    /** When each re-answer frame to [peer] went, on this node's clock (revision 66 §4). */
+    fun reAnswerTimesTo(peer: LabNode): List<Long> =
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).reAnswerTimes.filter { it.first == peer.nodeId }.map { it.second }
+
+    /** How many re-answer frames this node sent (revision 66 §4). */
+    fun reAnswerFrames(): Int = (PIPELINE_FIELD.get(manager) as InboundPipeline).reAnswerFrames
+
+    /** How many exact copies this node answered again (revision 69 §4). */
+    fun exactAnswers(): Int = (PIPELINE_FIELD.get(manager) as InboundPipeline).exactAnswers
+
+    /** This node's most recent ✓✓ holds, each the DM's id and why ([InboundPipeline.heldTickReasons]). */
+    fun heldTickReasons(): List<Pair<String, String>> =
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).heldTickReasons.let { synchronized(it) { it.toList() } }
+
+    /** This node's most recent counted exact copies, each its id, cause and era ([InboundPipeline.exactAnswerCauses]). */
+    fun exactAnswerCauses(): List<Triple<String, DmReSealCause?, Long>> =
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).exactAnswerCauses.let { synchronized(it) { it.toList() } }
+
+    /** This node's most recent exact-copy reads: id, era, when, and whether the claim was taken ([InboundPipeline.exactCopyReads]). */
+    fun exactCopyReads(): List<String> =
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).exactCopyReads.let { synchronized(it) { it.toList() } }
+
+    /** The root tag [id]'s first committed open ran under here, if it opened ([InboundPipeline.openedUnderTags]). */
+    fun openedUnderTag(id: String): Long? =
+        (PIPELINE_FIELD.get(manager) as InboundPipeline).openedUnderTags.let { synchronized(it) { it[id] } }
+
+    /** How many opens [InboundPipeline.openedUnderTags] notes now: at its cap, the oldest have left. */
+    fun openedUnderTagCount(): Int = (PIPELINE_FIELD.get(manager) as InboundPipeline).openedUnderTags.let { synchronized(it) { it.size } }
+
+    /** The cap on the notes [openedUnderTag] reads ([InboundPipeline.EXACT_ANSWER_NOTES]). */
+    fun openedUnderTagCap(): Int = InboundPipeline.EXACT_ANSWER_NOTES
+
+    /** Why the last exact copy this node counted did ([InboundPipeline.lastExactAnswer]). */
+    fun lastExactAnswer(): String? = (PIPELINE_FIELD.get(manager) as InboundPipeline).lastExactAnswer
+
+    /** The id of the last copy this node answered as a fresh seal (revision 66 §4). */
+    fun lastFreshAnswerId(): String? = (PIPELINE_FIELD.get(manager) as InboundPipeline).lastFreshAnswerId
 
     /** The bytes of `pqkeys` frames this node holds for peers outside its keep set: the pool `PeerPqRepository` bounds. */
     suspend fun pqPoolBytes(): Long {
@@ -4637,6 +5041,13 @@ class LabNode internal constructor(
         val plaintext = checkNotNull(MessageContentV2.encodeOrNull(MessageContent(body = body)))
         checkNotNull(lora) { "$name has no board" }.offer(to.nodeId, frameId, now(), plaintext, DirectKind.MESSAGE)
     }
+
+    /** The frame ids FSR §7's count holds toward [peer] now (`RatchetSessions.undecryptableIds`), for a failure's message. */
+    fun undecryptableIdsFrom(peer: LabNode): List<String> = ratchetSessions.undecryptableIds(peer.nodeId)
+
+    /** The custodied frame [frameId] as this node would re-serve it, or null when it holds none. */
+    suspend fun custodied(frameId: String): WireEnvelope? =
+        forwardStore.frame(frameId, now())?.let { WireEnvelope(sig = it.sig, signed = it.signed) }
 
     /** Sends the custodied frame [frameId] to every link as it stands, as a holder's relay would reach a neighbour. */
     suspend fun reServe(frameId: String) {
@@ -5136,6 +5547,41 @@ class LabNode internal constructor(
     suspend fun dmExportRoot(peer: LabNode): ByteArray? =
         ratchetSessions.exportedRoots().firstOrNull { it.peerId == peer.nodeId }?.pairwiseRoot
 
+    /** The export root of [peer]'s relay unit anchor on this node (the session-set contract §11), or null. */
+    suspend fun unitAnchorRoot(peer: LabNode): ByteArray? =
+        ratchetSessions
+            .exportOf(peer.nodeId)
+            ?.sessions
+            ?.firstOrNull { it.unitIndex == 0 }
+            ?.exportRoot
+
+    /** The open order at the newest first open under [peer]'s session whose id reads [sessionId], or null. Read-only. */
+    suspend fun lastOpenSeqOfSession(
+        peer: LabNode,
+        sessionId: String,
+    ): Long? =
+        sessionSetWith(peer)
+            ?.set
+            ?.sessions
+            ?.firstOrNull { it.id.toString() == sessionId }
+            ?.lastOpenSeq
+
+    /** [peer]'s open order on this node (`PeerSessions.openSeq`, revision 118), or null with none yet. Read-only. */
+    suspend fun openSeqWith(peer: LabNode): Long? = sessionSetWith(peer)?.set?.openSeq
+
+    /** [peer]'s entry of `RatchetSessions.exportedRoots`, or null when this node exports none for it. Read-only. */
+    suspend fun exportedRootsFor(peer: LabNode): RatchetSessions.ExportedRoots? =
+        ratchetSessions.exportedRoots().firstOrNull { it.peerId == peer.nodeId }
+
+    /** Every DM scope root this node exports with [peer]: each held session's for a set peer (§11), else the one root. */
+    suspend fun dmExportRoots(peer: LabNode): List<ByteArray> =
+        ratchetSessions
+            .exportedRoots()
+            .firstOrNull { it.peerId == peer.nodeId }
+            ?.let { exported ->
+                exported.sessions.map { it.exportRoot }.ifEmpty { listOf(exported.pairwiseRoot) }
+            }.orEmpty()
+
     /**
      * Scans [card] as Add contact's scanner does on a `VERIFIED` result (`AddContactViewModel.onScanned`): pins the key and
      * marks it verified, then registers the intro that asks the code's owner to add us back (ADR 2026-11.sc3w).
@@ -5167,6 +5613,18 @@ class LabNode internal constructor(
         /** The manager's private [InboundPipeline], for [LabNode.evictPqKeysOf]'s note of the evicted id; as [FORWARD_SYNC_FIELD]. */
         val PIPELINE_FIELD: java.lang.reflect.Field =
             MeshManager::class.java.getDeclaredField("pipeline").apply { isAccessible = true }
+
+        /** The manager's private held store ([HeldReceipts]), for [LabNode.heldBoundState]; as [FORWARD_SYNC_FIELD]. */
+        val HELD_FIELD: java.lang.reflect.Field =
+            MeshManager::class.java.getDeclaredField("held").apply { isAccessible = true }
+
+        /** The held store's `keptAtTrim`, the authors its last trim read as kept. */
+        val HELD_KEPT_FIELD: java.lang.reflect.Field =
+            HeldReceipts::class.java.getDeclaredField("keptAtTrim").apply { isAccessible = true }
+
+        /** The held store's `keepSetUnread`: its last trim promoted no one. */
+        val HELD_UNREAD_FIELD: java.lang.reflect.Field =
+            HeldReceipts::class.java.getDeclaredField("keepSetUnread").apply { isAccessible = true }
 
         /** The pipeline's `downgradeClock`, which [LabLimits.downgradeOnLabClock] points at the node's lab clock. */
         val DOWNGRADE_CLOCK_FIELD: java.lang.reflect.Field =
@@ -5346,4 +5804,51 @@ data class HeardBeacon(
     val sid: String,
     val phase: Int,
     val kid: Int,
+)
+
+/**
+ * Waits until [a] and [b] hold each other's ✓✓ for every DM between them, a minute of lab clock at a time, as the field
+ * gets a lost ✓✓ back: on a paced re-answer (one frame per peer per minute, the session-set contract §4) or once 8hn6's
+ * floor lets an exact copy draw it again. Each round drains [b] then [a] and waits [waitMs] on the wall for the ticks;
+ * else one more minute passes (the clock, then each side's 60 s pass), up to [minutes] of them.
+ */
+suspend fun MeshLab.awaitTicksOverPacedMinutes(
+    a: LabNode,
+    b: LabNode,
+    minutes: Int = PACED_TICK_MINUTES,
+    waitMs: Long = PACED_TICK_WAIT_MS,
+) {
+    var ticked = false
+    var passed = 0
+    while (!ticked && passed++ <= minutes) {
+        withContext(Dispatchers.Default) {
+            b.transport.awaitInboundDrained()
+            a.transport.awaitInboundDrained()
+        }
+        ticked =
+            tryAwait(1, timeoutMs = waitMs) {
+                val missing = a.missingAcks(a.dmWith(b), listOf(a, b)) + b.missingAcks(b.dmWith(a), listOf(a, b))
+                if (missing.isEmpty()) 1 else 0
+            }
+        if (!ticked) {
+            clock.advance(PACED_MINUTE_MS)
+            a.reoffer()
+            b.reoffer()
+        }
+    }
+    assertTrue("the ✓✓s between ${a.name} and ${b.name} never all landed\n${report(listOf(a, b))}", ticked)
+}
+
+/**
+ * [awaitTicksOverPacedMinutes]'s defaults: a minute past the re-answer pace's (`InboundPipeline.RE_ANSWER_MS`),
+ * the minutes a lost ✓✓ may take (past 8hn6's 15 min floor, `DmReAckLedger.FLOOR_MS`), and each round's wall wait.
+ */
+internal const val PACED_MINUTE_MS = 61_000L
+internal const val PACED_TICK_MINUTES = 18
+internal const val PACED_TICK_WAIT_MS = 5_000L
+
+/** A node's backup taken at one moment ([LabNode.snapshotBackup]): per carried table its columns and rows, and the stripped settings. */
+class BackupSnapshot internal constructor(
+    internal val tables: Map<String, Pair<List<String>, List<List<Any?>>>>,
+    internal val settings: androidx.datastore.preferences.core.Preferences,
 )

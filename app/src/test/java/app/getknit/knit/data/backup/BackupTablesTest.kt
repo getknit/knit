@@ -49,6 +49,46 @@ class BackupTablesTest {
     }
 
     @Test
+    fun theResentCopiesLedgerNeverRidesABackup() {
+        // This phone's own live re-sent copies (the session-set contract §6, revisions 86 and 87).
+        assertTrue("resent_copies" in BackupTables.DEVICE_LOCAL)
+        assertFalse("resent_copies" in BackupTables.CARRIED)
+        // And the hold's waits (revision 91).
+        assertTrue("resend_waits" in BackupTables.DEVICE_LOCAL)
+        assertFalse("resend_waits" in BackupTables.CARRIED)
+        // And its pending second passes (revision 95).
+        assertTrue("resend_passes" in BackupTables.DEVICE_LOCAL)
+        assertFalse("resend_passes" in BackupTables.CARRIED)
+    }
+
+    @Test
+    fun theCopyCountNeverRidesABackup() {
+        // The spool plane's copy count and its refund floor (the session-set contract §11): a restored phone pushed nothing.
+        listOf("spool_copies", "spool_copy_refunds", "spool_roster_key").forEach {
+            assertTrue(it in BackupTables.TRANSIENT)
+            assertFalse(it in BackupTables.CARRIED)
+        }
+    }
+
+    @Test
+    fun noRatchetTableRidesABackupTheSessionSetsIncluded() {
+        // A carried chain re-seals indices the peer already consumed, and a restore is a state loss the set declares
+        // (ADR 2026-12.p57z, the session-set contract §6 and §10).
+        val ratchet =
+            listOf("ratchet_sessions", "ratchet_local_epochs", "ratchet_recv_epochs", "ratchet_skipped_keys") +
+                listOf("ratchet_set_peers", "ratchet_set_sessions", "ratchet_set_dropped", "ratchet_set_local_epochs")
+        ratchet.forEach { assertTrue("$it is transient", it in BackupTables.TRANSIENT) }
+    }
+
+    @Test
+    fun theDeletedRecordRidesABackupWithTheMessages() {
+        // The session-set contract §4 (revision 68): a restored phone keeps the user's deleted DMs deleted.
+        val carried = BackupTables.CARRIED
+        assertTrue("deleted_dms" in carried)
+        assertTrue(carried.indexOf("messages") < carried.indexOf("deleted_dms"))
+    }
+
+    @Test
     fun thePostQuantumPinsAndFramesRideABackupAfterThePeersTheyBelongTo() {
         // The pqxdh contract §8: pins and locks are backed up with the peer data, so a restore never reopens first-pin.
         val carried = BackupTables.CARRIED

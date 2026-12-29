@@ -728,6 +728,12 @@
     <string name="chat_status_post_not_sent">未发送</string>
     <string name="chat_status_post_unconfirmed">可能未发出</string>
     <string name="chat_time_just_now">刚刚</string>
+    <string name="chat_time_arrived_late">%1$s · %2$s 到达</string>
+    <string name="chat_time_arrived_late_weekday">%1$s · %2$s %3$s 到达</string>
+    <string name="chat_time_arrived_late_date">%1$s · %2$s %3$s 到达</string>
+    <string name="chat_time_arrived_late_a11y">%1$s 发送，%2$s 到达</string>
+    <string name="chat_time_arrived_late_weekday_a11y">%1$s 发送，%2$s %3$s 到达</string>
+    <string name="chat_time_arrived_late_date_a11y">%1$s 发送，%2$s %3$s 到达</string>
     <string name="chat_day_today">今天</string>
     <string name="chat_day_yesterday">昨天</string>
     <string name="chat_action_copy">复制文字</string>
@@ -788,6 +794,7 @@
     </plurals>
     <string name="chat_user_blocked">已屏蔽此用户</string>
     <string name="chat_user_unblocked">已取消屏蔽</string>
+    <string name="unblock_failed">无法取消屏蔽，请重试。</string>
     <string name="chat_mention_everyone_hint">提及并通知群里的其他所有人</string>
     <string name="emoji_search_hint">搜索表情</string>
     <string name="emoji_search_clear">清空搜索</string>

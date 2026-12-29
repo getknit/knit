@@ -53,7 +53,9 @@ import kotlinx.coroutines.sync.withLock
  *
  * Every bound is evaluated over **live** rows only, and the digest folds only live ids — an expired-but-unswept
  * row is per-node state (sweep ticks phase independently), so letting it into any rule would de-converge the
- * carried sets; the sweep is pure storage GC (work item #8).
+ * carried sets; the sweep is pure storage GC (work item #8). The same holds for whether an id is held: only a live row
+ * holds one ([has]), and storing the id replaces an expired row in the same write ([insertAndTrim]; the session-set
+ * contract's §6, revision 95, knit-next #400).
  */
 class ForwardRepository(
     private val dao: ForwardDao,
@@ -205,6 +207,10 @@ class ForwardRepository(
     ): Boolean =
         mutex.withLock {
             val trimmed = db.withWriteTransaction { insertAndTrim(row, isBroadcastChat, now, source) }
+            // The expired row under this id left in the write (#400). It was outside the live fold already, but the digest
+            // drops a lapsed id only at its next read, and `add` is a no-op for an id it still lists, which would leave the
+            // new row out once that read ran: it forgets the old copy first.
+            if (trimmed.replaced) digest.remove(row.id)
             // Eviction removed ids we don't track individually here, so rebuild the fingerprint wholesale;
             // otherwise fold the single new id in incrementally (the hot path when no bucket is over quota).
             if (trimmed.evicted) rebuildDigest(now) else digest.add(row.id, row.expiresAt, now)
@@ -212,8 +218,12 @@ class ForwardRepository(
             trimmed.kept
         }
 
-    /** What [insertAndTrim] did: whether any row went, and whether the row it inserted is still held. */
+    /**
+     * What [insertAndTrim] did: whether an expired row under the id was replaced, whether any row went to a trim, and
+     * whether the row it inserted is still held.
+     */
     private class Trimmed(
+        val replaced: Boolean,
         val evicted: Boolean,
         val kept: Boolean,
     )
@@ -242,6 +252,12 @@ class ForwardRepository(
      * live-filtered (`expiresAt >= now`): buckets mix TTL classes, so an expired-unswept row can be newer by sentAt than a
      * live one — counting it would evict a live frame on the unswept node only, and which rows are evicted would then
      * depend on the local sweep phase (work item #8).
+     *
+     * An expired row under [row]'s id is deleted before the insert (#400): the insert ignores a conflict, so an
+     * expired-unswept row would otherwise keep out a later copy under the same id (a session-set re-send takes a fresh
+     * `sentAt`) until the next sweep, while [commit] folded the new expiry into the digest for a row the table did not
+     * hold. Only a live row keeps the first copy (keep-first is unchanged). Expired rows are outside every count and the
+     * fold, so the delete moves no bound and no digest, and every node replaces alike whatever its sweep phase.
      */
     private suspend fun insertAndTrim(
         row: ForwardEntity,
@@ -249,6 +265,10 @@ class ForwardRepository(
         now: Long,
         source: String?,
     ): Trimmed {
+        val replaced = dao.deleteIfExpired(row.id, now) > 0
+        // The ledger's holders of that id were the old copy's, which lapsed at every one of them: they go before the cap
+        // below reads a spread for the new copy. Under [mutex]; a rolled-back write loses only an expired row's holders.
+        if (replaced) carry.onLeft(row.id)
         dao.insert(row)
         val senderId = row.senderId
         val groupId = row.groupId
@@ -260,7 +280,7 @@ class ForwardRepository(
             evicted = trim(dao.countBroadcast(now) - maxBroadcast) { dao.evictOldestBroadcast(it, now) } || evicted
         }
         evicted = trim(dao.count(now) - maxRows) { over -> evictAtCap(over, row.id, source, now) } || evicted
-        return Trimmed(evicted, kept = !evicted || dao.exists(row.id))
+        return Trimmed(replaced, evicted, kept = !evicted || dao.isLive(row.id, now))
     }
 
     /**
@@ -339,6 +359,15 @@ class ForwardRepository(
             WireCodec.decodeEnvelope(row.signed)?.let { CarriedFrame(it, row.sig, row.signed) }
         }
 
+    override suspend fun liveDmChatFrames(
+        senderId: String,
+        recipientId: String,
+        now: Long,
+    ): List<CarriedFrame> =
+        dao.liveDmChatRows(senderId, recipientId, now).mapNotNull { row ->
+            WireCodec.decodeEnvelope(row.signed)?.let { CarriedFrame(it, row.sig, row.signed) }
+        }
+
     override suspend fun attachmentsNeedingFetch(now: Long): Map<String, String> =
         dao.attachmentsNeedingFetch(now).associate {
             it.hash to
@@ -396,7 +425,10 @@ class ForwardRepository(
         now: Long,
     ): Flow<Int> = dao.observeCarriedForOthers(me, now)
 
-    override suspend fun has(id: String): Boolean = dao.exists(id)
+    override suspend fun has(
+        id: String,
+        now: Long,
+    ): Boolean = dao.isLive(id, now)
 
     override suspend fun frame(
         id: String,

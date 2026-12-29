@@ -466,10 +466,6 @@ internal class Transcript(
     // Each party's KEM pins before the first step (the file's `kemPins`): a pin taken later is a `pinKem` step, never here.
     private val startKemPins = LinkedHashMap<String, LinkedHashMap<String, String>>()
 
-    // The plaintext a frame was sealed with where its seal step states it apart from what was offered (a re-root's):
-    // checked against what the peer opens.
-    private val sealedPlaintexts = HashMap<Int, ByteArray>()
-
     /**
      * A second state digest every step adds under `groupState` — the group section's per-party group-ratchet and
      * roster state. Null for the `dm` and `negative` transcripts, whose steps it never touches.
@@ -707,117 +703,6 @@ internal class Transcript(
     }
 
     /**
-     * [who] becomes ready toward [peer] here, mid-transcript: it pinned [prekey] from the peer's `pqkeys` frame (and with
-     * it the peer's ML-DSA key: its lock, the pqxdh contract §8). Recorded as a step, since every seal after it reads it.
-     */
-    fun readyToward(
-        who: String,
-        peer: String,
-        prekey: VectorKemPrekey,
-        at: Long,
-    ) {
-        pinKem(who, peer, prekey)
-        steps +=
-            buildJsonObject {
-                put("step", steps.size)
-                put("actor", who)
-                put("op", "pinKem")
-                put("peer", peer)
-                put("now", at)
-                put("kemPrekey", prekey.name)
-                put("kpkid", prekey.id)
-                put("note", "from here the actor is ready toward the peer and has locked it: it holds this KEM prekey")
-                put("state", TranscriptJson.state(party(who), party(peer)))
-            }
-    }
-
-    /**
-     * [actor] re-roots its classical session with [peer] at [at], as `MeshManager.reRootAtOnce` asks
-     * `RatchetSessions.sealPqReRoot` (the pqxdh contract §9): a v4 init with `FLAG_RESET` whose plaintext is the
-     * `CTL_PQ_ROOT` offered here, or the reset's ask (`CTL_SESSION_RESET`) the facade puts in its place over our own
-     * pending classical reset (revision 18). [expect] is `REROOT` or `DECLINED`; a declined re-root seals nothing.
-     */
-    suspend fun reRoot(
-        actor: String,
-        peer: String,
-        at: Long,
-        expect: String,
-        note: String? = null,
-    ): TranscriptFrame? {
-        val from = party(actor)
-        val to = party(peer)
-        val id = frameIdFor("$name/${steps.size}")
-        val offered = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode()
-        val sealedPlaintext = reRootPlaintext(from, to, offered)
-        val drawsBefore = from.draws.count
-        val seal =
-            from.sessions.sealPqReRoot(
-                peerId = to.nodeId,
-                peerIkPub = to.identity.bundle.dhPublicKey(),
-                peerSpk = prekeyFor(actor, peer),
-                plaintext = offered,
-                aad = MessageCrypto.header(id, from.nodeId, at, to.nodeId),
-                now = at,
-            )
-        val result =
-            when (seal) {
-                is RatchetSessions.ResetSeal.Sealed -> if (seal.reRooted) "REROOT" else "MARK"
-                is RatchetSessions.ResetSeal.Declined -> "DECLINED"
-                RatchetSessions.ResetSeal.NoPrekey -> "NO_PREKEY"
-            }
-        assertEquals("$name step ${steps.size}: the re-root's plan", expect, result)
-        val frame =
-            (seal as? RatchetSessions.ResetSeal.Sealed)?.let {
-                assertEquals("$name: a re-root is v4", EncEnvelope.VERSION_DM_PQ, it.envelope.v)
-                assertEquals("$name: and flagged", RatchetHeader.FLAG_RESET, checkNotNull(it.envelope.r).flags and RatchetHeader.FLAG_RESET)
-                val env = chatTo(id, from, at, to, ChatContent(enc = it.envelope))
-                sealedPlaintexts[steps.size] = sealedPlaintext
-                TranscriptFrame(steps.size, from, env, it.envelope, body = "")
-            }
-        steps +=
-            buildJsonObject {
-                put("step", steps.size)
-                put("actor", actor)
-                put("op", "reRoot")
-                put("peer", peer)
-                put("now", at)
-                put("cause", RatchetSessions.ResetCause.PQ_ROOT.name)
-                put("peerPrekey", pins[actor to peer]?.name)
-                from.kemPins[to.nodeId]?.let { put("peerKemPrekey", it.name) }
-                put("result", result)
-                put("reason", (seal as? RatchetSessions.ResetSeal.Declined)?.reason)
-                put("reSealsWindow", (seal as? RatchetSessions.ResetSeal.Sealed)?.reSealsWindow ?: false)
-                putJsonArray("drawsUsed") { for (i in drawsBefore until from.draws.count) add(i) }
-                if (frame != null) {
-                    put("plaintextSchema", "MessageContent")
-                    put("plaintextOffered", offered.toHex())
-                    put("plaintextSealed", sealedPlaintext.toHex())
-                    put("plaintextNote", "sealed CTL_PQ_ROOT as offered, or CTL_SESSION_RESET over our own pending classical reset")
-                    frameFields(frame)
-                }
-                put("state", TranscriptJson.state(from, to))
-                note?.let { put("note", it) }
-            }
-        return frame
-    }
-
-    /**
-     * What a re-root by [from] toward [to] seals, by `RatchetSessions.replacesOwnClassicalReset`: over [from]'s own classical
-     * reset still unanswered, the reset's ask (`CTL_SESSION_RESET`) in place of [offered] (revision 18 (b)), else [offered].
-     * Stated in the file and checked against what the peer opens ([open]).
-     */
-    private fun reRootPlaintext(
-        from: TranscriptParty,
-        to: TranscriptParty,
-        offered: ByteArray,
-    ): ByteArray {
-        val old = from.store.sessionOf(to.nodeId) ?: return offered
-        val ownInit = old.weAreInitiator && !old.confirmed && old.initKct == null
-        val ownReset = ownInit && old.lastResetSentAt > 0L && old.lastResetSentAt >= old.establishedAt
-        return if (ownReset) MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode() else offered
-    }
-
-    /**
      * Opens [frame] as [actor], the way `InboundPipeline.decryptAndDeliverV2` does — from the wire, the v1 header as
      * AAD, the nonce dropped for v3, a lock-free peek and, when it opens, the commit — and asserts the outcome is
      * [expect] (an `OpenOutcome` name, `OPENED` for success). [applies] states what the pipeline does with what
@@ -862,13 +747,6 @@ internal class Transcript(
             )
             plaintext = outcome.plaintext
             frame.body?.let { assertEquals("$name: the body survives", it, decoded?.body) }
-            sealedPlaintexts[frame.step]?.let {
-                assertEquals(
-                    "$name: opens to the plaintext its seal states",
-                    it.toHex(),
-                    outcome.plaintext.toHex(),
-                )
-            }
         }
         val name = outcomeName(outcome)
         assertEquals("$name step ${steps.size}: the stated outcome", expect, name)

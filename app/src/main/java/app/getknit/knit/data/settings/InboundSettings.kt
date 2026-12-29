@@ -37,6 +37,11 @@ interface InboundSettings {
      */
     val chatMutedUntil: Flow<Map<String, Long>> get() = flowOf(emptyMap())
 
+    /**
+     * `SettingsStore.blockedSince`: [nodeId]'s kept time on this phone's clock, or null.
+     */
+    suspend fun blockedSince(nodeId: String): Long? = null
+
     /** Blocks [nodeId]; also records the peer's [deviceTag] (when known) so the block survives a key reset. */
     suspend fun block(
         nodeId: String,

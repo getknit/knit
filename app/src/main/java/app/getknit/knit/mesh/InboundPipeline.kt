@@ -86,16 +86,16 @@ import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PqCrypto
-import app.getknit.knit.mesh.crypto.pq.PqOwedResets
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
 import app.getknit.knit.mesh.crypto.pq.PqRefusedFrames
-import app.getknit.knit.mesh.crypto.pq.PqRemnantResets
-import app.getknit.knit.mesh.crypto.pq.PqResetBudget
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.HeldOnDemandResets
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionEffect
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionId
 import app.getknit.knit.mesh.crypto.readsCryptoV3
 import app.getknit.knit.mesh.crypto.sealBytes
 import app.getknit.knit.mesh.link.FileIntake
@@ -163,9 +163,11 @@ import app.getknit.knit.notifications.messageNotificationKey
 import app.getknit.knit.notifications.reactionNotificationKey
 import app.getknit.knit.transfer.TransferNotice
 import app.getknit.knit.update.UpdateRequest
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
@@ -223,6 +225,9 @@ class InboundPipeline(
     private val settings: InboundSettings,
     // The faces an unblock still owes, kept outside Room (ADR 2026-11.nsbf): `SettingsStore.blockList` in the app.
     private val blockList: BlockListState,
+    // `BlockListWatch.actingOnBlock`, read by [unblockOwed] ahead of [BlockListState.actedOn]. Nothing in the rigs'
+    // default.
+    private val actingOnBlock: (nodeId: String) -> Boolean = { false },
     private val messageCrypto: MessageCrypto,
     private val notifier: Notifier,
     private val metrics: MeshMetrics,
@@ -243,9 +248,12 @@ class InboundPipeline(
     // Injectable wall clock for the receipt we originate (its sentAt is the frame-global custody expiry
     // anchor). Defaults to the real clock; mirrors the house convention — MeshManager, ForwardSync, AckSync.
     private val clock: () -> Long = { System.currentTimeMillis() },
-    // The wall clock the downgrade lock's v1 refusals and its owed retries read (the ratchet's floors are stamped on it, as
-    // the v2 open path takes it). Separate from [clock], which rigs pin small; a rig moves this one to stage a refusal a
-    // day later.
+    // The open path's clock: every decrypt's `now`, and the floors it stamps and [dueFlooredResets] / [dueFloorWaits] read.
+    // [clock] unless a rig says otherwise, so the session set's floors read the clock its seals stamp them on (a lab node's
+    // clock after a jump included). A rig that pins [clock] small keeps the real clock here.
+    private val openClock: () -> Long = clock,
+    // The wall clock the downgrade lock's v1 refusals and its owed retries read ([clock] in production, both the real
+    // clock). Separate from [clock], which rigs pin small; a rig moves this one to stage a refusal a day later.
     private val downgradeClock: () -> Long = { System.currentTimeMillis() },
     private val originate: suspend (RelayEnvelope) -> Unit,
     // The same choke for a frame that is our own delivery receipt. One door of its own so a rig can tell a tick from
@@ -259,6 +267,17 @@ class InboundPipeline(
     // A ✓✓ declined as an answer (no session the author holds yet, ADR 2026-10.x9fa): MeshManager holds the id and seals
     // it once the session is answered. Nothing in the rigs' default.
     private val holdDeclinedTick: (authorId: String, ackId: String) -> Unit = { _, _ -> },
+    // A first delivery's ✓✓ toward a set peer outside the keep set whose seal consent withheld (the session-set contract
+    // §6, revisions 169 and 173): MeshManager holds the id, never sends it in the clear, and seals it, with an init
+    // allowed, when the peer enters the keep set. Nothing in the rigs' default.
+    private val holdWithheldTick: suspend (authorId: String, ackId: String) -> Unit = { _, _ -> },
+    // A ✓✓ held only because the set store's read failed (revisions 174 and 177): MeshManager reads the author again at its
+    // pass and, for a peer the set doesn't govern, releases the hold by the classical path. Nothing in the rigs' default.
+    private val noteHeldOnFault: (authorId: String, ids: Collection<String>) -> Unit = { _, _ -> },
+    // Answering a sealed-again DM (the session-set contract §4, revision 66): one ✓✓ frame for [ids] toward a set peer,
+    // sealed as an answer under the send session, held as any declined ✓✓ is while no session is a candidate
+    // (MeshManager's held-tick flush). The pipeline decides when; this seals and sends.
+    private val answerAgain: suspend (authorId: String, ids: List<String>) -> Unit = { _, _ -> },
     // A ✓✓ sealed and sent for these ids: MeshManager lets go of any held copy, so none is sealed twice.
     private val releaseHeldTicks: (authorId: String, ackIds: List<String>) -> Unit = { _, _ -> },
     // A ✓✓ that gave way to another path's claim waits in that hold, and the claim has ended: MeshManager flushes it now
@@ -308,6 +327,11 @@ class InboundPipeline(
     // with the process is adopted from the copy custody kept. The second argument is the frame id to skip —
     // the seed whose own roster is creating the row (pinRosterFromSeed), already custodied and still mid-flight.
     private val replaySeedCustody: suspend (groupId: String, except: String?) -> Unit = { _, _ -> },
+    // A DM step's commit newly anchored this peer's init (`RatchetSessions.OpenedUnder.anchoredInitEph`, the relay-reroot
+    // contract's rule 4): MeshManager replays its own custody's rowless frames from the peer to us carrying that init
+    // (sender, init ephemeral, the adopting frame's id to skip), and re-pulls the spool copies a floor kept out. Called
+    // post-commit, outside the transaction and the ratchet lock, after the init's answer; the replay re-enters [onDeliver].
+    private val onInitAnchored: suspend (senderId: String, initEph: ByteArray, except: String) -> Unit = { _, _, _ -> },
     // Peer resets our replacement floor refused for an era we never held, held whole until it ends (ADR 2026-11.sfms):
     // [onRatchetFailure] holds, MeshManager's 60 s tick re-opens ([dueFlooredResets]). The rigs' default holds for no one.
     private val flooredResets: FlooredResets = FlooredResets(),
@@ -462,17 +486,6 @@ class InboundPipeline(
     private val pqOn: () -> Boolean = { false },
     private val pqKeepSet: suspend () -> PqKeepSet = { PqKeepSet.NONE },
     private val onPqKeysPinned: (nodeId: String, version: Long, firstPin: Boolean) -> Unit = { _, _, _ -> },
-    // A classical init (or v1 DM) refused from a locked peer this phone is not ready toward (the pqxdh contract §5, revision
-    // 8): raise one post-quantum want for that peer (MeshManager's one-off want set, asked only while it is kept, revision
-    // 37; cleared on pin). Raised again by each not-ready retry, and ended by [onDowngradeWantEnded] once nothing is owed
-    // to the peer (revision 42: the want lives with its debt).
-    private val onDowngradeWant: (nodeId: String) -> Unit = {},
-    // No downgrade reset is owed to the peer any more ([owedDowngrades]: settled, expired, evicted or forgotten): its
-    // one-off want ends (the pqxdh contract §5, revision 42).
-    private val onDowngradeWantEnded: (nodeId: String) -> Unit = {},
-    // Our reset's ask went again under an adopted post-quantum root ([askResetAgain], contract §8, revision 42): the peer
-    // runs the same reset arm a held restore reset would start, so MeshManager ends that hold.
-    private val onResetAskedAgain: (nodeId: String) -> Unit = {},
     // The kind rule took a peer's post-quantum init over our own classical one (contract §8, revision 1): re-seal our
     // unacked DMs to it authored at or after [since] (our clock, the abandoned init's), which the locked peer refused.
     private val resealSince: suspend (peerId: String, since: Long) -> Unit = { _, _ -> },
@@ -481,6 +494,23 @@ class InboundPipeline(
     // which is what MeshManager and every rig want.
     private val pendingEdits: PendingEditRepository = PendingEditRepository(db),
     private val editSeen: EditSeenRepository = EditSeenRepository(db),
+    // The session set's re-seal (contract §6): every unacked DM to a set peer (revision 64: no window), sealed again with dmgw's
+    // second pass — MeshManager.resealSetDmsTo. Run once per [SessionEffect.Reseal] or [SessionEffect.ArmedReseal], beside the
+    // forced seed flush. True when the run found a DM to seal, which an armed run's flush waits on (revision 167).
+    private val resealSet: suspend (peerId: String) -> Boolean = {
+        resealUnacked(it)
+        true
+    },
+    // A sealed ✓✓ from a peer for our DM: a set re-seal run's release reads it, whether or not the row is still present (D8) —
+    // MeshManager's ResealRuns.noteTick.
+    private val onSealedTick: (peerId: String, ackId: String) -> Unit = { _, _ -> },
+    // A §6 re-seal run toward a set peer started carrying a refund (the session-set contract §11, revisions 119, 120 and 127:
+    // a heard loss, with its new session's root tag, or our own confirmed declaration, with none): the spool plane's copy
+    // count refunds the peer's frames — `ScopeSync.onResealRun`. Called only from [runSetReseal].
+    // True when the spool plane's outcome is final, so the refund may be settled; false leaves it pending for the next run.
+    private val onResealRun: suspend (peerId: String, lossSessionTag: Long?, recordedAt: Long) -> Boolean = { _, _, _ -> true },
+    // Whether a pending refund cause toward the peer is due at its floor's end (revision 207): `ScopeSync.floorEndRefundDue`.
+    private val floorEndRefundDue: suspend (peerId: String) -> Boolean = { false },
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -489,19 +519,9 @@ class InboundPipeline(
     // The lane invites taken and held per sender ([handleLaneInvite]); in memory, as the call session is.
     private val laneInbox = GroupLaneInbox()
 
-    // The threshold-one resets to peers kept only through a group (the pqxdh contract §8, revision 16): one budget for all.
-    private val groupOnlyResets = PqResetBudget(GROUP_ONLY_RESETS_PER_HOUR)
-
-    // The floor on F4's owed reset ([oweResetOnRemnant]): once per remnant init ephemeral, once per peer per 6 h, in memory.
-    private val remnantResets = PqRemnantResets()
-
-    // The signed frames refused as a downgrade: counted once each (F5), and each settled or deferred ([onDowngradeRefused]).
+    // The signed frames refused as a downgrade: counted once each (F5) and settled at once, since the core owns the lock's
+    // records (the session-set contract §3).
     private val refusedFrames = PqRefusedFrames(REFUSED_FRAME_SENDERS, REFUSED_FRAMES_PER_SENDER)
-
-    // Per sender, the latest refused frame whose reset is owed (deferred, [onDowngradeRefused]): what the pin and the tick
-    // retry without a copy. In memory, bounded (group-only senders out first), a day at most.
-    // The refused frame, or F4's remnant with its init stamp as the entry's [PqOwedResets.Entry.stamp] (oweResetOnRemnant).
-    private val owedDowngrades = PqOwedResets<RelayEnvelope>(MAX_OWED_DOWNGRADES)
 
     /**
      * A pulled blob just landed (the [BlobExchange] `onObtained` hook): attribute it to whoever advertised
@@ -530,11 +550,13 @@ class InboundPipeline(
         onLink: Boolean = false,
         // That link proved [fromNodeId] ([InboundFrame.proven]): custody then counts it as the frame's source.
         proven: Boolean = false,
+        // [HeldFrame.blocked] (revision 180): what a block hides stays hidden, whatever the list says today.
+        blockedOnArrival: Boolean = false,
     ) {
         // Strict authentication gate: a flooded frame that isn't signed by the key its senderId binds
         // to is dropped (not delivered locally). We still return normally so MeshRouter relays it
         // onward — other peers verify independently, and we don't become a propagation black hole.
-        if (!verifyInbound(env, wire, fromNodeId, kind, onLink)) return
+        if (!verifyInbound(env, wire, fromNodeId, kind, onLink, blockedOnArrival)) return
         noteVerified(wire, env, fromNodeId, kind)
         // Carry every floodable frame we see — store-and-forward, so we can re-offer it to a neighbor
         // that joins later. That includes a DM addressed to US: with sealed receipts nobody vaccine-
@@ -584,7 +606,7 @@ class InboundPipeline(
         // path). It is not healed by a re-serve: the custody capture above already ran, so our digest folds the
         // frame and no peer offers it again. A caller's cancellation is rethrown rather than logged here, and the
         // router's own deliveries never see one (ADR 2026-10.f82h).
-        runCatchingUnlessCancelled { dispatchByType(env, wire, fromNodeId, kind, onLink, proven) }
+        runCatchingUnlessCancelled { dispatchByType(env, wire, fromNodeId, kind, onLink, proven, blockedOnArrival) }
             .onFailure { Log.w(TAG, "handler error on ${env.type} ${env.id} from ${env.senderId}: ${it.message}") }
     }
 
@@ -658,6 +680,8 @@ class InboundPipeline(
         // The link that delivered it proved [fromNodeId] ([InboundFrame.proven]): read by a direct link's signal and by the
         // key exchange's post-quantum answer (only a proven asker may be answered as kept).
         proven: Boolean = false,
+        // [onDeliver]'s.
+        blockedOnArrival: Boolean = false,
     ) {
         // What the source's *plane* is read for: a delivery receipt records which plane it reached us on, so the
         // ✓✓ can say how the message got there (MessageEntity.receivedVia), and a holder's answer to a proof query
@@ -666,7 +690,13 @@ class InboundPipeline(
         val plane = planeOf(fromNodeId, kind)
         when (env.type) {
             FrameType.CHAT -> {
-                handleChat(env, plane, signed = wire.sig.isNotEmpty(), source = InboundFrame(wire, env, fromNodeId, kind, onLink))
+                handleChat(
+                    env,
+                    plane,
+                    signed = wire.sig.isNotEmpty(),
+                    source = InboundFrame(wire, env, fromNodeId, kind, onLink),
+                    blockedOnArrival = blockedOnArrival,
+                )
             }
 
             FrameType.GROUP_UPDATE -> {
@@ -686,7 +716,7 @@ class InboundPipeline(
             }
 
             FrameType.REACTION -> {
-                handleReaction(env)
+                handleReaction(env, signed = wire.sig.isNotEmpty(), blockedOnArrival = blockedOnArrival)
             }
 
             FrameType.BLOB_REQ, FrameType.BLOB_HAVE, FrameType.BLOB_HAS, FrameType.BLOB_PROGRESS, FrameType.BLOB_CANCEL -> {
@@ -798,13 +828,23 @@ class InboundPipeline(
         }
         val peerIkPub = pinnedDhKey(env.senderId) ?: return
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, me)
-        val now = System.currentTimeMillis()
-        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now)
+        val now = openClock()
+        // Unsigned (ADR 059's door): in the session set its init adds nothing (§3: only a signed frame adds).
+        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now, signed = false)
         if (peek !is RatchetEngine.OpenOutcome.Opened) return onRatchetFailure(env, peek, me, now, authenticated = false, source = null)
+        var opened: RatchetSessions.OpenedUnder? = null
         val committed =
-            db.withWriteTransaction { ratchet.commitOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now) {} }
+            db.withWriteTransaction {
+                ratchet.commitOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now, signed = false) {
+                    opened =
+                        it
+                }
+            }
         if (!committed) return
+        applySetEffects(env.senderId, opened?.set?.effects)
         onPeerFrameOpened(env.senderId, sealed.header.init?.eph, sealed.header.flags and RatchetHeader.FLAG_RESET != 0)
+        // A walkie chunk can carry an init it is the first to anchor: every new anchor replays (the relay-reroot contract §4).
+        replayOnAnchor(env, opened)
         onCallTalk(env.senderId, peek.plaintext, env.sentAt, frameBytes, hop, kind)
     }
 
@@ -961,12 +1001,19 @@ class InboundPipeline(
             Log.w(TAG, "drop pairwise group call ${env.id.take(ID_CHARS)}: $peek")
             return
         }
-        val committed = db.withWriteTransaction { ratchet.commitOpen(me, env.senderId, peerIkPub, header, enc.nonce, enc.ct, aad, now) {} }
+        var opened: RatchetSessions.OpenedUnder? = null
+        val committed =
+            db.withWriteTransaction {
+                ratchet.commitOpen(me, env.senderId, peerIkPub, header, enc.nonce, enc.ct, aad, now) { opened = it }
+            }
+        applySetEffects(env.senderId, opened?.set?.effects)
         if (!committed) {
             peek.plaintext.fill(0)
             return
         }
         onPeerFrameOpened(env.senderId, null, false)
+        // Every new anchor replays (the relay-reroot contract §4), a beacon's too.
+        replayOnAnchor(env, opened)
         val key =
             MessageContent
                 .decode(peek.plaintext)
@@ -1300,10 +1347,16 @@ class InboundPipeline(
         val peerIkPub = pinnedDhKey(env.senderId) ?: return
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, me)
         val now = clock()
-        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now)
+        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now, signed = false)
         if (peek !is RatchetEngine.OpenOutcome.Opened) return onRatchetFailure(env, peek, me, now, authenticated = false, source = null)
+        var setEffects: List<SessionEffect>? = null
         val committed =
-            db.withWriteTransaction { ratchet.commitOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now) {} }
+            db.withWriteTransaction {
+                ratchet.commitOpen(me, env.senderId, peerIkPub, sealed.header, sealed.nonce, sealed.ct, aad, now, signed = false) {
+                    setEffects = it.set?.effects
+                }
+            }
+        if (committed) applySetEffects(env.senderId, setEffects)
         if (!committed) return
         onPeerFrameOpened(env.senderId, sealed.header.init?.eph, sealed.header.flags and RatchetHeader.FLAG_RESET != 0)
         val signal = LinkSignals.decode(peek.plaintext)
@@ -1669,6 +1722,8 @@ class InboundPipeline(
         fromNodeId: String,
         kind: TransportKind,
         onLink: Boolean,
+        // [onDeliver]'s, kept on a second park (revision 180).
+        blockedOnArrival: Boolean = false,
     ): Boolean =
         runCatchingUnlessCancelled {
             // The profile cap (#234), ahead of everything that reads the payload: a profile whose `signed` is longer than
@@ -1700,7 +1755,11 @@ class InboundPipeline(
                     keyExchange.want(env.senderId)
                     // Park a deliverable frame so it's replayed once the key arrives (handleProfile), instead of
                     // being lost — the inbound complement of the outbound pendingKey/flushPendingFor retransmit.
-                    if (FrameType.isReplayable(env.type)) pendingInbound.hold(wire, env, fromNodeId, kind)
+                    if (FrameType.isReplayable(env.type)) {
+                        // [HeldFrame.blocked] (revision 180): what a block hides stays hidden.
+                        val blocked = blockedOnArrival || env.senderId in settings.blockedNodeIds.first()
+                        pendingInbound.hold(wire, env, fromNodeId, kind, blocked = blocked)
+                    }
                 }
                 // An unpinned sender's `pqkeys` asks for no key (contract §4 step 1) and is never parked, but its id is
                 // remembered: the answer to a later ask reuses it ([reopenPqKeysFor]).
@@ -1836,9 +1895,21 @@ class InboundPipeline(
      * sealed ([answersSealed]) never takes this cleartext form (#301), counted as
      * [DropReason.CLEARTEXT_ANSWER_FROM_SEALING_PEER]. Neither writes or notifies.
      */
-    private suspend fun handleReaction(env: RelayEnvelope) {
-        // Blocked sender: drop the reaction (the router still relays it onward to other peers).
-        if (env.senderId in settings.blockedNodeIds.first()) return
+    private suspend fun handleReaction(
+        env: RelayEnvelope,
+        signed: Boolean,
+        blockedOnArrival: Boolean = false,
+    ) {
+        // What a block hides stays hidden (revision 180, [BlockedFrames.recordAtGate], [heldByBlockRecord]). The router
+        // still relays the reaction onward to other peers.
+        if (blockedOnArrival || env.senderId in settings.blockedNodeIds.first()) {
+            blockedFrames.recordAtGate(env, authenticated = signed, me = identity.nodeId())
+            return
+        }
+        if (blockRecordedSighted(env)) {
+            metrics.onDropped(DropReason.BLOCK_RECORDED)
+            return
+        }
         val content = decodeCounted<ReactionContent>(env.payload) ?: return
         if (content.emoji != null && !isValidReactionEmoji(content.emoji)) {
             metrics.onDropped(DropReason.REACTION_REFUSED)
@@ -1865,8 +1936,63 @@ class InboundPipeline(
         if (reactions.apply(row)) noticeReaction(env, row)
     }
 
+    /** [BlockedFrames]' gate writer; [BlockedFrames.recordBeforeUnblock] runs on the app's own instance. */
+    private val blockedFrames = BlockedFrames(messages, groups, peers, settings, selfId = { identity.nodeId() })
+
+    /**
+     * What a block hides stays hidden (the session-set contract §4, revision 180): `blocked_frames`' check
+     * ([MessageRepository.heldByBlockRecord]), with [reconcileGroup]'s `quiet`, [ratchetOnly]'s `heldId`, [heldStep],
+     * [opensAsCtl] and [rowRefusal]; unsigned: ADR 059's door. Fails closed: an unreadable `blocked_frames` holds the
+     * frame unopened, before any ratchet step. Never reset-triggering ([DropReason.BLOCK_RECORDED]).
+     */
+    @Suppress("ReturnCount") // a ladder of gates, each early return a decided frame
+    private suspend fun heldByBlockRecord(
+        env: RelayEnvelope,
+        me: String,
+        plane: DeliveryPlane,
+        signed: Boolean,
+    ): Boolean {
+        if (env.senderId == me) return false
+        val held =
+            runCatchingUnlessCancelled { messages.heldByBlockRecord(env.senderId, env.id) }.getOrElse {
+                Log.w(TAG, "blocked_frames read failed: ${it.javaClass.simpleName}")
+                metrics.onDropped(DropReason.BLOCK_RECORDED)
+                return true
+            }
+        if (!held || !signed) return false
+        val group = env.group
+        if (group != null) {
+            if (groups.find(group.id)?.left == false) reconcileGroup(group, env.senderId, clampFuture(env.sentAt), me, quiet = true)
+        } else if (env.recipientId == me) {
+            val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
+            if (enc != null && EncEnvelope.isDmRatchetVersion(enc.v) && !heldStep(env, enc, me, plane)) return false
+        }
+        metrics.onDropped(DropReason.BLOCK_RECORDED)
+        return true
+    }
+
+    /**
+     * [heldByBlockRecord]'s step of a ratchet-form DM: true when it was taken (stepped, or the commit refused what the peek
+     * opened), false when the frame belongs on the ordinary path: a classical reset header, a control that opens as today,
+     * or a frame that does not open at all.
+     */
+    private suspend fun heldStep(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+        me: String,
+        plane: DeliveryPlane,
+    ): Boolean {
+        val reset = enc.r?.let { it.flags and RatchetHeader.FLAG_RESET != 0 } == true
+        if (reset && !ratchet.isInSet(env.senderId)) return false
+        return runCatchingUnlessCancelled { ratchetOnly(env, enc, me, plane, heldId = true, blockHeld = true) }.getOrElse {
+            Log.w(TAG, "held step failed: ${it.javaClass.simpleName}")
+            true
+        }
+    }
+
     // [plane] is carried purely for the sealed delivery receipt a v2 ctl DM may turn out to be
     // ([applySealedReceipt]) — nothing on the ordinary message path reads it.
+    @Suppress("ReturnCount") // a ladder of gates ahead of the two deliveries, [heldByBlockRecord]'s among them
     private suspend fun handleChat(
         env: RelayEnvelope,
         plane: DeliveryPlane,
@@ -1877,6 +2003,8 @@ class InboundPipeline(
         // can be parked verbatim ([PendingGroupKeys]) and replayed later. Null for the carriers that have no
         // wire frame to park (a board post); those never carry a group key.
         source: InboundFrame? = null,
+        // [HeldFrame.blocked] ([onDeliver]).
+        blockedOnArrival: Boolean = false,
     ) {
         val me = identity.nodeId()
         // Blocked sender: never persist, notify, or reconcile their group/roster state — we surface nothing
@@ -1888,14 +2016,23 @@ class InboundPipeline(
         // deliberately left un-acked: its receipt floods and is custodied (real delay-tolerance, no single-hop
         // trap), and acking one would also vaccine-purge it from mesh-wide custody — a heavier, separate
         // change. The router still relays the frame onward regardless, so a blocked user stays a working peer.
-        if (env.senderId in settings.blockedNodeIds.first()) {
+        // What a block hides stays hidden (the session-set contract §4, revision 180, [BlockedFrames.recordAtGate],
+        // which fails closed).
+        val blocked = settings.blockedNodeIds.first()
+        if (blockedOnArrival || env.senderId in blocked) {
+            blockedFrames.recordAtGate(env, authenticated = signed, me = me)
             ackBlockedRoomChat(env)
             return
         }
+        val group = env.group
+        // What a block hides stays hidden: [BlockedFrames.recordAtGate] with `owner = group.createdBy`.
+        if (group != null && group.createdBy in blocked && groups.find(group.id) == null) {
+            blockedFrames.recordAtGate(env, authenticated = signed, me = me, owner = group.createdBy)
+        }
+        if (heldByBlockRecord(env, me, plane, signed)) return
         val content = decodeCounted<ChatContent>(env.payload) ?: return
         // Group messages take the membership-gated path; they carry recipientId null, so they must be
         // handled before the DM check below (which would otherwise treat them as broadcast).
-        val group = env.group
         if (group != null) {
             if (reconcileGroup(group, env.senderId, clampFuture(env.sentAt), me)) {
                 // The source too: it names the hop the picture's first blind ask ranks next (ADR 2026-10.f7gg).
@@ -2303,7 +2440,6 @@ class InboundPipeline(
             metrics.onDropped(DropReason.LORA_DIRECT_REFUSED)
             return
         }
-        if (sender in settings.blockedNodeIds.first()) return
         val env =
             RelayEnvelope(
                 type = FrameType.CHAT,
@@ -2314,6 +2450,7 @@ class InboundPipeline(
                 payload = ByteArray(0),
             )
         val plane = DeliveryPlane.LoRa
+        if (compactTakenByBlock(env, plain, me, plane)) return
         when (plain.ctl) {
             MessageContent.CTL_RECEIPT -> {
                 db.withWriteTransaction { applyReceiptIds(env, plain, plane) }
@@ -2327,6 +2464,27 @@ class InboundPipeline(
                 deliverLoraDirectChat(env, plain, me, plane)
             }
         }
+    }
+
+    /**
+     * What a block hides stays hidden, for the one door that bypasses handleChat (revision 180,
+     * [BlockedFrames.recordAtGate], [MessageRepository.isBlockRecorded]): true when the copy was taken.
+     */
+    private suspend fun compactTakenByBlock(
+        env: RelayEnvelope,
+        plain: MessageContent,
+        me: String,
+        plane: DeliveryPlane,
+    ): Boolean {
+        val shows = plain.ctl == null || plain.ctl == MessageContent.CTL_REACTION
+        if (env.senderId in settings.blockedNodeIds.first()) {
+            if (shows) blockedFrames.recordAtGate(env, authenticated = true, me)
+            return true
+        }
+        if (!shows || !blockRecordedSighted(env)) return false
+        if (plain.ctl == null) db.withWriteTransaction { applyInlineAcks(env, plain, plane) }
+        metrics.onDropped(DropReason.BLOCK_RECORDED)
+        return true
     }
 
     /**
@@ -2392,7 +2550,7 @@ class InboundPipeline(
                     // Asked again inside the write: a signed copy may have committed since the gate. The same rule
                     // decides; another sender's row or mark takes neither a row nor a mark from this copy.
                     val inside = messages.senderOf(env.id) ?: loraSeen.find(env.id)?.peerId
-                    val ours = inside == null || inside == env.senderId
+                    val ours = (inside == null || inside == env.senderId) && !messages.isBlockRecorded(env.senderId, env.id)
                     if (ours && loraSeen.recordIfAbsent(env.id, env.senderId, clock(), ratchetDone = false)) {
                         // An edit that landed before this original folds in now, with its verdict (ADR 2026-12.awwd).
                         if (messages.saveIfAbsent(row)) foldHeldEdit(row)
@@ -2587,6 +2745,7 @@ class InboundPipeline(
                 Log.w(TAG, "drop encrypted chat ${env.id}: ${it.message}")
                 null
             } ?: return
+        enterOnOpenedV1Dm(env, enc, me, signed)
         // An edit (ADR 2026-12.awwd): no ratchet step to commit with, so its write is one transaction of its own.
         val seq = plain.ed
         if (plain.ctl == null && seq != null) {
@@ -2652,15 +2811,699 @@ class InboundPipeline(
             // An edit writes no row, so `edit_seen` stands in for one (ADR 2026-12.awwd): an edit this sender's frame under
             // this id already applied or held is delivered, and re-acked as a held row is; another sender's frame under an
             // honest edit's id takes the held-by-another step and writes nothing.
-            val editHolder = editSeenHolder(env.id, env.senderId) ?: return false
+            val editHolder = editSeenHolder(env.id, env.senderId) ?: return deletedCopy(env, enc, me)
             if (editHolder != env.senderId) return heldByOtherSender(env, enc, me, plane)
         }
         // No mark: a v1 copy, or a row from before the marks. Its receipt's own first seal may have minted our init (a
-        // v1 first contact), and a re-seal past the floor rides that init rather than wait on an answer (NB1).
-        acknowledge(env, me, plane, reDelivery = true, rideOwnFirstContact = true)
+        // v1 first contact), and a re-seal past the floor rides that init rather than wait on an answer (NB1). A set
+        // peer's copy is answered only when it is a fresh seal ([answerIfSealedAgain], revision 66).
+        if (!answerIfSealedAgain(env, enc, me)) acknowledge(env, me, plane, reDelivery = true, rideOwnFirstContact = true)
         // The DM is held: a reopen guard on its id has nothing left to wait for (#347).
         settleOpened(env)
         return true
+    }
+
+    /**
+     * A copy of a DM the user deleted (the session-set contract §4, revisions 68, 80 and 85): true when it was taken here. Only a
+     * set peer's DM to us whose (sender, id) the deleted record holds ([MessageRepository.isDeleted]); it files nothing and
+     * draws its ✓✓ as a held DM's copy does ([answerIfSealedAgain]: a fresh seal is stepped and answered, an exact copy
+     * goes to the answered record). Anything else, a classical peer's copy included, goes on to the decrypt path as before.
+     */
+    private suspend fun deletedCopy(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+        me: String,
+    ): Boolean {
+        if (!isPeerDmToUs(env, me) || !messages.isDeleted(env.senderId, env.id)) return false
+        if (!ratchet.isInSet(env.senderId)) return false
+        Log.d(TAG, "copy of deleted DM ${env.id.take(ID_CHARS)} from ${env.senderId}: filing nothing")
+        val _ = answerIfSealedAgain(env, enc, me)
+        settleOpened(env)
+        return true
+    }
+
+    /**
+     * Answering a copy of a held DM (the session-set contract §4, revisions 66, 68 and 69), at the router's dedup: a copy of
+     * an id already seen, handed here off the router's path (`MeshManager` queues it, bounded). The cheap reads first — a
+     * DM to us, from a peer in the set, under an id whose row that same peer holds — then the memo ([settledCopies]): a
+     * copy already judged is never checked again, and one already judged spent goes straight to the answered record
+     * ([answerExactCopy]). Else the signature against that sender ([signedBySender]), then the ratchet's own test
+     * ([answerIfSealedAgain]). Never throws.
+     */
+    internal suspend fun checkSeenCopy(
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+    ) {
+        runCatchingUnlessCancelled {
+            val me = identity.nodeId()
+            val dmToUs = isPeerDmToUs(env, me)
+            val candidate = dmToUs && ratchet.isInSet(env.senderId) && heldOrDeleted(env.senderId, env.id)
+            if (!candidate) {
+                if (dmToUs) noteSealedAgain(env, CopyPath.SEEN_COPY, "NOT_CANDIDATE", readSessions = false)
+                return
+            }
+            val key = settledKey(env, wire)
+            when (val settled = synchronized(settledCopies) { settledCopies[key] }) {
+                CopyOutcome.FORGED, CopyOutcome.GONE -> {
+                    noteSealedAgain(env, CopyPath.SEEN_COPY, "SETTLED_$settled")
+                    return
+                }
+
+                CopyOutcome.SPENT -> {
+                    noteSealedAgain(env, CopyPath.SEEN_COPY, "SETTLED_SPENT")
+                    if (heldOrDeleted(env.senderId, env.id)) answerExactCopy(env)
+                    return
+                }
+
+                null -> {}
+            }
+            copyVerifies++
+            if (!signedBySender(wire, env)) {
+                noteSealedAgain(env, CopyPath.SEEN_COPY, "FORGED")
+                return settle(key, CopyOutcome.FORGED)
+            }
+            WireCodec
+                .decodeChecked<ChatContent>(
+                    env.payload,
+                )?.enc
+                ?.let { answerIfSealedAgain(env, it, me, CopyPath.SEEN_COPY) { outcome -> settle(key, outcome) } }
+        }.onFailure { Log.w(TAG, "sealed-again check of ${env.id.take(ID_CHARS)} failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Whether [checkSeenCopy] would test [env]: a DM to us from a peer in the set, under an id whose row that same peer holds
+     * or the user deleted (the session-set contract §4). The spool's read for a copy the seen-copy queue refused: only such a
+     * copy is held back to be pulled again, and any other is accounted as before. Never throws; a read that fails says no.
+     */
+    internal suspend fun sealedAgainCandidate(env: RelayEnvelope): Boolean =
+        runCatchingUnlessCancelled {
+            isPeerDmToUs(env, identity.nodeId()) && ratchet.isInSet(env.senderId) && heldOrDeleted(env.senderId, env.id)
+        }.getOrDefault(false)
+
+    /**
+     * [checkSeenCopy]'s memo key: the id and SHA-256 over the signature and the signed bytes together. Never a 32-bit hash
+     * (solvable: a garbage signature matching the real one's would settle the honest copy unseen, revision 66's review),
+     * and never the signature alone: a forger copying the real signature over altered bytes would be FORGED under the
+     * honest copy's key (security review, step 3a).
+     */
+    private fun settledKey(
+        env: RelayEnvelope,
+        wire: WireEnvelope,
+    ): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update(wire.sig)
+        digest.update(wire.signed)
+        return env.id + ":" +
+            java.util.Base64
+                .getEncoder()
+                .encodeToString(digest.digest())
+    }
+
+    /**
+     * What [checkSeenCopy] learnt of a copy, kept by id and whole signature: [FORGED], a signature that failed against
+     * its sender; [GONE], keys the ratchet no longer holds (EPOCH_GONE); [SPENT], a seal whose key is used (a DUPLICATE,
+     * or a fresh seal just opened). The same signed bytes are the same seal, so none needs its check again; a [SPENT]
+     * copy still asks the answered record ([answerExactCopy], revision 69).
+     */
+    private enum class CopyOutcome { FORGED, GONE, SPENT }
+
+    /** Remembers [outcome] for [key], oldest out past [SETTLED_COPIES_MAX]: an evicted copy costs one check again. */
+    private fun settle(
+        key: String,
+        outcome: CopyOutcome,
+    ) {
+        synchronized(settledCopies) {
+            settledCopies[key] = outcome
+            if (settledCopies.size > SETTLED_COPIES_MAX) settledCopies.remove(settledCopies.keys.first())
+        }
+    }
+
+    /** Whether [env] is a DM-form chat a peer sent to us ([me]), not a group frame and not our own. */
+    private fun isPeerDmToUs(
+        env: RelayEnvelope,
+        me: String,
+    ): Boolean = env.type == FrameType.CHAT && env.group == null && env.recipientId == me && env.senderId != me
+
+    // [checkSeenCopy]'s memo, by id and whole signature, oldest out ([settle]).
+    private val settledCopies = LinkedHashMap<String, CopyOutcome>()
+
+    /** How many signatures [checkSeenCopy] verified: the tests' read of its cost. */
+    @VisibleForTesting
+    internal var copyVerifies = 0
+
+    /** When each re-answer frame went, by peer, on this phone's clock, the last [RE_ANSWER_TIMES_KEPT]: the lab's read of the pace. */
+    @VisibleForTesting
+    internal val reAnswerTimes = java.util.concurrent.CopyOnWriteArrayList<Pair<String, Long>>()
+
+    /** How many re-answer frames went ([sendReAnswers]): the lab's read that none goes after a delete. */
+    @Volatile
+    @VisibleForTesting
+    internal var reAnswerFrames = 0
+
+    /** How many exact copies drew a ✓✓ again ([answerExactCopy]): the lab's read of which outcome answered. */
+    @Volatile
+    @VisibleForTesting
+    internal var exactAnswers = 0
+
+    /** How many frames took [heldByOtherSender]'s held-id step: the tests' read of which path a frame took. */
+    @VisibleForTesting
+    internal var heldIdSteps = 0
+
+    /** The id of the last copy answered as a fresh seal: the lab's read of which outcome drew a ✓✓. */
+    @Volatile
+    @VisibleForTesting
+    internal var lastFreshAnswerId: String? = null
+
+    /** Why the last exact copy counted ([exactAnswers]): its id, the branch [answeredInEra] took, the ledger's entry. A lab aid. */
+    @VisibleForTesting
+    @Volatile
+    internal var lastExactAnswer: String? = null
+
+    /**
+     * The most recent counted exact copies, each its id, the branch [answeredInEra] took and the era it was answered in,
+     * oldest first. A lab aid.
+     */
+    @VisibleForTesting
+    internal val exactAnswerCauses: MutableList<Triple<String, DmReSealCause?, Long>> =
+        java.util.Collections.synchronizedList(ArrayList())
+
+    /**
+     * Each exact copy [answerExactCopy] took up, newest last: its id, the era it read, when (our clock), and whether it took
+     * the DM's claim. A lab aid, capped as [exactAnswerCauses] is.
+     */
+    @VisibleForTesting
+    internal val exactCopyReads: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+
+    /** The root tag each DM's committed open ran under, by frame id, newest last. A lab aid, capped as [exactAnswerCauses] is. */
+    @VisibleForTesting
+    internal val openedUnderTags: MutableMap<String, Long> = java.util.Collections.synchronizedMap(LinkedHashMap())
+
+    /** How a copy of a held DM reached the sealed-again test: [sealedAgainNotes]' path. */
+    internal enum class CopyPath { ADMITTED, SEEN_COPY }
+
+    /**
+     * One copy of a held DM that reached the sealed-again test (the session-set contract §4, revisions 66 and 68), in ids and
+     * enum names only: the frame id; the [path] it came by; the [outcome] (a [SealedAgain] name, or the gate that stopped
+     * it before the step: `NOT_CANDIDATE`, `SETTLED_<memo>`, `FORGED`, `NOT_RATCHET`, `NOT_HELD`); the peek's failure, or
+     * `OPENED`, when the ratchet was asked; whether the header carried an init; and the set sessions held toward the
+     * sender then, each `id:STATE` (empty for a sender not known to be in the set, `READ_FAILED` when the read threw). No
+     * key, root, ephemeral or content. A lab aid: recorded only while [recordSealedAgain] is set, never read to decide
+     * anything, and never in `metricsJson`.
+     */
+    @VisibleForTesting
+    internal data class SealedAgainNote(
+        val frameId: String,
+        val path: CopyPath,
+        val outcome: String,
+        val peek: String?,
+        val carriesInit: Boolean,
+        val sessions: List<String>,
+    )
+
+    /**
+     * Whether [sealedAgainNotes] records anything: off in every build, set by a lab scenario that reads the notes. Off, a
+     * note costs nothing: no session read under the ratchet lock on the seen-copy path [settledCopies] keeps free.
+     */
+    @Volatile
+    @VisibleForTesting
+    internal var recordSealedAgain = false
+
+    /** The most recent [SealedAgainNote]s, oldest first. A lab aid, capped as [exactAnswerCauses] is. */
+    @VisibleForTesting
+    internal val sealedAgainNotes: MutableList<SealedAgainNote> = java.util.Collections.synchronizedList(ArrayList())
+
+    /** Which of [answerIfSealedAgain]'s gates stops a copy before the step, by its note's name, or null when none does. */
+    private suspend fun sealedAgainGate(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+    ): String? =
+        when {
+            !EncEnvelope.isDmRatchetVersion(enc.v) -> "NOT_RATCHET"
+            !heldOrDeleted(env.senderId, env.id) -> "NOT_HELD"
+            else -> null
+        }
+
+    /** A peek's outcome as a [SealedAgainNote] names it: the failure, `OPENED`, or null when the ratchet wasn't asked. */
+    private fun peekName(peek: RatchetEngine.OpenOutcome?): String? =
+        when (peek) {
+            null -> null
+            is RatchetEngine.OpenOutcome.Failed -> peek.name
+            else -> "OPENED"
+        }
+
+    /**
+     * Records one [SealedAgainNote] while [recordSealedAgain] is set, and does nothing else. The sessions are read only for a
+     * sender known to be in the set ([readSessions]); a read that throws records `READ_FAILED`.
+     */
+    private suspend fun noteSealedAgain(
+        env: RelayEnvelope,
+        path: CopyPath,
+        outcome: String,
+        peek: String? = null,
+        carriesInit: Boolean = false,
+        readSessions: Boolean = true,
+    ) {
+        if (!recordSealedAgain) return
+        val sessions =
+            if (readSessions) {
+                runCatchingUnlessCancelled { ratchet.setSessionsOf(env.senderId) }.getOrDefault(listOf(READ_FAILED))
+            } else {
+                emptyList()
+            }
+        synchronized(sealedAgainNotes) {
+            sealedAgainNotes += SealedAgainNote(env.id, path, outcome, peek, carriesInit, sessions)
+            while (sealedAgainNotes.size > EXACT_ANSWER_NOTES) sealedAgainNotes.removeAt(0)
+        }
+    }
+
+    /** Notes one of [answerExactCopy]'s reads for [exactCopyReads]. */
+    private fun noteExactCopyRead(note: String) =
+        synchronized(exactCopyReads) {
+            exactCopyReads += note
+            while (exactCopyReads.size > EXACT_ANSWER_NOTES) exactCopyReads.removeAt(0)
+        }
+
+    /** The most recent ✓✓ holds, each the DM's id and why it was held ("contested" or "declined"), oldest first. A lab aid. */
+    @VisibleForTesting
+    internal val heldTickReasons: MutableList<Pair<String, String>> = java.util.Collections.synchronizedList(ArrayList())
+
+    /**
+     * [env]'s first-delivery ✓✓ toward a set peer that didn't seal (revision 174, [ReceiptRoute.HOLD_WITHHELD]): no answer,
+     * so it may carry an init. Consent withheld its start (revision 169), or this phone wasn't ready, so it is held for the
+     * peer's entry into the keep set ([holdWithheldTick]), sealed then with an init allowed.
+     */
+    private suspend fun holdUnsealedInSet(env: RelayEnvelope) {
+        holdWithheldTick(env.senderId, env.id)
+        metrics.onReceiptHeld()
+        noteHeldTick(env.id, "withheld")
+    }
+
+    /** [env]'s ✓✓ declined: held for the re-ack, counted, and noted. */
+    private fun holdDeclinedTickCounted(env: RelayEnvelope) {
+        holdDeclinedTick(env.senderId, env.id)
+        metrics.onReceiptHeld()
+        noteHeldTick(env.id, "declined")
+    }
+
+    /** Notes a ✓✓ hold for [heldTickReasons], capped as [exactAnswerCauses] is. */
+    private fun noteHeldTick(
+        id: String,
+        reason: String,
+    ) = synchronized(heldTickReasons) {
+        heldTickReasons += id to reason
+        while (heldTickReasons.size > EXACT_ANSWER_NOTES) heldTickReasons.removeAt(0)
+    }
+
+    /** How many copies reached the ratchet test ([stepSealedAgain]): the tests' read that a forged copy never does. */
+    @VisibleForTesting
+    internal var sealedAgainSteps = 0
+
+    /**
+     * Answering a copy of a held DM (the session-set contract §4, revisions 66, 68 and 69) for a set peer, at whichever
+     * layer saw it. A fresh seal ([stepSealedAgain]) draws its ✓✓ again; an exact copy (DUPLICATE at the ratchet) draws it
+     * at most once per id per this phone's send session ([answerExactCopy]); a copy under keys gone draws nothing. Every
+     * ✓✓ goes through [reAnswers]: one frame per peer per minute, the minute's later ids owed to one frame at its end, no
+     * age limit. [onSettled] hears what the ratchet said of the copy, for [checkSeenCopy]'s memo. True when the peer is in
+     * the set, so the caller's FSR §7 re-ack doesn't run too.
+     */
+    private suspend fun answerIfSealedAgain(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+        me: String,
+        // How the copy got here, for [sealedAgainNotes] alone: past the router, or off its dedup ([checkSeenCopy]).
+        path: CopyPath = CopyPath.ADMITTED,
+        onSettled: (CopyOutcome) -> Unit = {},
+    ): Boolean {
+        // §4's binding (revision 68): a DM to us, never a group frame, whose callers' ordinary re-ack stays theirs. The group
+        // half is belt-and-braces: a group frame names no recipient, so `recipientId != me` already takes it.
+        if (env.group != null || env.recipientId != me) return false
+        if (!ratchet.isInSet(env.senderId)) return false
+        // A blocked peer receives nothing held (revisions 68 and 177).
+        val blocked = env.senderId in settings.blockedNodeIds.first()
+        val carriesInit = enc.r?.init != null
+        // Not a ratchet DM, or the held row isn't this sender's, in our one-to-one thread with them, and the user didn't
+        // delete that DM (revision 68): it draws nothing here.
+        sealedAgainGate(env, enc)?.let { gate ->
+            noteSealedAgain(env, path, gate, carriesInit = carriesInit)
+            return true
+        }
+        var peeked: RatchetEngine.OpenOutcome? = null
+        val stepped = stepSealedAgain(env, enc, me, owes = !blocked) { peeked = it }
+        when (stepped) {
+            // A fresh seal's key is now used: the same bytes are DUPLICATE from here on, so it is spent too.
+            SealedAgain.FRESH -> {
+                lastFreshAnswerId = env.id
+                onSettled(CopyOutcome.SPENT)
+                // A later copy that files nothing: carriers now age the message by its stamp (revision 81).
+                messages.raiseFrameSentAt(env.id, env.senderId, clampFuture(env.sentAt))
+                if (!blocked) {
+                    answerEraOf(env.senderId)?.let { answered.record(env.senderId, env.id, it.toString(), clock()) }
+                    val at = clock()
+                    reAnswers.owe(env.senderId, env.id, at)?.let { sendReAnswers(env.senderId, it, at) }
+                }
+            }
+
+            SealedAgain.DUPLICATE -> {
+                onSettled(CopyOutcome.SPENT)
+                if (!blocked) answerExactCopy(env)
+            }
+
+            SealedAgain.GONE -> {
+                onSettled(CopyOutcome.GONE)
+            }
+
+            SealedAgain.NOT_STEPPED -> {}
+        }
+        // After the step's answer, so nothing of the aid's sits between the commit and the record and the owed ✓✓.
+        noteSealedAgain(env, path, stepped.name, peekName(peeked), carriesInit)
+        return true
+    }
+
+    /**
+     * Revisions 69 and 72 §4: an exact copy of a held DM draws its ✓✓ again at most once per id per this phone's send
+     * session — the session our ✓✓ to the peer is sealed under now ([RatchetSessions.answerSessionOf], §5's first live
+     * session), 8hn6's per-era bound — and only once our own ✓✓ for it is no longer live: 8hn6's test ([answeredInEra])
+     * holds it while a receipt sealed in this era is still in our custody inside its floor, so the flood's immediate
+     * duplicate (two radios, two neighbours) spends and draws nothing. No live session to answer under (a standing whose
+     * declared session isn't live yet), the peer's record full ([AnsweredCopies] refuses that peer), or the id answered
+     * in this session: nothing, and nothing recorded. Owed through [reAnswers] like a fresh seal's, persisted while owed.
+     */
+    private suspend fun answerExactCopy(env: RelayEnvelope) {
+        ratchet.answerSessionOf(env.senderId) ?: return
+        // Revision 79: the current send session for answers is the one our last ✓✓ to the peer went under, until the next
+        // goes under another; a first-delivery ✓✓ during our own upgrade rides our pending v4 session, never `firstLive`.
+        // 8hn6's read under the DM's claim, as its KDoc requires: a set peer's first delivery holds the claim from before its
+        // row commits until its ✓✓'s ledger record lands ([deliverChat]), and a read there would see no entry and answer a
+        // second time. Skipped then: that seal is this copy's answer. The era is read under the claim too, after that
+        // record, so it can't be a session the first delivery's ✓✓ has since moved off.
+        if (!dmReAcks.claim(env.senderId, env.id)) {
+            noteExactCopyRead("${env.id}: claim not taken, no era read")
+            return
+        }
+        var era: Long? = null
+        var cause: DmReSealCause? = null
+        val owed =
+            try {
+                val read = answerEraOf(env.senderId)
+                era = read
+                noteExactCopyRead("${env.id}: era $read read at ${clock()}, claim taken")
+                read != null &&
+                    !answeredInEra(env.senderId, env.id, era = { read }) { cause = it } &&
+                    answered.record(env.senderId, env.id, read.toString(), clock())
+            } finally {
+                releaseDmAcks(env.senderId, listOf(env.id))
+            }
+        if (!owed) return
+        val answeredEra = checkNotNull(era)
+        exactAnswers++
+        val entry = dmReAcks.entry(env.senderId, env.id)
+        lastExactAnswer =
+            "${env.id}: $cause, era $answeredEra, ledger ${entry?.let { "root ${it.rootTag} sealed ${it.sealedAt} step ${it.step}" }}, " +
+            "now ${clock()}"
+        synchronized(exactAnswerCauses) {
+            exactAnswerCauses += Triple(env.id, cause, answeredEra)
+            while (exactAnswerCauses.size > EXACT_ANSWER_NOTES) exactAnswerCauses.removeAt(0)
+        }
+        val at = clock()
+        val batch = reAnswers.owe(env.senderId, env.id, at)
+        if (batch != null) {
+            sendReAnswers(env.senderId, batch, at)
+        } else {
+            ratchet.storeReAnswersOwed(env.senderId) { owedOnDisk(env.senderId) }
+        }
+    }
+
+    // The ids answered per peer under its send session (revisions 69 and 72), in memory as 8hn6's ledger is. A var only for
+    // a scenario's smaller cap ([capAnsweredCopies]).
+    private var answered = AnsweredCopies(ANSWERED_COPIES_PER_PEER)
+
+    /** A scenario's cap on the answered record, below the production one: so it can send more DMs than it holds. */
+    @VisibleForTesting
+    internal fun capAnsweredCopies(perPeer: Int) {
+        answered = AnsweredCopies(perPeer)
+    }
+
+    init {
+        // Revision 72: a delete tells the pacer and the record which owed ids went with their messages.
+        messages.owedReAnswersDropped = ::forgetReAnswers
+    }
+
+    /**
+     * §4's binding of a re-answer to its held DM (revision 68): the row under [id] was written by [peerId] (the same id
+     * string, so the same bytes) and sits in this phone's one-to-one thread with that sender, whose conversation id is the
+     * sender's id. A row with the id in a group's or a room's thread is not this DM.
+     */
+    private suspend fun holdsDmId(
+        peerId: String,
+        id: String,
+    ): Boolean = messages.find(id)?.let { it.senderId == peerId && it.conversationId == peerId } == true
+
+    /**
+     * [holdsDmId], or the user deleted [peerId]'s DM [id] (the deleted record, revision 68), or [peerId]'s edit under [id]
+     * was applied or held here (`edit_seen`, ADR 2026-12.awwd): a copy of any draws its ✓✓, and a deleted one files nothing
+     * ([deletedCopy]). An edit writes no row, so without its mark a set peer's re-delivered edit stopped at NOT_HELD and
+     * drew no ✓✓; its author, whose first ✓✓ was lost, then re-sealed it every pass. Matched on sender and id, never the id
+     * alone (revision 80). Every caller asks of a DM to us.
+     */
+    private suspend fun heldOrDeleted(
+        peerId: String,
+        id: String,
+    ): Boolean = holdsDmId(peerId, id) || messages.isDeleted(peerId, id) || editSeen.seen(id, peerId)
+
+    /**
+     * Revision 72: an owed or answered id follows its message, and a peer's go with the peer. [MessageRepository]'s
+     * deletes tell this ([forgetReAnswers]); a peer in `blockedNodeIds`, deleted or out of the set is dropped at the 60
+     * s pass ([dropGoneReAnswerPeers]), and a batch keeps only rows still held before it is sealed ([sendReAnswers]).
+     */
+    internal fun forgetReAnswers(
+        peerId: String,
+        ids: Collection<String>?,
+    ) {
+        if (ids == null) {
+            reAnswers.forgetPeer(peerId)
+            answered.forgetPeer(peerId)
+            synchronized(flushingReAnswers) { flushingReAnswers.remove(peerId) }
+        } else {
+            reAnswers.forget(peerId, ids)
+            answered.forget(peerId, ids)
+            dropFlushing(peerId, ids)
+        }
+    }
+
+    /**
+     * The held flush (`MeshManager.flushHeldTicks`) is about to seal [ids] for [peerId]: those the pacer owes leave it now,
+     * keeping the answered record, so its minute doesn't send them a second time. Memory only: they stay owed on disk
+     * ([flushingReAnswers]) until their chunk seals ([sealedOwedReAnswers]) or goes back ([unsettledOwedReAnswers]), so a
+     * kill before the ✓✓ is sent still leaves them owed (revision 68 §4).
+     */
+    internal fun forgetOwedReAnswers(
+        peerId: String,
+        ids: Collection<String>,
+    ) {
+        val owed = reAnswers.owedTo(peerId).intersect(ids.toSet())
+        if (owed.isEmpty()) return
+        // In flight first, then out of the pacer: a concurrent [owedOnDisk] sees each id in one set or the other.
+        synchronized(flushingReAnswers) { flushingReAnswers.getOrPut(peerId) { LinkedHashSet() } += owed }
+        reAnswers.forget(peerId, owed)
+    }
+
+    /** [ids] the held flush took from the pacer were sealed (or another path answered them): off the disk too. */
+    internal suspend fun sealedOwedReAnswers(
+        peerId: String,
+        ids: Collection<String>,
+    ) {
+        if (!dropFlushing(peerId, ids)) return
+        ratchet.storeReAnswersOwed(peerId) { owedOnDisk(peerId) }
+    }
+
+    /** [ids] the held flush took from the pacer were not sealed (it threw, or the tick was declined): owed again. */
+    internal suspend fun unsettledOwedReAnswers(
+        peerId: String,
+        ids: Collection<String>,
+    ) {
+        val back = synchronized(flushingReAnswers) { flushingReAnswers[peerId]?.intersect(ids.toSet()).orEmpty() }
+        if (back.isEmpty()) return
+        reAnswers.giveBack(peerId, back.toList())
+        dropFlushing(peerId, back)
+        ratchet.storeReAnswersOwed(peerId) { owedOnDisk(peerId) }
+    }
+
+    private fun dropFlushing(
+        peerId: String,
+        ids: Collection<String>,
+    ): Boolean =
+        synchronized(flushingReAnswers) {
+            val held = flushingReAnswers[peerId] ?: return@synchronized false
+            val dropped = held.removeAll(ids.toSet())
+            if (held.isEmpty()) flushingReAnswers.remove(peerId)
+            dropped
+        }
+
+    /**
+     * What [peerId] is owed on disk: the pacer's ids and those a held flush took from it and hasn't sealed yet. Every
+     * writer persists this, read under the facade's lock ([RatchetSessions.storeReAnswersOwed]).
+     */
+    private fun owedOnDisk(peerId: String): List<String> =
+        (reAnswers.owedTo(peerId) + synchronized(flushingReAnswers) { flushingReAnswers[peerId].orEmpty().toSet() }).toList()
+
+    // Ids [forgetOwedReAnswers] took from the pacer for a held flush whose chunk hasn't sealed yet, by peer.
+    private val flushingReAnswers = HashMap<String, LinkedHashSet<String>>()
+
+    /** Owes [id] to [peerId] at [now] as a sealed-again answer would (the tests' seam): the batch the minute allows, else null. */
+    @VisibleForTesting
+    internal fun oweReAnswerForTest(
+        peerId: String,
+        id: String,
+        now: Long,
+    ): List<String>? = reAnswers.owe(peerId, id, now)
+
+    /** Whether [peerId]'s answered record holds [id] under [session] (the tests' read). */
+    @VisibleForTesting
+    internal fun answeredRecordHolds(
+        peerId: String,
+        id: String,
+        session: String,
+    ): Boolean = answered.holds(peerId, id, session)
+
+    /**
+     * Drops [lastAnswerTag]'s entry for every peer no longer in the set, in `blockedNodeIds` or forgotten (a request
+     * that expired, a
+     * removal, a sign-out's wipe): read only for set peers, it must not outlive membership (the security review). The 60 s
+     * pass's, so an entry outlives its peer's set record by a minute at most.
+     */
+    private suspend fun dropGoneAnswerTags() {
+        val blocked = settings.blockedNodeIds.first()
+        for (peerId in lastAnswerTag.keys.toList()) {
+            if (peerId in blocked || peers.find(peerId) == null || !ratchet.isInSet(peerId)) lastAnswerTag.remove(peerId)
+        }
+    }
+
+    private suspend fun dropGoneReAnswerPeers() {
+        val blocked = settings.blockedNodeIds.first()
+        for (peerId in reAnswers.peers()) {
+            if (peerId in blocked || peers.find(peerId) == null || !ratchet.isInSet(peerId)) dropReAnswersOf(peerId)
+        }
+    }
+
+    /**
+     * [BlockListWatch]'s hook beside [onBlocked], apart since it takes the facade's lock (the session-set contract §4,
+     * revision 68).
+     * A blocked peer receives nothing held.
+     */
+    internal suspend fun dropReAnswersAtBlock(nodeId: String) {
+        if (nodeId !in settings.blockedNodeIds.first()) return
+        dropReAnswersOf(nodeId)
+    }
+
+    /** Drops everything owed to [peerId] as re-answers, in memory and on disk. */
+    private suspend fun dropReAnswersOf(peerId: String) {
+        forgetReAnswers(peerId, null)
+        synchronized(flushingReAnswers) { flushingReAnswers.remove(peerId) }
+        ratchet.storeReAnswersOwed(peerId) { emptyList() }
+    }
+
+    /** [stepSealedAgain]'s outcome: a fresh seal; an exact copy (DUPLICATE); keys gone (EPOCH_GONE); none of these. */
+    private enum class SealedAgain { FRESH, DUPLICATE, GONE, NOT_STEPPED }
+
+    /**
+     * Sends a sealed-again ✓✓ batch [reAnswers] handed out; one that throws goes back to it, owed, first in line (revision
+     * 66: owed, never dropped), and the throw goes on to the caller.
+     */
+    private suspend fun sendReAnswers(
+        peerId: String,
+        batch: List<String>,
+        // The minute the pacer stamped for this batch: what the lab's pace oracle reads.
+        stampedAt: Long,
+    ) {
+        // Revision 72: an owed id follows its message; one whose row is gone is dropped here, never sealed, unless the user
+        // deleted it (revision 68: its copy still draws its ✓✓).
+        // Read before the seal's own try: a read that throws gives the whole batch back, owed (§4), as a failed seal does.
+        var read = false
+        // A blocked peer receives nothing held (revision 68).
+        val (blocked, ids) =
+            try {
+                val blocked = peerId in settings.blockedNodeIds.first()
+                (blocked to if (blocked) emptyList() else batch.filter { heldOrDeleted(peerId, it) }).also { read = true }
+            } finally {
+                if (!read) reAnswers.giveBack(peerId, batch)
+            }
+        if (blocked) return dropReAnswersOf(peerId)
+        if (ids.size < batch.size) answered.forget(peerId, batch - ids.toSet())
+        var sent = ids.isEmpty()
+        try {
+            // A blocked peer receives nothing held.
+            if (!sent && peerId in settings.blockedNodeIds.first()) {
+                sent = true
+                return dropReAnswersOf(peerId)
+            }
+            if (!sent) {
+                answerAgain(peerId, ids)
+                reAnswerFrames++
+                reAnswerTimes += peerId to stampedAt
+                if (reAnswerTimes.size > RE_ANSWER_TIMES_KEPT) reAnswerTimes.removeAt(0)
+            }
+            sent = true
+        } finally {
+            if (!sent) reAnswers.giveBack(peerId, ids)
+        }
+        // Sent: what stays owed is rewritten without them (revision 68 §4).
+        ratchet.storeReAnswersOwed(peerId) { owedOnDisk(peerId) }
+    }
+
+    // One sealed-again ✓✓ frame per peer per minute, at most [RE_ANSWER_MAX_IDS] ids ([answerIfSealedAgain]).
+    private val reAnswers = ReAnswerPacer(RE_ANSWER_MS, RE_ANSWER_MAX_IDS)
+
+    /** The ids [peerId] is owed a sealed-again ✓✓ for, not yet sent: the tests' read. */
+    @VisibleForTesting
+    internal fun reAnswersOwedTo(peerId: String): Set<String> = reAnswers.owedTo(peerId)
+
+    /**
+     * [answerIfSealedAgain]'s test: the ratchet step of a copy of a DM whose row this phone already holds, committed when it
+     * opens — the same peek and committed re-open [ratchetOnly] runs, writing no row. [SealedAgain.FRESH] only when it
+     * opened by a key not consumed before (a fresh seal); [SealedAgain.DUPLICATE] for an exact copy; [SealedAgain.GONE] for
+     * EPOCH_GONE (the keys it names are gone for good): neither can open fresh later. Any other failure is counted as any signed
+     * unopened frame of a set peer is ([countSetMiss], revision 43) and not settled: a late init may still open it. A ctl
+     * under a DM's id isn't stepped.
+     */
+    @Suppress("ReturnCount") // the gate ladder ratchetOnly runs
+    private suspend fun stepSealedAgain(
+        env: RelayEnvelope,
+        enc: EncEnvelope,
+        me: String,
+        // Whether this owes the copy's ✓✓.
+        // A blocked peer receives nothing held (revision 177).
+        owes: Boolean = true,
+        // Hears the peek's outcome, for [sealedAgainNotes] alone.
+        onPeek: (RatchetEngine.OpenOutcome) -> Unit = {},
+    ): SealedAgain {
+        sealedAgainSteps++
+        val wireHeader = enc.r ?: return SealedAgain.NOT_STEPPED
+        val peerIkPub = pinnedDhKey(env.senderId) ?: return SealedAgain.NOT_STEPPED
+        if (!dmShapeValid(enc)) return SealedAgain.NOT_STEPPED
+        val nonce = carriedNonce(enc)
+        val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
+        val now = openClock()
+        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt)
+        onPeek(peek)
+        if (peek == RatchetEngine.OpenOutcome.Failed.DUPLICATE) return SealedAgain.DUPLICATE
+        if (peek !is RatchetEngine.OpenOutcome.Opened) {
+            countSetMiss(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now)
+            return if (peek == RatchetEngine.OpenOutcome.Failed.EPOCH_GONE) SealedAgain.GONE else SealedAgain.NOT_STEPPED
+        }
+        if (decodePlaintext(enc, peek.plaintext)?.ctl != null) return SealedAgain.NOT_STEPPED
+        var opened: RatchetSessions.OpenedUnder? = null
+        val committed =
+            db.withWriteTransaction {
+                ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt) { opened = it }.also {
+                    // Owed from this commit on, in it (revision 68 §4): a kill before the ✓✓ is sent leaves it owed on disk.
+                    if (it && owes) ratchet.storeReAnswersOwed(env.senderId) { (owedOnDisk(env.senderId) + env.id).distinct() }
+                }
+            }
+        if (!committed) return SealedAgain.NOT_STEPPED
+        applySetEffects(env.senderId, opened?.set?.effects)
+        onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
+        replayOnAnchor(env, opened)
+        return SealedAgain.FRESH
     }
 
     /**
@@ -2668,9 +3511,11 @@ class InboundPipeline(
      * is not this frame's, so nothing is written, shown or acknowledged for it, and no mark is recorded. A v2/v3 DM to us
      * still takes its ratchet step ([ratchetOnly] with `heldId`, leaving any mark alone): left unopened, its key would sit
      * as a skipped key and an X3DH init it carries would go unprocessed. A step that fails is counted here alone and never
-     * reaches [onRatchetFailure]: the refusal is about the id, not the session.
+     * reaches [onRatchetFailure]: the refusal is about the id, not the session — except a set peer's, fed to the core by
+     * [countSetMiss] (revision 43).
      *
-     * A control frame never writes a row, so a row does not decide it: a header carrying `FLAG_RESET`, and a frame whose
+     * A control frame never writes a row, so a row does not decide it: a header carrying `FLAG_RESET` (outside the session
+     * set, where the flag marks every frame of a declared session), and a frame whose
      * peeked plaintext is a ctl, answer false and take the ordinary decrypt path, where a reset is opened or held at its
      * floor (ADR 2026-09.qerd, ADR 2026-11.sfms), a seed is parked or adopted, and a re-serve ends as a duplicate. A reset
      * is never stepped here: past this gate unopened, it would leave the incidental floor to stand in for it (#85/#86).
@@ -2682,7 +3527,12 @@ class InboundPipeline(
         plane: DeliveryPlane,
     ): Boolean {
         if (env.group == null && env.recipientId == me && EncEnvelope.isDmRatchetVersion(enc.v)) {
-            if (enc.r?.let { it.flags and RatchetHeader.FLAG_RESET != 0 } == true) return false
+            // A set peer's flagged frame is no FSR §7 reset: every frame under its declared session carries the flag while
+            // the init rides (the session-set contract §6, revision 41), DMs included, and the set has no floor for a reset
+            // to wait at, so it takes the held-id step like any DM.
+            val reset = enc.r?.let { it.flags and RatchetHeader.FLAG_RESET != 0 } == true
+            if (reset && !ratchet.isInSet(env.senderId)) return false
+            heldIdSteps++
             val taken =
                 runCatchingUnlessCancelled { ratchetOnly(env, enc, me, plane, heldId = true) }.getOrElse {
                     Log.w(TAG, "held-id step ${env.id.take(ID_CHARS)}: ${it.javaClass.simpleName}")
@@ -2713,6 +3563,9 @@ class InboundPipeline(
         if (env.recipientId != me) return false
         val mark = loraSeen.find(env.id) ?: return false
         if (mark.peerId != env.senderId) return false
+        // A set peer's copy whose ratchet step already ran is a sealed-again DM or a repeat: answered only when it is a fresh
+        // seal ([answerIfSealedAgain], revision 66), as one frame of the peer's minute, never a compact copy over the board.
+        if (mark.ratchetDone && answerIfSealedAgain(env, enc, me)) return true
         if (!mark.ratchetDone && EncEnvelope.isDmRatchetVersion(enc.v)) {
             runCatchingUnlessCancelled { ratchetOnly(env, enc, me, plane) }.onFailure {
                 metrics.onDropped(DropReason.LORA_DIRECT_RATCHET_MISSED)
@@ -2736,7 +3589,8 @@ class InboundPipeline(
      * mark's `ratchetDone` and the inline acks the compact copy may have shed to fit one packet (idempotent; they ride
      * this copy). No row, no moderation, no notification. A failed open is its own count and **never** feeds
      * [onRatchetFailure]: the message itself already landed, and a peer whose session we cannot follow shows it again on
-     * the next ordinary frame, where the heuristic's evidence rules apply. [IntroSync.onPeerFrameOpened] still runs after
+     * the next ordinary frame, where the heuristic's evidence rules apply — except a set peer's, fed to the core by
+     * [countSetMiss] (revision 43). [IntroSync.onPeerFrameOpened] still runs after
      * the commit (ADR 2026-09.pz9g): an init answered here is answered once.
      *
      * With [heldId] it is [heldByOtherSender]'s step: the mark under this id, if any, is not this frame's to touch, a miss
@@ -2750,24 +3604,26 @@ class InboundPipeline(
         me: String,
         plane: DeliveryPlane,
         heldId: Boolean = false,
+        // With [heldId]: [heldStep]'s ([opensAsCtl]); a frame that does not open answers false, for the ordinary path's
+        // content-blind failure.
+        blockHeld: Boolean = false,
     ): Boolean {
-        val missed: (Any?) -> Unit = { why -> ratchetOnlyMissed(env.id, heldId, why) }
+        val missed: (Any?) -> Unit = { why -> ratchetOnlyMissed(env.id, heldId, why, blockHeld) }
         val wireHeader = enc.r
         val peerIkPub = pinnedDhKey(env.senderId)
-        if (wireHeader == null || !dmShapeValid(enc) || peerIkPub == null) {
-            missed(null)
-            return true
-        }
+        if (wireHeader == null || !dmShapeValid(enc) || peerIkPub == null) return stepMissed(blockHeld) { missed(null) }
         val nonce = carriedNonce(enc)
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
-        val now = System.currentTimeMillis()
+        val now = openClock()
         val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt)
         if (peek !is RatchetEngine.OpenOutcome.Opened) {
-            missed(peek)
-            return true
+            return stepMissed(blockHeld) {
+                missed(peek)
+                countSetMiss(env, me, peerIkPub, wireHeader, nonce, enc.ct, aad, now)
+            }
         }
         val plain = decodePlaintext(enc, peek.plaintext)
-        if (heldId && plain?.ctl != null) return false
+        if (heldId && opensAsCtl(plain, blockHeld)) return false
         var opened: RatchetSessions.OpenedUnder? = null
         val committed =
             db.withWriteTransaction {
@@ -2783,25 +3639,101 @@ class InboundPipeline(
         if (!committed) missed("the commit refused what the peek opened")
         if (committed) {
             settleOpened(env)
-            afterKindRule(env, me, opened, reSeals = true, signed = true)
+            applySetEffects(env.senderId, opened?.set?.effects)
+            afterKindRule(env, me, opened, reSeals = true)
             onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
+            replayOnAnchor(env, opened)
             if (!heldId) backFillThumb(env, me, plain)
         }
         return true
     }
 
     /**
+     * A [ratchetOnly] step that could not open: a [blockHeld] one answers false for the ordinary path's
+     * content-blind failure handling; any other takes the frame here, after [count]ing the miss.
+     */
+    private inline fun stepMissed(
+        blockHeld: Boolean,
+        count: () -> Unit,
+    ): Boolean {
+        if (blockHeld) return false
+        count()
+        return true
+    }
+
+    /**
+     * Whether a held id's [plain] takes the ordinary path as a control. With [blockHeld] (revision 180),
+     * [SHOWN_ONLY_CTLS] don't: none of them carries session state.
+     */
+    private fun opensAsCtl(
+        plain: MessageContent?,
+        blockHeld: Boolean,
+    ): Boolean {
+        val ctl = plain?.ctl ?: return false
+        return !(blockHeld && ctl in SHOWN_ONLY_CTLS)
+    }
+
+    /**
+     * Revision 43: every signed unopened frame of a set peer counts once per id, by any path, [ratchetOnly]'s included: fed
+     * to the core as [onSetFailure] feeds it, its effects carried out; and one that carries an init from a peer §1 admits
+     * enters it there ([RatchetSessions.goesToSet], revision 57). Nothing for any other peer (§7's miss stays a miss).
+     */
+    @Suppress("LongParameterList") // the failed open's own inputs
+    private suspend fun countSetMiss(
+        env: RelayEnvelope,
+        me: String,
+        peerIkPub: ByteArray,
+        wireHeader: RatchetHeader,
+        nonce: ByteArray?,
+        ct: ByteArray,
+        aad: ByteArray,
+        now: Long,
+    ) {
+        if (!ratchet.goesToSet(env.senderId, wireHeader, signed = true)) return
+        val effects =
+            runCatchingUnlessCancelled {
+                ratchet.commitSetFailure(me, env.senderId, peerIkPub, wireHeader, nonce, ct, aad, now, env.sentAt, env.id, true)
+            }.getOrNull()
+        applySetEffects(env.senderId, effects)
+    }
+
+    /**
+     * Rule 4 of the relay-reroot contract: a commit that newly anchored the peer's init ([RatchetSessions.OpenedUnder.anchoredInitEph])
+     * hands it to [onInitAnchored], once per adoption, which replays custody's rowless frames carrying it. Never thrown out
+     * of the inbound handler: the frame that anchored is delivered whatever the replay does.
+     *
+     * A replayed frame applies its whole content, as a late live arrival does (revision 18); only the adopting frame's era
+     * work is skipped, and that skip is the replayed open's own delta, never the route it came by: carrying the anchored
+     * init, it resolves at the anchor, so it anchors nothing ([onInitAnchored] never runs again), abandons nothing
+     * ([afterKindRule] finds nothing to re-seal, re-ack, ask again or owe), and its init was answered already
+     * ([onPeerFrameOpened] answers once per init). A re-anchor of a root we had left (ADR 2026-10.j67x's replaced-era case)
+     * can apply a frame that already opened once more: one extra 24 h re-seal pass and seed flush at most, accepted
+     * (revision 19). Called from every committed DM step: the decrypt path, [ratchetOnly], the walkie chunk and the beacon.
+     */
+    private suspend fun replayOnAnchor(
+        env: RelayEnvelope,
+        opened: RatchetSessions.OpenedUnder?,
+    ) {
+        val eph = opened?.anchoredInitEph ?: return
+        runCatchingUnlessCancelled { onInitAnchored(env.senderId, eph, env.id) }
+            .onFailure { Log.w(TAG, "replay after ${env.senderId}'s init anchored failed: ${it.message}") }
+    }
+
+    /**
      * A [ratchetOnly] step that did not run: a compact copy's miss is [DropReason.LORA_DIRECT_RATCHET_MISSED]; a held id's
-     * is [heldByOtherSender]'s own count. Logged with [why] when there is one, the id cut to [ID_CHARS].
+     * is [heldByOtherSender]'s own count. Logged with [why] when there is one, the id cut to [ID_CHARS]; a [blockHeld]
+     * step (revision 180) logs the reason alone, with no frame id and no sender.
      */
     private fun ratchetOnlyMissed(
         frameId: String,
         heldId: Boolean,
         why: Any?,
+        blockHeld: Boolean = false,
     ) {
         if (!heldId) metrics.onDropped(DropReason.LORA_DIRECT_RATCHET_MISSED)
         val step = if (heldId) "held-id step" else "lora direct ratchet-only"
-        if (why != null) Log.w(TAG, "$step ${frameId.take(ID_CHARS)}: $why")
+        val id = if (blockHeld) "" else " " + frameId.take(ID_CHARS)
+        if (why != null) Log.w(TAG, "$step$id: $why")
     }
 
     /** The decrypted [MessageContent] substituted into the cleartext [ChatContent] shell for delivery. */
@@ -2839,8 +3771,10 @@ class InboundPipeline(
      * hook handed to [deliverChat] re-opens on fresh state and commits the ratchet delta atomically
      * with the message row (`db.withWriteTransaction` outer, session lock inner). Typed engine failures map
      * to drop reasons — all delivery-local; the frame already custodied and will still relay.
+     *
+     * A drop-reason gate ladder, whose early returns ARE the readable form (cf. decrypt).
      */
-    @Suppress("ReturnCount") // a drop-reason gate ladder; early returns ARE the readable form (cf. decrypt)
+    @Suppress("ReturnCount", "LongMethod")
     private suspend fun decryptAndDeliverV2(
         env: RelayEnvelope,
         content: ChatContent,
@@ -2867,9 +3801,9 @@ class InboundPipeline(
             return
         }
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
-        val now = System.currentTimeMillis()
+        val now = openClock()
         val generation = ratchet.rootGeneration(env.senderId)
-        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt)
+        val peek = ratchet.peekOpen(me, env.senderId, peerIkPub, wireHeader, nonce, enc.ct, aad, now, env.sentAt, signed = signed)
         if (peek !is RatchetEngine.OpenOutcome.Opened) {
             onRatchetFailure(env, peek, me, now, authenticated = signed, source = source, generation = generation)
             return
@@ -2939,144 +3873,27 @@ class InboundPipeline(
      * What a commit that took the peer's post-quantum init over our own classical one owes (the pqxdh contract §8), read
      * from [opened]: the re-seal of our DMs since its `abandonedOwnInitAt` (unless [reSeals] is off: the peer's reset
      * re-seals them itself), the ✓✓ that rode the abandoned init ([reAckAbandonedEra], always: nothing of the peer's
-     * re-sends our ticks), when that init was our own reset (`abandonedOwnReset`), the reset's ask again
-     * ([askResetAgain]), and on a [signed] frame read under a classical remnant, F4's owed reset ([oweResetOnRemnant]).
+     * re-sends our ticks). The reset's ask again went with the session-set contract's revision 187 (every v4 init enters the
+     * set, so none abandons our own reset here), and F4's owed reset on a classical remnant with its §9 (revision 57).
      */
     private suspend fun afterKindRule(
         env: RelayEnvelope,
         me: String,
         opened: RatchetSessions.OpenedUnder?,
         reSeals: Boolean,
-        signed: Boolean,
     ) {
         if (opened == null) return
         val peerId = env.senderId
         val abandonedAt = opened.abandonedOwnInitAt
         if (reSeals && abandonedAt != null) resealAbandonedInit(peerId, abandonedAt)
         opened.abandonedOwnRootTag?.let { reAckAbandonedEra(peerId, me, it) }
-        // No reset goes to a stranger (revision 10): only a kept peer is asked again.
-        if (opened.abandonedOwnReset && pqKeepSet().keeps(peerId)) askResetAgain(peerId, me)
-        // A classical remnant only (revision 28), and only a signed frame's: an unsigned tick is anyone's bytes on the air.
-        val remnantEph = opened.remnantInitEph?.takeIf { signed && opened.remnantInitClassical }
-        val remnantAt = opened.remnantInitAt
-        if (remnantEph != null && remnantAt != null) oweResetOnRemnant(env, me, remnantEph, remnantAt)
-    }
-
-    /**
-     * F4's owed reset (the pqxdh contract §8, revision 28, replacing revision 22's ask): a signed frame of a locked peer's
-     * just opened read-only under a classical remnant — F4's read of a refused reset's follow-up, or the race remnant (#83)
-     * — whose init is [eph] at [at]. If the flagged opener never reached us (or reached us and was settled), nothing else
-     * starts our v4 reset, since the remnant read refuses and counts nothing; a peer that wiped its state can open nothing
-     * under our post-quantum root, and its own classical reset arm only re-seals what F4 reads again, uncounted. So a side
-     * whose session is post-quantum and confirmed, on a remnant newer than that session ([remnantPostdates], Q4's clock
-     * rule), makes its own v4 `UNREADABLE` reset owed through the downgrade path, uncounted ([onDowngradeRefused] with
-     * `counts = false` and the remnant's `at`): the lock re-check, the 6 h reset floor, the group-only budget and qerd's
-     * decline, retried at the pin and on the tick. The peer adopts that reset over its own pending classical init by the
-     * kind rule, and its `CTL_SESSION_RESET` arm re-seals the peer's 24 h under the post-quantum root.
-     *
-     * The stamp (revisions 30 and 31, the maintainer's choice) is compared raw ([remnantPostdates]: as responder both sides
-     * of the comparison are the peer's own stamps, so a peer whose clock runs ahead is still newer) and stored clamped to
-     * `max(now, establishedAt) + MAX_FUTURE_SKEW_MS`, so a forged far-future stamp cannot outlive a session move: the
-     * retries re-read it against the session held then: the entry settles by that clock rule alone, with no root tag
-     * (revision 33, withdrawing revision 32's tag, the maintainer's choice). A tag settled the debt wrongly when the root
-     * moved to the peer's own older v4 reset, delivered late after its wipe, and left our direction dark; the clock rule
-     * keeps that debt, at the accepted cost of at most one redundant v4 reset (after another reset of ours while the peer's
-     * clock runs ahead, or the peer's own v4 reset stamped within the skew of the stored stamp), as ADR 026 accepts for the
-     * heuristic. Every remnant that passes the gate refreshes the sender's owed entry's day ([PqOwedResets.refresh],
-     * revision 31), raised or floored, and raises its stored stamp to this remnant's clamped one, never lowering it
-     * (revision 37): a re-raise needs a new ephemeral past the 6 h floor, and a still-stuck peer's debt
-     * must not expire in between. A re-raise keeps the entry's declines and is not deferred to the previous
-     * retry-not-before: it runs the gates at once, and the back-off resumes after it (revision 32).
-     *
-     * At most once per remnant ephemeral and once per peer per 6 h ([PqRemnantResets], in memory). The frame is claimed in
-     * [refusedFrames] only so the settle and defer bookkeeping holds; it is no refusal, so `pqDowngradeRefused`, the declined
-     * counter and the refusal log line never move for it. A frame another run already holds ([PqRefusedFrames.Turn.NONE])
-     * is left to that run.
-     */
-    private suspend fun oweResetOnRemnant(
-        env: RelayEnvelope,
-        me: String,
-        eph: ByteArray,
-        at: Long,
-    ) {
-        val peerId = env.senderId
-        if (!pqLocked(peerId)) return
-        val session = ratchet.sessionFor(peerId) ?: return
-        // Compared raw (revision 31): clamped to our clock first, a responder's peer running more than the skew ahead would
-        // fall at or below its own `establishedAt`, and its direction would stay dark.
-        if (!remnantPostdates(session, at)) return
-        val now = downgradeClock()
-        // Stored clamped past the session held now (revision 31): a far-future `at` cannot keep the entry passing the gate on
-        // each retry once the root has moved past it.
-        val storedAt = minOf(at, maxOf(now, session.establishedAt) + Protocol.MAX_FUTURE_SKEW_MS)
-        // The refresh raises the entry's stamp to this remnant's too, each clamped at its own read (revision 37): a root
-        // established between the two stamps must not settle a debt this newer remnant shows is still owed.
-        owedDowngrades.refresh(peerId, now, storedAt)
-        if (!remnantResets.take(peerId, eph, now)) return
-        if (refusedFrames.claim(peerId, env.id, now) == PqRefusedFrames.Turn.NONE) return
-        Log.i(TAG, "a classical remnant from $peerId is newer than our post-quantum session: our reset is owed")
-        onDowngradeRefused(env, me, now, counts = false, remnantAt = storedAt)
-    }
-
-    /**
-     * Whether a classical remnant whose init is stamped [at] (the peer's clock) is newer than [session], which must be
-     * post-quantum and confirmed (the pqxdh contract §8, Q4's clock rule): as that root's responder `establishedAt` is the
-     * peer's own `init.at`, compared as-is against the raw stamp (revision 31); as its initiator it is our clock, so the peer's stamp gets
-     * [Protocol.MAX_FUTURE_SKEW_MS]. Judged on the remnant's init, never the frame's `sentAt`: a DM that waited for a key
-     * is flushed under the init with its older stamp, and [isLiveEvidence]'s `sentAt` read would settle it as pre-era.
-     */
-    private fun remnantPostdates(
-        session: RatchetEngine.SessionState,
-        at: Long,
-    ): Boolean {
-        if (!session.rootIsPq || !session.confirmed) return false
-        return if (session.weAreInitiator) at + Protocol.MAX_FUTURE_SKEW_MS > session.establishedAt else at > session.establishedAt
-    }
-
-    /**
-     * The kind rule took [peerId]'s post-quantum init over our own pending classical **reset** (the pqxdh contract §8,
-     * revision 10): the peer refused that reset unread — a lock, or a qerd decline — so its recovery half (the 24 h re-seal,
-     * the forced seed flush) never ran there. Ask again: a `CTL_SESSION_RESET` sealed under the root we just adopted, as
-     * its responder (confirmed only, no init and no flag, so it is no reset of ours and starts no floor), whose arrival runs
-     * the peer's ordinary ctl arm. Post-commit and outside the lock; a failure is logged, never thrown. Once sealed and
-     * sent, MeshManager's restore hold for the peer ends ([onResetAskedAgain], revision 42): the peer runs the same reset
-     * arm, and the hold's own reset would only floor ours. One that fails to seal keeps the hold.
-     */
-    private suspend fun askResetAgain(
-        peerId: String,
-        me: String,
-    ) {
-        runCatchingUnlessCancelled {
-            val bundle = pinnedDhKey(peerId) ?: return@runCatchingUnlessCancelled
-            val id = FrameId.new()
-            val now = clock()
-            val aad = MessageCrypto.header(id, me, now, peerId)
-            val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode()
-            val sealed =
-                ratchet.sealDm(peerId, bundle, null, plaintext, aad, now, EncEnvelope.VERSION_RATCHET, confirmedOnly = true)
-                    ?: return@runCatchingUnlessCancelled
-            Log.i(TAG, "asking $peerId again for our reset's recovery, under its post-quantum root")
-            originate(
-                RelayEnvelope(
-                    type = FrameType.CHAT,
-                    id = id,
-                    senderId = me,
-                    sentAt = now,
-                    recipientId = peerId,
-                    payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
-                ),
-            )
-            // The peer's reset arm runs on this ask as on a restore's reset: a hold for one ends (revision 42). Only once it
-            // sealed and went; an ask that failed to seal, or threw, keeps the hold for its next trigger.
-            onResetAskedAgain(peerId)
-        }.onFailure { Log.w(TAG, "reset ask to $peerId failed: ${it.message}") }
     }
 
     /**
      * The ✓✓ an abandoned init of ours carried to [peerId] — sealed under [abandonedRootTag], the root of that init — held
      * again and flushed now (the stage 3 lab, F2): a tick for a DM we read while our own classical init was pending rides
-     * that init (`sealCtl`'s first contact), a locked peer refuses it unread as a downgrade, and once the kind rule (or our
-     * own re-root, or a lost crossing) abandons the init nothing else re-sends it — the peer's DM stays unacked for good.
+     * that init (`sealCtl`'s first contact), a locked peer refuses it unread as a downgrade, and once the kind rule (or a
+     * lost crossing) abandons the init nothing else re-sends it — the peer's DM stays unacked for good.
      * The ordinary flush claims each id, reads the ledger (`ROOT_CHANGED`) and seals under the root we hold now, batched, or
      * holds it again until the peer answers ours. Beside [resealAbandonedInit], which re-seals our DMs. Nothing when the
      * init still stands (ours won). Selected by root and within the ledger's TTL ([DmReAckLedger.sealedUnder]).
@@ -3133,22 +3950,41 @@ class InboundPipeline(
         aad: ByteArray,
         now: Long,
         reSealsAbandoned: Boolean,
-        // False for a tick the unsigned door admitted (ADR 059): it never makes a reset owed ([oweResetOnRemnant]).
+        // False for a tick the unsigned door admitted (ADR 059).
         signed: Boolean,
     ): suspend (suspend (RatchetSessions.OpenedUnder) -> Unit) -> Boolean =
         { onOpened ->
             var opened: RatchetSessions.OpenedUnder? = null
             val committed =
                 db.withWriteTransaction {
-                    ratchet.commitOpen(me, env.senderId, peerIkPub, wireHeader, nonce, ct, aad, now, env.sentAt) { under ->
+                    ratchet.commitOpen(
+                        me,
+                        env.senderId,
+                        peerIkPub,
+                        wireHeader,
+                        nonce,
+                        ct,
+                        aad,
+                        now,
+                        env.sentAt,
+                        signed = signed,
+                    ) { under ->
                         opened = under
                         onOpened(under)
                     }
                 }
             if (committed) {
+                opened?.let { under ->
+                    synchronized(openedUnderTags) {
+                        openedUnderTags.putIfAbsent(env.id, under.rootTag)
+                        while (openedUnderTags.size > EXACT_ANSWER_NOTES) openedUnderTags.remove(openedUnderTags.keys.first())
+                    }
+                }
                 settleOpened(env)
-                afterKindRule(env, me, opened, reSealsAbandoned, signed)
+                applySetEffects(env.senderId, opened?.set?.effects)
+                afterKindRule(env, me, opened, reSealsAbandoned)
                 onPeerFrameOpened(env.senderId, wireHeader.init?.eph, wireHeader.flags and RatchetHeader.FLAG_RESET != 0)
+                replayOnAnchor(env, opened)
             }
             committed
         }
@@ -3160,7 +3996,27 @@ class InboundPipeline(
     private fun settleOpened(env: RelayEnvelope) {
         settleReopened(env.id, env.senderId)
         openableLater.opened(env.id, env.senderId)
+        synchronized(openedIds) {
+            openedIds.add(env.senderId to env.id)
+            while (openedIds.size > OpenableLater.MAX_IDS) openedIds.remove(openedIds.first())
+        }
     }
+
+    // The (sender, DM id) pairs whose step this process committed or found held ([settleOpened]), newest last: what
+    // [openedHere] reads for a ctl DM, which writes no row. In memory and bounded; a restart forgets them, which costs one
+    // held-back pull at most.
+    private val openedIds = LinkedHashSet<Pair<String, String>>()
+
+    /**
+     * Whether [senderId]'s DM under [frameId] was opened here, matched on sender and id: a message row that sender holds under
+     * it, or a DM step of that sender's this process committed under it ([settleOpened]: a ctl writes no row). The spool's
+     * C-9.6-5 gate (`ScopeSync`'s `openedHere`): a not-admitted copy never opened here is held back for one more pull; one
+     * opened here is settled.
+     */
+    suspend fun openedHere(
+        senderId: String,
+        frameId: String,
+    ): Boolean = synchronized(openedIds) { (senderId to frameId) in openedIds } || messages.senderOf(frameId) == senderId
 
     /**
      * The v2 persist hook: the message row and the receipts the reply carries inline (ADR 054's piggyback)
@@ -3190,7 +4046,8 @@ class InboundPipeline(
             val _ =
                 commit {
                     val holder = messages.senderOf(env.id)
-                    ours = holder == null || holder == env.senderId
+                    // [MessageRepository.isBlockRecorded], asked inside the write as the holder is (revision 180).
+                    ours = (holder == null || holder == env.senderId) && !messages.isBlockRecorded(env.senderId, env.id)
                     if (ours) {
                         val mark = loraSeen.find(env.id)?.takeIf { seen -> seen.peerId == env.senderId }
                         when {
@@ -3288,21 +4145,32 @@ class InboundPipeline(
         // Read before the transaction (DataStore cannot enrol in it): a sealed profile from a sender whose DM we have not
         // accepted keeps the row's photo as it stands (ADR 2026-11.sc3w), see [applySealedProfile].
         val holdPhoto = plain.ctl == MessageContent.CTL_PROFILE && env.senderId != me && !isAccepted(env.senderId, me)
+        // Before the commit, which may not read DataStore: [reapplyIfUnblockOwed] comes ahead of a sealed profile too.
+        if (plain.ctl == MessageContent.CTL_PROFILE) reapplyIfUnblockOwed(env.senderId)
         val committed = commit { under -> outcome = applyCtlInTxn(env, plain, me, now, plane, under, holdPhoto) }
         if (!committed) {
             seedAck?.settle(SeedAckLedger.Outcome.NotAdopted)
             return
         }
+        // What a block hides stays hidden: [SHOWN_ONLY_CTLS]' backstop behind [heldByBlockRecord] (revision 180).
+        if (plain.ctl in SHOWN_ONLY_CTLS && blockRecorded(env)) {
+            metrics.onDropped(DropReason.BLOCK_RECORDED)
+            return
+        }
         when (plain.ctl) {
             MessageContent.CTL_SESSION_RESET -> {
-                // The recovery half: re-seal our recent unacked DMs under the fresh session, and re-send
-                // our group epoch seeds — ctl frames are never persisted, so the DM re-seal alone would
-                // leave the wiped peer without our seeds forever (the only wipe-side seed plane).
-                resealUnacked(env.senderId)
-                // Forced: their outbox row may say they acked our current epoch, but the reset means
-                // that ack predates the wipe — without the bypass the flush silently no-ops and the
-                // peer black-holes group frames until our next natural mint (hours to days).
-                flushGroupKeys(env.senderId, true)
+                // A set peer's loss ran its re-seal and seed flush once already, from the core's step (contract §6:
+                // "the ctl's own arm doesn't run them a second time"), or the burst bound deferred them on purpose.
+                if (!ratchet.isInSet(env.senderId)) {
+                    // The recovery half: re-seal our recent unacked DMs under the fresh session, and re-send
+                    // our group epoch seeds — ctl frames are never persisted, so the DM re-seal alone would
+                    // leave the wiped peer without our seeds forever (the only wipe-side seed plane).
+                    resealUnacked(env.senderId)
+                    // Forced: their outbox row may say they acked our current epoch, but the reset means
+                    // that ack predates the wipe — without the bypass the flush silently no-ops and the
+                    // peer black-holes group frames until our next natural mint (hours to days).
+                    flushGroupKeys(env.senderId, true)
+                }
             }
 
             MessageContent.CTL_GROUP_KEY -> {
@@ -3333,7 +4201,7 @@ class InboundPipeline(
                 // before this commit wrote it again (#271, ADR 2026-11.nsbf): re-read it now, as the cleartext path's
                 // [settleBlockMovedMidProfile] does. A block landing after this read is the watch's own to act on.
                 if (env.senderId in settings.blockedNodeIds.first()) onBlocked(env.senderId)
-                if (plain.pr?.contactRequest == true && outcome.openedActive) noteContactRequest(env, initEph, me)
+                if (plain.pr?.contactRequest == true && outcome.openedActive && !outcome.quiet) noteContactRequest(env, initEph, me)
             }
 
             MessageContent.CTL_REACTION -> {
@@ -3359,10 +4227,10 @@ class InboundPipeline(
                 plain.au?.let { onAppUpdateSignal(env, it, me, source) }
             }
 
-            // The post-quantum re-root (the pqxdh contract §9): the commit above replaced the session through the ordinary
-            // path and the old root drains. Nothing else: unlike CTL_SESSION_RESET it re-seals nothing, forces no seed
-            // flush, writes no row and notifies nobody, and it is never echoed — the answer every opened init gets
-            // (IntroSync.onPeerFrameOpened, held until the user accepts the sender) is what confirms the initiator.
+            // The retired post-quantum re-root (the session-set contract §9, revision 186): no phone sends ctl 14 now, and
+            // one that arrives (from a pqxdh-era build) is a no-op whatever the frame's session did — no re-seal, no seed
+            // flush, no row, no notification, no echo. Every ctl 14 rode a v4 init, which enters the set (§1), so no FSR §7
+            // engine ever judges one (relay-reroot's rule 1 is deleted). The value is never reused (`docs/WIRE_COMPAT.md`).
             MessageContent.CTL_PQ_ROOT -> {}
 
             else -> {}
@@ -3404,6 +4272,11 @@ class InboundPipeline(
         val adoptedRoot: Boolean = false,
         /** An avatar a sealed profile advertised whose bytes we still lack (`CTL_PROFILE` only). */
         val avatarToPull: String? = null,
+        /**
+         * `blocked_frames` names the frame (`CTL_PROFILE` only, revision 180): it raises no contact request; an intro
+         * `blocked_frames` doesn't name does.
+         */
+        val quiet: Boolean = false,
         /**
          * The blobs a sealed profile let go of (`CTL_PROFILE` only): released after the commit, since the release reads
          * DataStore and the commit holds the ratchet's lock (ADR 2026-11.4ckq).
@@ -3457,14 +4330,25 @@ class InboundPipeline(
             }
 
             MessageContent.CTL_REACTION -> {
+                // What a block hides stays hidden: the backstop behind [heldByBlockRecord] (revision 180), read inside
+                // the write.
+                if (messages.isBlockRecorded(env.senderId, env.id)) return CtlOutcome()
                 return CtlOutcome(reaction = applySealedReaction(env, plain.rp))
             }
 
             MessageContent.CTL_PROFILE -> {
                 // Whether it opened under the active root: only the live era's init may stand as a request (ADR 2026-11.sc3w).
-                return applySealedProfile(env, plain.pr, holdPhoto)
-                    ?.let { CtlOutcome(avatarToPull = it.pull, released = it.release, openedActive = under.active) }
-                    ?: CtlOutcome(openedActive = under.active)
+                // Under a recorded id (revision 180) it merges as any profile does, with no line and nothing fetched. A record
+                // that can't be read counts as recorded, except for an introduction: that is held unspent, as a message is,
+                // the throw rolling the commit back so a later copy opens it once the record can judge it.
+                val quiet =
+                    runCatchingUnlessCancelled { messages.isBlockRecorded(env.senderId, env.id) }.getOrElse {
+                        if (plain.pr?.contactRequest == true) throw it
+                        true
+                    }
+                return applySealedProfile(env, plain.pr, holdPhoto, quiet)
+                    ?.let { CtlOutcome(avatarToPull = it.pull, released = it.release, openedActive = under.active, quiet = quiet) }
+                    ?: CtlOutcome(openedActive = under.active, quiet = quiet)
             }
 
             MessageContent.CTL_SCOPE_CONFIG -> {
@@ -3669,7 +4553,9 @@ class InboundPipeline(
         }
         // A cleared avatar is a change too, but there is no "removed their photo" line to draw and the
         // reclaim path already handles the bytes, so only an actual new avatar is announced.
-        if (advertisedAvatar != null && advertisedAvatar != previous.avatarHash) {
+        // A photo already advertised on the row is no news: a quiet write put it there ([reapplyHeldProfile], a `quiet`
+        // profile; revision 180) or an earlier profile already said so.
+        if (advertisedAvatar != null && advertisedAvatar != previous.avatarHash && advertisedAvatar != previous.advertisedAvatar) {
             savePeerNotice(peerId, StatusNotices.peerAvatarChanged(peerId, newName, advertisedAvatar, version), once = true)
         }
     }
@@ -3723,6 +4609,8 @@ class InboundPipeline(
         env: RelayEnvelope,
         pr: ProfilePayload?,
         holdPhoto: Boolean = false,
+        // `blocked_frames` names it (revision 180): its presentation merges, with no notice and no photo fetched.
+        quiet: Boolean = false,
     ): SealedProfile? {
         val payload = pr ?: return null
         // No pinned peer row means we have never seen their cleartext profile, which cannot happen for a
@@ -3796,9 +4684,12 @@ class InboundPipeline(
         // rather than in a writer of their own because this is the point where both the old and the new
         // presentation exist at once — a moment nothing else in the profile paths preserves. Free of the
         // wire: the change is a pure function of two values both ends already hold.
-        peerPresentationNotices(env.senderId, existing, name, advertised, version)
+        if (!quiet) peerPresentationNotices(env.senderId, existing, name, advertised, version)
         // Released after the commit, in [handleCtlDm]'s CTL_PROFILE branch: never from inside it (the ratchet lock is held).
         if (holdPhoto) return SealedProfile(pull = null, release = emptyList())
+        // [quiet]: nothing is fetched for it, while what it let go of is released as on any profile: a release is local
+        // (revision 180).
+        if (quiet) return SealedProfile(pull = null, release = releasedByProfile(existing, advertised))
         return SealedProfile(pull = advertised?.takeIf { !haveAvatar }, release = releasedByProfile(existing, advertised))
     }
 
@@ -3828,6 +4719,8 @@ class InboundPipeline(
         read: Boolean = false,
     ) {
         ackId ?: return
+        // A set run's release reads it too, row or none (D8): a ✓✓ for a DM deleted since still releases its batch.
+        if (env.group == null) onSealedTick(env.senderId, ackId)
         val recipientOfAcked = messages.recipientOf(ackId)
         // No row's own id: it may name the current edit of a message of ours (ADR 2026-12.awwd).
         if (recipientOfAcked == null) noteEditAcked(env, ackId)
@@ -4297,7 +5190,11 @@ class InboundPipeline(
         val roster = gk.group ?: return
         if (roster.id != gk.groupId || roster.members.size > GroupInfo.MAX_MEMBERS) return
         val env = source.envelope
-        if (reconcileGroup(roster, env.senderId, clampFuture(env.sentAt), me, replayExcept = env.id)) {
+        // What a block hides stays hidden (revision 180): a seed `blocked_frames` names merges its roster `quiet`, and
+        // makes no group this phone doesn't hold. An unreadable `blocked_frames` counts as naming it.
+        val quiet = blockRecorded(env)
+        if (quiet && groups.find(gk.groupId) == null) return
+        if (reconcileGroup(roster, env.senderId, clampFuture(env.sentAt), me, replayExcept = env.id, quiet = quiet)) {
             Log.i(TAG, "pinned group ${gk.groupId} from the seed ${env.id} of ${env.senderId}")
         }
     }
@@ -4377,7 +5274,7 @@ class InboundPipeline(
         val bundle = groupId?.let { peers.find(senderId)?.pubKey }?.let { key -> PublicKeyBundle.decode(key) }
         if (groupId == null || bundle == null) return SeedAckLedger.Outcome.CannotSeal.also(onSettled)
         val id = FrameId.new()
-        val aad = MessageCrypto.header(id, me, now, senderId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, senderId) }
         val plaintext =
             MessageContent(
                 body = "",
@@ -4400,7 +5297,7 @@ class InboundPipeline(
                     )
             ) {
                 is RatchetSessions.AnswerSeal.Sealed -> {
-                    outcome.env
+                    outcome
                 }
 
                 RatchetSessions.AnswerSeal.Quiet -> {
@@ -4408,8 +5305,10 @@ class InboundPipeline(
                     return SeedAckLedger.Outcome.Quiet.also(onSettled)
                 }
 
-                // Declined never comes back without `answer`; CannotSeal is the old null.
-                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                // Declined and NotSent never come back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.NotSent,
+                RatchetSessions.AnswerSeal.Withheld,
+                -> {
                     return SeedAckLedger.Outcome.CannotSeal.also(onSettled)
                 }
             }
@@ -4419,9 +5318,9 @@ class InboundPipeline(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = senderId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
             ),
         )
         return acked
@@ -4453,7 +5352,7 @@ class InboundPipeline(
             return
         }
         val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, groupId)
-        val now = System.currentTimeMillis()
+        val now = openClock()
         val peek = groupRatchet.peekOpen(groupId, env.senderId, wireHeader, enc.nonce, enc.ct, aad, now)
         if (peek !is GroupRatchetEngine.OpenOutcome.Opened) {
             onGroupRatchetFailure(env, peek, groupId, me, now)
@@ -4496,10 +5395,10 @@ class InboundPipeline(
                 val _ =
                     commit {
                         val holder = messages.senderOf(row.id)
-                        ours = holder == null || holder == env.senderId
+                        ours = (holder == null || holder == env.senderId) && !messages.isBlockRecorded(env.senderId, row.id)
                         // Only a row not held yet is written: a sibling copy's row may show its author's edit since
                         // (ADR 2026-12.awwd), and a whole-row save of the frame's words would take it back.
-                        if (holder == null) {
+                        if (ours && holder == null) {
                             messages.save(row)
                             foldHeldEdit(row)
                         }
@@ -4602,7 +5501,7 @@ class InboundPipeline(
                     ?.let { RatchetEngine.PeerPrekey(id = pid, pub = it) }
             }
         val id = FrameId.new()
-        val aad = MessageCrypto.header(id, me, now, env.senderId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, env.senderId) }
         val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_GROUP_KEY_REQ, gk = GroupKeyPayload(groupId)).encode()
         val sealed =
             when (
@@ -4620,7 +5519,7 @@ class InboundPipeline(
                     )
             ) {
                 is RatchetSessions.AnswerSeal.Sealed -> {
-                    outcome.env
+                    outcome
                 }
 
                 // Before the log, the count and the mark: a held request spends nothing of the budget.
@@ -4629,8 +5528,10 @@ class InboundPipeline(
                     return
                 }
 
-                // Declined never comes back without `answer`; CannotSeal is the old null.
-                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                // Declined and NotSent never come back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.NotSent,
+                RatchetSessions.AnswerSeal.Withheld,
+                -> {
                     return
                 }
             }
@@ -4642,9 +5543,9 @@ class InboundPipeline(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = env.senderId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
             ),
         )
     }
@@ -4753,16 +5654,27 @@ class InboundPipeline(
         generation: Long = ratchet.rootGeneration(env.senderId),
     ) {
         val reason = dropReasonOf(outcome)
+        // Revision 48 first: under the lock it enters a peer outside the set, or reports nothing for a member, whose
+        // failure the set path below then takes (no false entry if the peer entered meanwhile).
+        if (authenticated && enteredOnAnsweredInit(env, reason, me, now)) return
+        if (goesToSet(env, authenticated)) return onSetFailure(env, reason, me, now, authenticated)
         // On [downgradeClock]: the open path's wall clock in production, a rig's staged day in tests.
-        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) return onDowngradeDrop(env, me, downgradeClock(), authenticated)
+        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) return onDowngradeDrop(authenticated)
         metrics.onDropped(reason)
         // The header fields are the whole diagnosis for these: EPOCH_GONE says only "we could not find a
         // base key", and which one — our local epoch `pe`, or the signed prekey when `pe` is 0 — is what
         // separates two peers sitting in different eras from a swept retention window. Cheap, and drops are
         // already rate-limited by being drops.
-        val r = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc?.r
+        val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
+        val r = enc?.r
         Log.w(TAG, "drop v2 chat ${env.id}: $outcome se=${r?.se} pe=${r?.pe} n=${r?.n} init=${r?.init != null}")
-        if (authenticated && opensOnceTheFloorEnds(env, reason, r?.init?.eph, generation)) openableLater.note(env.id, env.senderId)
+        // This failure's own word, never a sticky one: a frame that failed curably once and then failed for good is no longer
+        // one the spool may pull back (`ScopeSync`'s waiting set reads it right after this delivery).
+        if (authenticated && opensOnceTheFloorEnds(env, reason, enc, me, now, generation)) {
+            openableLater.note(env.id, env.senderId)
+        } else if (authenticated) {
+            openableLater.opened(env.id, env.senderId)
+        }
         if (reason == DropReason.RATCHET_RESET_FLOORED) {
             holdFlooredReset(env, r?.init?.eph, source, generation, authenticated, now)
             return
@@ -4809,49 +5721,455 @@ class InboundPipeline(
     }
 
     /**
-     * [onRatchetFailure]'s downgrade refusal. Only a signed frame counts (`RATCHET_DOWNGRADE_REFUSED`, `pqDowngradeRefused`,
-     * the log line) and may reach [onDowngradeRefused]: an unsigned v3 tick carrying a classical init is anyone's bytes on the
-     * air, so it is counted as `UNSIGNED_REFUSED` and nothing else (the stage 3 reviews).
+     * Whether [env]'s failure is the set's ([RatchetSessions.goesToSet]): its sender has set rows, or §1 admits it and the
+     * frame is [signed] and carries an init (entry by durable evidence, revision 57). A frame with no ratchet header reads
+     * membership alone.
      */
-    private suspend fun onDowngradeDrop(
+    private suspend fun goesToSet(
         env: RelayEnvelope,
+        signed: Boolean,
+    ): Boolean {
+        val r = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc?.r ?: return ratchet.isInSet(env.senderId)
+        return ratchet.goesToSet(env.senderId, r, signed)
+    }
+
+    /**
+     * [onRatchetFailure] for a peer in the session set, or entering it by durable evidence at this frame (knit-pair contract
+     * `session-set` §1, §4, §6, revision 57; ADR 2026-12.p57z): counted as any DM failure, then fed to the core, which
+     * alone decides whether it counts toward §6's heuristic (every held
+     * session failed with `NO_SESSION`, `EPOCH_GONE` or `AEAD_FAIL`; an id dropped by age never) or is the lock's refusal,
+     * and whether this phone declares. FSR §7's paths never run for it: no era gate ([isLiveEvidence], the retired base,
+     * §4 turns them off), no [maybeRequestReset], no floored-reset hold. An unsigned frame feeds
+     * nothing. A signed frame that didn't open is reopened at the router (§4, revision 58: an id is seen only once its frame
+     * opened), the lock's refusal included as well as the heuristic's misses, so the peer's re-seal under the same id after a
+     * declared loss opens; a duplicate opened once already, and a bad header is no frame the peer re-seals.
+     */
+    private suspend fun onSetFailure(
+        env: RelayEnvelope,
+        reason: DropReason,
         me: String,
         now: Long,
         authenticated: Boolean,
     ) {
-        if (!authenticated) {
+        if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED && authenticated) {
+            metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
+            // §12: `pqDowngradeRefused` counts once per sender and frame id; the claim is settled at once, as the set owes
+            // nothing per frame (the core's lock records persist instead).
+            if (refusedFrames.claim(env.senderId, env.id, now) == PqRefusedFrames.Turn.FIRST) metrics.onPqDowngradeRefused()
+            refusedFrames.settle(env.senderId, env.id)
+        } else if (reason == DropReason.RATCHET_DOWNGRADE_REFUSED) {
+            // An unsigned tick carrying a classical init is anyone's bytes on the air, as [onDowngradeDrop] counts it.
             metrics.onDropped(DropReason.UNSIGNED_REFUSED)
-            return
+        } else {
+            metrics.onDropped(reason)
         }
-        // The lock binds only the keep set (revision 10): a pinned stranger's classical init that would replace a
-        // post-quantum root is dropped with no count and no reset.
-        if (!pqLocked(env.senderId)) {
-            metrics.onDropped(DropReason.RATCHET_CLASSICAL_REFUSED)
-            return
+        val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc
+        val r = enc?.r
+        Log.w(TAG, "drop v2 chat ${env.id} (session set): $reason se=${r?.se} pe=${r?.pe} n=${r?.n} init=${r?.init != null}")
+        if (!authenticated || enc == null || r == null) return
+        if (reason in RESET_TRIGGERING_DROPS || reason == DropReason.RATCHET_DOWNGRADE_REFUSED) reopenFrame(env.id, env.senderId)
+        val peerIkPub = pinnedDhKey(env.senderId) ?: return
+        val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
+        val effects =
+            runCatchingUnlessCancelled {
+                ratchet.commitSetFailure(
+                    me,
+                    env.senderId,
+                    peerIkPub,
+                    r,
+                    carriedNonce(enc),
+                    enc.ct,
+                    aad,
+                    now,
+                    env.sentAt,
+                    env.id,
+                    signed = true,
+                )
+            }.getOrElse {
+                Log.w(TAG, "session set step for ${env.id.take(ID_CHARS)} failed: ${it.javaClass.simpleName}")
+                null
+            }
+        applySetEffects(env.senderId, effects)
+    }
+
+    /**
+     * Revision 48: a signed v4 init from a peer outside the set that this phone answered before a wipe ((d) treats it as
+     * dropped) and whose frame passes its AEAD on a scratch state enters its peer, carrying the marked state loss, so a
+     * restore declares at the peer's first re-served init. Nothing is added and the frame isn't delivered: counted under
+     * [reason], reopened at the router (§4, revision 58: it opened under no held session, and the peer's re-seal of its
+     * message after the declared loss keeps its id), and stopped here. False for every other frame, a member's included
+     * ([RatchetSessions.commitAnsweredEntry] decides under the lock), which then takes the set's failure path or FSR §7's.
+     */
+    private suspend fun enteredOnAnsweredInit(
+        env: RelayEnvelope,
+        reason: DropReason,
+        me: String,
+        now: Long,
+    ): Boolean {
+        val enc = WireCodec.decodeChecked<ChatContent>(env.payload)?.enc ?: return false
+        val r = enc.r ?: return false
+        if (r.init?.pq == null) return false
+        val peerIkPub = pinnedDhKey(env.senderId) ?: return false
+        val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
+        val effects =
+            runCatchingUnlessCancelled {
+                ratchet.commitAnsweredEntry(me, env.senderId, peerIkPub, r, carriedNonce(enc), enc.ct, aad, now, env.sentAt, env.id)
+            }.getOrNull() ?: return false
+        metrics.onDropped(reason)
+        reopenFrame(env.id, env.senderId)
+        Log.i(TAG, "entered the session set with ${env.senderId} on an init answered before a wipe (${env.id.take(ID_CHARS)})")
+        applySetEffects(env.senderId, effects)
+        return true
+    }
+
+    /**
+     * Carries out a committed session-set step's effects (contract §6, §7, §11), after the transaction and outside the
+     * ratchet lock, never thrown out of the inbound handler. The one applier every input path calls (contract §8, revisions
+     * 142 and 143: whichever input fires an effect applies it): an open, a failure or refusal, the minute pass and start, and
+     * a seal — a send, an answer, the reset button, a minted declaration — whose effects come by
+     * [RatchetSessions.setEffects] ([applySealedSetEffects]). A run the core fires fresh starts here whatever back-off an
+     * earlier failed run left; that back-off holds only the retry of an owed run ([stepSetTimers]).
+     *
+     * - [SessionEffect.Reseal]: the re-seal of every unacked DM (revision 64) (with dmgw's second pass) and the forced seed flush, once
+     *   per effect; the core's burst bound already holds it to once per 60 s per peer, and the `CTL_SESSION_RESET` arm
+     *   doesn't run them again for a set peer. The step that asked persisted it as owed (revision 43): see [runSetReseal].
+     *   [SessionEffect.ArmedReseal], the run a session becoming live armed (revision 167), runs the same way, its seed flush
+     *   only when it has a DM to seal.
+     * - [SessionEffect.DeclareLoss]: owed in the core ([app.getknit.knit.mesh.crypto.ratchet.set.PeerSessions.owedDeclaration],
+     *   persisted with the step) and minted at once when this phone is ready toward the peer: our flagged v4 start in a
+     *   ctl-1 frame of its own ([mintOwedDeclaration], revision 30). Not ready, or the peer outside the keep set (revision
+     *   46), it stays owed, and the 60 s pass mints it once it can ([stepSetTimers]).
+     * - [SessionEffect.Replay] runs through the opened frame's anchored init ([replayOnAnchor]); [SessionEffect.Dropped]'s
+     *   rows went with the commit; [SessionEffect.Added], [SessionEffect.LossHeard] and [SessionEffect.Confirmed] are logged.
+     */
+    private suspend fun applySetEffects(
+        peerId: String,
+        effects: List<SessionEffect>?,
+    ) {
+        effects ?: return
+        for (effect in effects) {
+            when (effect) {
+                SessionEffect.Reseal, SessionEffect.ArmedReseal -> {
+                    runSetReseal(peerId, clock())
+                }
+
+                is SessionEffect.DeclareLoss -> {
+                    Log.i(TAG, "session set: a declaration to $peerId is owed (${effect.cause})")
+                    mintOwedDeclaration(peerId)
+                }
+
+                is SessionEffect.LossHeard -> {
+                    Log.i(TAG, "session set: heard a loss from $peerId, session ${effect.id.short()} live")
+                }
+
+                is SessionEffect.Confirmed -> {
+                    Log.i(TAG, "session set: our session ${effect.id.short()} with $peerId confirmed")
+                }
+
+                is SessionEffect.Added -> {
+                    Log.i(TAG, "session set: added session ${effect.id.short()} from $peerId (${effect.state})")
+                }
+
+                is SessionEffect.Dropped -> {
+                    Log.i(TAG, "session set: dropped session ${effect.id.short()} with $peerId (${effect.reason})")
+                }
+
+                is SessionEffect.Refused, is SessionEffect.Replay -> {}
+            }
         }
-        metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
-        val turn = refusedFrames.claim(env.senderId, env.id, now)
-        if (turn == PqRefusedFrames.Turn.FIRST) {
-            metrics.onPqDowngradeRefused()
-            Log.w(TAG, "refused a classical init from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
+    }
+
+    /**
+     * Applies what every seal toward a set peer fired ([RatchetSessions.setEffects]) as the input that fired it (contract §8,
+     * revisions 142 and 143). Collected for the mesh's run from its start; never returns, and one effect that throws is
+     * logged and the next applied.
+     */
+    internal suspend fun applySealedSetEffects() {
+        ratchet.setEffects.collect { fired ->
+            runCatchingUnlessCancelled { applySetEffects(fired.peerId, fired.effects) }
+                .onFailure { Log.w(TAG, "session set: applying a seal's effects for ${fired.peerId} failed: ${it.javaClass.simpleName}") }
         }
-        if (turn != PqRefusedFrames.Turn.NONE) onDowngradeRefused(env, me, now, counts = turn == PqRefusedFrames.Turn.FIRST)
+    }
+
+    /**
+     * The user accepted [peerId] (any accept path, ADR 2026-11.sc3w): an input of its own (contract §6, revision 143). A
+     * declaration owed toward it that waited outside the keep set is minted now, as the `pqkeys` pin does, never left to the
+     * 60 s pass.
+     */
+    internal suspend fun onPeerAccepted(peerId: String) {
+        if (runCatchingUnlessCancelled { ratchet.declarationDue(peerId) }.getOrDefault(false)) mintOwedDeclaration(peerId)
+    }
+
+    /**
+     * The sealed-again ✓✓ batches whose minute ended ([reAnswers], revision 66). Toward an author outside the keep set this
+     * pass attempts no seal that could be declined (the session-set contract §8, revision 177): a batch goes only when a
+     * read that seals nothing ([RatchetSessions.answerSessionOf]) finds a live session to take it, else it stays owed. One
+     * keep-set read for the pass.
+     */
+    private suspend fun sendDueReAnswers(now: Long) {
+        var keepSet: PqKeepSet? = null
+        reAnswers.due(now).forEach { (peerId, ids) ->
+            // The batch left the pacer at `due`: a gate read that throws gives it back, owed (§4: owed ids are never dropped).
+            var handed = false
+            try {
+                runCatchingUnlessCancelled {
+                    val kept = (keepSet ?: pqKeepSet().also { keepSet = it }).keeps(peerId)
+                    if (kept || ratchet.answerSessionOf(peerId) != null) {
+                        handed = true
+                        sendReAnswers(peerId, ids, now)
+                    }
+                }
+            } finally {
+                if (!handed) reAnswers.giveBack(peerId, ids)
+            }
+        }
+    }
+
+    /**
+     * [peerId] just entered the keep set by an act of the user's (`MeshManager`'s acceptance pass, the session-set contract
+     * §8, revision 173): a re-seal still owed toward it runs now, as the 60 s pass would run it, not up to a minute later.
+     * A failed run's back-off still holds, read as the run is marked ([RatchetSessions.beginResealRun]'s
+     * `respectBackOffAt`), and a run already holding the peer covers this one.
+     */
+    internal suspend fun runOwedReseal(peerId: String) = runSetReseal(peerId, clock(), respectBackOff = true)
+
+    /**
+     * The session set's time-driven rules for every set peer (contract §8's D4, revision 31), and their effects: the 60 s
+     * tick ([restarted] false) and the start ([restarted] true), from `MeshManager`. Then every forced seed flush a re-seal
+     * still owes whose back-off has ended ([seedFlushRetries]).
+     */
+    internal suspend fun stepSetTimers(
+        now: Long,
+        restarted: Boolean,
+    ) {
+        ratchet.stepSetTimers(now, restarted).forEach { (peerId, effects) -> applySetEffects(peerId, effects) }
+        // A lock's debt toward a peer that left the keep set is dropped (revision 190), before the pass walks the debts.
+        runCatchingUnlessCancelled { ratchet.dropLockDebtsOutsideKeepSet() }
+            .onFailure { Log.w(TAG, "session set: dropping lock debts outside the keep set failed: ${it.javaClass.simpleName}") }
+        // An owed declaration this phone became ready to mint since (revision 30): without waiting for a DM. A lock's debt the
+        // group-only budget holds back waits for a free token (revisions 189 and 190).
+        ratchet.declarationsDue().forEach { mintOwedDeclaration(it) }
+        // The user's held on-demand resets, after every owed declaration this pass minted (which drops the hold it covers):
+        // each goes once ready, and is dropped outside the keep set or after a loss (revision 179).
+        runCatchingUnlessCancelled { releaseHeldOnDemandResets() }
+            .onFailure { Log.w(TAG, "session set: releasing held on-demand resets failed: ${it.javaClass.simpleName}") }
+        // Sealed-again ✓✓s owed since a peer's minute began (revision 66): one frame each now its minute has ended.
+        // At a start, what a kill left owed comes back first (revision 68 §4): its peer's minute has no stamp yet.
+        if (restarted) ratchet.reAnswersOwed().forEach { (peerId, ids) -> reAnswers.giveBack(peerId, ids) }
+        runCatchingUnlessCancelled { dropGoneReAnswerPeers() }
+        runCatchingUnlessCancelled { dropGoneAnswerTags() }
+        sendDueReAnswers(now)
+        val due = synchronized(seedFlushRetries) { seedFlushRetries.filterValues { it.first <= now }.keys.toList() }
+        due.forEach { flushSeedsForced(it, now) }
+        armFloorEndRefunds()
+    }
+
+    /**
+     * The floor's-end refund (the session-set contract §11, revision 207; iOS's `armFloorEndRefunds`): for each set peer whose
+     * refund cause is still pending (a capped floored run left it so, revision 206) once its last refund's floor has ended,
+     * while a relay is carried and the table holds the peer ([floorEndRefundDue]), this pass takes the cause as a refund
+     * itself ([takeRefund]: the spool plane's judge, the refund zeroing the peer's counts, so the held and custody copies push
+     * at the next round). No run and no re-seal: a capped floored run has usually settled before the floor ends, and a run
+     * here re-sealed its DMs a second time. A run's judge may take it instead; either way it is taken once, under the take's
+     * claim (which the pass skips when held, and a run waits for) and its compare-and-clear settle. A cause past 48 h lapses
+     * in the judge (revision 133); a record that can't be read is left out ([RatchetSessions.pendingRefunds]). A peer in
+     * `blockedNodeIds` keeps its cause untouched, as a run leaves it ([runSetResealOnce] starts none); a peer outside the keep
+     * set has its cause cleared with no refund, as a run's judge settles it final for a peer the table holds no DM scope for
+     * (§4, revisions 55 and 56). Never thrown.
+     */
+    private suspend fun armFloorEndRefunds() {
+        val pending = runCatchingUnlessCancelled { ratchet.pendingRefunds() }.getOrElse { emptyMap() }
+        if (pending.isEmpty()) return
+        val blocked = settings.blockedNodeIds.first()
+        val keepSet = pqKeepSet()
+        for ((peerId, refund) in pending) {
+            runCatchingUnlessCancelled {
+                if (peerId in blocked) return@runCatchingUnlessCancelled
+                if (!keepSet.keeps(peerId)) {
+                    Log.i(TAG, "session set: $peerId is outside the keep set: its pending refund is cleared (revision 207)")
+                    ratchet.settleResealRefund(peerId, refund)
+                    return@runCatchingUnlessCancelled
+                }
+                if (!floorEndRefundDue(peerId)) return@runCatchingUnlessCancelled
+                Log.i(TAG, "session set: $peerId's refund floor has ended with its cause pending: taking the refund (revision 207)")
+                takeRefund(peerId, waits = false)
+            }.onFailure { Log.w(TAG, "session set: the floor's-end refund to $peerId failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /**
+     * The take of [peerId]'s pending refund cause, the one a run's judge and the floor's-end pass both call (revision 207):
+     * under a per-peer claim held only in memory ([refundClaims]), the stored cause is read, judged by the spool plane
+     * ([onResealRun]) and, once final, settled with compare-and-clear on what was read ([RatchetSessions.settleResealRefund]),
+     * so a newer cause recorded meanwhile survives. A run [waits] for the claim and judges whatever is pending once it holds
+     * it: a run that skipped would seal under a newer loss's session with no floor debt open inside the floor the holder's
+     * refund just stamped, its re-seals unrecorded, and the peer spool-dark for up to 6 h (crypto review of revision 207).
+     * Only the 60 s pass skips a held claim; a later pass or the next run takes the cause. The cause stays stored while it is
+     * judged, so a kill between the judge and the settle leaves it pending, and the refund floor makes the retaken refund a
+     * no-op. Nothing when no cause is pending.
+     */
+    private suspend fun takeRefund(
+        peerId: String,
+        waits: Boolean,
+    ) {
+        val claim = synchronized(refundClaims) { refundClaims.getOrPut(peerId) { RefundClaim() }.also { it.users++ } }
+        try {
+            if (waits) {
+                claim.mutex.lock()
+            } else if (!claim.mutex.tryLock()) {
+                return
+            }
+            try {
+                val refund = ratchet.pendingRefundOf(peerId) ?: return
+                if (onResealRun(peerId, refund.lossSessionTag, refund.recordedAt)) ratchet.settleResealRefund(peerId, refund)
+            } finally {
+                claim.mutex.unlock()
+            }
+        } finally {
+            // Bounded: a peer's claim lives only while someone holds or waits on it.
+            synchronized(refundClaims) { if (--claim.users == 0) refundClaims.remove(peerId) }
+        }
+    }
+
+    /** A peer's refund claim ([takeRefund]) and how many judges hold or wait on it. Guarded by [refundClaims]. */
+    private class RefundClaim {
+        val mutex = Mutex()
+        var users = 0
+    }
+
+    // Each peer's refund claim while a judge holds or waits on it ([takeRefund]): in memory, so a restart frees every one.
+    private val refundClaims = HashMap<String, RefundClaim>()
+
+    /**
+     * Mints [peerId]'s owed declaration (the session-set contract §6, revision 30): our flagged v4 start, sealed with a
+     * `CTL_SESSION_RESET` as the frame of its own and flooded like any reset ([sendSessionResetTyped] with
+     * [RatchetSessions.ResetCause.OWED_DECLARATION]). Declined, and left owed in the core, while this phone isn't ready
+     * toward the peer or the peer is outside the keep set (consent folds into readiness, revision 46); declined when nothing
+     * is owed any more (a seal's start was the declaration; a heard loss leaves a debt owed, revision 181). Never thrown.
+     */
+    private suspend fun mintOwedDeclaration(peerId: String) {
+        val sent =
+            runCatchingUnlessCancelled {
+                sendSessionResetTyped(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.OWED_DECLARATION)
+            }.getOrElse {
+                Log.w(TAG, "session set: minting the declaration to $peerId failed: ${it.javaClass.simpleName}")
+                return
+            }
+        when (sent) {
+            ResetSend.Sent -> Log.i(TAG, "session set: declared a loss to $peerId (contract §6)")
+            is ResetSend.Declined -> Log.i(TAG, "session set: the declaration to $peerId waits: ${sent.reason}")
+        }
+    }
+
+    /**
+     * A [SessionEffect.Reseal] (contract §6, revision 43): the re-seal of every unacked DM (revision 64), then the forced seed flush.
+     * The step that asked persisted the re-seal as owed; [RatchetSessions.beginResealRun] takes it (null: another run holds
+     * it, or none is owed), and [RatchetSessions.endReseal] — in a `finally` — clears it once the DM re-seal finished, or
+     * backs it off when it failed, so a failure never re-runs every tick past the core's burst bound. The owed mark covers
+     * only the DM re-seal: the flush is owed apart ([flushSeedsForced]), so a flush that throws re-seals nothing again.
+     *
+     * A request made while a run holds the peer gets no run of its own (§6 and §8, revision 171): a loss heard while the run
+     * seals, or the run a seal inside it fires (a deferred loss's run, an armed run fallen due). The held run's end reports
+     * it ([RatchetSessions.endReseal]) and that request runs at once, not at the next pass, as its own run: its refund, the
+     * stamp its step made, and its flush per its mark ([RatchetSessions.ResealRun.armedOnly]); its batch goes through the
+     * quota as any run's does. One follow-on per run, never recursive: a request written during the follow-on waits for
+     * the next input or the timer pass.
+     */
+    private suspend fun runSetReseal(
+        peerId: String,
+        now: Long,
+        // An owed run an accept or [BlockListWatch] asks for (revision 173): not inside a failed run's back-off.
+        respectBackOff: Boolean = false,
+    ) {
+        if (runSetResealOnce(peerId, now, respectBackOff)) {
+            Log.i(TAG, "session set: a re-seal to $peerId was asked for during the run: running it now (contract §8)")
+            runSetResealOnce(peerId, clock())
+        }
+    }
+
+    /** One [runSetReseal] run; true when a step asked again while it ran ([RatchetSessions.endReseal]). */
+    private suspend fun runSetResealOnce(
+        peerId: String,
+        now: Long,
+        respectBackOff: Boolean = false,
+    ): Boolean {
+        // A blocked peer receives nothing held (the session-set contract §8).
+        if (peerId in settings.blockedNodeIds.first()) return false
+        val run = ratchet.beginResealRun(peerId, respectBackOffAt = now.takeIf { respectBackOff }) ?: return false
+        val generation = run.generation
+        Log.i(TAG, "session set: re-sealing our unacked DMs to $peerId and flushing our seeds (contract §6)")
+        // Revision 167: a request only an armed run made flushes the seeds only when its run has a DM to seal.
+        var hadDm = true
+        // The run takes the peer's pending refund at its judge (revisions 127 and 207): a heard loss, or our own confirmed
+        // declaration, however many runs ago it was owed. The spool plane refunds before the run's copies go ([takeRefund]).
+        var ok = false
+        var askedAgain = false
+        try {
+            // Inside the run's `try`: a cancellation here (a pause) still ends the run below.
+            runCatchingUnlessCancelled { takeRefund(peerId, waits = true) }
+                .onFailure { Log.w(TAG, "session set: the copy count's refund for $peerId stays pending: ${it.javaClass.simpleName}") }
+            val ran =
+                runCatchingUnlessCancelled { resealSet(peerId) }
+                    .onFailure { Log.w(TAG, "session set re-seal to $peerId failed: ${it.message}") }
+            ok = ran.isSuccess
+            hadDm = ran.getOrDefault(true)
+        } finally {
+            // Never left in flight: the end runs even when the run was cancelled, or the peer stays held until a restart.
+            askedAgain = withContext(NonCancellable) { ratchet.endReseal(peerId, generation, ok, now) }
+        }
+        if (ok && run.armedOnly && !hadDm) {
+            Log.i(TAG, "session set: the armed re-seal to $peerId had no DM to seal: no seed flush (contract §6, revision 167)")
+            return askedAgain
+        }
+        if (ok) flushSeedsForced(peerId, now)
+        return askedAgain
+    }
+
+    /**
+     * The forced seed flush a set peer's re-seal owes (as ctl 1's arm forces it): run now, and on a failure retried by the
+     * timer pass under its own back-off, from 60 s doubling to 6 h. In memory: a restart loses a failed flush, which the
+     * next heal's ordinary seed flush covers short of the force.
+     */
+    private suspend fun flushSeedsForced(
+        peerId: String,
+        now: Long,
+    ) {
+        val ok =
+            runCatchingUnlessCancelled { flushGroupKeys(peerId, true) }
+                .onFailure { Log.w(TAG, "session set seed flush to $peerId failed: ${it.message}") }
+                .isSuccess
+        synchronized(seedFlushRetries) {
+            if (ok) {
+                seedFlushRetries -= peerId
+            } else {
+                val fails = (seedFlushRetries[peerId]?.second ?: 0) + 1
+                val wait =
+                    minOf(
+                        RatchetSessions.RESEAL_RETRY_MS shl minOf(fails - 1, SEED_FLUSH_SHIFT_MAX),
+                        RatchetSessions.RESEAL_RETRY_MAX_MS,
+                    )
+                seedFlushRetries[peerId] = (now + wait) to fails
+            }
+        }
+    }
+
+    // A set peer's forced seed flush that failed: when the timer pass may retry it, and how many tries failed ([flushSeedsForced]).
+    private val seedFlushRetries = HashMap<String, Pair<Long, Int>>()
+
+    /** A session id's first [ID_CHARS] hex digits, for a log line. */
+    private fun SessionId.short(): String = toString().take(ID_CHARS)
+
+    /**
+     * [onRatchetFailure]'s downgrade refusal, which FSR §7's engine no longer returns: its lock went with the session-set
+     * contract's §9 (revision 57), and a locked peer's frames are the set's ([onSetFailure]). Counted only: an unsigned
+     * frame as `UNSIGNED_REFUSED`, since it is anyone's bytes on the air (the stage 3 reviews).
+     */
+    private fun onDowngradeDrop(authenticated: Boolean) {
+        metrics.onDropped(if (authenticated) DropReason.RATCHET_DOWNGRADE_REFUSED else DropReason.UNSIGNED_REFUSED)
     }
 
     /** Whether [nodeId] is locked (the pqxdh contract §8, revision 10): its post-quantum key pinned and it in the keep set. */
     private suspend fun pqLocked(nodeId: String): Boolean = pqKeys.locked(nodeId) && pqKeepSet().keeps(nodeId)
-
-    /**
-     * Whether [session] is an **unconfirmed** post-quantum init of our own (the pqxdh contract §8, revisions 11 and 30): that
-     * init is already what a locked peer must take, and it takes it by the kind rule, so a reset of ours on top would only
-     * re-root past it. Not one the peer confirmed (revision 30): a peer that confirmed our root and then lost its state can
-     * no longer adopt anything of it, and its flagged classical reset — with no follow-up for F4 to read — is the only
-     * evidence we get; a confirmed root is judged by [isLiveEvidence] like any other, which still settles a re-served init
-     * from before it. Not our own classical init either: the locked peer refuses that one too, and our reset (v4 toward a
-     * ready peer) is what ends the wait.
-     */
-    private fun meetsOwnInit(session: RatchetEngine.SessionState): Boolean =
-        session.weAreInitiator && session.rootIsPq && !session.confirmed
 
     /** The drop reason a typed DM open failure is counted under ([onRatchetFailure]). */
     private fun dropReasonOf(outcome: RatchetEngine.OpenOutcome): DropReason =
@@ -4867,13 +6185,19 @@ class InboundPipeline(
         }
 
     /**
-     * The lock's v1 half (the pqxdh contract §8, revisions 1 and 10): a v1 DM addressed to us from a peer whose
-     * post-quantum key is pinned and that is in our keep set is refused, counted (`RATCHET_DOWNGRADE_REFUSED`,
-     * `pqDowngradeRefused`), and true; a group v1 frame is still accepted, since a group with a pre-ratchet member
-     * stays classical. A refusal feeds [onDowngradeRefused] only when its `sentAt` (the sender's clock) is at or after
-     * the pin (our clock) less [Protocol.MAX_FUTURE_SKEW_MS]: a v1 DM older than the pin is the peer's past, re-served,
-     * never evidence it still downgrades. An unsigned copy is refused too, but counted `UNSIGNED_REFUSED` only, with no
-     * log; a signed one counts once per frame id ([PqRefusedFrames]).
+     * The lock's v1 half (the pqxdh contract §8, revisions 1 and 10; the session-set contract §4, revision 60): a v1 DM
+     * addressed to us from a peer whose post-quantum key is pinned and that is in our keep set is always refused — nothing
+     * delivers it, whatever its `sentAt` — counted (`RATCHET_DOWNGRADE_REFUSED`, and `pqDowngradeRefused` once per frame id,
+     * [PqRefusedFrames]), and true; a group v1 frame is still accepted, since a group with a pre-ratchet member stays
+     * classical. An unsigned copy is refused too, but counted `UNSIGNED_REFUSED` only, with no log.
+     *
+     * The pin-time bound, the one cross-clock rule the set keeps (§4): only a refusal whose `sentAt` (the sender's clock) is
+     * at or after the pin (our clock) less [Protocol.MAX_FUTURE_SKEW_MS] is evidence the peer still downgrades. One dated
+     * before it is the peer's past, re-served: dropped and counted, and nothing more. One past it goes to the core's lock
+     * ([RatchetSessions.enterOnV1Dm], keyed by frame id, under the 6 h floor), which first enters a peer that holds no set
+     * rows yet (the session-set contract §1, revision 57: entry by durable evidence), so the declaration is always the
+     * core's. The refused id is reopened at the router either way (revision 58): it never opened, and the peer's re-seal of
+     * its message after a declared loss keeps the id.
      */
     private suspend fun refusesV1Dm(
         env: RelayEnvelope,
@@ -4884,264 +6208,58 @@ class InboundPipeline(
         val dmToUs = env.group == null && env.recipientId == me
         if (enc.v > EncEnvelope.MAX_SUPPORTED_VERSION || !dmToUs) return false
         val pin = pqKeys.pin(env.senderId) ?: return false
-        // A pinned stranger isn't locked (revision 10): its v1 DM opens as before.
+        // A pinned stranger isn't locked (revision 10): its v1 DM opens as before ([enterOnOpenedV1Dm]).
         if (!pqKeepSet().keeps(env.senderId)) return false
-        // An unsigned copy is anyone's bytes on the air: refused, counted as such and nothing else, as [onDowngradeDrop]
-        // counts an unsigned init (the stage 3 security review), so a replay never moves the downgrade oracle.
+        // An unsigned copy is anyone's bytes on the air: refused, counted as such and nothing else, so a replay never moves
+        // the downgrade oracle (the stage 3 security review).
         if (!signed) {
             metrics.onDropped(DropReason.UNSIGNED_REFUSED)
             return true
         }
         metrics.onDropped(DropReason.RATCHET_DOWNGRADE_REFUSED)
-        // Each frame counts once (F5).
-        // The wall clock the ratchet's floors are stamped on, as the v2 open path takes it.
+        // The refusal is the core's (§3, §6), keyed by this frame's id; §12 counts each frame once.
         val now = downgradeClock()
-        val turn = refusedFrames.claim(env.senderId, env.id, now)
-        if (turn == PqRefusedFrames.Turn.FIRST) {
+        if (refusedFrames.claim(env.senderId, env.id, now) == PqRefusedFrames.Turn.FIRST) {
             metrics.onPqDowngradeRefused()
             Log.w(TAG, "refused a v1 DM from ${env.senderId} (${env.id.take(ID_CHARS)}): its post-quantum key is pinned")
         }
-        when {
-            turn == PqRefusedFrames.Turn.NONE -> {}
-
-            env.sentAt >= pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS -> {
-                onDowngradeRefused(env, me, now, counts = turn == PqRefusedFrames.Turn.FIRST)
-            }
-
-            // Older than the pin: the peer's past, re-served, never evidence. A final verdict.
-            else -> {
-                refusedFrames.settle(env.senderId, env.id)
-            }
+        refusedFrames.settle(env.senderId, env.id)
+        reopenFrame(env.id, env.senderId)
+        // Revision 60: the pin-time bound decides whether it declares and whether it enters. One dated before the pin is
+        // dropped and counted, and nothing more.
+        if (env.sentAt < pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS) {
+            Log.d(TAG, "${env.senderId}'s v1 DM ${env.id.take(ID_CHARS)} predates the pin: refused, declares nothing")
+            return true
         }
+        applySetEffects(
+            env.senderId,
+            // Revision 57: the peer enters at this frame when it holds no set rows yet. The core stamps and reads its 6 h
+            // floor on the open path's clock, never the downgrade gates'. A lock's declaration it owes draws no group-only
+            // token here: the mint draws it (revisions 189 and 190).
+            runCatchingUnlessCancelled { ratchet.enterOnV1Dm(env.senderId, env.id, openClock(), refused = true) }.getOrNull(),
+        )
         return true
     }
 
     /**
-     * A downgrade refusal from [env]'s sender (the pqxdh contract §8, revision 1, the maintainer's decision): the threshold-one
-     * post-quantum reset. Signed frames only (the caller's), claimed per frame ([PqRefusedFrames]): [counts] on the first
-     * copy only, which alone counts a decline; a later copy runs here only while the frame is deferred and past its
-     * retry-not-before. The gates ([downgradeGates]) end the frame one of two ways:
-     *
-     * - **Settled**, for good: a reset sealed; a final verdict (out of era — [isLiveEvidence]'s pz9g/gcrd gate, so a
-     *   re-served classical frame from before our own reset never fires another — or our own unconfirmed post-quantum init
-     *   meets it, [meetsOwnInit]); or the hand-off to the 3-frame heuristic past the group-only budget.
-     * - **Deferred**, owed ([owedDowngrades]): not ready toward the sender (one want for its `pqkeys` is raised, revision 8),
-     *   inside our 6 h undecryptable floor ([RatchetSessions.downgradeResetDue]), or a reset [sendSessionReset] declined
-     *   (qerd's minute guard after the peer adopted an init of ours, a race we won, a reclaim, or no prekey). None of
-     *   those re-seals this frame's message, so the reset stays owed: a copy at or after the retry-not-before runs the
-     *   gates again, uncounted; `MeshManager.afterPqPin` retries the owed frame as soon as we are ready, whichever id is
-     *   smaller and whether or not a copy ever comes; and its 60 s re-root tick retries what has come due. Through the
-     *   same gates each time, so a retry takes the budget only on a run about to seal, and hands it back on a decline.
-     *
-     * The reset is v4, so the peer re-seals what it sent us under the new root and the refused frame's message comes back.
-     *
-     * With [remnantAt], [env] is no refusal but a classical remnant we read (F4's owed reset, [oweResetOnRemnant]), whose
-     * init is stamped [remnantAt]: always uncounted, and remembered with the owed entry so every retry runs the remnant's
-     * gates ([downgradeGates]).
+     * A pinned stranger's signed v1 DM to us that opened (the session-set contract §1, revision 57; pqxdh revision 10): it
+     * is delivered, and its peer enters the set at it when it holds no set rows yet, with nothing refused. One dated before
+     * the pin, less the skew allowance, enters nothing (§4's pin-time bound, revision 60), and still opens.
      */
-    private suspend fun onDowngradeRefused(
+    private suspend fun enterOnOpenedV1Dm(
         env: RelayEnvelope,
+        enc: EncEnvelope,
         me: String,
-        now: Long,
-        counts: Boolean,
-        remnantAt: Long? = null,
+        signed: Boolean,
     ) {
-        // A run that threw retries a minute on rather than holding its frame for good.
-        var verdict: DowngradeVerdict = DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false)
-        try {
-            verdict = downgradeGates(env, me, now, counts, remnantAt)
-        } finally {
-            val sender = env.senderId
-            when (val v = verdict) {
-                DowngradeVerdict.Settled -> {
-                    refusedFrames.settle(sender, env.id)
-                    endOwed(sender, env.id)
-                }
-
-                is DowngradeVerdict.Deferred -> {
-                    // A reset that sealed on another run while this one was in flight settled the frame ([PqRefusedFrames
-                    // .settleAll]): it stays settled, and nothing is owed for it.
-                    if (refusedFrames.defer(sender, env.id, v.notBefore)) {
-                        // Its signed time, clamped to our clock plus the skew, so a stamp far ahead can't hold the entry.
-                        val signedAt = minOf(env.sentAt, now + Protocol.MAX_FUTURE_SKEW_MS)
-                        // A remnant takes the sender's entry over whatever its signed time (revision 30): its copies read
-                        // DUPLICATE, so the entry is its only way back, while a refusal's copies are refused, and retried, again.
-                        // Its stamp rides as the entry's own ([PqOwedResets.Entry.stamp]), which a refresh may raise.
-                        val evicted =
-                            owedDowngrades.owe(
-                                sender,
-                                env,
-                                env.id,
-                                signedAt,
-                                now,
-                                budgeted = v.budgeted,
-                                declined = v.declined,
-                                takeOver = remnantAt != null,
-                                stamp = remnantAt,
-                            )
-                        // A debt a full table gave up ends its want too (revision 42), the new one's included.
-                        evicted.forEach { onDowngradeWantEnded(it) }
-                        // Not ready: one want for its `pqkeys`, raised only now the debt it lives with is written, so the
-                        // ask it starts (`MeshManager.downgradeWants`' owed check) never reads the want before its debt.
-                        if (v.wantsKeys && owedDowngrades.entry(sender) != null) onDowngradeWant(sender)
-                    } else {
-                        endOwed(sender, env.id)
-                    }
-                }
-            }
-        }
-    }
-
-    /** What [downgradeGates] made of a refused frame: done with for good, or owed a retry from [Deferred.notBefore] on. */
-    private sealed interface DowngradeVerdict {
-        data object Settled : DowngradeVerdict
-
-        /**
-         * [declined]: a reset sealed nothing, which backs the next retry off; [budgeted]: the sender is group-only;
-         * [wantsKeys]: deferred because we are not ready toward the sender, so its one-off want is raised once the debt is
-         * written ([onDowngradeRefused]).
-         */
-        data class Deferred(
-            val notBefore: Long,
-            val declined: Boolean,
-            val budgeted: Boolean = false,
-            val wantsKeys: Boolean = false,
-        ) : DowngradeVerdict
-    }
-
-    /**
-     * [onDowngradeRefused]'s gates for [env]; see there for which verdict is which. An uncounted run (a retry: a copy past
-     * its retry-not-before, the pin, the tick) reads the lock again first and settles a frame from a sender no longer
-     * locked — blocked, out of every shared group, its request ended (the stage 3 security review, the #329 shape) — and one
-     * past its [PqOwedResets.DEFAULT_TTL_MS], whose message no reset brings back.
-     *
-     * A remnant's run ([remnantAt], F4's owed reset, the pqxdh contract §8, revisions 28, 29 and 33) swaps three gates, since
-     * its frame opened and is no refusal:
-     * - **The era:** [remnantPostdates] on the remnant's stored init stamp (clamped past the session it was read under) in
-     *   place of [isLiveEvidence] on the frame's `sentAt` (the contract's Q4 rule; the two disagree on a follow-up flushed
-     *   with an older stamp than its init). The session must still be post-quantum and confirmed — so [meetsOwnInit], an
-     *   unconfirmed init's gate, never holds. That clock rule alone settles the entry (revision 33: no root tag), so a
-     *   root moved to the peer's own older v4 reset, delivered late after its wipe, keeps the debt; the accepted cost is at
-     *   most one redundant reset ([oweResetOnRemnant]).
-     * - **No reopen** of its id at the router: the frame opened, and its re-served copies read `DUPLICATE`, so a guard
-     *   would never clear.
-     * - **Past the group-only budget**, it is deferred as a decline (backed off), never handed to the 3-frame heuristic,
-     *   which counts frames we could not open.
-     */
-    @Suppress("ReturnCount", "CyclomaticComplexMethod", "LongMethod") // one exit per gate, as the ladder reads
-    private suspend fun downgradeGates(
-        env: RelayEnvelope,
-        me: String,
-        now: Long,
-        counts: Boolean,
-        remnantAt: Long? = null,
-    ): DowngradeVerdict {
-        val sender = env.senderId
-        if (!counts) {
-            if (!pqLocked(sender)) {
-                Log.d(TAG, "downgrade gate: ${env.id} from $sender, no longer locked: nothing owed")
-                return DowngradeVerdict.Settled
-            }
-            if (owedDowngrades.entry(sender)?.let { owedDowngrades.expired(it, now) } == true) {
-                Log.d(TAG, "downgrade gate: ${env.id} from $sender owed past a day: dropped")
-                return DowngradeVerdict.Settled
-            }
-        }
-        val session = ratchet.sessionFor(sender)
-        if (remnantAt != null) {
-            if (session == null || !remnantPostdates(session, remnantAt)) {
-                Log.d(TAG, "downgrade gate: remnant ${env.id} from $sender no longer newer than a confirmed post-quantum session")
-                return DowngradeVerdict.Settled
-            }
-        } else if (session != null && !isLiveEvidence(env, session, now)) {
-            Log.d(TAG, "downgrade gate: ${env.id} from $sender pre-era sentAt=${env.sentAt} establishedAt=${session.establishedAt}")
-            return DowngradeVerdict.Settled
-        }
-        // Our own unconfirmed post-quantum init is what the peer must take (revisions 11 and 30, [meetsOwnInit]): a reset of
-        // ours on top would only re-root past it. A remnant's run never meets it: its session is confirmed.
-        if (session != null && meetsOwnInit(session)) {
-            Log.d(TAG, "downgrade gate: ${env.id} from $sender meets our own init, which the peer adopts")
-            return DowngradeVerdict.Settled
-        }
-        val budgeted = !isAccepted(sender, me)
-        if (!PqReadiness.ready(pqOn(), pqKeys.keys(sender)?.version, clock())) {
-            Log.d(TAG, "downgrade gate: not ready toward $sender, asking for its pqkeys")
-            return DowngradeVerdict.Deferred(now + DOWNGRADE_RETRY_MS, declined = false, budgeted = budgeted, wantsKeys = true)
-        }
-        if (!ratchet.downgradeResetDue(sender, now)) {
-            return DowngradeVerdict.Deferred(ratchet.downgradeResetDueAt(sender), declined = false, budgeted = budgeted)
-        }
-        // As for the heuristic's reset: the sender's re-seal of this very frame keeps its id, which the router would
-        // otherwise dedup for ten minutes (#347's guard). Whichever path answers below, the 3-frame fallback included. Not
-        // a remnant's frame, which opened.
-        if (remnantAt == null) reopenFrame(env.id, sender)
-        // The pqxdh contract §8, revision 16: a direct contact (accepted, verified, or a DM the user wrote) gets the at-once
-        // reset uncapped; a peer kept only through a group draws on one budget shared by all of them, taken only by a run
-        // about to seal. Past it, the 3-frame heuristic decides, and the decline is counted.
-        if (budgeted && !groupOnlyResets.take(now)) {
-            if (remnantAt != null) {
-                val declines = (owedDowngrades.entry(sender)?.declines ?: 0) + 1
-                Log.d(TAG, "downgrade gate: remnant from $sender, kept only through a group, waits on the hour's resets")
-                return DowngradeVerdict.Deferred(PqOwedResets.declineRetryAt(now, declines), declined = true, budgeted = true)
-            }
-            if (counts) metrics.onPqDowngradeResetDeclined()
-            Log.d(TAG, "downgrade gate: $sender is kept only through a group and the hour's resets are spent")
-            maybeRequestReset(env, me, now)
-            return DowngradeVerdict.Settled
-        }
-        var declined: String? = "the reset threw"
-        try {
-            declined = sendSessionReset(sender, me, now, RatchetSessions.ResetCause.UNREADABLE)
-        } finally {
-            // A reset that sealed nothing — declined, or thrown — spends nothing of the shared budget (the stage 3 reviews).
-            // Counted per frame, like the decline: only a first sight's refund is.
-            if (budgeted && declined != null) {
-                groupOnlyResets.refund(now)
-                if (counts) metrics.onPqGroupOnlyResetRefunded()
-            }
-        }
-        if (declined == null) {
-            // One reset re-seals everything the sender sent us: nothing more is owed toward it, and no frame of theirs
-            // deferred before it may fire another — a replay of one past STRANDED_TAIL_MS reads as live evidence again.
-            endOwed(sender)
-            refusedFrames.settleAll(sender)
-            return DowngradeVerdict.Settled
-        }
-        val declines = (owedDowngrades.entry(sender)?.declines ?: 0) + 1
-        Log.d(TAG, "no post-quantum reset to $sender yet (decline $declines): $declined")
-        return DowngradeVerdict.Deferred(PqOwedResets.declineRetryAt(now, declines), declined = true, budgeted = budgeted)
-    }
-
-    /**
-     * Retries the owed downgrade resets ([onDowngradeRefused]): toward [only] when given, else toward every sender owed one,
-     * each through the same gates, uncounted (which re-read the lock first). [force] (our readiness toward [only] just
-     * began: `MeshManager.afterPqPin`) runs it whatever its retry-not-before; else only what has come due (`MeshManager`'s
-     * 60 s re-root tick). A frame another run holds right now is left to it; one another path settled is dropped. One
-     * sender's failure is logged and skips only that sender. [now] is the wall clock the ratchet's floors are stamped on,
-     * as the open path takes it.
-     */
-    internal suspend fun retryOwedDowngrades(
-        only: String? = null,
-        force: Boolean = false,
-        now: Long = downgradeClock(),
-    ) {
-        val owed = owedDowngrades.entries(only)
-        if (owed.isEmpty()) return
-        val me = identity.nodeId()
-        owed.forEach { (sender, entry) ->
-            runCatchingUnlessCancelled {
-                when (refusedFrames.claim(sender, entry.frameId, now, force)) {
-                    PqRefusedFrames.Turn.NONE -> {
-                        if (refusedFrames.settled(sender, entry.frameId)) endOwed(sender, entry.frameId)
-                    }
-
-                    else -> {
-                        // The entry's stamp, which a later remnant's refresh may have raised (revision 37).
-                        onDowngradeRefused(entry.frame, me, now, counts = false, remnantAt = entry.stamp)
-                    }
-                }
-            }.onFailure { Log.w(TAG, "owed downgrade reset to $sender failed: ${it.message}") }
-        }
+        if (!signed || enc.v > EncEnvelope.MAX_SUPPORTED_VERSION) return
+        if (env.group != null || env.recipientId != me) return
+        val pin = pqKeys.pin(env.senderId) ?: return
+        if (env.sentAt < pin.pinnedAt - Protocol.MAX_FUTURE_SKEW_MS) return
+        applySetEffects(
+            env.senderId,
+            runCatchingUnlessCancelled { ratchet.enterOnV1Dm(env.senderId, env.id, openClock(), refused = false) }.getOrNull(),
+        )
     }
 
     /** Whether [senderId]'s refused [frameId] is settled for good ([PqRefusedFrames.settled]): a test's view of the settle. */
@@ -5152,51 +6270,97 @@ class InboundPipeline(
     ): Boolean = refusedFrames.settled(senderId, frameId)
 
     /**
-     * Whether a downgrade reset is still owed to [senderId] ([owedDowngrades]), an entry past its day reading as none though
-     * no retry has settled it yet: what keeps the sender's one-off want alive (`MeshManager.downgradeWants`, the pqxdh
-     * contract §5, revision 42), and a test's view of the entry.
-     */
-    internal fun owesDowngradeReset(senderId: String): Boolean =
-        owedDowngrades.entry(senderId)?.let { !owedDowngrades.expired(it, downgradeClock()) } == true
-
-    /**
-     * Drops [sender]'s owed entry (only while it is [frameId]'s, when given) and, once nothing is owed to it, ends its
-     * one-off want ([onDowngradeWantEnded], the pqxdh contract §5, revision 42): settled by a reset, by a final verdict or
-     * by its day's expiry, or forgotten. Every removal goes through here, so a want never outlives its debt.
-     */
-    private fun endOwed(
-        sender: String,
-        frameId: String? = null,
-    ) {
-        val had = owedDowngrades.entry(sender) != null
-        owedDowngrades.remove(sender, frameId)
-        // Once per debt: a settle that ends the entry and its frame's own settle after it tell the hook once.
-        if (had && owedDowngrades.entry(sender) == null) onDowngradeWantEnded(sender)
-    }
-
-    /** [nodeId] was blocked or removed: nothing is owed to it any more, and its refused frames are done with. */
-    internal fun forgetOwedDowngrades(nodeId: String) {
-        owedDowngrades.entry(nodeId)?.let { refusedFrames.settle(nodeId, it.frameId) }
-        endOwed(nodeId)
-    }
-
-    /**
      * Whether a signed DM that failed to open may still open here once a floor ends (ADR 2026-11.sfms): the reset the floor
-     * refused, and a follow-up the reset we hold floored explains (its init, unflagged, under a root we adopt only at the
-     * re-open). The re-open replays only custody's copies of those follow-ups, so [mayOpenLater] must keep a band frame's
-     * re-pull. Never DUPLICATE or BAD_HEADER, whose retry lands nowhere. Reads only.
+     * refused, a follow-up the reset we hold floored explains (its init, unflagged, under a root we adopt only at the
+     * re-open), and an unflagged init our incidental replacement floor alone refused ([unflaggedInitFloored], the
+     * relay-reroot contract's rule 4: case F's DM, which reaches us before the re-root it rides and before any floored
+     * reset is held to explain it). The replay after an adoption reads only custody's copies, so [mayOpenLater] must keep a
+     * spool-only copy's re-pull, and the spool pulls it again once the floor ends or the init is adopted
+     * (`ScopeSync.repullOpenable`). Never BAD_HEADER, whose retry lands nowhere, nor a DUPLICATE but that floored
+     * init's. Reads only, but for the floor's end it records ([floorWaits]).
      */
-    private fun opensOnceTheFloorEnds(
+    @Suppress("LongParameterList") // the failure's own inputs, handed through
+    private suspend fun opensOnceTheFloorEnds(
         env: RelayEnvelope,
         reason: DropReason,
-        initEph: ByteArray?,
+        enc: EncEnvelope?,
+        me: String,
+        now: Long,
         generation: Long,
     ): Boolean =
         when (reason) {
             DropReason.RATCHET_RESET_FLOORED -> true
-            DropReason.RATCHET_DUPLICATE, DropReason.RATCHET_BAD_HEADER -> false
-            else -> flooredResets.explains(env.senderId, initEph, generation)
+
+            DropReason.RATCHET_BAD_HEADER -> false
+
+            // A re-serve of a frame we opened, unless its init is one the floor alone refused: a classical reset restarts its
+            // sender's numbering, so its unflagged follow-up's `se`/`n` can meet a row the last era consumed (#251's shape).
+            DropReason.RATCHET_DUPLICATE -> unflaggedInitFloored(env, reason, enc, me, now)
+
+            else -> flooredResets.explains(env.senderId, enc?.r?.init?.eph, generation) || unflaggedInitFloored(env, reason, enc, me, now)
         }
+
+    /**
+     * Whether [enc]'s unflagged init was refused by our incidental replacement floor alone: the frame failed under the roots
+     * we hold (AEAD, or a duplicate where its restarted numbering met a consumed row) and opens with the floor taken as
+     * open ([RatchetSessions.opensPastReplacementFloor], a peek, nothing persisted). Such a frame opens when its init is
+     * adopted, by its own re-root or reset arriving (the replay), or when the floor ends (its own init then replaces). The
+     * floor's end is recorded for the spool's re-pull ([dueFloorWaits]).
+     */
+    private suspend fun unflaggedInitFloored(
+        env: RelayEnvelope,
+        reason: DropReason,
+        enc: EncEnvelope?,
+        me: String,
+        now: Long,
+    ): Boolean {
+        val header = enc?.r ?: return false
+        val undecryptable = reason == DropReason.RATCHET_AEAD_FAIL || reason == DropReason.RATCHET_DUPLICATE
+        if (!undecryptable || header.init == null || header.flags and RatchetHeader.FLAG_RESET != 0) return false
+        val peerIkPub = pinnedDhKey(env.senderId) ?: return false
+        val aad = MessageCrypto.header(env.id, env.senderId, env.sentAt, env.recipientId.orEmpty())
+        val floored =
+            runCatchingUnlessCancelled {
+                ratchet.opensPastReplacementFloor(me, env.senderId, peerIkPub, header, carriedNonce(enc), enc.ct, aad, now, env.sentAt)
+            }.getOrDefault(false)
+        if (floored) noteFloorWait(env.senderId, ratchet.replacementFloorEndsAt(env.senderId))
+        return floored
+    }
+
+    /**
+     * Senders with a frame [unflaggedInitFloored] noted, each with when its replacement floor ends (the open path's wall
+     * clock): the spool re-pulls those copies once it has ([dueFloorWaits]). One entry per sender, the latest end kept; in
+     * memory and bounded, as the floor is. Guarded by itself.
+     */
+    private val floorWaits = LinkedHashMap<String, Long>()
+
+    private fun noteFloorWait(
+        senderId: String,
+        endsAt: Long,
+    ) {
+        if (endsAt <= 0L) return
+        synchronized(floorWaits) {
+            floorWaits[senderId] = maxOf(endsAt, floorWaits.remove(senderId) ?: 0L)
+            while (floorWaits.size > OpenableLater.MAX_IDS) floorWaits.remove(floorWaits.keys.first())
+        }
+    }
+
+    /**
+     * The senders whose replacement floor, recorded by [unflaggedInitFloored], has ended by now on the open path's clock
+     * ([openClock], as [dueFlooredResets]), each taken out: `MeshManager`'s 60 s tick asks the spool to pull
+     * their floor-refused copies again (the relay-reroot contract, rule 4, revision 15). Once per recorded floor: a copy
+     * floored again records a later end.
+     */
+    fun dueFloorWaits(): List<String> {
+        val now = openClock()
+        return synchronized(floorWaits) {
+            floorWaits
+                .filterValues { it <= now }
+                .keys
+                .toList()
+                .onEach { floorWaits.remove(it) }
+        }
+    }
 
     /**
      * Whether the frame under [envelopeId] last failed to open in a way later state here may cure, and has not opened
@@ -5232,12 +6396,12 @@ class InboundPipeline(
 
     /**
      * The held floored resets whose peer's floor is open now, each taken out of the hold (ADR 2026-11.sfms). The floor is
-     * judged on the open path's own clock — the one [decryptAndDeliverV2] stamps the floor with — never the manager's. A
+     * judged on the open path's own clock — the one [decryptAndDeliverV2] stamps the floor with, [openClock]. A
      * hold whose era moved since is dropped, never returned. The caller re-delivers each; one that floors again holds
      * again, after another adoption, so this runs at most once per floor.
      */
     fun dueFlooredResets(): List<FlooredResets.Held> {
-        val now = System.currentTimeMillis()
+        val now = openClock()
         return flooredResets.peers().mapNotNull { peer ->
             val held = flooredResets.valid(peer, ratchet.rootGeneration(peer)) ?: return@mapNotNull null
             held.takeIf { ratchet.resetFloorOpen(peer, now) && flooredResets.take(peer, it) }
@@ -5295,7 +6459,16 @@ class InboundPipeline(
             Log.d(TAG, "reset gate: ${env.id} from ${env.senderId} rides the reset we hold floored")
             return
         }
+        // Named here because the count's own ids go when a reset or an open clears them.
+        Log.d(TAG, "reset gate: ${env.id} from ${env.senderId} counted toward the unreadable heuristic")
         if (!ratchet.noteUndecryptable(env.senderId, env.id, now)) return
+        // Revision 77 §1: toward a peer §1 admits with no set rows, the count enters it and owes the core's declaration,
+        // minted at once when ready (applySetEffects's DeclareLoss) or by the 60 s pass; never a reset that, waiting, owes
+        // nothing.
+        ratchet.oweUnreadableOnEntry(env.senderId, now)?.let { effects ->
+            applySetEffects(env.senderId, effects)
+            return
+        }
         sendSessionReset(env.senderId, me, now, RatchetSessions.ResetCause.UNREADABLE)?.let {
             Log.d(TAG, "no session reset to ${env.senderId}: $it")
         }
@@ -5391,6 +6564,126 @@ class InboundPipeline(
 
             /** A reset already went since the restore ([RatchetSessions.DeclineKind.ALREADY_WENT]). */
             ALREADY_WENT,
+
+            /** The user's on-demand reset, held until this phone is ready ([RatchetSessions.DeclineKind.NOT_READY]). */
+            NOT_READY,
+
+            /**
+             * A lock's owed declaration the group-only budget holds back ([RatchetSessions.DeclineKind.BUDGET_SPENT], the
+             * session-set contract's revisions 189 and 190): still owed in the core, retried as [NO_PREKEY] is.
+             */
+            BUDGET_SPENT,
+        }
+    }
+
+    /**
+     * The user's on-demand resets held until this phone is post-quantum ready toward a kept set peer (the session-set
+     * contract §6, revision 38 as revision 179 reads it; [HeldOnDemandResets]). In memory: a restart drops them.
+     */
+    internal val heldOnDemandResets = HeldOnDemandResets()
+
+    /**
+     * The user's on-demand reset toward [peerId] (the debug bridge's `forceRatchetReset`, the only caller): [sendSessionReset]
+     * with [RatchetSessions.ResetCause.ON_DEMAND]. Toward a set peer in the keep set whose signed prekey is pinned, while
+     * this phone isn't ready toward it, the ratchet declines it as [RatchetSessions.DeclineKind.NOT_READY] and it is held
+     * here, one per peer, until [releaseHeldOnDemandReset] makes it as a fresh tap. A second tap at the held loss mark adds
+     * nothing; one after a loss moved the mark replaces the held one, which that loss covers ([HeldOnDemandResets.hold]).
+     * Every other decline (outside the keep set, no signed prekey pinned, a fold into a debt) holds nothing. Returns why it
+     * didn't go, or null when it went.
+     */
+    suspend fun sendOnDemandReset(
+        peerId: String,
+        me: String,
+        now: Long,
+    ): String? {
+        // Read before the tap: a loss counted from here on covers the held reset.
+        val mark = ratchet.lossMark(peerId)
+        return when (val sent = sendSessionResetTyped(peerId, me, now, RatchetSessions.ResetCause.ON_DEMAND)) {
+            ResetSend.Sent -> {
+                if (heldOnDemandResets.drop(peerId)) Log.i(TAG, "on-demand reset to $peerId went: the held one is dropped (contract §6)")
+                null
+            }
+
+            is ResetSend.Declined -> {
+                when {
+                    sent.kind != ResetSend.Kind.NOT_READY -> {
+                        sent.reason
+                    }
+
+                    // New, or in place of one a loss since its tap covers.
+                    heldOnDemandResets.hold(peerId, mark) -> {
+                        Log.i(TAG, "holding the on-demand reset to $peerId until this phone is ready toward it (contract §6)")
+                        "held until ready: ${sent.reason}"
+                    }
+
+                    else -> {
+                        Log.i(TAG, "an on-demand reset to $peerId is held already: this one adds nothing (contract §6)")
+                        "held already until ready: ${sent.reason}"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * [peerId]'s held on-demand reset ([heldOnDemandResets]), at a moment readiness may have turned true (`MeshManager`'s
+     * `afterPqPin`) or at the pass ([releaseHeldOnDemandResets]): dropped once the peer is outside the keep set or a loss
+     * was heard from it or declared toward it since the tap ([RatchetSessions.lossMark]); made, as a fresh tap would make
+     * it, once this phone is ready ([RatchetSessions.readyToward]), so the fold and the decline apply then; else held.
+     * A release the ratchet still declines for readiness is held again. Never thrown.
+     */
+    internal suspend fun releaseHeldOnDemandReset(peerId: String) {
+        if (peerId !in heldOnDemandResets) return
+        // A read that fails leaves the hold as it was, for the next pass.
+        val (kept, ready) =
+            runCatchingUnlessCancelled {
+                val kept = pqKeepSet().keeps(peerId)
+                kept to (kept && ratchet.readyToward(peerId))
+            }.getOrElse {
+                Log.w(TAG, "the held on-demand reset to $peerId: its reads failed: ${it.javaClass.simpleName}")
+                return
+            }
+        // Read last, so a loss counted while the reads ran still drops the hold.
+        val mark = ratchet.lossMark(peerId)
+        when (heldOnDemandResets.take(peerId, kept, mark, ready)) {
+            // Held still, or taken by another caller.
+            HeldOnDemandResets.Take.NONE, HeldOnDemandResets.Take.WAITS -> {}
+
+            HeldOnDemandResets.Take.DROPPED -> {
+                val why = if (kept) "a loss since the tap covers it" else "the peer is outside the keep set"
+                Log.i(TAG, "dropped the held on-demand reset to $peerId: $why (contract §6)")
+            }
+
+            HeldOnDemandResets.Take.GO -> {
+                val sent =
+                    runCatchingUnlessCancelled {
+                        sendSessionResetTyped(peerId, identity.nodeId(), clock(), RatchetSessions.ResetCause.ON_DEMAND)
+                    }.getOrElse {
+                        Log.w(TAG, "the held on-demand reset to $peerId failed: ${it.javaClass.simpleName}")
+                        return
+                    }
+                when {
+                    sent == ResetSend.Sent -> {
+                        Log.i(TAG, "sent the held on-demand reset to $peerId (contract §6)")
+                    }
+
+                    (sent as ResetSend.Declined).kind == ResetSend.Kind.NOT_READY -> {
+                        heldOnDemandResets.hold(peerId, mark)
+                    }
+
+                    else -> {
+                        Log.i(TAG, "the held on-demand reset to $peerId went nowhere: ${sent.reason} (contract §6)")
+                    }
+                }
+            }
+        }
+    }
+
+    /** [releaseHeldOnDemandReset] for every peer a reset is held toward: the start pass and the 60 s pass. */
+    internal suspend fun releaseHeldOnDemandResets() {
+        for (peerId in heldOnDemandResets.peers()) {
+            runCatchingUnlessCancelled { releaseHeldOnDemandReset(peerId) }
+                .onFailure { Log.w(TAG, "the held on-demand reset to $peerId: ${it.javaClass.simpleName}") }
         }
     }
 
@@ -5411,7 +6704,7 @@ class InboundPipeline(
         val prekeyPub =
             peer.prekeyPub?.let { runCatching { b64d(it) }.getOrNull() } ?: return ResetSend.Declined("no pinned prekey pub", noPrekey)
         val id = FrameId.new()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode()
         val sealed =
             when (
@@ -5449,7 +6742,7 @@ class InboundPipeline(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = peerId,
                 payload = WireCodec.encodePayload(ChatContent(enc = sealed.envelope)),
             )
@@ -5463,6 +6756,8 @@ class InboundPipeline(
             RatchetSessions.DeclineKind.FLOORED -> ResetSend.Kind.FLOORED
             RatchetSessions.DeclineKind.ALREADY_WENT -> ResetSend.Kind.ALREADY_WENT
             RatchetSessions.DeclineKind.OTHER -> ResetSend.Kind.OTHER
+            RatchetSessions.DeclineKind.NOT_READY -> ResetSend.Kind.NOT_READY
+            RatchetSessions.DeclineKind.BUDGET_SPENT -> ResetSend.Kind.BUDGET_SPENT
         }
 
     /** Whether this stored profile carries the capability [bit] (an absent set carries none). */
@@ -5794,7 +7089,7 @@ class InboundPipeline(
         declaredSize,
         approved,
         own,
-        sentAt = clampFuture(env.sentAt),
+        frameSentAt = clampFuture(env.sentAt),
         dm = env.recipientId != null,
         conversationId = conversationId,
     )
@@ -5958,6 +7253,9 @@ class InboundPipeline(
         sentAt: Long,
         me: String,
         replayExcept: String? = null,
+        // [heldByBlockRecord] (revision 180): what a block hides stays hidden; its shared state merges as any post's
+        // does (the roster's checks, the name and the photo by their stamps), with no notice row and no fetch.
+        quiet: Boolean = false,
     ): Boolean {
         // DataStore read hoisted out of the transaction: it can't enroll in a Room transaction, and holding the
         // exclusive DB lock across a DataStore suspend would stall every other writer.
@@ -5991,7 +7289,7 @@ class InboundPipeline(
                 val keepName = existing?.name.orEmpty()
                 val keepClock = existing?.nameUpdatedAt ?: 0L
                 val takeIncoming = incomingName != null && sentAt >= keepClock
-                val decision = groupPhotoDecision(existing, group, filtering, senderCurrent)
+                val decision = fetchless(groupPhotoDecision(existing, group, filtering, senderCurrent), quiet)
                 val createdAt = existing?.createdAt ?: sentAt
                 val (_, departed) = storedRoster(existing, senderId, rejoining)
                 groups.upsert(
@@ -6011,8 +7309,8 @@ class InboundPipeline(
                         photoShownHash = decision.shown,
                     ),
                 )
-                groupNotices(group, senderId, me, sentAt, existing, incomingName, keepName, takeIncoming, decision, createdAt)
-                val seedRejoiner = rejoining && recordRejoinFloored(group.id, senderId, sentAt)
+                groupNotices(group, senderId, me, sentAt, existing, incomingName, keepName, takeIncoming, decision, createdAt, quiet)
+                val seedRejoiner = rejoining && recordRejoinFloored(group.id, senderId, sentAt, notice = !quiet)
                 Reconciled(decision, departed.toSet(), firstSight = existing == null, seedRejoiner = seedRejoiner, rejoined = rejoining)
             } ?: return false
         val (photo, departed, firstSight) = reconciled
@@ -6037,6 +7335,17 @@ class InboundPipeline(
     }
 
     /**
+     * [decision] as the row takes it; with [quiet] (revision 180) the photo's hash and stamp merge as any post's do, so
+     * no change is reverted, and only this frame's own immediate pull is skipped: the bytes come when a frame
+     * `blocked_frames` does not name wants them (another member's next post naming the same photo), or with the next
+     * re-arm's `groupPhotosToFetch`, an ordinary want that names no author.
+     */
+    private fun fetchless(
+        decision: PhotoDecision,
+        quiet: Boolean,
+    ): PhotoDecision = if (quiet) decision.copy(pull = null) else decision
+
+    /**
      * Records [memberId]'s rejoin of [groupId] at [rejoinedAt] inside [reconcileGroup]'s transaction, rekeying when the
      * per-(group, member) floor allows ([rejoinRekeyDue]); true when the floor held the rekey back, and the rejoiner is
      * owed our current seed once the transaction commits ([seedRejoiner]).
@@ -6045,9 +7354,10 @@ class InboundPipeline(
         groupId: String,
         memberId: String,
         rejoinedAt: Long,
+        notice: Boolean = true,
     ): Boolean {
         val rekey = rejoinRekeyDue(groupId, memberId)
-        groups.recordRejoin(groupId, memberId, rejoinedAt, rekey = rekey)
+        groups.recordRejoin(groupId, memberId, rejoinedAt, rekey = rekey, notice = notice)
         return !rekey
     }
 
@@ -6120,7 +7430,10 @@ class InboundPipeline(
         takeIncoming: Boolean,
         photo: PhotoDecision,
         createdAt: Long,
+        // [reconcileGroup]'s `quiet`: no line at all.
+        quiet: Boolean = false,
     ) {
+        if (quiet) return
         if (existing == null) {
             val creator = group.createdBy.takeIf { it != me || senderId == me } ?: senderId
             messages.save(StatusNotices.groupCreated(group.id, creator, createdAt))
@@ -6580,10 +7893,39 @@ class InboundPipeline(
     }
 
     /**
+     * Why [deliverChat] builds no row for [env], or null: a row another sender holds ([heldByAnother]), or
+     * [blockRecorded] where every received row is written (what a block hides stays hidden, the backstop behind
+     * [heldByBlockRecord]). A deciding persist ([persistWithInlineAcks], the group's and the compact copy's) asks both
+     * inside its own write.
+     */
+    private suspend fun rowRefusal(
+        env: RelayEnvelope,
+        me: String,
+        holder: String?,
+        ack: Boolean,
+        persistDecides: Boolean,
+    ): DropReason? {
+        // A deciding persist asks both inside its own write, where the step and the inline acks still commit.
+        if (persistDecides) return null
+        if (heldByAnother(holder, env.senderId)) return DropReason.ROW_HELD_BY_OTHER_SENDER
+        val addressed = env.recipientId == me || env.group != null
+        if (!ack || env.senderId == me || !addressed) return null
+        return if (blockRecorded(env)) DropReason.BLOCK_RECORDED else null
+    }
+
+    /** [blockRecorded], a sighting when it holds [env]. */
+    private suspend fun blockRecordedSighted(env: RelayEnvelope): Boolean =
+        runCatchingUnlessCancelled { messages.heldByBlockRecord(env.senderId, env.id) }.getOrElse { true }
+
+    /** Whether `blocked_frames` names [env] (no sighting); an unreadable `blocked_frames` names it (fails closed). */
+    private suspend fun blockRecorded(env: RelayEnvelope): Boolean =
+        runCatchingUnlessCancelled { messages.isBlockRecorded(env.senderId, env.id) }.getOrElse { true }
+
+    /**
      * Persists an inbound chat into [conversationId], starts pulling any attachment blob we don't hold,
      * fires the appropriate notification, and acks. Shared by the DM/broadcast and group delivery paths.
      */
-
+    @Suppress("LongMethod") // one row built column by column; its stamps are [filedAt]'s
     private suspend fun deliverChat(
         env: RelayEnvelope,
         content: ChatContent,
@@ -6634,8 +7976,8 @@ class InboundPipeline(
         // Which sender holds this id. A row another sender holds is not this frame's: nothing is built, written, shown,
         // pulled or acknowledged for it. A re-serve of a row its own sender holds goes on as before.
         val holder = messages.senderOf(env.id)
-        if (!persistDecides && heldByAnother(holder, env.senderId)) {
-            metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
+        rowRefusal(env, me, holder, ack, persistDecides)?.let {
+            metrics.onDropped(it)
             return
         }
         // A real message from this sender supersedes any "typing" indicator for them in this thread — clear it
@@ -6657,6 +7999,7 @@ class InboundPipeline(
         // floods (otherwise bounded only by the 512 KiB record cap → unbounded local growth). Mirrors the profile
         // name/status clamp in handleProfile.
         val body = content.body.clampToUtf16(TextLimits.MESSAGE)
+        val filed = filedAt(env, sealed, me, conversationId)
         val built =
             MessageEntity(
                 id = env.id,
@@ -6664,10 +8007,8 @@ class InboundPipeline(
                 recipientId = env.recipientId,
                 conversationId = conversationId,
                 body = body,
-                // Clamp a future-dated sentAt for local ordering so a bogus far-future frame can't pin itself to
-                // the top of the conversation forever (the local-display complement of ForwardRepository's custody
-                // guard). Honest clock skew within the window is kept as-is.
-                sentAt = clampFuture(env.sentAt),
+                sentAt = filed.row,
+                frameSentAt = clampFuture(env.sentAt),
                 // Our own clock, unlike the sender's sentAt just above: the one honest answer to "when did
                 // this get here", and the gap between the two is the store-and-forward latency. Null when the
                 // frame is one of OUR room posts looping back after the SeenSet lapsed — we did not receive
@@ -6704,35 +8045,58 @@ class InboundPipeline(
                 authorReads = DeclaredLangs.fromWire(content.lang, content.reads).reads,
             ).withReply(admitReply(content.replyTo))
                 .withMeshcoreQuote(meshcoreQuoted)
-        // Null when another sender's row landed between the read above and the persist: the same refusal, after it. The
-        // album a picture went in rides the row ([albumOf]).
-        val stored = persistQuoted(built.withVideo(video).withAlbum(albumOf(content)), isNew, me, conversationId, persist)
-        if (stored == null) {
-            // Or a sibling copy from the same sender committed first (persistWithInlineAcks): it saved, showed and acked.
-            if (heldByAnother(messages.senderOf(env.id), env.senderId)) metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
-            return
+        // A set peer's DM: its first delivery takes the DM's claim before its row commits and holds it until its ✓✓'s ledger
+        // record lands, so a copy the seen-copy worker opens in between finds the claim held and answers nothing.
+        val claimed = claimFirstDelivery(env, me, ack)
+        try {
+            // Null when another sender's row landed between the read above and the persist: the same refusal, after it. The
+            // album a picture went in rides the row ([albumOf]).
+            val stored = persistQuoted(built.withVideo(video).withAlbum(albumOf(content)), isNew, me, conversationId, persist)
+            if (stored == null) {
+                // Or a sibling copy from the same sender committed first (persistWithInlineAcks): it saved, showed and acked.
+                if (heldByAnother(messages.senderOf(env.id), env.senderId)) {
+                    metrics.onDropped(DropReason.ROW_HELD_BY_OTHER_SENDER)
+                } else if (blockRecorded(env)) {
+                    metrics.onDropped(DropReason.BLOCK_RECORDED)
+                }
+                return
+            }
+            screenPoster(stored, fresh = isNew, own = env.senderId == me)
+            // After the commit, as this sender's row: a sealed message's thumb from its plaintext alone, a room post's from the
+            // post (ADR 2026-11.sv25). A compact LoRa copy reaches here with its v3 plaintext as [sealed]; a signed copy that
+            // lost the commit race to one (persistWithInlineAcks' marked branch) back-fills a thumb that copy shed.
+            val thumb = if (sealed != null) sealed.thumb else content.thumb
+            keepThumb(env, conversationId, me, thumb, content.attachmentHash, content.attachmentMime)
+            val hidden = stored.hiddenByFilter(settings.contentFilteringEnabled.first())
+            if (hash != null) pullOrDescribe(hash, attachmentKey, content.attachmentMime, env, via, fetch, radio = !commons)
+            // A message that @-mentions us notifies on the dedicated Mentions channel only; everything else
+            // takes the per-context channel (Nearby / Group messages / Direct messages), keyed off conversationId.
+            // Only on first delivery — a re-served carried DM must not re-notify.
+            // Suppress notifications for a stranger's request (an unaccepted DM/group): the message still persists
+            // above and still acks below — only the interruption is withheld (the Message Requests gate). Custody
+            // and relay run outside this dispatch path (before it / after it returns), so mesh convergence is
+            // untouched; this is a purely local presentation decision.
+            if (isNew) {
+                notifyDelivered(
+                    env,
+                    foldedContent(content, stored),
+                    sealed,
+                    video,
+                    me,
+                    conversationId,
+                    hidden,
+                    origin,
+                    shownAt = filed.shown,
+                )
+            }
+            // Ack every delivery this far, a concurrent copy that lost the commit race included (the pre-decrypt
+            // exists-gate answers the later re-deliveries, bounded per era). A cleartext receipt doubles as the
+            // vaccine that purges this DM from any carrier that missed the first ack; a sealed one purges nothing
+            // (ADR 018), and sealDmReceipt files it in the re-ack ledger for the exists-gate to read.
+            if (ack) acknowledge(env, me, plane, claimed = claimed)
+        } finally {
+            releaseClaimIf(env, claimed)
         }
-        screenPoster(stored, fresh = isNew, own = env.senderId == me)
-        // After the commit, as this sender's row: a sealed message's thumb from its plaintext alone, a room post's from the
-        // post (ADR 2026-11.sv25). A compact LoRa copy reaches here with its v3 plaintext as [sealed]; a signed copy that
-        // lost the commit race to one (persistWithInlineAcks' marked branch) back-fills a thumb that copy shed.
-        val thumb = if (sealed != null) sealed.thumb else content.thumb
-        keepThumb(env, conversationId, me, thumb, content.attachmentHash, content.attachmentMime)
-        val hidden = stored.hiddenByFilter(settings.contentFilteringEnabled.first())
-        if (hash != null) pullOrDescribe(hash, attachmentKey, content.attachmentMime, env, via, fetch, radio = !commons)
-        // A message that @-mentions us notifies on the dedicated Mentions channel only; everything else
-        // takes the per-context channel (Nearby / Group messages / Direct messages), keyed off conversationId.
-        // Only on first delivery — a re-served carried DM must not re-notify.
-        // Suppress notifications for a stranger's request (an unaccepted DM/group): the message still persists
-        // above and still acks below — only the interruption is withheld (the Message Requests gate). Custody
-        // and relay run outside this dispatch path (before it / after it returns), so mesh convergence is
-        // untouched; this is a purely local presentation decision.
-        if (isNew) notifyDelivered(env, foldedContent(content, stored), sealed, video, me, conversationId, hidden, origin)
-        // Ack every delivery this far, a concurrent copy that lost the commit race included (the pre-decrypt
-        // exists-gate answers the later re-deliveries, bounded per era). A cleartext receipt doubles as the
-        // vaccine that purges this DM from any carrier that missed the first ack; a sealed one purges nothing
-        // (ADR 018), and sealDmReceipt files it in the re-ack ledger for the exists-gate to read.
-        if (ack) acknowledge(env, me, plane)
     }
 
     /**
@@ -6782,6 +8146,49 @@ class InboundPipeline(
         stored: MessageEntity,
     ): ChatContent = if (stored.editSeq > 0) content.copy(body = stored.body, mentions = MentionStore.decode(stored.mentions)) else content
 
+    /** The stamps a delivered message is filed and notified at ([filedAt]). */
+    private class Filed(
+        val row: Long,
+        val shown: Long,
+    )
+
+    /**
+     * [deliverChat]'s stamps: the row's `sentAt` and the notification's, from the written time a later copy carries
+     * ([writtenAt]), else the frame's stamp, clamped for the row and raw for the notification as before. The row's stamp is
+     * clamped for local ordering so a bogus far-future frame can't pin itself to the top of the conversation forever (the
+     * local-display complement of ForwardRepository's custody guard); honest clock skew within the window is kept as-is. The row's
+     * `frameSentAt` is the frame's stamp, clamped the same way, whatever this says (revision 81).
+     */
+    private fun filedAt(
+        env: RelayEnvelope,
+        sealed: MessageContent?,
+        me: String,
+        conversationId: String,
+    ): Filed {
+        val written = writtenAt(env, sealed, me, conversationId) ?: return Filed(clampFuture(env.sentAt), env.sentAt)
+        return Filed(written, written)
+    }
+
+    /**
+     * When [env]'s message was written, for its row and its notification, where a later copy carries that time
+     * (`MessageContent.ot`, the session-set contract §6, revisions 68 and 80): read only off a sealed DM's plaintext, a
+     * message and never a ctl, addressed to [me] in our one-to-one thread with its sender, and clamped to at most the
+     * frame's `sentAt` plus [Protocol.MAX_FUTURE_SKEW_MS], then as every row's stamp is ([clampFuture]). Null anywhere else,
+     * a negative value included: the row files at the frame's stamp, as before. Carriers, custody and the ratchet read the
+     * frame's stamp whatever this says.
+     */
+    private fun writtenAt(
+        env: RelayEnvelope,
+        sealed: MessageContent?,
+        me: String,
+        conversationId: String,
+    ): Long? {
+        val ot = sealed?.ot?.takeIf { it >= 0 && sealed.ctl == null } ?: return null
+        val oneToOne = env.group == null && env.recipientId == me && env.senderId != me && conversationId == env.senderId
+        if (!oneToOne) return null
+        return clampFuture(minOf(ot, env.sentAt + Protocol.MAX_FUTURE_SKEW_MS))
+    }
+
     /** Whether [holder], the sender of the row under a frame's id, is somebody other than the frame's [senderId]. */
     private fun heldByAnother(
         holder: String?,
@@ -6810,6 +8217,8 @@ class InboundPipeline(
         conversationId: String,
         hidden: Boolean,
         origin: MeshPostOrigin?,
+        // The time the notification shows: the frame's stamp, or the written time a later copy carries ([writtenAt]).
+        shownAt: Long = env.sentAt,
     ) {
         val (shown, fileName) = notificationSubject(content, sealed, video)
         // One line per album (ADR 2026-12.tpnz): its first picture to land says how many it holds, and a later one notifies
@@ -6820,9 +8229,9 @@ class InboundPipeline(
             // A heard post sits in our sender column by convention: its origin, not the sender test, says it is not ours.
             val othersWords = env.senderId != me || origin != null
             if (othersWords && content.mentions.mention(me)) {
-                notifyMention(env, shown, conversationId, fileName, hidden, origin)
+                notifyMention(env, shown, conversationId, fileName, hidden, origin, shownAt)
             } else {
-                notifyIncoming(env, shown, conversationId, fileName, hidden, origin)
+                notifyIncoming(env, shown, conversationId, fileName, hidden, origin, shownAt)
             }
         } else if (env.senderId != me) {
             // A stranger's first DM/group: no per-message alert — just refresh the coalesced
@@ -6923,6 +8332,10 @@ class InboundPipeline(
         // ([RatchetSessions.sealAnswer]), never our reset. A marked copy's re-ack never does: there our init would be a
         // race's winner, whose answers re-served to a restored loser are #189.
         rideOwnFirstContact: Boolean = false,
+        // 8hn6's era ledger ([answeredInEra]) bounds a re-ack off LoRa; false where another bound stands in (revision 65).
+        bounded: Boolean = plane != DeliveryPlane.LoRa,
+        // The caller holds the DM's claim ([deliverChat]'s first delivery) and releases it: the seal neither takes nor lets go.
+        claimed: Boolean = false,
     ) {
         if (env.recipientId == me) {
             // A DM off the board holds its ✓✓ (ADR 054): a burst from one author becomes one sealed tick and a
@@ -6935,9 +8348,14 @@ class InboundPipeline(
                 metrics.onLoraTickDeferred()
                 return
             }
-            val bounded = plane != DeliveryPlane.LoRa
-            if (sealDmReceipt(env, me, plane, answer, rideOwnFirstContact, bounded, reDelivery) != ReceiptSeal.CANNOT_SEAL) return
-            ackCleartext(env.id, me)
+            if (sealDmReceipt(env, me, plane, answer, rideOwnFirstContact, bounded, reDelivery, claimed) != ReceiptSeal.CANNOT_SEAL) return
+            // The cleartext receipt is only for an author who can't read a sealed one (revision 174). A set peer always can,
+            // and drops a cleartext answer from a sealing peer: its ✓✓ is held instead. FSR §7's pairs keep it.
+            when (ReceiptRoute.of(answer, readsSealedInSet(env.senderId, holding = listOf(env.id)))) {
+                ReceiptRoute.CLEAR -> ackCleartext(env.id, me)
+                ReceiptRoute.HOLD_DECLINED -> holdDeclinedTickCounted(env)
+                ReceiptRoute.HOLD_WITHHELD -> holdUnsealedInSet(env)
+            }
         } else {
             // Broadcast/group: a unicast, point-to-point (relay = false) tick straight to the author when
             // it has a path — no NDP required (a fast-fanned message gets its receipt too). A GROUP tick
@@ -6993,6 +8411,9 @@ class InboundPipeline(
     private suspend fun answeredInEra(
         authorId: String,
         dmId: String,
+        // The era to read the ledger under (revision 79's answer era, [answerEraOf], unless the caller read it already), read
+        // only past the first line. Null: no era (a set peer with no live session), so the copy reads as unanswered.
+        era: suspend () -> Long? = { answerEraOf(authorId) },
         // Told the branch that let an unanswered copy through, for the metrics only (the custody-pressure sweep's
         // question). The reads and their order are the rule's own, so naming the branch never moves the decision.
         onReSeal: (DmReSealCause) -> Unit = {},
@@ -7001,7 +8422,7 @@ class InboundPipeline(
         if (!canSealDmReceipt(authorId)) return false.also { onReSeal(DmReSealCause.AUTHOR_CANNOT_SEAL) }
         val now = clock()
         val receiptId =
-            when (val read = dmReAcks.read(authorId, dmId, ratchet.rootTagFor(authorId), now)) {
+            when (val read = dmReAcks.read(authorId, dmId, era(), now)) {
                 is DmReAckLedger.Read.Reseal -> return false.also { onReSeal(read.cause) }
                 is DmReAckLedger.Read.Held -> read.receiptId
             }
@@ -7026,6 +8447,7 @@ class InboundPipeline(
     ) {
         holdDeclinedTick(authorId, ackId)
         metrics.onReceiptHeld()
+        noteHeldTick(ackId, "contested")
         if (!dmReAcks.contest(authorId, ackId)) flushContestedTicks(authorId)
     }
 
@@ -7080,16 +8502,52 @@ class InboundPipeline(
      * it answers and no room rider, with the tag the seal itself returned (ADR 2026-10.8hn6, #300). The caller then asks
      * [reHoldIfRootMoved], last and still under its claim.
      */
-    internal fun recordDmReceipts(
+    internal suspend fun recordDmReceipts(
         authorId: String,
         ackIds: List<String>,
         rootTag: Long,
         receiptId: String,
         now: Long,
-    ) = ackIds.forEach {
-        claimedReSealCauses.remove(authorId to it)?.let(metrics::onDmReSealed)
-        dmReAcks.record(authorId, it, rootTag, receiptId, now)
+    ) {
+        ackIds.forEach {
+            claimedReSealCauses.remove(authorId to it)?.let(metrics::onDmReSealed)
+            dmReAcks.record(authorId, it, rootTag, receiptId, now)
+        }
+        if (ackIds.isNotEmpty()) noteAnswerTag(authorId, rootTag)
     }
+
+    /**
+     * Revision 79: the session our last ✓✓ to [peerId] went under is its answer era until the next goes under another, a
+     * first delivery's included. Kept only for a set peer, the only one [answerEraOf] reads it for, so a stranger's ✓✓
+     * adds no entry.
+     */
+    private suspend fun noteAnswerTag(
+        peerId: String,
+        rootTag: Long,
+    ) {
+        if (ratchet.isInSet(peerId)) lastAnswerTag[peerId] = rootTag else lastAnswerTag.remove(peerId)
+    }
+
+    // The root tag the last ✓✓ to each peer was sealed under ([answerEraOf]); in memory, as 8hn6's ledger is.
+    private val lastAnswerTag = ConcurrentHashMap<String, Long>()
+
+    /** The root tag our last ✓✓ to [peerId] was sealed under, as [answerEraOf] reads it. */
+    @VisibleForTesting
+    internal fun lastAnswerTagOf(peerId: String): Long? = lastAnswerTag[peerId]
+
+    /** How many peers [lastAnswerTag] holds an entry for. */
+    @VisibleForTesting
+    internal fun answerTagPeerCount(): Int = lastAnswerTag.size
+
+    /**
+     * Revision 79 §4: the session a peer's ✓✓s count as answered under now — the one our last ✓✓ to it was sealed under
+     * (a first-delivery ✓✓ during our own upgrade rides our pending v4 session, not `firstLive`), while that is still our own
+     * PENDING session; else the session an answer-form ✓✓ seals under now, `firstLive` ([RatchetSessions.answerEra]), never
+     * the view. Null for a set peer with no live session: no era, and nothing owed. Both the live-receipt gate and the
+     * answered record read it, so the flood's copy of a DM answered under our pending session draws nothing, and a copy
+     * after the peer retired that session answers at once.
+     */
+    private suspend fun answerEraOf(peerId: String): Long? = ratchet.answerEra(peerId, lastAnswerTag[peerId])
 
     /**
      * A ✓✓ just recorded under [rootTag] while the root moved under it: held again for the flush (the stage 3 crypto
@@ -7097,9 +8555,12 @@ class InboundPipeline(
      * commits in between and the kind rule abandons that init, [reAckAbandonedEra] reads the ledger before this record and
      * misses it, and the locked peer refuses the tick unread. Read after the record and under the claim, so one side
      * always sees the other: the record before the re-ack's read, or the moved root after it. The id waits as a contested
-     * one does ([holdContestedDmAck]): our own release asks for the flush, which seals it under the root held then. Any
-     * root move re-holds — a reset adopted in the gap too — and costs one re-sealed tick at most. Called last on each seal
-     * path, after the ride and read bookkeeping, since its root read suspends.
+     * one does ([holdContestedDmAck]): our own release asks for the flush, which seals it under the root held then. Moved
+     * means the ✓✓ no longer goes where it would go now ([RatchetSessions.answerSealCurrent]): for a set peer an answer-form
+     * ✓✓ against the first live session, one that rode our pending init against that session, never the view, which
+     * mid-upgrade is our pending session while every answer goes under the live one (a compare with the view re-held each
+     * answer there, crypto review). A reset adopted in the gap re-holds too, at one re-sealed tick at most. Called last on
+     * each seal path, after the ride and read bookkeeping, since its read suspends.
      *
      * Toward a quiet, unaccepted responder row the flush that follows seals the ✓✓ as an answer (`answer = true`): sc3w's
      * and ajfq's accepted cost of a DM ✓✓, since this re-answers a DM whose ✓✓ already went to that peer once. That is why
@@ -7111,9 +8572,28 @@ class InboundPipeline(
         ackIds: Collection<String>,
         rootTag: Long,
     ) {
-        if (ackIds.isEmpty() || ratchet.rootTagFor(authorId) == rootTag) return
+        if (ackIds.isEmpty() || ratchet.answerSealCurrent(authorId, rootTag)) return
         Log.i(TAG, "root with $authorId moved while ${ackIds.size} tick(s) were sealed under the old one: holding them again")
         ackIds.forEach { holdContestedDmAck(authorId, it) }
+    }
+
+    /**
+     * Whether [authorId] is a session-set peer, which reads a sealed receipt by construction: toward one no ✓✓ goes as the
+     * cleartext receipt (the session-set contract §6, revision 174), which it would drop as
+     * [DropReason.CLEARTEXT_ANSWER_FROM_SEALING_PEER] anyway. Keyed on the set store alone, never on the peers row's
+     * `CAP_RATCHET`, which can roll back. A standing that can't be read reads as in the set, so the ✓✓ is held rather
+     * than sent in the clear (security review; `resealAndFlood` reads an unreadable standing the same way, revision 95).
+     * `MeshManager`'s held and coalesced flushes ask it too.
+     */
+    internal suspend fun readsSealedInSet(
+        authorId: String,
+        // The ✓✓ ids the caller holds when this reads as in the set: on a failed read they are held on the fault alone, and
+        // noted so the release, once the store answers, sends these and no other (round 6, the security review).
+        holding: Collection<String> = emptyList(),
+    ): Boolean {
+        val read = runCatchingUnlessCancelled { ratchet.sealsInSet(authorId) }
+        if (read.isFailure) noteHeldOnFault(authorId, holding)
+        return ReceiptRoute.inSet(read)
     }
 
     /** Whether [authorId] could read a sealed receipt: a pinned bundle carrying `CAP_RATCHET` (the seal itself may still fail). */
@@ -7154,11 +8634,13 @@ class InboundPipeline(
         rideOwnFirstContact: Boolean,
         bounded: Boolean,
         reDelivery: Boolean,
+        // The caller already holds the DM's claim and releases it itself.
+        claimed: Boolean = false,
     ): ReceiptSeal {
         val peer = peers.find(env.senderId) ?: return ReceiptSeal.CANNOT_SEAL
         if ((peer.capabilities ?: 0L) and Protocol.CAP_RATCHET == 0L) return ReceiptSeal.CANNOT_SEAL
         val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return ReceiptSeal.CANNOT_SEAL
-        if (!dmReAcks.claim(env.senderId, env.id)) {
+        if (!holdsClaim(env, claimed)) {
             holdContestedDmAck(env.senderId, env.id)
             return ReceiptSeal.ANSWERED
         }
@@ -7175,8 +8657,35 @@ class InboundPipeline(
             val path = if (reDelivery) DmReceiptPath.RE_DELIVERY else DmReceiptPath.FIRST_DELIVERY
             return sealClaimedDmReceipt(env, me, plane, answer, rideOwnFirstContact, peer, bundle, path, reSeal)
         } finally {
-            releaseDmAcks(env.senderId, listOf(env.id))
+            releaseClaimIf(env, !claimed)
         }
+    }
+
+    /**
+     * Whether [env], a set peer's DM to us whose ✓✓ is owed ([ack]), is claimed here for its first delivery: taken before its
+     * row commits and held until its ✓✓'s ledger record lands ([releaseClaimIf]). False when another path holds it.
+     */
+    private suspend fun claimFirstDelivery(
+        env: RelayEnvelope,
+        me: String,
+        ack: Boolean,
+    ): Boolean {
+        val setPeersDm = ack && env.recipientId == me && env.group == null && ratchet.isInSet(env.senderId)
+        return setPeersDm && dmReAcks.claim(env.senderId, env.id)
+    }
+
+    /** Whether this seal holds [env]'s claim: the caller's ([claimed]), or one taken now. */
+    private fun holdsClaim(
+        env: RelayEnvelope,
+        claimed: Boolean,
+    ): Boolean = claimed || dmReAcks.claim(env.senderId, env.id)
+
+    /** Lets go of [env]'s claim when [held]. */
+    private fun releaseClaimIf(
+        env: RelayEnvelope,
+        held: Boolean,
+    ) {
+        if (held) releaseDmAcks(env.senderId, listOf(env.id))
     }
 
     /** [sealDmReceipt]'s seal, for an id this path has claimed and an author who can read the result. */
@@ -7208,6 +8717,55 @@ class InboundPipeline(
         }
     }
 
+    /** [sealAndSendReceipt]'s answer when nothing sealed: what [outcome] holds, gives back and counts. */
+    @Suppress("LongParameterList") // the claim's context, passed whole rather than re-read
+    private suspend fun unsealedReceipt(
+        outcome: RatchetSessions.AnswerSeal,
+        env: RelayEnvelope,
+        plane: DeliveryPlane,
+        now: Long,
+        riding: List<String>,
+        withReads: ReceiptReads,
+    ): ReceiptSeal {
+        ackSync.giveBackRiding(env.senderId, riding)
+        return when (outcome) {
+            // Exhaustive only: [sealAndSendReceipt] took it.
+            is RatchetSessions.AnswerSeal.Sealed -> {
+                ReceiptSeal.SENT
+            }
+
+            RatchetSessions.AnswerSeal.Declined -> {
+                // Nothing to answer under yet: the board's compact tick alone, under a fresh id, and the signed ✓✓
+                // left to the re-ack once the signed copy opens (ADR 2026-10.x9fa). The room riders wait for another.
+                // Held before the offer, which suspends: a root flush inside it then finds the id, under our claim.
+                holdDeclinedTickCounted(env)
+                if (plane == DeliveryPlane.LoRa) offerLoraReceipt(env.senderId, FrameId.new(), now, withReads.compact)
+                ReceiptSeal.DECLINED
+            }
+
+            // Consent withheld a set peer's start (revisions 169, 173 and 174): held for the peer's entry into the keep set,
+            // sealed then with an init allowed. Nothing goes now, sealed or clear.
+            RatchetSessions.AnswerSeal.Withheld -> {
+                holdWithheldTick(env.senderId, env.id)
+                metrics.onReceiptHeld()
+                noteHeldTick(env.id, "withheld")
+                ReceiptSeal.WITHHELD
+            }
+
+            // Quiet never comes back here (a DM ✓✓ is sc3w's accepted cost, ADR 2026-12.ajfq): exhaustive only.
+            RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet -> {
+                metrics.onReceiptSealedFallback()
+                ReceiptSeal.CANNOT_SEAL
+            }
+
+            // A set peer's frame that can't carry an init and found no live session (revision 52). An answer never comes
+            // back as this (it is held, revision 65 §5), so this is exhaustive only.
+            RatchetSessions.AnswerSeal.NotSent -> {
+                ReceiptSeal.NOT_SENT
+            }
+        }
+    }
+
     /** [sealClaimedDmReceipt]'s seal and hand-off, under the read riders [withReads] claimed. */
     @Suppress("LongParameterList") // the claim's context, passed whole rather than re-read
     private suspend fun sealAndSendReceipt(
@@ -7225,7 +8783,7 @@ class InboundPipeline(
         path: DmReceiptPath,
         reSeal: DmReSealCause?,
     ): ReceiptSeal {
-        val aad = MessageCrypto.header(id, me, now, env.senderId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, env.senderId) }
         val (plaintext, scheme) = withReads.content.sealBytes(peer.readsCryptoV3())
         val outcome =
             ratchet.sealCtl(
@@ -7240,50 +8798,28 @@ class InboundPipeline(
                 rideOwnFirstContact,
                 named = withReads.content::encode,
             )
-        val tagged =
-            when (outcome) {
-                is RatchetSessions.AnswerSeal.Sealed -> {
-                    releaseHeldTicks(env.senderId, listOf(env.id))
-                    outcome
-                }
-
-                RatchetSessions.AnswerSeal.Declined -> {
-                    // Nothing to answer under yet: the board's compact tick alone, under a fresh id, and the signed ✓✓
-                    // left to the re-ack once the signed copy opens (ADR 2026-10.x9fa). The room riders wait for another.
-                    // Held before the offer, which suspends: a root flush inside it then finds the id, under our claim.
-                    holdDeclinedTick(env.senderId, env.id)
-                    metrics.onReceiptHeld()
-                    ackSync.giveBackRiding(env.senderId, riding)
-                    if (plane == DeliveryPlane.LoRa) offerLoraReceipt(env.senderId, FrameId.new(), now, withReads.compact)
-                    return ReceiptSeal.DECLINED
-                }
-
-                // Quiet never comes back here: a DM ✓✓ passes no acceptance gate and stays sc3w's accepted cost (ADR
-                // 2026-12.ajfq). Grouped with CannotSeal only so the `when` stays exhaustive.
-                RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet -> {
-                    ackSync.giveBackRiding(env.senderId, riding)
-                    metrics.onReceiptSealedFallback()
-                    return ReceiptSeal.CANNOT_SEAL
-                }
-            }
+        val tagged = outcome as? RatchetSessions.AnswerSeal.Sealed ?: return unsealedReceipt(outcome, env, plane, now, riding, withReads)
+        releaseHeldTicks(env.senderId, listOf(env.id))
         if (tagged.env.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         originateTick(
             RelayEnvelope(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = tagged.sentAt,
                 recipientId = env.senderId,
                 payload = WireCodec.encodePayload(ChatContent(enc = tagged.env)),
             ),
         )
         // The DM's own id alone over the board: the room riders ride the signed tick and never air (ADR 2026-10.rp3s).
-        if (plane == DeliveryPlane.LoRa) offerLoraReceipt(env.senderId, id, now, withReads.compact)
+        // The signed copy's stamp (the session-set contract §8, revision 147), which the compact copy shares.
+        if (plane == DeliveryPlane.LoRa) offerLoraReceipt(env.senderId, id, tagged.sentAt, withReads.compact)
         metrics.onReceiptSealed()
         metrics.onDmReceiptSealed(path)
         reSeal?.let(metrics::onDmReSealed)
         // The 8hn6 ledger files the DM's own id alone: a read rider is never a ✓✓ this receipt answers.
         dmReAcks.record(env.senderId, env.id, tagged.rootTag, id, now)
+        noteAnswerTag(env.senderId, tagged.rootTag)
         ackSync.rode(riding)
         metrics.onReceiptRidden(riding.size)
         // Originated `relay = true`: every id whose bit it carries is told now, after the hand-off.
@@ -7353,9 +8889,10 @@ class InboundPipeline(
 
     /**
      * What [sealDmReceipt] did: sealed and sent, declined as an answer with no session to answer under, skipped as
-     * answered already or held behind another path sealing it, or impossible.
+     * answered already or held behind another path sealing it, or impossible; or, toward a set peer with no live session
+     * (the session-set contract, revision 52), not sent, with nothing held.
      */
-    private enum class ReceiptSeal { SENT, DECLINED, ANSWERED, CANNOT_SEAL }
+    private enum class ReceiptSeal { SENT, DECLINED, ANSWERED, CANNOT_SEAL, NOT_SENT, WITHHELD }
 
     /**
      * Voice-call signaling (experimental), handed to the call layer post-commit — and, like a transfer offer, only
@@ -7432,6 +8969,7 @@ class InboundPipeline(
         fileName: String?,
         hidden: Boolean,
         origin: MeshPostOrigin? = null,
+        shownAt: Long = env.sentAt,
     ) {
         notifyWithBody(
             env,
@@ -7440,6 +8978,7 @@ class InboundPipeline(
             shownOrigin(origin, hidden),
             // The message's own line, which its author's edit rewrites in place (ADR 2026-12.awwd).
             key = messageNotificationKey(env.id),
+            shownAt = shownAt,
         )
     }
 
@@ -7477,6 +9016,8 @@ class InboundPipeline(
         origin: MeshPostOrigin? = null,
         // A reaction's line key ([reactionNotificationKey]): a later change replaces the line in place.
         key: String? = null,
+        // The time the line shows: the frame's stamp, or a message's written time ([writtenAt]).
+        shownAt: Long = env.sentAt,
     ) {
         // A muted chat stores and counts the post as ever; only the shade is spared (ADR 2026-11.sp7k).
         if (muted(conversationId, personalMention = false)) return
@@ -7499,7 +9040,7 @@ class InboundPipeline(
             incomingNotification(
                 senderId = speaker?.id ?: env.senderId,
                 body = body,
-                sentAt = env.sentAt,
+                sentAt = shownAt,
                 selfId = me,
                 peerName = speaker?.name ?: senderLabel.text,
                 peerAvatarBytes = if (speaker != null) speaker.avatar else peerAvatar,
@@ -7707,6 +9248,7 @@ class InboundPipeline(
         fileName: String?,
         hidden: Boolean,
         origin: MeshPostOrigin? = null,
+        shownAt: Long = env.sentAt,
     ) {
         val me = identity.nodeId()
         // A mention of this person by name gets through a muted group or commons; `@everyone` does not (ADR 2026-11.sp7k).
@@ -7722,7 +9264,7 @@ class InboundPipeline(
             mentionNotification(
                 senderId = speaker?.id ?: env.senderId,
                 body = body,
-                sentAt = env.sentAt,
+                sentAt = shownAt,
                 selfId = me,
                 peerName = speaker?.name ?: senderLabel.text,
                 peerAvatarBytes = if (speaker != null) speaker.avatar else peerAvatar,
@@ -7794,7 +9336,7 @@ class InboundPipeline(
         // profile. Read here, outside the row's transaction, which may not read DataStore.
         val blockedIds = settings.blockedNodeIds.first()
         val caughtByTag = caughtByDeviceTag(env.senderId, content.deviceTag, blockedIds)
-        val blocked = env.senderId in blockedIds || caughtByTag
+        val blocked = reappliedUnlessBlocked(env.senderId, env.senderId in blockedIds || caughtByTag)
         // Whether the lock may bind this sender at all (the pqxdh contract §8, revision 10): it binds only the keep set, and
         // the keep set reads DataStore, so it is read here, before the transaction, and only for a pinned sender (the batch
         // security review: four reads per profile from anyone otherwise; [pqLocked] reads the pin first). The pin is read
@@ -7869,7 +9411,7 @@ class InboundPipeline(
         // later store-and-forward re-serve of the same frame a no-op.
         pendingInbound.release(env.senderId).forEach {
             metrics.onFrameReplayed()
-            onDeliver(it.wire, it.env, it.fromNodeId, it.kind)
+            onDeliver(it.wire, it.env, it.fromNodeId, it.kind, blockedOnArrival = it.blocked)
         }
     }
 
@@ -8008,6 +9550,9 @@ class InboundPipeline(
         if (first) notePqEvicted(pqKeys.boundPins(keeps), now)
         keyExchange.onPqKeysPinned(sender, content.version)
         onPqKeysPinned(sender, content.version, first)
+        // The session set (revision 30): a declaration owed toward a set peer is minted as soon as this phone is ready toward
+        // it, and a pinned `pqkeys` frame is what makes it ready. The 60 s pass covers every other way readiness moves.
+        if (ratchet.declarationDue(sender)) mintOwedDeclaration(sender)
     }
 
     /**
@@ -8559,8 +10104,9 @@ class InboundPipeline(
      * adoption gate is what refuses it.
      */
     internal suspend fun onBlocked(nodeId: String) {
-        // A blocked peer is no longer locked: no owed downgrade reset goes to it (the stage 3 security review, #329's shape).
-        forgetOwedDowngrades(nodeId)
+        // Acted on only while [nodeId] is in `blockedNodeIds`: a face shown since it left stays. Read before the write,
+        // as DataStore can't be read inside it.
+        if (nodeId !in settings.blockedNodeIds.first()) return
         // Nothing of theirs is delivered while blocked, so an edit of theirs waiting for its original goes (ADR 2026-12.awwd).
         val _ = pendingEdits.forgetSender(nodeId)
         val previous: String =
@@ -8570,8 +10116,54 @@ class InboundPipeline(
                 peers.upsert(peer.copy(avatarHash = null))
                 face
             } ?: return
+        // [nodeId] left `blockedNodeIds` during the write: [restoreFaceAfterUnblock]. Once past this read, the watch's
+        // own run after this hook brings the face back.
+        if (nodeId !in settings.blockedNodeIds.first()) {
+            restoreFaceAfterUnblock(nodeId, previous)
+            return
+        }
         Log.i(TAG, "block cleared face ${previous.take(ID_CHARS)}… of ${nodeId.take(ID_CHARS)}")
         blobs.deleteIfUnreferenced(previous)
+    }
+
+    /**
+     * [onBlocked]'s undo: [face] back on [nodeId]'s row when nothing has shown since, the row still advertises a photo, and
+     * the face's bytes are still held. A profile that advertises none since keeps the row without a face.
+     */
+    private suspend fun restoreFaceAfterUnblock(
+        nodeId: String,
+        face: String,
+    ) {
+        db.withWriteTransaction {
+            val peer = peers.find(nodeId) ?: return@withWriteTransaction
+            if (peer.avatarHash == null && peer.advertisedAvatar != null && blobStore.has(face)) {
+                peers.upsert(peer.copy(avatarHash = face))
+            }
+        }
+    }
+
+    /**
+     * Whether [reapplyHeldProfile] is owed for [nodeId]: [BlockListState.actedOn] still holds it, and [actingOnBlock]
+     * is false (ADR 2026-11.nsbf).
+     */
+    private suspend fun unblockOwed(nodeId: String): Boolean = !actingOnBlock(nodeId) && blockList.actedOn.first()?.contains(nodeId) == true
+
+    /**
+     * Runs [reapplyHeldProfile] when [unblockOwed] ahead of any profile from [nodeId], clear or sealed: what a block
+     * hides stays hidden, whichever path brings it (the session-set contract §4, revision 180; ADR 2026-11.nsbf). The
+     * watch's own run after it applies nothing new: an equal version.
+     */
+    private suspend fun reapplyIfUnblockOwed(nodeId: String) {
+        if (unblockOwed(nodeId)) reapplyHeldProfile(nodeId)
+    }
+
+    /** [blocked], once [reapplyIfUnblockOwed] has run for [nodeId] when it isn't. */
+    private suspend fun reappliedUnlessBlocked(
+        nodeId: String,
+        blocked: Boolean,
+    ): Boolean {
+        if (!blocked) reapplyIfUnblockOwed(nodeId)
+        return blocked
     }
 
     /**
@@ -8587,6 +10179,7 @@ class InboundPipeline(
      * push memo already holds the hash and so will not push it again. A hash refused as a photo stays refused. With no
      * frame held it does nothing, and their next profile brings the rest.
      */
+
     internal suspend fun reapplyHeldProfile(nodeId: String) {
         if (nodeId in settings.blockedNodeIds.first()) return
         val (content, version) = heldProfile(nodeId) ?: return
@@ -8869,6 +10462,15 @@ class InboundPipeline(
     }
 
     internal companion object {
+        /** How many counted exact copies [exactAnswerCauses] keeps. */
+        const val EXACT_ANSWER_NOTES = 32
+
+        /** A [SealedAgainNote]'s sessions when their read threw. */
+        private const val READ_FAILED = "READ_FAILED"
+
+        /** Doublings past which the seed flush's back-off would overshoot its cap anyway ([flushSeedsForced]). */
+        private const val SEED_FLUSH_SHIFT_MAX = 10
+
         /** How many of our own queued MeshCore reactions' keys [noteOwnMeshcoreReaction] keeps: hours of the 30 s floor. */
         private const val OWN_MESHCORE_REACTIONS_MAX = 64
 
@@ -8921,6 +10523,36 @@ class InboundPipeline(
         // How much of a frame id a log line names: enough to find it in a dump, no more.
         private const val ID_CHARS = 8
 
+        /** The controls that only show the user something ([opensAsCtl]). */
+        private val SHOWN_ONLY_CTLS =
+            setOf(
+                MessageContent.CTL_REACTION,
+                MessageContent.CTL_CALL,
+                MessageContent.CTL_TRANSFER,
+                MessageContent.CTL_APP_UPDATE,
+            )
+
+        /** Revision 66 §4: one sealed-again ✓✓ frame per peer per this. */
+        private const val RE_ANSWER_MS = 60_000L
+
+        /** How many unverified copies [checkSeenCopy] remembers, by id and signature. */
+        @VisibleForTesting
+        internal const val SETTLED_COPIES_MAX = 1_024
+
+        /** How many re-answer send times [reAnswerTimes] keeps. */
+        private const val RE_ANSWER_TIMES_KEPT = 256
+
+        /**
+         * The answered record's cap a peer (revisions 69 and 72): ids answered under its send session. Full, it refuses
+         * that peer's next exact copy rather than evict, so a flood of distinct copies can't buy a second ✓✓ for an id
+         * already answered.
+         */
+        @VisibleForTesting
+        internal const val ANSWERED_COPIES_PER_PEER = 1_024
+
+        /** Revision 69: a re-answer frame carries at most 12 ids (today's `DmAckCoalescer.MAX_LORA_TICK_ACKS`). */
+        private const val RE_ANSWER_MAX_IDS = 12
+
         /** Most acked ids applied from one sealed CTL_RECEIPT — 2× AckSync's send-side batch cap. */
         private const val MAX_RECEIPT_ACKS = 2 * AckSync.MAX_BATCH_ACKS
 
@@ -8932,20 +10564,10 @@ class InboundPipeline(
          */
         private const val REJOIN_REKEY_FLOOR_MS = 60 * 60_000L
 
-        /** Threshold-one resets an hour toward peers kept only through a group, all of them together (§8, revision 16). */
-        internal const val GROUP_ONLY_RESETS_PER_HOUR = 4
-
         // The downgrade refusals remembered to count once (F5): a refused frame's other copies come within custody's day.
         // Per sender, so one locked fork's flood evicts only its own (the stage 3 security review).
         private const val REFUSED_FRAME_SENDERS = 64
         private const val REFUSED_FRAMES_PER_SENDER = 32
-
-        // The owed downgrade resets held at once, one per sender ([onDowngradeRefused]).
-        private const val MAX_OWED_DOWNGRADES = 64
-
-        // When a deferred downgrade reset may run again after a decline or while not ready: qerd's minute guard (the
-        // receiver's floor) and the want's first ask both settle within it.
-        internal const val DOWNGRADE_RETRY_MS = 60_000L
 
         /**
          * The v2 DM failures that feed the session-reset heuristic (ADR 023) — the ratchet outcomes that

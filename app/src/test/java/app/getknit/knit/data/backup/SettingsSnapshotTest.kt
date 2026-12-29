@@ -128,6 +128,18 @@ class SettingsSnapshotTest {
         assertFalse("never one bare meshcore_ prefix", SettingsKeys.TRANSIENT_PREFIXES.contains("meshcore_"))
     }
 
+    /** `blocked_node_ids` rides a backup and `blocked_since` does not (revision 180). */
+    @Test
+    fun blockedNodeIdsRidesAndBlockedSinceDoesNot() =
+        runTest {
+            val prefs = preferencesOf(blocked to setOf("x"), stringSetPreferencesKey("blocked_since") to setOf("x=5"))
+            val out = ByteArrayOutputStream()
+            SettingsSnapshot.export(prefs, out)
+            val restored = SettingsSnapshot.forRestore(ByteArrayInputStream(out.toByteArray()))
+            assertEquals(setOf("x"), restored[blocked])
+            assertNull(restored[stringSetPreferencesKey("blocked_since")])
+        }
+
     /**
      * The sealed MeshCore claim's version and fingerprint ride a backup (ADR 2026-11.gsqu, Stage 4), as the badge's pair
      * does: a restored phone must never publish below a version its peers hold as its watermark.

@@ -203,7 +203,7 @@ class CommonsSyncTest {
                     delivered.add(env)
                     if (env.type == FrameType.PROFILE) pinned.add(env.senderId)
                     custody.store(CarriedFrame(env, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, now)
-                    true
+                    ScopeSync.Bridged.ADMITTED
                 },
                 commons = commons,
                 blobs = blobs,

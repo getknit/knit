@@ -276,7 +276,8 @@ class ForwardSync(
         fromLink: Boolean = false,
     ) {
         if (!envelope.isStorable()) return
-        if (acked.contains(envelope.id) || store.has(envelope.id)) return
+        // A live row only (#400): an expired one the sweep has not reached is absent, and the store replaces it.
+        if (acked.contains(envelope.id) || store.has(envelope.id, clock())) return
         // Its receipt came first ([onAck]): the purge we could not apply then applies now, on the same
         // recipient-authenticated terms, and the id is tombstoned exactly as a purge would leave it.
         val recipient = envelope.recipientId

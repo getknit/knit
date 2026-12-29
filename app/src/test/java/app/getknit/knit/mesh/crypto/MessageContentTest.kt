@@ -141,6 +141,49 @@ class MessageContentTest {
         assertNull(row.copy(editSeq = 3, editSentAt = 2_000L, editedAt = 2_000L, editId = "e1").sealedContent(null).ed)
     }
 
+    // --- A later copy's written time (the session-set contract §6, revisions 68, 69 and 80): "ot", label 24 ---
+
+    /**
+     * Absent unless set, so a message without it seals to the bytes it did before the field; set, it is a CBOR uint under
+     * "ot" in the named layout and label 24 in the compact one, after every other field. Hand-written hex.
+     */
+    @Test
+    fun aWrittenTimeTakesOtAndLabelTwentyFourLastAndCostsTwelveAndElevenBytes() {
+        val plain = MessageContent(body = "hi")
+        assertEquals("a1" + "64626f6479" + "626869", hex(plain.encode()))
+        assertEquals("a1" + "01" + "626869", hex(checkNotNull(MessageContentV2.encodeOrNull(plain))))
+        val resent = plain.copy(ot = 1_756_100_005_000L)
+        // {"body": "hi", "ot": 1756100005000} and {1: "hi", 24: 1756100005000}
+        assertEquals("a2" + "64626f6479" + "626869" + "626f74" + "1b00000198dfb78c88", hex(resent.encode()))
+        assertEquals("a2" + "01" + "626869" + "1818" + "1b00000198dfb78c88", hex(checkNotNull(MessageContentV2.encodeOrNull(resent))))
+        assertEquals(12, resent.encode().size - plain.encode().size)
+        assertEquals(11, checkNotNull(MessageContentV2.encodeOrNull(resent)).size - checkNotNull(MessageContentV2.encodeOrNull(plain)).size)
+        assertEquals(resent, MessageContent.decode(resent.encode()))
+        assertEquals(resent, MessageContentV2.decode(checkNotNull(MessageContentV2.encodeOrNull(resent))))
+        // Last in both layouts, after the thumb (label 21), the field before it.
+        val picture =
+            MessageContent(
+                body = "",
+                attachmentHash = "ab".repeat(32),
+                attachmentMime = "image/webp",
+                attachmentKey = "a2V5",
+                thumb = TestThumbs.LANDSCAPE,
+                ot = 1_756_100_005_000L,
+            )
+        assertTrue(hex(picture.encode()).endsWith("626f74" + "1b00000198dfb78c88"))
+        assertTrue(hex(checkNotNull(MessageContentV2.encodeOrNull(picture))).endsWith("1818" + "1b00000198dfb78c88"))
+    }
+
+    /** An unknown key beside "ot" is skipped (`ignoreUnknownKeys`, how an older reader skips "ot" itself); a text "ot" fails the decode. */
+    @Test
+    fun anUnknownKeyBesideTheWrittenTimeIsSkippedAndATextOneFailsTheDecode() {
+        // {"body": "hi", "ot": 1, "zz": 1}: an unknown key beside it is skipped the same way, as an older reader skips "ot".
+        assertEquals("hi", MessageContent.decode(unhex("a3" + "64626f6479" + "626869" + "626f74" + "01" + "627a7a" + "01"))?.body)
+        // A text "ot" fails the whole decode in both layouts: an integer forever.
+        assertNull(MessageContent.decode(unhex("a2" + "64626f6479" + "626869" + "626f74" + "626869")))
+        assertNull(MessageContentV2.decode(unhex("a2" + "01" + "626869" + "1818" + "626869")))
+    }
+
     // --- Declared languages (ADR 2026-10.t2h6's 2026-10-29 amendment): "l" / "r", labels 18 / 19 ---
 
     /**
@@ -991,7 +1034,7 @@ class MessageContentTest {
          * built by the edit send alone, never off a row, so a re-seal of an edited row is an ordinary message). A new
          * conversational field must be mapped in [sealedContent]; only a new machinery field belongs here.
          */
-        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "gt", "rm", "p", "ed")
+        val MACHINERY = setOf("v", "ctl", "gk", "ack", "rp", "pr", "acks", "xf", "cl", "sc", "pk", "au", "gt", "rm", "p", "ed", "ot")
 
         /** Omits what equals its default, as the CBOR codec does, so the keys left are the fields the row filled. */
         val JSON = Json { encodeDefaults = false }

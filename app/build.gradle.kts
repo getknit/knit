@@ -1591,6 +1591,13 @@ room3 {
     schemaDirectory("$projectDir/schemas")
 }
 
+// Room's generated schema check is one method per this many statements (Room's default is 300). A JVM method is capped at
+// 64 KB, and at 300 the second method crossed it once the session set's schema reached 58 tables (`held_receipts`, the
+// session-set contract revision 177): "Method too large: onValidateSchema2". Smaller chunks only add methods.
+ksp {
+    arg("room.validationSplitSize", "200")
+}
+
 kotlin {
     compilerOptions {
         // Kotlin warnings are build errors. They are otherwise invisible in day-to-day work: kotlinc only

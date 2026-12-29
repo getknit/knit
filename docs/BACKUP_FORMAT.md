@@ -54,7 +54,7 @@ Entries, in the order written (largest last, so a reader can refuse early):
 
 | Name | Bytes |
 |---|---|
-| `identity.key` | the plaintext `IdentityKeyStore.Stored` CBOR: the Tink hybrid and Ed25519 private keysets, the signed-prekey list and, with post-quantum on, the ML-KEM-1024 prekey seeds and the own `pqkeys` frame last published (Compatibility, below) |
+| `identity.key` | the plaintext `IdentityKeyStore.Stored` CBOR: the Tink hybrid and Ed25519 private keysets, the signed-prekey list and, with post-quantum on, the ML-KEM-1024 prekey seeds and the own `pqkeys` frame last published, and the DM session set's answered-init record `answered` (Compatibility, below) |
 | `db.passphrase` | the 32 random bytes SQLCipher was keyed with (`DatabaseKey`) |
 | `settings.preferences_pb` | the preferences DataStore, as DataStore's own file serializer writes it, minus the phone-bound keys (below) |
 | `knit.db` | a SQLCipher database at `schemaVersion`, keyed with `db.passphrase` as a raw key (`x'<64 hex>'`, no KDF — ADR 2026-09.uzkm), holding the carried tables |
@@ -118,7 +118,8 @@ resets keep a row: never an unaccepted request or a blocked sender.
 
 - `forward_store`: store-and-forward custody. An empty store is the documented, self-healing start
   state — the digest pull refills it, and a node is re-served its own frames (`ForwardSync.onDigest`).
-- `ratchet_sessions`, `ratchet_local_epochs`, `ratchet_recv_epochs`, `ratchet_skipped_keys`,
+- `ratchet_sessions`, `ratchet_local_epochs`, `ratchet_recv_epochs`, `ratchet_skipped_keys`, the session set's
+  `ratchet_set_peers`, `ratchet_set_sessions`, `ratchet_set_dropped` and `ratchet_set_local_epochs` (DB v48),
   `group_send_chains`, `group_recv_chains`, `group_skipped_keys`, `group_key_sends`: both ratchets.
   A send chain carried forward from a snapshot re-seals indices its peers have already consumed; every
   such frame drops as a `DUPLICATE`, which the reset heuristic never counts (ADR 024) — a silent loss.
@@ -150,8 +151,9 @@ deadline (`mesh_pause_until` — a backup taken mid-pause must not pause the oth
 and the Wi-Fi Aware switch (`low_power_mode`, `wifi_aware_enabled` and its move's journal — a restored phone starts
 with Wi-Fi Aware on), and the paired LoRa
 board's address, names, pre-setup values and airtime ledger (the Bluetooth bond is per phone; pairing the
-board again brings them back), and the profile frame this phone signed last (`own_profile_frame_…`, #335: the restored
-phone's first start mints a fresh stamp before it reads one). The board's node number and key stay — they ride the
+board again brings them back), the profile frame this phone signed last (`own_profile_frame_…`, #335: the restored
+phone's first start mints a fresh stamp before it reads one), and the spool plane's re-seal marks (`spool_reseal_marks`, `spool_reseal_restarted`,
+message ids only: a restored phone holds new sessions, and its restore reset re-seals what is owed). The board's node number and key stay — they ride the
 profile. A MeshCore board's keys split the same way, key by key (ADR 2026-11.gsqu): its `meshcore_device_address`,
 `meshcore_device_name`, `meshcore_setup_…`, `meshcore_prior_…` and `meshcore_plane_state` stay, while its public key
 (`meshcore_board_pubkey`), its Public-channel switch and its post consent ride, as do the version and fingerprint the
@@ -225,3 +227,13 @@ version stays. The ML-DSA-87 identity key is not in the file at all: it is deriv
 so a restore regenerates the key peers pinned. The first start after a restore mints a fresh KEM prekey
 beside the fresh signed prekey (`IdentityKeyStore.rotatePrekey`) and publishes a `pqkeys` frame whose
 version, `max(now, recorded + 1)`, outranks the snapshot's.
+
+The DM session set's answered-init record (ADR 2026-12.p57z, the session-set contract §3, option (d)) is another such
+addition: `Stored` gained the nullable `answered`, each `{peerId, alias, at}` (the 16-byte alias of a peer's v4 init this
+phone answered in the set, and this phone's clock at the answer), at most 8 a peer and 256 in all, each kept 48 h. It
+stays null, and the file as it was, until a v4 init is answered in the set, so a release build's `identity.key` is
+unchanged. An older build ignores it, and drops it if it rewrites the file. The first start after a restore reads it,
+within its 48 h, so a pre-wipe init the peer re-serves is dropped rather than added again; one answered after the
+snapshot is absent (the contract's §13 edge). The writes are coalesced (one rewrite per 30 s at most) and flushed when
+the mesh stops and just before a backup reads the file, so answers still pending when the process is killed are lost,
+the same edge. The format version stays.

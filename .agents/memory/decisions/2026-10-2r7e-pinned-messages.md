@@ -53,7 +53,9 @@ a row that lived as long as its message and went into backups. That is the cost 
   post is named for its speaker, by the rule the thread uses (`senderName`).
 
 **What it costs.** Nobody else in the chat sees a pin, and the CHANGELOG line says so. A restored backup brings its
-pins with it. Unblocking someone does not bring their pins back. The trap: a new path that deletes a message
+pins with it.
+What a block hides stays hidden (ADR 2026-09.bts9).
+The trap: a new path that deletes a message
 locally must also drop its pin. The startup sweep catches one it misses, but only at the next start. Regression:
 `PinDaoTest`, `PinRepositoryTest` (the repeated tap, the limit, the clock, the blocked sender), `ChatPinnedBarTest`,
 `ChatViewModelTest`'s pin cases, `PickerPositionTest` (the seven-row menu stays inside the window),

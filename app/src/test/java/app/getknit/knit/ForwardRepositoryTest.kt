@@ -8,6 +8,7 @@ import app.getknit.knit.data.forward.ForwardEntity
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.mesh.CarriedFrame
+import app.getknit.knit.mesh.CarryLedger
 import app.getknit.knit.mesh.CarryReader
 import app.getknit.knit.mesh.CarrySnapshot
 import app.getknit.knit.mesh.ForwardStore
@@ -332,7 +333,7 @@ class ForwardRepositoryTest : RoomDbTest() {
 
             repo.remove("gone")
 
-            assertFalse(repo.has("gone"))
+            assertFalse(repo.has("gone", now = 0L))
             assertEquals(listOf("keep"), repo.liveIds(now = 0L))
             assertEquals(StoreDigest.fingerprint(listOf("keep")), digest.version.value)
             repo.remove("never-held") // idempotent: a re-serve's cleanup of an id nobody stored
@@ -358,6 +359,47 @@ class ForwardRepositoryTest : RoomDbTest() {
             assertNull("past the frame-global expiry it is residue, not a frame", repo.frame("f1", now = expired))
             assertEquals(emptyList<String>(), repo.liveFramesByIds(listOf("f1"), now = expired).map { it.envelope.id })
             assertNull(repo.frame("unknown", now = 1_000L))
+        }
+
+    @Test
+    fun `the anchor replay's read is one pair's live DMs, oldest first`() =
+        runTest {
+            // The relay-reroot contract's rule 4 (revision 14): a sender's DMs to us, selected on the recipient and sender
+            // columns, never another sender's or another recipient's, a group frame or an expired row.
+            val repo = repo(db, StoreDigest())
+
+            fun dmTo(
+                id: String,
+                sender: String,
+                recipient: String,
+                sentAt: Long,
+            ): CarriedFrame {
+                val env =
+                    RelayEnvelope(
+                        type = FrameType.CHAT,
+                        id = id,
+                        senderId = sender,
+                        sentAt = sentAt,
+                        recipientId = recipient,
+                        payload = WireCodec.encodePayload(ChatContent(body = "")),
+                    )
+                return CarriedFrame(env, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(env))
+            }
+            repo.store(dmTo("later", sender = "alice", recipient = "me", sentAt = 2_000L), ForwardStore.ORIGIN_RELAY, now = 2_000L)
+            repo.store(dmTo("earlier", sender = "alice", recipient = "me", sentAt = 1_000L), ForwardStore.ORIGIN_RELAY, now = 2_000L)
+            repo.store(dmTo("carols", sender = "carol", recipient = "me", sentAt = 1_500L), ForwardStore.ORIGIN_RELAY, now = 2_000L)
+            repo.store(dmTo("to-bob", sender = "alice", recipient = "bob", sentAt = 1_500L), ForwardStore.ORIGIN_RELAY, now = 2_000L)
+            val group = frame("group-chat", "alice", 1_200L, recipientId = "me", group = roster(listOf("alice", "me")))
+            repo.store(group, ForwardStore.ORIGIN_RELAY, now = 2_000L)
+            val receipt = frame("a-receipt", "alice", 1_300L, recipientId = "me", type = FrameType.RECEIPT)
+            repo.store(receipt, ForwardStore.ORIGIN_RELAY, now = 2_000L)
+
+            assertEquals(
+                listOf("earlier", "later"),
+                repo.liveDmChatFrames(senderId = "alice", recipientId = "me", now = 2_000L).map { it.envelope.id },
+            )
+            val expired = 1_000L + ForwardRepository.DEFAULT_TTL_MS + 1
+            assertEquals(listOf("later"), repo.liveDmChatFrames("alice", "me", now = expired).map { it.envelope.id })
         }
 
     @Test
@@ -463,6 +505,110 @@ class ForwardRepositoryTest : RoomDbTest() {
 
             assertEquals(1, repo.sweepExpired(now = now)) // pure storage GC…
             assertEquals("…that must not move the digest", atBoundary, digest.current())
+        }
+
+    @Test
+    fun `an expired row the sweep has not reached is not held`() =
+        runTest {
+            val dao = db.forwardDao()
+            val repo = ForwardRepository(dao, StoreDigest { 0L }, db, ttlMs = 1_000L)
+            repo.store(dm("m", sender = "peer", sentAt = 0L), ForwardStore.ORIGIN_RELAY, now = 0L) // expires at 1_000
+
+            assertTrue(repo.has("m", now = 1_000L))
+            assertFalse("past its expiry, unswept", repo.has("m", now = 1_001L))
+            assertTrue("the row is still there", dao.exists("m"))
+        }
+
+    /**
+     * Contract revision 95 (knit-next #400): storing an id replaces an expired row under it in the same write, and the
+     * digest equals the live set with no sweep. Twice: once with the digest's lazy fold already past the old expiry, and
+     * once with no read since, where the digest still lists the old id and its `add` alone would be a no-op.
+     */
+    @Test
+    fun `a later copy under the id of an expired unswept row is stored with its own expiry`() =
+        runTest {
+            listOf(true, false).forEach { foldedFirst ->
+                val database = newDb()
+                val dao = database.forwardDao()
+                var now = 0L
+                val digest = StoreDigest { now }
+                val carry = CarryLedger()
+                val repo = ForwardRepository(dao, digest, database, ttlMs = 1_000L, carry = carry)
+                assertTrue(repo.store(dm("m", sender = "peer", sentAt = 0L), ForwardStore.ORIGIN_RELAY, now, source = "p"))
+                assertEquals(1, carry.spread("m"))
+
+                now = 1_500L
+                if (foldedFirst) assertEquals(0L, digest.current())
+                assertTrue(
+                    "folded first $foldedFirst: stored over the expired row",
+                    repo.store(dm("m", sender = "peer", sentAt = 1_400L), ForwardStore.ORIGIN_SELF, now),
+                )
+
+                assertEquals("folded first $foldedFirst: the new expiry", 2_400L, dao.liveRow("m", now)?.expiresAt)
+                assertTrue(repo.has("m", now))
+                // The table's own delete, not the repository's sweep: nothing rebuilds the digest.
+                assertEquals("folded first $foldedFirst: no expired row is left beside it", 0, dao.deleteExpired(now))
+                // Past the old expiry's every read and inside the new one: the fold keeps the new row.
+                now = 2_000L
+                assertEquals(
+                    "folded first $foldedFirst: the digest is the live set",
+                    StoreDigest.fingerprint(repo.liveIds(now)),
+                    digest.current(),
+                )
+                assertEquals(StoreDigest.fingerprint(listOf("m")), digest.current())
+                assertEquals("folded first $foldedFirst: the old copy's holders left with it", 0, carry.spread("m"))
+            }
+        }
+
+    @Test
+    fun `a later copy under the id of a live row is not stored over it`() =
+        runTest {
+            val dao = db.forwardDao()
+            val digest = StoreDigest { 500L }
+            val repo = ForwardRepository(dao, digest, db, ttlMs = 1_000L)
+            repo.store(dm("m", sender = "peer", sentAt = 0L), ForwardStore.ORIGIN_RELAY, now = 0L)
+
+            assertTrue(
+                "held, as before",
+                repo.store(dm("m", sender = "peer", sentAt = 400L), ForwardStore.ORIGIN_RELAY, now = 500L),
+            )
+            assertEquals("keep-first", 1_000L, dao.liveRow("m", 500L)?.expiresAt)
+            assertEquals(StoreDigest.fingerprint(listOf("m")), digest.current())
+        }
+
+    /**
+     * Two stores, one swept past the old copy's expiry and one not: the later copy lands the same on both, so the sweep's
+     * phase no longer decides what custody holds (#400).
+     */
+    @Test
+    fun `a swept and an unswept store keep the same later copy`() =
+        runTest {
+            val now = 1_500L
+            val stores =
+                listOf(newDb(), newDb()).map { database ->
+                    val digest = StoreDigest { now }
+                    Triple(database, digest, ForwardRepository(database.forwardDao(), digest, database, ttlMs = 1_000L))
+                }
+            stores.forEach { (_, _, repo) -> repo.store(dm("m", sender = "peer", sentAt = 0L), ForwardStore.ORIGIN_RELAY, now = 0L) }
+            stores.first().third.sweepExpired(now)
+
+            stores.forEach { (_, _, repo) ->
+                assertTrue(repo.store(dm("m", sender = "peer", sentAt = 1_400L), ForwardStore.ORIGIN_RELAY, now))
+            }
+
+            val (a, b) = stores
+            assertEquals(
+                a.first
+                    .forwardDao()
+                    .liveRow("m", now)
+                    ?.expiresAt,
+                b.first
+                    .forwardDao()
+                    .liveRow("m", now)
+                    ?.expiresAt,
+            )
+            assertEquals(a.second.current(), b.second.current())
+            assertEquals(StoreDigest.fingerprint(listOf("m")), a.second.current())
         }
 
     @Test
@@ -634,7 +780,7 @@ class ForwardRepositoryTest : RoomDbTest() {
             }
 
             assertTrue("store says it holds the frame", repo.store(dm("honest", "alice", now), ForwardStore.ORIGIN_RELAY, now))
-            assertTrue(repo.has("honest"))
+            assertTrue(repo.has("honest", now))
             assertEquals(50, repo.liveIds(now).size)
         }
 
@@ -648,7 +794,7 @@ class ForwardRepositoryTest : RoomDbTest() {
                 "older than the newest five: kept nowhere",
                 repo.store(dm("late", "peer", sentAt = 1L), ForwardStore.ORIGIN_RELAY, now = 0L),
             )
-            assertFalse(repo.has("late"))
+            assertFalse(repo.has("late", now = 0L))
             assertTrue(
                 "a newer one displaces the oldest and is held",
                 repo.store(dm("new", "peer", sentAt = 99L), ForwardStore.ORIGIN_RELAY, now = 0L),
@@ -845,12 +991,12 @@ class ForwardRepositoryTest : RoomDbTest() {
             val repo = capped(maxRows = 4, carry)
             repo.keep(dm("oldest", "big", 0L), dm("older", "big", 2L), dm("held", "big", 3L), dm("other", "small", 4L))
             repo.keep(dm("n1", "n1", 5L))
-            assertFalse("most holders goes first", repo.has("held"))
+            assertFalse("most holders goes first", repo.has("held", now = 0L))
             repo.keep(dm("n2", "n2", 6L))
-            assertFalse("then more holders before the older row with none", repo.has("older"))
+            assertFalse("then more holders before the older row with none", repo.has("older", now = 0L))
             carry.holders.clear()
             repo.keep(dm("b", "big", 1L))
-            assertFalse("spread ties: the oldest sentAt goes", repo.has("oldest"))
+            assertFalse("spread ties: the oldest sentAt goes", repo.has("oldest", now = 0L))
             assertFalse(
                 "then, at one sentAt, the lowest id: the newcomer itself",
                 repo.store(dm("a", "big", 1L), ForwardStore.ORIGIN_RELAY, now = 0L),
@@ -867,8 +1013,8 @@ class ForwardRepositoryTest : RoomDbTest() {
             val repo = capped(maxRows = 3, carry)
             repo.keep(dm("keep1", "big", 1L), dm("keep2", "big", 2L), dm("spread", "small", 0L))
             repo.keep(dm("n1", "n1", 3L))
-            assertTrue(repo.has("spread"))
-            assertFalse("the largest bucket loses its row", repo.has("keep1"))
+            assertTrue(repo.has("spread", now = 0L))
+            assertFalse("the largest bucket loses its row", repo.has("keep1", now = 0L))
         }
 
     @Test
@@ -878,7 +1024,7 @@ class ForwardRepositoryTest : RoomDbTest() {
             val repo = capped(maxRows = 4, carry)
             repo.keep(dm("a1", "A", 1L), dm("a2", "A", 2L), dm("b1", "B", 3L), dm("b2", "B", 4L))
             repo.keep(dm("n1", "n1", 9L))
-            assertFalse("B's held row, though A's rows are older", repo.has("b2"))
+            assertFalse("B's held row, though A's rows are older", repo.has("b2", now = 0L))
             assertEquals(listOf("a1", "a2", "b1", "n1"), repo.liveIds(0L).sorted())
         }
 
@@ -901,7 +1047,7 @@ class ForwardRepositoryTest : RoomDbTest() {
                 "without the source it holds nobody, and an older held row goes instead",
                 repo.store(dm("back", "big", 1L), ForwardStore.ORIGIN_RELAY, now = 0L),
             )
-            assertFalse(repo.has("f1"))
+            assertFalse(repo.has("f1", now = 0L))
             assertTrue(
                 "a kept newcomer reports its source",
                 repo.store(dm("fresh", "fresh", 9L), ForwardStore.ORIGIN_RELAY, now = 0L, source = "peer"),

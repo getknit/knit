@@ -323,6 +323,10 @@ interface MessageDao :
     @Query("SELECT * FROM messages WHERE recipientId = :recipientId AND pendingKey = 1")
     suspend fun pendingForRecipient(recipientId: String): List<MessageEntity>
 
+    /** Every recipient with an outgoing DM still waiting ([pendingForRecipient]): what the mesh's start flushes toward. */
+    @Query("SELECT DISTINCT recipientId FROM messages WHERE pendingKey = 1 AND recipientId IS NOT NULL")
+    suspend fun pendingRecipients(): List<String>
+
     /**
      * Our own recent DMs to [recipientId] that were flooded but never acked — the re-seal set when the
      * peer resets its ratchet session (a wiped device can no longer open what we sealed to the old
@@ -373,9 +377,259 @@ interface MessageDao :
         me: String,
     ): List<MessageEntity>
 
+    /**
+     * Which of [ids] are our DMs to [peer] whose row is present and ticked (`received = 1`): a held re-seal of one leaves the
+     * spool plane's hold (`ScopeSync.onReseal`, spec C-4.4-19). Matched on sender and recipient, never the id alone. Callers
+     * chunk [ids] under SQLite's bind limit.
+     */
+    @Query("SELECT id FROM messages WHERE id IN (:ids) AND senderId = :me AND recipientId = :peer AND received = 1")
+    suspend fun receivedAmong(
+        ids: List<String>,
+        me: String,
+        peer: String,
+    ): List<String>
+
+    /**
+     * Which of [ids] are our DMs to [peer] whose row is present: a held re-seal of one whose row was deleted leaves the spool
+     * plane's hold (`ScopeSync.onReseal`). Matched on sender and recipient too, as [receivedAmong] is. Callers chunk [ids]
+     * under SQLite's bind limit.
+     */
+    @Query("SELECT id FROM messages WHERE id IN (:ids) AND senderId = :me AND recipientId = :peer")
+    suspend fun presentAmong(
+        ids: List<String>,
+        me: String,
+        peer: String,
+    ): List<String>
+
+    /**
+     * Writes the re-sent copy [tag] at [at], or raises its stamp when [at] is later ([ResentCopyEntity], the session-set
+     * contract §6, revisions 86 and 87).
+     */
+    @Query(
+        "INSERT INTO resent_copies (tag, stampedAt) VALUES (:tag, :at) " +
+            "ON CONFLICT(tag) DO UPDATE SET stampedAt = MAX(stampedAt, excluded.stampedAt)",
+    )
+    suspend fun recordResentCopy(
+        tag: String,
+        at: Long,
+    )
+
+    /** The tags of the re-sent copies stamped in [from]..[until], both inclusive: the live ones. */
+    @Query("SELECT tag FROM resent_copies WHERE stampedAt >= :from AND stampedAt <= :until")
+    suspend fun resentCopiesIn(
+        from: Long,
+        until: Long,
+    ): List<String>
+
+    /** Adds a wait of the quota hold ([ResendWaitEntity], revision 91), at the queue's tail: its sequence. */
+    @Insert
+    suspend fun insertResendWait(wait: ResendWaitEntity): Long
+
+    /** Rewrites the ids wait [seq] still owes, in place. */
+    @Query("UPDATE resend_waits SET ids = :ids WHERE seq = :seq")
+    suspend fun updateResendWait(
+        seq: Long,
+        ids: String,
+    )
+
+    /** Drops wait [seq]: it went, or has nothing left. */
+    @Query("DELETE FROM resend_waits WHERE seq = :seq")
+    suspend fun deleteResendWait(seq: Long)
+
+    /** Drops every wait toward [peerId]: its run ended, or it was removed or is in `blockedNodeIds`. */
+    @Query("DELETE FROM resend_waits WHERE peerId = :peerId")
+    suspend fun deleteResendWaitsOf(peerId: String)
+
+    /** Adds a pending second pass ([ResendPassEntity], revision 95): its row. */
+    @Insert
+    suspend fun insertResendPass(pass: ResendPassEntity): Long
+
+    /** Rewrites what pass [seq] still seals and owes. */
+    @Query("UPDATE resend_passes SET ids = :ids, unsealed = :unsealed WHERE seq = :seq")
+    suspend fun updateResendPass(
+        seq: Long,
+        ids: String,
+        unsealed: String,
+    )
+
+    /** Drops pass [seq]: it ran, or has nothing left. */
+    @Query("DELETE FROM resend_passes WHERE seq = :seq")
+    suspend fun deleteResendPass(seq: Long)
+
+    /** Drops every pass toward [peerId]. */
+    @Query("DELETE FROM resend_passes WHERE peerId = :peerId")
+    suspend fun deleteResendPassesOf(peerId: String)
+
+    /** Every pending pass, oldest first. */
+    @Query("SELECT * FROM resend_passes ORDER BY seq")
+    suspend fun resendPasses(): List<ResendPassEntity>
+
+    /** Every wait, first held first. */
+    @Query("SELECT * FROM resend_waits ORDER BY seq")
+    suspend fun resendWaits(): List<ResendWaitEntity>
+
+    /** Drops the re-sent copies stamped before [from]: aged out of every carrier. */
+    @Query("DELETE FROM resent_copies WHERE stampedAt < :from")
+    suspend fun pruneResentCopies(from: Long)
+
     /** Clears the [MessageEntity.pendingKey] flag once a stuck DM has been sealed and flooded. */
     @Query("UPDATE messages SET pendingKey = 0 WHERE id = :id")
     suspend fun clearPending(id: String)
+
+    /**
+     * The sealed-again ✓✓ ids owed to set peer [peerId] (the session-set contract §4, revision 68), as stored on its
+     * `ratchet_set_peers` row; null when the peer is not in the set. Read here so a delete can drop the ids it removed.
+     */
+    @Query("SELECT reAnswersOwed FROM ratchet_set_peers WHERE peerId = :peerId")
+    suspend fun owedReAnswersOf(peerId: String): String?
+
+    /** Rewrites [peerId]'s owed sealed-again ✓✓ ids (revision 69 §4: an owed re-answer goes with its message). */
+    @Query("UPDATE ratchet_set_peers SET reAnswersOwed = :owed WHERE peerId = :peerId")
+    suspend fun storeOwedReAnswersOf(
+        peerId: String,
+        owed: String,
+    )
+
+    /**
+     * Raises the [MessageEntity.frameSentAt] of [senderId]'s row [id] to [at] when [at] is later (the session-set contract
+     * §6, revision 81): a later copy of the message went out, or arrived and filed nothing. Matched on sender and id, never
+     * the id alone. The count of rows changed.
+     */
+    @Query(
+        "UPDATE messages SET frameSentAt = :at WHERE id = :id AND senderId = :senderId " +
+            "AND COALESCE(frameSentAt, sentAt) < :at",
+    )
+    suspend fun raiseFrameSentAt(
+        id: String,
+        senderId: String,
+        at: Long,
+    ): Int
+
+    /** Which of [ids] still have a row. */
+    @Query("SELECT id FROM messages WHERE id IN (:ids)")
+    suspend fun idsPresent(ids: List<String>): List<String>
+
+    /** Which of [ids] still have a row from [senderId]. */
+    @Query("SELECT id FROM messages WHERE senderId = :senderId AND id IN (:ids)")
+    suspend fun idsFrom(
+        senderId: String,
+        ids: List<String>,
+    ): List<String>
+
+    /**
+     * Drops the ✓✓ held toward [peerId] whose DM row from that author is gone (`held_receipts`, the session-set contract §8,
+     * revision 177): a held ✓✓ goes with its DM.
+     */
+    @Query(
+        "DELETE FROM held_receipts WHERE peerId = :peerId AND NOT EXISTS (SELECT 1 FROM messages m WHERE " +
+            "m.id = held_receipts.messageId AND m.senderId = :peerId)",
+    )
+    suspend fun dropHeldReceiptsGone(peerId: String): Int
+
+    /**
+     * Records the DM [id] in the deleted record ([DeletedDmEntity]) when its row is a DM to us in its sender's one-to-one
+     * thread (the thread's id is the sender's), before the row goes. A no-op for any other row, and for one already kept.
+     */
+    @Query(
+        "INSERT OR IGNORE INTO deleted_dms (peerId, messageId, deletedAt) " +
+            "SELECT senderId, id, :now FROM messages WHERE id = :id AND recipientId IS NOT NULL " +
+            "AND conversationId = senderId",
+    )
+    suspend fun rememberDeleted(
+        id: String,
+        now: Long,
+    )
+
+    /** [rememberDeleted] for every DM [conversationId]'s peer sent us in it, before a whole-thread delete. */
+    @Query(
+        "INSERT OR IGNORE INTO deleted_dms (peerId, messageId, deletedAt) " +
+            "SELECT senderId, id, :now FROM messages WHERE conversationId = :conversationId " +
+            "AND senderId = :conversationId AND recipientId IS NOT NULL",
+    )
+    suspend fun rememberDeletedIn(
+        conversationId: String,
+        now: Long,
+    )
+
+    /** Keeps [peerId]'s newest [keep] deleted ids, by when each was deleted and then by id: the oldest go first. */
+    @Query(
+        "DELETE FROM deleted_dms WHERE peerId = :peerId AND messageId NOT IN (SELECT messageId FROM deleted_dms " +
+            "WHERE peerId = :peerId ORDER BY deletedAt DESC, messageId DESC LIMIT :keep)",
+    )
+    suspend fun trimDeleted(
+        peerId: String,
+        keep: Int,
+    )
+
+    /** Whether [peerId]'s DM [id] is in the deleted record: matched on sender and id, never the id alone. */
+    @Query("SELECT EXISTS(SELECT 1 FROM deleted_dms WHERE peerId = :peerId AND messageId = :id)")
+    suspend fun isDeleted(
+        peerId: String,
+        id: String,
+    ): Boolean
+
+    /** Drops [peerId]'s deleted record whole (the contact removed). */
+    @Query("DELETE FROM deleted_dms WHERE peerId = :peerId")
+    suspend fun forgetDeletedFrom(peerId: String)
+
+    /** Adds or replaces entries in `blocked_frames` ([BlockedFrameEntity]); a replaced one takes the new sequence. */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putBlocked(rows: List<BlockedFrameEntity>)
+
+    /** `blocked_frames`' latest sequence, 0 when it is empty. */
+    @Query("SELECT COALESCE(MAX(seq), 0) FROM blocked_frames")
+    suspend fun latestBlockedSeq(): Long
+
+    /** Whether [peerId]'s frame [id] is in `blocked_frames`: matched on sender and id, never the id alone. */
+    @Query("SELECT EXISTS(SELECT 1 FROM blocked_frames WHERE peerId = :peerId AND frameId = :id)")
+    suspend fun isBlockRecorded(
+        peerId: String,
+        id: String,
+    ): Boolean
+
+    /** Raises [peerId]'s recorded frame [id] to [seq], a sighting: the number of rows it moved. */
+    @Query("UPDATE blocked_frames SET seq = :seq WHERE peerId = :peerId AND frameId = :id")
+    suspend fun sightBlocked(
+        peerId: String,
+        id: String,
+        seq: Long,
+    ): Int
+
+    /** How many entries [bucket] holds. */
+    @Query("SELECT COUNT(*) FROM blocked_frames WHERE bucket = :bucket")
+    suspend fun blockedIn(bucket: String): Int
+
+    /** How many entries `blocked_frames` holds in all. */
+    @Query("SELECT COUNT(*) FROM blocked_frames")
+    suspend fun blockedTotal(): Int
+
+    /** The bucket holding the most entries, the smallest name on a tie; null when the record is empty. */
+    @Query("SELECT bucket FROM blocked_frames GROUP BY bucket ORDER BY COUNT(*) DESC, bucket ASC LIMIT 1")
+    suspend fun largestBlockedBucket(): String?
+
+    /** Forgets [count] of [bucket]'s entries by kind (others' frames, then group posts, then the rest), oldest first. */
+    @Query(
+        "DELETE FROM blocked_frames WHERE rowid IN (SELECT rowid FROM blocked_frames WHERE bucket = :bucket " +
+            "ORDER BY kind DESC, seq ASC LIMIT :count)",
+    )
+    suspend fun evictBlocked(
+        bucket: String,
+        count: Int,
+    )
+
+    /**
+     * Forgets up to [count] entries from someone other than their bucket's owner (kind 2, [BlockedFrameEntity.KIND_FOREIGN]),
+     * oldest first, in any bucket: how many went.
+     */
+    @Query(
+        "DELETE FROM blocked_frames WHERE rowid IN (SELECT rowid FROM blocked_frames WHERE kind = 2 " +
+            "ORDER BY seq ASC LIMIT :count)",
+    )
+    suspend fun evictOldestForeign(count: Int): Int
+
+    /** `blocked_frames` whole, in sequence order: the cases' read of what it kept. */
+    @Query("SELECT * FROM blocked_frames ORDER BY seq ASC")
+    suspend fun blockedFrames(): List<BlockedFrameEntity>
 
     /** Removes a single message locally (used by the long-press "Delete message" action). */
     @Query("DELETE FROM messages WHERE id = :id")
@@ -412,6 +666,21 @@ interface MessageDao :
         hash: String,
         me: String,
     ): List<ConversationAt>
+
+    /**
+     * Each of [peerIds]' DM threads' head on this phone's clock (the session-set contract §11, revision 108): the newest
+     * `sentAt` of our own ([me]) messages in it, and the newest `arrivedAt` of anyone else's. What `ThreadActivity` ranks a
+     * set peer's relay unit by. A DM's conversation id is its peer's node id.
+     */
+    @Query(
+        "SELECT conversationId AS peerId, MAX(CASE WHEN senderId = :me THEN sentAt END) AS ownSentAt, " +
+            "MAX(CASE WHEN senderId != :me THEN arrivedAt END) AS peerArrivedAt FROM messages " +
+            "WHERE conversationId IN (:peerIds) GROUP BY conversationId",
+    )
+    suspend fun threadHeads(
+        peerIds: List<String>,
+        me: String,
+    ): List<ThreadHeadRow>
 
     /** At most [limit] messages naming attachment [hash], by id and thread: the debug USB control's `attachment.held` events. */
     @Query("SELECT id, conversationId FROM messages WHERE attachmentHash = :hash LIMIT :limit")
@@ -598,7 +867,8 @@ interface MessageDao :
     /**
      * Every stored row naming an attachment whose bytes aren't in the `blobs` table yet, earliest first (`sentAt`, then
      * id), with what `BluetoothFetchGate` judges each on (ADR 2026-10.js2p): its declared size, the user's tap, and
-     * whether [me] sent it; for `PullThroughGate` (#195), when it was sent and whether it is a DM's; and, for `RequestHold`
+     * whether [me] sent it; for `PullThroughGate` (#195), its latest copy's frame stamp and whether it is a DM's; and, for
+     * `RequestHold`
      * (#282), its conversation. One entry per *row*, not per hash: a stranger's row naming a contact's attachment hash
      * must not decide the contact's fetch, so the rule folds over the rows in Kotlin
      * (`MessageRepository.attachmentsNeedingFetch`), and the earliest row's sender is the one holder a re-armed want can
@@ -607,7 +877,8 @@ interface MessageDao :
      */
     @Query(
         "SELECT attachmentHash AS hash, senderId, attachmentSize, attachmentFetchApproved AS approved, " +
-            "(senderId = :me) AS own, sentAt, (recipientId IS NOT NULL) AS dm, conversationId FROM messages " +
+            "(senderId = :me) AS own, COALESCE(frameSentAt, sentAt) AS frameSentAt, (recipientId IS NOT NULL) AS dm, " +
+            "conversationId FROM messages " +
             "WHERE attachmentHash IS NOT NULL AND attachmentHash NOT IN (SELECT hash FROM blobs) " +
             "AND conversationId NOT GLOB :commonsGlob " +
             "ORDER BY sentAt, id",
@@ -643,8 +914,8 @@ interface MessageDao :
      */
     @Query(
         "SELECT attachmentHash AS hash, senderId, attachmentSize, attachmentFetchApproved AS approved, " +
-            "(senderId = :me) AS own, sentAt, (recipientId IS NOT NULL) AS dm, conversationId FROM messages " +
-            "WHERE attachmentHash = :hash AND conversationId NOT GLOB :commonsGlob ORDER BY sentAt, id",
+            "(senderId = :me) AS own, COALESCE(frameSentAt, sentAt) AS frameSentAt, (recipientId IS NOT NULL) AS dm, " +
+            "conversationId FROM messages WHERE attachmentHash = :hash AND conversationId NOT GLOB :commonsGlob ORDER BY sentAt, id",
     )
     suspend fun attachmentFetchRowsFor(
         hash: String,
@@ -1198,8 +1469,11 @@ data class AttachmentFetchRow(
     val approved: Boolean,
     /** Whether this node sent the row. */
     val own: Boolean,
-    /** The row's `sentAt`: the frame's own clock, which custody's TTL keys on (`PullThroughGate`, #195). */
-    val sentAt: Long = 0L,
+    /**
+     * The row's latest copy's frame `sentAt` (`MessageEntity.frameSentAt`, its `sentAt` before any later copy): the
+     * frame's own clock, which custody's TTL keys on (`PullThroughGate`, #195; the session-set contract §6, revision 81).
+     */
+    val frameSentAt: Long = 0L,
     /** Whether the row is a DM's (a `recipientId`); a group's and a room's have none. */
     val dm: Boolean = false,
     /** The row's conversation: whether it is accepted decides whether the row fetches its attachment (`RequestHold`, #282). */
@@ -1227,4 +1501,11 @@ data class AttachmentIdentityRow(
     val mime: String,
     val animated: Boolean,
     val plainHash: String,
+)
+
+/** Room projection for [MessageDao.threadHeads]: a DM thread's newest own `sentAt` and newest peer `arrivedAt`. */
+data class ThreadHeadRow(
+    val peerId: String,
+    val ownSentAt: Long?,
+    val peerArrivedAt: Long?,
 )

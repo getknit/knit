@@ -27,9 +27,9 @@ import app.getknit.knit.data.forward.ForwardRepository
  *   that failed and left its era unmoved) is never re-served, and its digest hides it from every carrier. So an entry
  *   re-arms [floorMs] after its last receipt, 15 min doubling per re-ack to a 4 h ceiling (ADR 053's tick backoff
  *   shape): at most 10 receipts a DM a day instead of 144 (the ADR's count), and a same-era heal kept.
- * - **Live in our own custody**, which the caller reads (`ForwardStore.frame`, not `has`, which counts an expired row
- *   the sweep has not reached yet): a receipt our quota or the TTL dropped is no longer re-served by anyone, so the
- *   DM's re-delivery is the only way back to a ✓✓ and it re-seals.
+ * - **Live in our own custody**, which the caller reads (`ForwardStore.frame`, live and ours; an expired row the sweep
+ *   has not reached yet is not held, #400): a receipt our quota or the TTL dropped is no longer re-served by anyone, so
+ *   the DM's re-delivery is the only way back to a ✓✓ and it re-seals.
  *
  * Every signed DM ✓✓ records, for each acked DM's own id, whichever path sealed it (#300): `InboundPipeline.sealDmReceipt`,
  * and `MeshManager.originateDeliveryTick` for the LoRa coalescer's tick and a held tick's flush. Never the room ids that
@@ -235,9 +235,10 @@ class DmReAckLedger(
 
 /**
  * Whether our receipt [receiptId] is still live in this store at [now] — the custody leg of the re-ack skip (#176,
- * ADR 2026-10.8hn6), the one definition production and the pipeline rig both call. `frame`, never `has`: `has` counts
- * a row the TTL expired and the sweep has not reached, and a receipt nobody re-serves any more must re-seal. The row
- * must be ours ([me] its sender): custody keys on the frame id, and only our own frame under that id is our receipt.
+ * ADR 2026-10.8hn6), the one definition production and the pipeline rig both call. `frame`, never `has`: a receipt the
+ * TTL expired is not held, even before the sweep reaches its row, and a receipt nobody re-serves any more must re-seal;
+ * and the row must be ours ([me] its sender): custody keys on the frame id, and only our own frame under that id is our
+ * receipt, which `has` does not read.
  */
 suspend fun ForwardStore.holdsLiveReceipt(
     receiptId: String,

@@ -3,6 +3,7 @@ package app.getknit.knit.data.ratchet
 import androidx.room3.Entity
 import androidx.room3.Index
 import androidx.room3.PrimaryKey
+import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 
 /**
  * One DM ratchet session per peer (crypto scheme v2 — docs/FORWARD_SECRECY_RATCHET.md). Columns mirror
@@ -82,7 +83,7 @@ data class RatchetLocalEpochEntity(
  */
 @Entity(
     tableName = "ratchet_recv_epochs",
-    primaryKeys = ["peerId", "epoch", "rootTag"],
+    primaryKeys = ["peerId", "epoch", "rootTag", "ekFingerprint"],
     indices = [Index("lastUsedAt")],
 )
 data class RatchetRecvEpochEntity(
@@ -92,6 +93,21 @@ data class RatchetRecvEpochEntity(
     val chainKey: ByteArray,
     val next: Int,
     val lastUsedAt: Long,
+    /**
+     * The epoch-key fingerprint (session-set contract §4, revisions 4 and 34): the peer's epoch public key (`ek`) this
+     * chain was derived from, its 32 bytes as they ride the header. It is part of the key, so two eras' chains for one
+     * number under one root coexist: a responder that lost its state and derived the same root again from its
+     * surviving prekey restarts its numbering, and the old era's row keeps opening the old era's late frames while the
+     * new era's row sits beside it, until each ages out under the 48 h receive TTL. A frame whose `ek` matches neither
+     * a row nor the sentinel takes a fresh derivation, which writes its own row and never replaces another.
+     *
+     * The empty blob ([RatchetEngine.ANY_EK]) is the "unknown, any key" sentinel, since a key column can't hold a
+     * null (revision 34): every classical row (the classical engine always writes it, so its behaviour is unchanged),
+     * every row from before DB v48, and every receive row a peer's §10 entry migrated but the one at `peerBaseEpoch`
+     * under the current root (revision 24). Lookups read the exact key and the sentinel, the exact one first. Added by
+     * `MIGRATION_47_48`'s rebuild.
+     */
+    val ekFingerprint: ByteArray = RatchetEngine.ANY_EK,
 )
 
 /**
@@ -100,7 +116,7 @@ data class RatchetRecvEpochEntity(
  */
 @Entity(
     tableName = "ratchet_skipped_keys",
-    primaryKeys = ["peerId", "epoch", "idx", "rootTag"],
+    primaryKeys = ["peerId", "epoch", "idx", "rootTag", "ekFingerprint"],
     indices = [Index("createdAt")],
 )
 data class RatchetSkippedKeyEntity(
@@ -110,4 +126,9 @@ data class RatchetSkippedKeyEntity(
     val rootTag: Long,
     val msgKey: ByteArray,
     val createdAt: Long,
+    /**
+     * As [RatchetRecvEpochEntity.ekFingerprint], part of the key: two eras' keys for one `(epoch, idx)` under one root
+     * coexist. The sentinel on every key from before DB v48, every classical key and every key §10 migrated.
+     */
+    val ekFingerprint: ByteArray = RatchetEngine.ANY_EK,
 )

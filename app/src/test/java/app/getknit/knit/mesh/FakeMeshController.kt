@@ -8,6 +8,7 @@ import app.getknit.knit.mesh.protocol.Mention
 import app.getknit.knit.mesh.protocol.ReplyRef
 import app.getknit.knit.mesh.protocol.StyleSpan
 import app.getknit.knit.mesh.spool.SpoolStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
@@ -247,6 +248,18 @@ class FakeMeshController : MeshController {
 
     override suspend fun sendGroupLeave(groupId: String) {
         sentGroupLeaves += groupId
+    }
+
+    /** The groups [leaveGroup] left, in order. */
+    val leftGroups = mutableListOf<String>()
+
+    /** Awaited inside [leaveGroup] before it completes, so a test can hold a leave mid-way. */
+    var leaveGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun leaveGroup(groupId: String) {
+        sendGroupLeave(groupId)
+        leaveGate?.await()
+        leftGroups += groupId
     }
 
     override suspend fun sendReaction(

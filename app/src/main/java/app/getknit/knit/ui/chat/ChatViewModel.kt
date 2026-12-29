@@ -437,6 +437,9 @@ data class ChatRow(
     val kind: Int = MessageEntity.KIND_NORMAL,
     val avatarHash: String?,
     val sentAt: Long,
+    // Someone else's DM filed at the time it was written from a later copy: when it reached this phone, by our clock, a
+    // minute or more after [sentAt]. Its time line says both ([LateArrivalStamp]). Null on every other row.
+    val arrivedAt: Long? = null,
     val received: Boolean,
     // The plane the receipt that flipped [received] arrived on, or a contact's direct link when one carried the file
     // ([shownPlane]); [DeliveryPlane.Internet] paints a globe beside the tick, a link two arrows. See [MessageEntity].
@@ -2191,6 +2194,7 @@ class ChatViewModel(
                         editedAt = m.editedAt,
                         editId = m.editId,
                         editable = mine && EditRules.canEdit(m, me, System.currentTimeMillis()),
+                        arrivedAt = LateArrivalStamp.arrival(mine, m.sentAt, m.frameSentAt, m.arrivedAt),
                         received = m.received,
                         deliveredVia = shownPlane(m.receivedPlane, mine, me, conversationId, m.attachmentHash?.let(linkHolders::get)),
                         // Only our own group sends have a "who has it" answer; the roster excludes us,
@@ -4143,8 +4147,8 @@ class ChatViewModel(
     /** Unblocks [nodeId], restoring their (never-deleted) message history. */
     fun unblock(nodeId: String) {
         viewModelScope.launch {
-            settings.unblock(nodeId, peers.find(nodeId)?.deviceTag)
-            _events.tryEmit(R.string.chat_user_unblocked)
+            // `SettingsStore.unblock` answers false (revision 180): no toast then.
+            if (settings.unblock(nodeId, peers.find(nodeId)?.deviceTag)) _events.tryEmit(R.string.chat_user_unblocked)
         }
     }
 

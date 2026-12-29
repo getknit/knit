@@ -1041,6 +1041,24 @@ class ChatViewModelTest {
             assertNull(sent.draftTranslatedFrom)
         }
 
+    /** `R.string.chat_user_unblocked` shows only when `SettingsStore.unblock` answers true (revision 180). */
+    @Test
+    fun chatUserUnblockedShowsOnlyWhenSettingsStoreAnswersTrue() =
+        runTest {
+            val vm = vm("peer-a")
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+            coEvery { settings.unblock(any(), any()) } returns false
+            vm.unblock("peer-a")
+            advanceUntilIdle()
+            assertTrue("nothing said when it answers false", events.isEmpty())
+
+            coEvery { settings.unblock(any(), any()) } returns true
+            vm.unblock("peer-a")
+            advanceUntilIdle()
+            assertEquals(listOf(R.string.chat_user_unblocked), events)
+        }
+
     /**
      * A draft's translation still running when an edit begins or ends is about words the field no longer holds (ADR
      * 2026-12.awwd). Abandoned, it never lands, even where the model finishes anyway on a thread of its own, and the
@@ -3853,6 +3871,41 @@ class ChatViewModelTest {
             assertEquals(DeliveryPlane.Internet, planes["relayed"])
             // A proof a radio gave is no link's: the row keeps its message's plane.
             assertEquals(DeliveryPlane.Internet, planes["radioHeld"])
+        }
+
+    @Test
+    fun aDmFiledAtItsWrittenTimeFromALaterCopyCarriesItsArrival() =
+        runTest {
+            // The session-set contract §6: Bob's re-sent copy files at the time he wrote it, and the row keeps the later
+            // copy's stamp beside it. Only such a row of someone else's, a minute or more late, says when it arrived.
+            stubDm(BOB)
+            val written = 1_000_000L
+            val late = written + 5 * 60 * 60_000L
+
+            fun row(
+                id: String,
+                senderId: String,
+                frameSentAt: Long?,
+                arrivedAt: Long?,
+            ) = msg(senderId = senderId, id = id, conversationId = BOB, sentAt = written)
+                .copy(frameSentAt = frameSentAt, arrivedAt = arrivedAt)
+            messagesFlow.value =
+                listOf(
+                    row("resent", BOB, frameSentAt = late, arrivedAt = late),
+                    row("withinTheMinute", BOB, frameSentAt = late, arrivedAt = written + 59_999L),
+                    row("firstCopy", BOB, frameSentAt = written, arrivedAt = late),
+                    row("beforeTheColumn", BOB, frameSentAt = null, arrivedAt = late),
+                    row("ours", "me", frameSentAt = late, arrivedAt = late),
+                )
+            val vm = vm(conversationId = BOB)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect {} }
+            advanceUntilIdle()
+
+            assertEquals(
+                mapOf("resent" to late, "withinTheMinute" to null, "firstCopy" to null, "beforeTheColumn" to null, "ours" to null),
+                vm.state.value.rows
+                    .associate { it.id to it.arrivedAt },
+            )
         }
 
     @Test

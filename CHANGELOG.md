@@ -137,6 +137,10 @@ document:
 
 ### Fixed
 
+- When a chat's encryption resets, the messages your phone sends again now reach contacts you can only reach
+  through an Internet relay. Before, those messages could stay unreadable on their phone.
+- A message that arrives just before a chat's encryption resets now shows up once the reset completes. Before,
+  it could stay unreadable.
 - Chats are stricter about what they underline as a link. A link ends at the first space, even one you can't
   see, and an address with unusual characters, such as non-Latin letters, stays plain text and gets no
   preview.

@@ -28,6 +28,10 @@ import java.security.SecureRandom
  *   open fails, and the next one tries again. This used to wipe too: a keystore2 KM_ERROR_UNKNOWN_ERROR on a
  *   locked Pixel 3 deleted its database on 2026-10-01.
  *
+ * A wipe that deletes a database that existed first records the loss ([DatabaseLossMark], the session-set contract §3,
+ * revision 176): `identity.key` outlives the database, and the next start marks the inits its record says this phone
+ * answered, as a restore does, before any frame can re-add one.
+ *
  * The wrap file's layout (`iv ‖ AES-256-GCM ciphertext` under [KEY_ALIAS]) is [KeystoreSecret]'s, on purpose: a
  * backup restore installs a passphrase it carried by writing it through
  * `KeystoreSecret(context, KEY_ALIAS, KEY_FILE, dir)` and moving that file into place, and this class reads it
@@ -36,6 +40,9 @@ import java.security.SecureRandom
 class DatabaseKey(
     private val context: Context,
     private val secret: KeystoreSecret = KeystoreSecret(context, KEY_ALIAS, KEY_FILE),
+    // Where a wipe records the loss before it deletes anything (revision 176), and the clock it stamps it with.
+    private val loss: DatabaseLossMark = DatabaseLossMark.of(context),
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     /**
      * Returns the 32-byte SQLCipher passphrase, generating and persisting it on first use. Throws
@@ -94,9 +101,17 @@ class DatabaseKey(
         return passphrase
     }
 
-    /** Deletes the database and its WAL/SHM/journal sidecars so it can be recreated encrypted. */
+    /**
+     * Deletes the database and its WAL/SHM/journal sidecars so it can be recreated encrypted. When the database exists, the
+     * loss is recorded first ([DatabaseLossMark], revision 176), so a crash after the delete still leaves it for the next
+     * start; a first run, with no database, records none. A mark that can't be written is logged and the wipe goes on:
+     * the open must not fail for it, and the cost is option (d)'s marks for this one loss.
+     */
     private fun wipeDatabase() {
         val dbPath = context.getDatabasePath(DB_NAME)
+        if (dbPath.exists()) {
+            runCatching { loss.record(clock()) }.onFailure { Log.w(TAG, "Could not record the database loss", it) }
+        }
         listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
             val file = File(dbPath.parentFile, dbPath.name + suffix)
             if (file.exists() && !file.delete()) {

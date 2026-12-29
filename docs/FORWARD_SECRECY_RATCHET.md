@@ -80,7 +80,7 @@ its first verified `pqkeys` frame, the peer is *locked*: a newer profile carryin
 `CAP_RATCHET` / `CAP_CRYPTO_V3` / `CAP_INLINE_ACK`, clears neither the prekey pin nor those bits, and nothing falls
 back to v1 (inline acks are locked since pqxdh revision 42: every build that can pin a post-quantum key reads them, and
 clearing the bit would only move the delivered tick onto an extra sealed frame).
-A DM to a locked peer is sealed post-quantum, or on a classical root already held until it re-roots, or it waits.
+A DM to a locked peer is sealed post-quantum, or on a classical root already held, or it waits.
 The lock is what keeps a forger from talking a pinned peer back to a classical scheme; its receive half is §7.
 
 ## 3. Session bootstrap (X3DH, no one-time prekeys)
@@ -250,7 +250,7 @@ resets), then v2 and v3 exactly as above under the post-quantum root; the seal p
 row, never from the caller. The KEM prekey comes from the peer's `pqkeys` frame, not its profile, and `kpkid` has
 its own id space. The AAD binds a 140-byte v4 header binding (`knit/dm/v4/hdr`, carrying `kpkid` and `SHA-256(kct)`)
 and the nonce derives under `knit/dm/v4/nonce`. A v2 or v3 init carrying `pq`, and a v4 without it, are bad headers.
-Old builds: decode, `UNKNOWN_ENVELOPE_VERSION`, carry. The full rules (readiness, the downgrade lock, the re-root) are
+Old builds: decode, `UNKNOWN_ENVELOPE_VERSION`, carry. The full rules (readiness, the downgrade lock) are
 the ADR's 2026-12-04 amendment and the pqxdh contract it cites.
 
 Capability gating: `Protocol.CAP_RATCHET = 0x10` (append-only). Outbound v2 requires the peer's
@@ -299,73 +299,39 @@ skipped-key path absorbs.
 
 ## 7. Sessions: races, replacement, reset
 
+**This section is the classical pairs' law, frozen** (ADR 2026-12.p57z). A pair in the session set (§11) runs none of
+it. The post-quantum arms that only such a pair reaches (the kind rule and the remnant guard's kind clause, the lock,
+F4, the owed downgrade reset, the kind-loss re-seals, and the `CTL_PQ_ROOT` re-root with relay-reroot's rules 1 and 2)
+are deleted from the code; an arm a classical pair can reach stays, as it is (the knit-pair contract `session-set` §9,
+revision 57; "What left with the session set" below). The section gets no new rule.
+
 - **Both-initiate race.** Two unconfirmed roots meet. Winner (both sides compute it): the init
   whose *initiator* has the lexicographically smaller nodeId — deliberately not timestamp-based,
   since concurrent inits can carry identical `at`. The loser's root drains as `prevRoot` (48 h =
   2× custody TTL) so its in-flight epochs still open; numbering monotone, no collisions. They open
   read-only (§4): the winner never takes the loser's pre-adoption epoch as its DH base, and seals
   against the loser's SPK, init attached, until the loser answers under the winning root.
-  **The kind rule comes first** (ADR 2026-11.d97g): a post-quantum init (v4, §5) beats a classical one whatever
-  the ids, and only two inits of one kind race by node id. A side that adopts the peer's post-quantum init over its
-  own classical one re-seals its whole unacked 24 h window (never filtered by its init's stamp), which a locked peer
-  refused, and never reclaims that root; a race resolved over one's own pending re-root or reset re-seals the same
-  window: lost, always, whatever the previous-root slot holds, and a pending classical reset counts as §9 defines it
+  A race resolved over one's own pending reset re-seals the whole unacked 24 h window (never filtered by its init's
+  stamp): lost, always, whatever the previous-root slot holds, and a pending classical reset counts as §9 defines it
   (`lastResetSentAt > 0` and `≥ establishedAt`, so a restore's marked first contact too); won, only while that reset's
-  drained root leaves the slot and no peer init is anchored (pqxdh revisions 37 and 40). Whichever way a side abandons a classical init of its own (this rule, its own re-root over it,
-  a lost crossing), it also re-sends under the root it now holds the delivery receipts it sealed under that init, which
-  a locked peer refused unread (a v4 init of ours re-sends none: the peer reads its frames through the v4 remnant
-  read); a v4 loser's frames still open read-only by decapsulating its `kct`.
-- **A locked peer's refused reset's follow-ups are read** (F4, revisions 22 and 25–33). Its unflagged classical
-  frames (an init on `pe = 0`, no `FLAG_RESET`) are read read-only at each refusal site — the race, a stale replay, the
-  replacement — on their own chain under their own root tag: never adopted, anchored, confirmed or counted, and a
-  re-serve reads `DUPLICATE`. The race remnant stays for any peer. A side whose session is post-quantum and confirmed,
-  reading a signed classical remnant (F4's or the race remnant's) newer than that session (as its responder the raw
-  `init.at > establishedAt`, both the peer's stamps; as its initiator `init.at + MAX_FUTURE_SKEW_MS > establishedAt`,
-  judged on the remnant's init, not the frame's `sentAt`), makes its own v4 `UNREADABLE` reset owed, never counted as a refusal: once per
-  remnant init ephemeral and at most once per peer per 6 h, then through the downgrade reset's gates below (the lock
-  re-check, the 6 h floor, the group-only budget, qerd's decline), retried at the pin and on the tick (iOS: its heal
-  pass) for 24 h after the newest remnant that passed the gate, raised or not (revision 31). A re-raise for a new
-  ephemeral keeps the entry's declines; its first run is not deferred to the previous retry-not-before, and the
-  back-off resumes after it (revision 32). The owed entry stores the stamp clamped to
-  `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` (revision 31), so a forged far-future stamp is bounded, and each
-  remnant that passes the gate raises it to the larger of the stored stamp and its own, each clamped at its own read,
-  never lowering it (revision 37): a root established between the two stamps doesn't settle a debt the newer remnant
-  shows is still owed. Each retry
-  re-runs the remnant's own gate — locked, our session post-quantum and confirmed, the remnant newer — in place of the
-  live-evidence and own-init gates, and that clock rule alone settles the entry (revision 33): there is no root tag. A
-  tag would settle the debt when the root moves to the peer's own older v4 reset, delivered late after its wipe, and
-  leave this direction dark. The accepted cost is at most one redundant v4 reset in two rare cases: after this phone's
-  own reset by another path while the peer's clock runs ahead, and when the peer's own v4 reset lands within the skew of
-  the stored stamp. The heuristic already accepts that cost (ADR 026).
-  Past the group-only budget it stays owed, deferred until a slot frees, never handed to the 3-frame heuristic, which
-  never counts a frame that opened (revision 29). A DM accept or verify, or an unblock, of its sender retries it at
-  once, forced past its back-off, whether or not a restore reset is held for that peer (revision 42): the sender is
-  then a direct contact, uncapped. The peer adopts that reset over its own
-  pending classical init by the kind rule, and its `CTL_SESSION_RESET` re-seals its 24 h under the post-quantum root. A
-  reset's ask sealed under the post-quantum root (revision 22) can't do this: a peer that wiped its state can't open it.
-- **The downgrade lock** (ADR 2026-11.d97g, Phase 1e). From a peer whose post-quantum identity key is pinned (§2.1),
-  a classical init (a v2 or v3 frame carrying one, or a v1 DM addressed to us) never establishes, replaces or races a
-  session, past the idempotence anchor, the held-root paths and the staleness checks, so frames of a classical
-  session already answered still open. The lock binds only a peer in the keep set. A signed, live refusal in the
-  session's current era sends the v4 reset at once (a threshold of 1, inside the 6 h floor and the declines below) —
-  uncapped to a direct contact, and to a peer kept only through a group within one shared budget of 4 an hour, past
-  which the 3-frame heuristic decides. None goes while an unconfirmed post-quantum init this phone sent is pending
-  toward the peer, which adopts that init by the kind rule; a post-quantum root it initiated and the peer confirmed is
-  judged by the live-evidence gate like any other (revision 30), since a peer that confirmed it and then lost its state
-  can adopt nothing of it, and a flagged classical reset with no follow-up is all it sends. An existing classical session between two phones that hold each other's
-  post-quantum keys **re-roots**: a `FLAG_RESET` v4 init whose content is `CTL_PQ_ROOT` (14) and nothing else,
-  replaced through the ordinary path below with none of a reset's side effects (no re-seal, no seed flush, no echo).
-  Unlike a reset, the re-rooting side abandons nothing: it numbers its new epochs past **every epoch it still holds**
-  for the peer (never re-minting a key the draining root's frames are sealed against) and keeps its receive state, so
-  the old root drains on both sides. A reset of any cause toward a peer whose profile carries `CAP_PQ` (or whose key
-  is pinned) keeps the same bookkeeping: that peer may be locked and refuse the reset as a downgrade, and then keeps
-  sealing on the root the reset replaced, against the epochs minted there. Toward any other peer a reset restarts at 1
-  and purges, as below. A re-root that replaces its own pending classical reset carries
-  `CTL_SESSION_RESET` instead (the peer runs its reset arm), and one that replaces any pending classical init of its
-  own re-seals its unacked 24 h window under the new root — best effort: the re-seal is launched in memory after the
-  re-root floods, and a restart before it runs loses it; the peer's downgrade reset (`CTL_SESSION_RESET`, which runs
-  our `resealUnacked`) is the backstop. A re-root stamps `lastResetSentAt`, so the peer's floor
-  applies, but not `lastUnreadableResetAt`, which the 6 h floor reads.
+  drained root leaves the slot and no peer init is anchored (pqxdh revisions 37 and 40). A side that abandons a
+  classical init of its own in a lost crossing also re-sends, under the root it now holds, the delivery receipts it
+  sealed under that init.
+- **What left with the session set** (the knit-pair contract `session-set` §9, revision 57). Every peer whose ML-DSA key
+  is pinned, or whose v4 init has opened here, enters the set at its first signed frame carrying an init (§11 below,
+  the contract's §1), so no
+  v4 init and no locked peer's classical init meets this section. The kind rule (a post-quantum init beating a classical
+  one whatever the ids) and the remnant guard's kind clause, the downgrade lock, F4's read of a locked peer's refused
+  reset's follow-ups, the owed downgrade reset with its one-off `pqkeys` wants, and the `CTL_PQ_ROOT` re-root (ctl 14 is
+  never sent, and on receipt it is a no-op; revision 186) are gone from it. **F1 stays for classical pairs**: a reset of
+  any cause toward a peer whose profile carries `CAP_PQ` abandons nothing (its classical case: a release phone's reset
+  toward a debug phone whose profile shows `CAP_PQ`). It numbers its new epochs past **every epoch it still holds** for
+  the peer (never re-minting a key the draining root's frames are sealed against) and keeps its receive state, since
+  that peer may be locked and refuse the reset as a downgrade, and then keeps sealing on the root the reset replaced,
+  against the epochs minted there. Toward any other peer a reset restarts at 1 and purges, as below. From a peer §1
+  admits that holds no set rows, an init that reaches this section unsigned (or signed with its entry failed) opens
+  under the roots held alone: at the idempotence anchor, or as the init that derived the draining `prevRoot`; it never
+  establishes, races or replaces a session (revisions 58 and 60).
 - **Init idempotence.** A session's resolved peer-init is remembered by its ephemeral key
   (`peerInitEphPub`). Re-served copies — which outlive the resolution by up to the custody TTL, and
   can carry a *newer* timestamp than the session they lost to — match the anchor and are treated as
@@ -391,6 +357,22 @@ skipped-key path absorbs.
   that re-initiates *without* the flag is read rather than refused, and recovers from the peer's side:
   our frames fail on it, its heuristic fires, and its flagged reset is exempt from this carve-out.
   Inbound replacements are additionally rate-limited (1/peer/h, the facade's `allowReplacement` gate).
+- **Adopting a peer's init replays what it carried** (the relay-reroot contract's rule 4). When an open leaves the
+  session anchored on a peer init it was not anchored on before — an establish, a replacement, a race lost or won (a
+  won race anchors the loser's init), a reset; never a reclaim, which keeps its anchor — the receiver
+  replays, from its own custody, that peer's frames addressed to it that have no message row and whose header carries
+  that init's ephemeral, oldest first, through the ordinary inbound path, once per adoption. The case: a resetter's DM,
+  sealed on its new init unflagged, reaches the receiver before the flagged frame while the receiver's
+  incidental floor (an hour) refuses the unflagged init; it fails, was custodied first so no digest re-offers it, and
+  nothing crossed, so nothing re-seals it. The scan selects by sender and recipient first and reads only those rows. A
+  replayed frame applies its whole content, as a late live arrival would; only the adopting frame's era work (the
+  init's answer, the re-seals or resets owed after a first open) is skipped, and that follows from the replayed open's
+  own state change — it anchors and abandons nothing — never from the route it came by. The exists-gate and spent keys
+  make it idempotent; a re-anchor of a root this side had left (ADR 2026-10.j67x) can apply a frame that already opened
+  once more, at most one extra 24 h re-seal pass and seed flush, which is accepted. Custody's day on disk makes it survive a
+  restart. A relay-only copy custody never held keeps
+  its re-pull instead: one refused only by a floor stays unaccounted at the spool and is pulled again, once, at the next
+  connected round once the floor ends or its init is adopted.
 - **Reset request.** Trigger: ≥3 distinct undecryptable-v2 frame ids from a pinned peer
   (`RATCHET_NO_SESSION`/`RATCHET_EPOCH_GONE`/`RATCHET_AEAD_FAIL`, ADR 023), each from the era it would
   abandon (ADR 024/026) and, for `RATCHET_EPOCH_GONE`, not sealed against an epoch of ours that
@@ -407,7 +389,13 @@ skipped-key path absorbs.
   pair. So the receiver **re-seals the same ids once more** 11 min later (the dedup window + 60 s),
   those still unacked only, once per reset; that pass records nothing and never re-arms, and a
   later reset replaces a pending one (ADR 2026-10.dmgw). A peer reachable live at neither pass
-  still misses those DMs, and the pending pass is in-memory state a restart loses. Control frames are never persisted, notified, or acked
+  still misses those DMs, and the pending pass is in-memory state a restart loses. Between peers in the session set
+  (the knit-pair contract `session-set` §6, revisions 68, 75 and 80) every re-seal instead takes a **fresh `sentAt`** (the
+  sealer's clock, in the AAD and the envelope) whatever its age, as does a first send going out more than the 5 min skew
+  from when the DM was written, and the original time rides sealed in `MessageContent.ot` (named `"ot"`, compact label 24); the receiver files and
+  notifies a DM to it in its one-to-one thread by `ot`, clamped to the frame's `sentAt` plus the skew, while carriers and
+  the ratchet read the frame's stamp. The set's re-seal has no window, goes in batches of the newest 50 released by a ✓✓,
+  and gives each batch its own second pass. Classical pairs keep everything above unchanged. Control frames are never persisted, notified, or acked
   as messages (one exception: a reaction to a message you wrote notifies, after its commit, ADR 2026-10.59fu);
   inbound replacements are additionally rate-limited (1/peer/h). The resetter's session
   stays unconfirmed until it opens a frame the peer sealed under the new root: a dead-era frame drained
@@ -473,13 +461,9 @@ skipped-key path absorbs.
   for a minute, then re-rooted. Toward a peer it is ready toward (ADR 2026-11.d97g; pqxdh contract §7, revision 37)
   its own pending init is judged first, ahead of the restore rule below, in this order: one naming a prekey the peer
   has superseded (its `pkid`, or a post-quantum init's `kpkid`) is re-rooted at once; over its own pending classical
-  reset still inside the minute, a reset of any cause, the re-root's included, is declined until the minute passes;
+  reset still inside the minute, a reset of any cause is declined until the minute passes;
   and any other classical init is re-rooted v4, never marked, so a restore's marker never goes under a classical init
-  toward a ready peer. **A re-root of §7's own cause takes the floor rule first** (revision 42): over its own pending
-  classical reset as the race rule above defines it (`lastResetSentAt > 0` and `≥ establishedAt`, whatever the
-  previous-root slot holds, so a restore's marked first contact too), the re-root is declined inside the minute before
-  the superseded-prekey rule is read, since the peer may have adopted the marked init and a re-root is never urgent;
-  past the minute a superseded prekey re-roots, carrying `CTL_SESSION_RESET`. When the heuristic asks, over its own init **confirmed under a minute ago**
+  toward a ready peer. When the heuristic asks, over its own init **confirmed under a minute ago**
   it declines: the unreadable frames prove the peer held another session, so taking the init was a
   replacement that started its floor, no later than it sealed the answer (a reset asked for on demand goes
   out — on first contact the peer established, which starts no floor). The first start after a **backup restore**, whose
@@ -593,8 +577,72 @@ today); group/broadcast coverage (separate designs).
 | `MAX_EPOCH_AGE_MS` | 24 h | custody TTL |
 | `PREV_ROOT_TTL_MS` | 48 h | 2× custody TTL; restarts on each re-root over our own pending reset, which keeps the drained root (§7) — uncapped on purpose: the peer may still be on it, and the reset floors bound the chain; while it runs, the local-epoch sweep's acked rule pauses for every replaced root's epochs (§9, item 2) |
 | recv-epoch / skipped-key sweep | 48 h after last use | 2× custody TTL |
-| skipped keys | ≤200/epoch, ≤2000 global | epoch cap; DoS bound |
+| skipped keys | ≤200/epoch; ≤600 per root tag and ≤2,400 per peer as stored, oldest first; ≤4,000 across the table at the sweep, largest peer first (ADR 2026-12.p57z) | epoch cap; DoS bound; no honest session (one root tag) loses a key it may still need within 48 h, and a flooding peer is evicted before any other |
+| receive chains | ≤1,024 per root tag, least recently used first (ADR 2026-12.p57z) | `MAX_EPOCH_JUMP`'s bound per session |
 | local epoch privs | superseded+acked+48 h; keep newest 3; ≤16/peer; 30 d hard | the PFS window |
 | SPK rotation / retention | 7 d / current + 4 | initiation-lateness window |
 | reset trigger / outbound rate / inbound rate | 3 distinct ids / 6 h / 1 h | abuse + loop bounds |
 | reset re-seal second pass | 11 min after the first | router dedup window + 60 s |
+
+## 11. The session set (ADR 2026-12.p57z)
+
+The law for a pair in the set (its gate below) is the knit-pair contract `session-set`; this section is its map.
+
+- **Who runs it** (contract §1): a phone whose own post-quantum is on, toward a peer whose ML-DSA key is pinned here
+  or a v4 init of whose has opened here. Membership is durable, so a pair never leaves the set. Every other pair runs §7.
+- **A session** (§2) is one init. Its id is root-derived (`SessionId.ofRootTag`), and its alias hashes the init's
+  ephemeral (`SessionId.ofEphemeral`). A phone holds up to the cap of them per peer; a frame opens under any it
+  holds, by trial (§4).
+- **Adding** (§3) never destroys another session. **The send session** (§5) is recomputed from the set at each
+  seal, never stored: a standing declaration is the only candidate; otherwise post-quantum before classical, live
+  before pending, then the smallest id (pending only when its init names the peer's current prekeys).
+- **Only a declared loss retires a session** (§6), making it receive-only: a v4 init with
+  `FLAG_RESET` and `CTL_SESSION_RESET`, every frame of it flagged while its init rides. Hearing one re-seals every
+  unacked DM under the send session, in batches the peer's ✓✓ gates. A session becoming live with no run of its own
+  arms one run a minute on (revision 167).
+- **Only age or the cap drops a session** (§7). **One clock per rule** (§8): no rule compares this phone's clock
+  with the peer's.
+- **Entering** (§10) migrates a §7 row into the set; a state loss marked at entry makes our own unconfirmed reset the
+  declared session (revisions 41 and 47).
+- **Entry by durable evidence** (§1, revisions 57, 58 and 60): a peer §1 admits with no set rows yet — its ML-DSA key
+  pinned here, or its §7 row holding a v4 root the peer started (our own v4 root and a draining previous root don't
+  count) — enters at its first signed frame that carries an init of any kind, in that frame's unit and before §3 judges
+  it, and at its first signed v1 DM dated at or after the pin less the skew allowance. Entry commits with the frame's
+  verdict, a failure's step included; only a duplicate blocks it. A locked peer's signed classical init enters and
+  steps the lock whatever its date (revision 191): a frame already opened is a duplicate and enters nothing, and the
+  6 h floor and the 48 h per-init-id record allow one declaration per kept peer. So no classical init from such a peer meets §7: the lock and its declaration are the set's. An
+  unsigned frame never enters, and from such a peer its init opens in §7 under the roots held alone (at the anchor, or
+  as the init that derived the draining previous root), never racing or replacing one; for classical pairs §7 is
+  unchanged. A pinned stranger's classical init still adds and its v1 DM still opens. With it §9 deleted from §7 the
+  kind rule, the lock, F4, the owed downgrade reset and its one-off wants; F1's `CAP_PQ` term, the race re-seal and
+  remnant, F3, sfms, qerd, j67x, rule C and the era gates stay for classical pairs.
+- **The group-only budget** (pqxdh revision 16; revisions 189 and 190): at most 4 lock declarations an hour toward peers
+  kept only through a group's roster, all together. The lock's step records the owed declaration and its 6 h floor and
+  takes no token; whichever seal carries the declaration checks the budget inside its unit and takes the token once
+  that unit commits. With the budget empty the seal goes out unflagged, as with no debt, and the debt stays owed until a
+  token is free; it is dropped when the peer leaves the keep set. Any other debt mints whatever the budget.
+  - **Only a lock declaration's mint draws a token** (revision 192): a standing's mint, a state loss's or the user's
+    on-demand reset draws none, even when it also covers a lock's debt.
+  - **The periodic pass mints owed declarations oldest first** (revisions 192 and 193): by floor stamp, then by peer
+    id, a debt with no stamp (an unstamped state loss) first, so in that pass a new debt queues behind an older one
+    whatever its cause. A trigger (a link coming up, a fresh pin, a group accept) may mint its peer's debt at once, out
+    of that order. A known limit: a fork with many roster-only identities can time its link-ups to take each hour's
+    tokens ahead of an honest peer's older lock debt, delaying it, which is no worse than before revision 189.
+  - A port may make the budget exact rather than take the token after commit: Android reserves it inside the unit and
+    spends it at commit, so two units never mint on one token. Revision 190's overshoot bound stands as the limit.
+- **The relay** (§11): each held session exports its own DM scope (`docs/SPOOL_PROTOCOL.md` §3.1).
+  - **The copy count** bounds each own frame per relay to 4 places and 8 pushes; a refund, once per 6 h floor, resets the
+    pushes and frees one place for its session's scope. **A run inside that floor** (revisions 196 to 198 and 201) takes
+    no refund, but names its session as owed: while the floor runs, every re-seal toward the peer sealed under it is
+    recorded with its id and signature at seal time, whatever path sealed it. Those entries, and no others, take the
+    session's scope as their freed place, kept for a recorded copy until the floor ends, and a recorded copy, held or
+    carried by custody (never an original), may take one push past the 8 there, once per owed session, until then; a
+    floor grants an entry at most 4 such places and 4 such pushes (revisions 204 and 205, `docs/SPOOL_PROTOCOL.md`
+    C-3.1-8); a run past them leaves its refund cause pending, so the floor's end refunds it (revision 206), taken by the next 60 s pass itself with no re-seal (revision 207). So a DM
+    unacked across two losses within 6 h no longer runs out of places or pushes on a relay. A DM can still run out of
+    places after crossing declarations and another loss (§13).
+  - **The radio half is a known limit** (#434, ADR 2026-10.dmgw's, not new in the set): a re-seal is pushed live at its
+    two passes only, and custody keeps the first bytes under an id, so a peer that neither pass reaches gets only the
+    original over radio, which it can't open after the loss, until another loss. It is fixed for every pair, classical
+    ones too, in a change of its own.
+- **What it leaves** is §13. The trace vectors are `vectors/session-set-v1.json`.

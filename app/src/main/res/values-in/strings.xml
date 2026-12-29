@@ -728,6 +728,12 @@
     <string name="chat_status_post_not_sent">Tidak terkirim</string>
     <string name="chat_status_post_unconfirmed">Mungkin tidak terkirim</string>
     <string name="chat_time_just_now">Baru saja</string>
+    <string name="chat_time_arrived_late">%1$s · tiba %2$s</string>
+    <string name="chat_time_arrived_late_weekday">%1$s · tiba %2$s %3$s</string>
+    <string name="chat_time_arrived_late_date">%1$s · tiba %2$s, %3$s</string>
+    <string name="chat_time_arrived_late_a11y">Dikirim pukul %1$s, tiba pukul %2$s</string>
+    <string name="chat_time_arrived_late_weekday_a11y">Dikirim pukul %1$s, tiba %2$s pukul %3$s</string>
+    <string name="chat_time_arrived_late_date_a11y">Dikirim pukul %1$s, tiba %2$s pukul %3$s</string>
     <string name="chat_day_today">Hari ini</string>
     <string name="chat_day_yesterday">Kemarin</string>
     <string name="chat_action_copy">Salin teks</string>
@@ -788,6 +794,7 @@
     </plurals>
     <string name="chat_user_blocked">Pengguna diblokir</string>
     <string name="chat_user_unblocked">Pengguna tidak lagi diblokir</string>
+    <string name="unblock_failed">Tidak dapat membuka blokir. Coba lagi.</string>
     <string name="chat_mention_everyone_hint">Menyebut semua anggota lain di grup ini dan memberi tahu mereka</string>
     <string name="emoji_search_hint">Cari emoji</string>
     <string name="emoji_search_clear">Hapus penelusuran</string>

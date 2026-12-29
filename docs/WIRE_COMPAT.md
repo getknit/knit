@@ -1119,6 +1119,22 @@ text key and `FastFrameCodec` carries `signed` verbatim. `vectors/wire-v1.json` 
 stays private, but the seal does not pad, so a picture DM is about 30 B longer than another attachment DM and its
 length tells a carrier "picture". The iOS port reading `th`, then emitting it, is owed.
 
+**Precedent — a later copy's written time (`MessageContent.ot` under `"ot"`, `MessageContentV2` label 24; the knit-pair
+contract `session-set` §6, revisions 68, 69 and 80, paired with knit-ios).** Every re-seal between peers in the session set,
+and a first send that goes out more than `Protocol.MAX_FUTURE_SKEW_MS` from when it was written (one that waited for keys),
+carries the sealer's clock as its frame `sentAt`, in the AAD and the envelope, and the written time inside the seal
+as a CBOR unsigned integer in ms. Rule 1: nullable and absent unless set, and the last field of both layouts (`"ot"` after
+`"al"`, label 24 after 23; labels 22 and 23 are message edits' `ed` and albums' `al`), so every other frame is the bytes it was,
+pinned by hand-written hex in `MessageContentTest` / `MessageContentV2Test`; `vectors/wire-v1.json` gained
+`messageContentResent` and `messageContentV2Resent` and nothing moved. **The value's type is frozen as an integer:** a text
+`"ot"` fails the typed decode (`DECRYPT_FAILED`), and a negative one reads as absent. A receiver reads it only for a DM to
+itself in its one-to-one thread with the sender, clamped to at most the frame's `sentAt` plus the skew, and files and
+notifies by it; carriers, custody, the spool and the ratchet read the frame's stamp. An older reader skips the key and the
+label and files the copy at the frame's stamp, the re-send time: no capability bit, no `EncEnvelope.v` or
+`MessageContent.v` bump. A classical pair's copy and a group message never carry it. *Metadata cost:* 12 B under the named
+key and 11 B in the compact layout for a stamp past 2^32 ms (label 24 takes two bytes, `0x18 0x18`), on a late copy alone; it is sealed, so a carrier learns nothing
+beyond what the fresh `sentAt` on a known id already told it, that this is a later copy.
+
 **Precedent — post-quantum key agreement, five additive moves at once (`CAP_PQ`, `pqkeys`, `EncEnvelope.v = 4`, three
 nullable fields and `CTL_PQ_ROOT`; ADR 2026-11.d97g's Phase 1a and 1e, paired with knit-ios, December 2026).** Each
 move takes a route an earlier precedent opened, and nothing is parked beyond `docs/NEXT_WIRE_BREAK.md` item 17, which
@@ -1206,6 +1222,14 @@ compact copy that lands first stores the same place. `vectors/wire-v1.json` gain
 *Metadata cost:* in the room, a listener learns which posts one person sent together, which their timing already told.
 Sealed, nothing: the tag is inside the seal. The id is drawn fresh per album from `SecureRandom`, so it links nothing across
 albums. The iOS port reading `al` and drawing the grid, then emitting it, is owed (paired).
+
+**Precedent — the session set retires a ctl and moves one sender rule inside v4 (ADR 2026-12.p57z; the knit-pair
+contract `session-set`, paired with knit-ios).** v4 is unfielded (post-quantum is off in every release build), so its
+rules could still change. (1) **`CTL_PQ_ROOT` (14) is retired:** a phone never sends it, and on receipt it stays a
+no-op; the value is never reused. (2) **The flag rule:** every frame of a session that declares a loss (a v4 init with
+`FLAG_RESET` and `CTL_SESSION_RESET`) carries `FLAG_RESET` while its init rides, not only the first, so a follow-up
+that arrives first doesn't add the session as a plain init. No new capability bit: post-quantum is the gate. Classical
+frames don't change.
 
 **When you bump a version layer:** add a round-trip test plus an "unknown higher version drops locally
 but is counted" test. New crypto scheme ⇒ bump `EncEnvelope.MAX_SUPPORTED_VERSION` + every branch that

@@ -7,6 +7,7 @@ import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -170,6 +171,27 @@ class DmScopeAnchorsTest : RoomDbTest() {
             assertArrayEquals(ScopeCrypto.dmSealKeys(root(1), me, bob).sealKey, entry.anchorKeys.sealKey)
         }
 
+    /**
+     * The session-set contract §11, revision 156: an armed anchor of a named peer with no pending entry is listed on its own
+     * from the restore itself, with no root, no init and an empty id list; a pending entry for the peer replaces it, and an
+     * unnamed or unarmed peer gives nothing.
+     */
+    @Test
+    fun `an armed anchor of a named peer with no pending entry is listed on its own`() =
+        runTest {
+            anchors.reconcile(me, both(), setOf(bob, carol))
+            anchors.arm(setOf(bob))
+            val alone = anchors.restored(emptyList(), anchorOnlyPeers = setOf(bob, carol)).single()
+            assertEquals(bob, alone.peerId)
+            assertNull(alone.pairwiseRoot)
+            assertNull(alone.resetInit)
+            assertEquals(emptySet<String>(), alone.anchorFrameIds)
+            assertArrayEquals(ScopeCrypto.dmScopeId(root(1), me, bob), alone.anchorId)
+            assertTrue("not named", anchors.restored(emptyList()).isEmpty())
+            val replaced = anchors.restored(listOf(pending(bob, 4)), anchorOnlyPeers = setOf(bob)).single()
+            assertArrayEquals("a pending entry replaces it", root(4), replaced.pairwiseRoot)
+        }
+
     @Test
     fun `an unarmed or expired anchor gives nothing, and arming disarms the rest`() =
         runTest {
@@ -197,6 +219,47 @@ class DmScopeAnchorsTest : RoomDbTest() {
             assertEquals(1, anchors.restored(listOf(pending(bob, 4))).size)
             anchors.reconcile(me, emptyList(), targets = setOf(bob))
             assertTrue("kept by the reconcile", dao.rows().getValue(bob).armedUntil > now)
+        }
+
+    /**
+     * [DmScopeAnchors.isArmed] judges the reading it is handed, not a second read of the clock: `MeshManager`'s re-send
+     * pass judges the window and the copy's due time at one reading, so a clock step between them can't pair an armed
+     * window with a due copy past the window's end.
+     */
+    @Test
+    fun `isArmed judges the reading it is handed`() =
+        runTest {
+            anchors.reconcile(me, listOf(DmScopeAnchors.Confirmed(bob, root(1))), targets = setOf(bob))
+            anchors.arm(setOf(bob))
+            val reading = now
+            now += WINDOW
+            assertFalse("the clock is past the window", anchors.isArmed(bob))
+            assertTrue("armed at the reading before the step", anchors.isArmed(bob, reading))
+            now = reading
+            assertFalse("past the window at a reading after it", anchors.isArmed(bob, reading + WINDOW))
+        }
+
+    /**
+     * The session set's persisted state-loss mark (contract §10, revision 4): the lock-free read agrees with [isArmed],
+     * from the arming until the window ends or a confirmed session disarms the row. It survives a restart, being a row.
+     */
+    @Test
+    fun `the lock-free armed read agrees with isArmed`() =
+        runTest {
+            anchors.reconcile(me, both(), setOf(bob, carol))
+            assertFalse(anchors.armedUnlocked(bob))
+            anchors.arm(setOf(bob, carol))
+            assertTrue(anchors.armedUnlocked(bob))
+            assertEquals(anchors.isArmed(bob), anchors.armedUnlocked(bob))
+            // A confirmed session for bob disarms his anchor: the restore's reset was answered.
+            anchors.reconcile(me, listOf(DmScopeAnchors.Confirmed(bob, root(2))), targets = setOf(bob, carol), keep = emptySet())
+            assertFalse("disarmed by the reconcile", anchors.armedUnlocked(bob))
+            assertEquals(anchors.isArmed(bob), anchors.armedUnlocked(bob))
+            // Carol stays armed, with no reconcile, until the window ends.
+            assertTrue(anchors.armedUnlocked(carol))
+            now += WINDOW
+            assertFalse("the window ended", anchors.armedUnlocked(carol))
+            assertEquals(anchors.isArmed(carol), anchors.armedUnlocked(carol))
         }
 
     /** The hostile-file guard past the slack: a row armed beyond the window plus the slack is skipped and dropped. */

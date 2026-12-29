@@ -342,6 +342,7 @@ class ScopeFramesTest {
     private fun ratchetHeader(
         eph: ByteArray? = resetEph,
         flags: Int = RatchetHeader.FLAG_RESET,
+        n: Int = 0,
     ) = RatchetHeader(
         se = 1,
         ek =
@@ -349,7 +350,7 @@ class ScopeFramesTest {
                 7
             },
         pe = 0,
-        n = 0,
+        n = n,
         init = eph?.let { RatchetInit(eph = it, pkid = 1, at = 9L) },
         flags = flags,
     )
@@ -384,6 +385,64 @@ class ScopeFramesTest {
         assertTrue(ScopeFrames.eligibleFor(peersReset, alice, carrier))
     }
 
+    // A restore's carried anchor to bob under our pending reset [init]: a set peer's when [ids] names its frames.
+    private fun anchor(
+        ids: Set<String>?,
+        init: ByteArray = resetEph,
+    ): Scope =
+        retiring(resetInit = init).let {
+            Scope(it.id, it.keys, it.bounds, retiring = true, peerId = bob, resetInit = init, restoreAnchor = true, anchorFrameIds = ids)
+        }
+
+    /**
+     * Revisions 153 and 154: a set peer's carried anchor takes our declaration, by id, and nothing else we seal under it. A
+     * DM in an aged or full epoch is its chain's first again, `n = 0`, under the same flagged init: the header does not
+     * tell it from the declaration, the id does.
+     */
+    @Test
+    fun `a set peer's anchor takes the declaration by id, not a frame sealed under it`() {
+        val declaration = dmFrame("d0", from = alice, to = bob, header = ratchetHeader()).envelope
+        val anchor = anchor(setOf(declaration.id))
+        assertTrue("the declaration rides the anchor", ScopeFrames.mayRefill(declaration, alice, anchor))
+        val agedEpochDm = dmFrame("m1", from = alice, to = bob, header = ratchetHeader(n = 0)).envelope
+        val receiptUnder = dmFrame("t2", from = alice, to = bob, header = ratchetHeader(n = 2)).envelope
+        listOf(agedEpochDm, receiptUnder).forEach {
+            assertFalse("${it.id} must stay out of the anchor", ScopeFrames.mayRefill(it, alice, anchor))
+        }
+        val namedButNotOurs = dmFrame("d0", from = bob, to = alice, header = ratchetHeader()).envelope
+        assertFalse("an id alone admits nothing", ScopeFrames.mayRefill(namedButNotOurs, alice, anchor(setOf(namedButNotOurs.id))))
+    }
+
+    /**
+     * Revision 154: a §6 retry declares again under a new init, its own frame, and the anchor's init follows it. The retry
+     * goes in; the earlier declaration, under the init the anchor no longer carries, is not posted again.
+     */
+    @Test
+    fun `a set peer's anchor takes a retry's declaration once its init follows it, and not the earlier one`() {
+        val retryInit = ByteArray(32) { 6 }
+        val first = dmFrame("d0", from = alice, to = bob, header = ratchetHeader()).envelope
+        val retry = dmFrame("d1", from = alice, to = bob, header = ratchetHeader(eph = retryInit)).envelope
+        assertFalse("not before the anchor carries its init", ScopeFrames.mayRefill(retry, alice, anchor(setOf(first.id))))
+        val followed = anchor(setOf(first.id, retry.id), init = retryInit)
+        assertTrue("the retry's declaration rides the anchor", ScopeFrames.mayRefill(retry, alice, followed))
+        assertFalse("the earlier declaration is not posted again", ScopeFrames.mayRefill(first, alice, followed))
+    }
+
+    /**
+     * ADR 2026-11.dgj2: a classical anchor takes our pending reset by its init, the 20 h re-send included, a marker at the
+     * chain's next place; our DMs under the pending reset carry no flag (#90) and stay out.
+     */
+    @Test
+    fun `a classical anchor takes its reset's marker at a later place in the chain`() {
+        val anchor = anchor(ids = null)
+        val reset = dmFrame("r0", from = alice, to = bob, header = ratchetHeader()).envelope
+        val marker = dmFrame("r0-marker", from = alice, to = bob, header = ratchetHeader(n = 3)).envelope
+        val dm = dmFrame("m1", from = alice, to = bob, header = ratchetHeader(flags = 0, n = 1)).envelope
+        assertTrue(ScopeFrames.mayRefill(reset, alice, anchor))
+        assertTrue("the re-send's marker rides it too", ScopeFrames.mayRefill(marker, alice, anchor))
+        assertFalse("an unflagged DM under the reset stays out", ScopeFrames.mayRefill(dm, alice, anchor))
+    }
+
     @Test
     fun `a plain retiring scope is never refilled, and a live one takes every eligible frame but a reset we left`() {
         val reset = dmFrame("r1", from = alice, to = bob, header = ratchetHeader()).envelope
@@ -413,6 +472,21 @@ class ScopeFramesTest {
         assertFalse("a later reset is the pending one", ScopeFrames.mayRefill(stale, alice, superseded))
         val pairScope = scope().let { Scope(it.id, it.keys, it.bounds, peerId = bob, pair = true) }
         assertTrue("a pair scope is not the ratchet's and keeps the plain rule", ScopeFrames.mayRefill(stale, alice, pairScope))
+    }
+
+    /**
+     * The session-set contract §11, revision 108: a set scope takes every own frame, our flagged inits included, older ones
+     * too, because the set branch is asked before the reset gate. A pair or classical retiring scope keeps j67x's rule.
+     */
+    @Test
+    fun aSetScopeRefillsOurFlaggedInitsAheadOfTheResetGate() {
+        val set = scope().let { Scope(it.id, it.keys, it.bounds, peerId = bob, set = true) }
+        val standing = dmFrame("r1", from = alice, to = bob, header = ratchetHeader()).envelope
+        val older = dmFrame("r0", from = alice, to = bob, header = ratchetHeader(eph = ByteArray(32) { 6 })).envelope
+        val plain = dmFrame("m1", from = alice, to = bob).envelope
+        listOf(standing, older, plain).forEach { assertTrue("${it.id} rides a set scope", ScopeFrames.mayRefill(it, alice, set)) }
+        assertFalse(ScopeFrames.mayRefill(older, alice, retiring(resetInit = resetEph)))
+        assertFalse(ScopeFrames.mayRefill(standing, alice, scope()))
     }
 
     // The commons form (§7.4): a room keyed by an invite secret, no roster.

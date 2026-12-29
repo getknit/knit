@@ -12,9 +12,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -22,12 +25,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.getknit.knit.R
 import app.getknit.knit.ui.theme.KnitMotion
+import java.time.ZoneId
 
 /**
- * Edited when its author changed its words, the time a message was sent, our own message's delivery tick and the plane
- * its receipt came back over, or the plane a received message reached this phone over. [BubbleMetaStyle.OnMedia] draws it
- * white in [MEDIA_PILL] on a picture that meets the bubble's bottom edge (ADR 2026-12.k5bq), with the read tick in a coral
- * light enough to read on it.
+ * Edited when its author changed its words, the time a message was sent, and when someone else's arrived where its row
+ * carries that ([LateArrivalStamp]); our own message's delivery tick and the plane its receipt came back over, or the plane
+ * a received message reached this phone over. [BubbleMetaStyle.OnMedia] draws it white in [MEDIA_PILL] on a picture that
+ * meets the bubble's bottom edge (ADR 2026-12.k5bq), with the read tick in a coral light enough to read on it.
  */
 @Composable
 internal fun BubbleMeta(
@@ -77,10 +81,14 @@ internal fun BubbleMeta(
                 modifier = Modifier.testTag("chat_bubble_edited"),
             )
         }
+        // Someone else's DM filed at the time it was written from a later copy says when it arrived too, and TalkBack
+        // reads both times in words.
+        val late = row.arrivedAt?.let { arrivedAt -> rememberLateArrivalStamp(row.sentAt, arrivedAt, now) }
         Text(
-            text = bubbleTime(row.sentAt, now),
+            text = late?.written ?: bubbleTime(row.sentAt, now),
             style = MaterialTheme.typography.labelSmall,
             color = quiet,
+            modifier = if (late != null) Modifier.semantics { contentDescription = late.spoken } else Modifier,
         )
         // Our own messages show a delivery tick: one check sent, two checks acked — and, on a
         // DM their LoRa radio has acked, the LoRa mark ahead of the one check until the receipt.
@@ -187,5 +195,23 @@ internal fun BubbleMeta(
                 modifier = Modifier.size(12.dp).testTag("chat_arrived_${planeTag(row.deliveredVia)}"),
             )
         }
+    }
+}
+
+/**
+ * [LateArrivalStamp.of] in the device's words, read again as [now] moves, so an arrival's weekday turns to its date while
+ * the thread stays open.
+ */
+@Composable
+private fun rememberLateArrivalStamp(
+    sentAt: Long,
+    arrivedAt: Long,
+    now: Long,
+): LateArrivalStamp {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    return remember(sentAt, arrivedAt, now, configuration) {
+        val zone = ZoneId.systemDefault()
+        LateArrivalStamp.of(sentAt, arrivedAt, now, zone, DeviceStampWords(context, zone))
     }
 }

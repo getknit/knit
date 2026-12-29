@@ -28,6 +28,8 @@ import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.group.GroupMemberClockEntity
 import app.getknit.knit.data.meshcore.MeshcoreSetupDao
 import app.getknit.knit.data.meshcore.MeshcoreSetupEntity
+import app.getknit.knit.data.message.BlockedFrameEntity
+import app.getknit.knit.data.message.DeletedDmEntity
 import app.getknit.knit.data.message.EditSeenDao
 import app.getknit.knit.data.message.EditSeenEntity
 import app.getknit.knit.data.message.MessageDao
@@ -35,6 +37,9 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MessageFtsEntity
 import app.getknit.knit.data.message.PendingEditDao
 import app.getknit.knit.data.message.PendingEditEntity
+import app.getknit.knit.data.message.ResendPassEntity
+import app.getknit.knit.data.message.ResendWaitEntity
+import app.getknit.knit.data.message.ResentCopyEntity
 import app.getknit.knit.data.peer.MetPeerDao
 import app.getknit.knit.data.peer.MetPeerEntity
 import app.getknit.knit.data.peer.PeerBadgeEntity
@@ -62,6 +67,8 @@ import app.getknit.knit.data.ratchet.GroupRootDao
 import app.getknit.knit.data.ratchet.GroupRootEntity
 import app.getknit.knit.data.ratchet.GroupSendChainEntity
 import app.getknit.knit.data.ratchet.GroupSkippedKeyEntity
+import app.getknit.knit.data.ratchet.HeldReceiptDao
+import app.getknit.knit.data.ratchet.HeldReceiptEntity
 import app.getknit.knit.data.ratchet.LoraDirectSeenDao
 import app.getknit.knit.data.ratchet.LoraDirectSeenEntity
 import app.getknit.knit.data.ratchet.RatchetDao
@@ -69,6 +76,11 @@ import app.getknit.knit.data.ratchet.RatchetLocalEpochEntity
 import app.getknit.knit.data.ratchet.RatchetRecvEpochEntity
 import app.getknit.knit.data.ratchet.RatchetSessionEntity
 import app.getknit.knit.data.ratchet.RatchetSkippedKeyEntity
+import app.getknit.knit.data.ratchet.SessionSetDroppedEntity
+import app.getknit.knit.data.ratchet.SessionSetLocalEpochEntity
+import app.getknit.knit.data.ratchet.SessionSetPeerEntity
+import app.getknit.knit.data.ratchet.SessionSetRestoredEntity
+import app.getknit.knit.data.ratchet.SessionSetSessionEntity
 import app.getknit.knit.data.reaction.MeshcoreReactionDao
 import app.getknit.knit.data.reaction.ReactionDao
 import app.getknit.knit.data.reaction.ReactionEntity
@@ -83,6 +95,11 @@ import app.getknit.knit.data.scopeconfig.ScopeConfigEntity
 import app.getknit.knit.data.scopeconfig.SpoolDeclaredEntity
 import app.getknit.knit.data.spoolledger.SpoolAccountedDao
 import app.getknit.knit.data.spoolledger.SpoolAccountedEntity
+import app.getknit.knit.data.spoolledger.SpoolCopyDao
+import app.getknit.knit.data.spoolledger.SpoolCopyEntity
+import app.getknit.knit.data.spoolledger.SpoolCopyRefundEntity
+import app.getknit.knit.data.spoolledger.SpoolRosterKeyDao
+import app.getknit.knit.data.spoolledger.SpoolRosterKeyEntity
 import app.getknit.knit.data.spoolledger.SpoolUploadDao
 import app.getknit.knit.data.spoolledger.SpoolUploadEntity
 import app.getknit.knit.data.sticker.StickerDao
@@ -97,7 +114,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 47
+internal const val KNIT_DB_SCHEMA_VERSION = 48
 
 @Database(
     entities = [
@@ -119,6 +136,11 @@ internal const val KNIT_DB_SCHEMA_VERSION = 47
         PendingEditEntity::class, EditSeenEntity::class, StickerPackEntity::class, StickerPackItemEntity::class,
         PeerNicknameEntity::class,
         PeerLocalPhotoEntity::class,
+        SessionSetPeerEntity::class, SessionSetSessionEntity::class, SessionSetDroppedEntity::class,
+        SessionSetLocalEpochEntity::class,
+        SessionSetRestoredEntity::class, DeletedDmEntity::class, ResentCopyEntity::class, ResendWaitEntity::class,
+        ResendPassEntity::class, SpoolCopyEntity::class, SpoolCopyRefundEntity::class,
+        SpoolRosterKeyEntity::class, BlockedFrameEntity::class, HeldReceiptEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -377,6 +399,26 @@ internal const val KNIT_DB_SCHEMA_VERSION = 47
     // v47: one `peer_local_photos` table, the photo the user gives a peer on this phone (ADR 2026-12.zffz), its bytes in
     //     its row and never in `blobs` (whatever `blobs` holds is served to any asker). Local only, never on the wire;
     //     carried in a backup. Empty on arrival. Migrated by KnitMigrations.MIGRATION_46_47.
+    // v48: the DM session set (ADR 2026-12.p57z, the session-set contract §2, §4, §7 and §10). Four tables, all
+    //     ratchet state and never in a backup: `ratchet_set_peers` (one row per peer in the set, the rest of the core's
+    //     `PeerSessions`: the standing, the owed declaration, the stamps, the heuristic's and the lock's records),
+    //     `ratchet_set_sessions` (one row per held session, keyed by (peer, session id), the core's `Session` beside the
+    //     session's own root, init, DH base and send chain), `ratchet_set_dropped` (the dropped list, in the order its
+    //     entries joined) and `ratchet_set_local_epochs` (our epoch keypairs keyed by (peer, session id, epoch), with
+    //     the mint order and the supersession stamp §2's retention reads). `ratchet_recv_epochs` and
+    //     `ratchet_skipped_keys` are rebuilt with `ekFingerprint` in their keys (§4, revisions 4 and 34), the empty-blob
+    //     "any key" sentinel on every existing row. Empty on arrival: a peer enters the set at runtime (§10), never in
+    //     the migration. Also `messages.frameSentAt`, the latest copy's frame stamp (the session-set contract §6,
+    //     revision 81), every existing row's taken from its `sentAt`; and `deleted_dms`, the DMs the user deleted, by
+    //     (sender, id) (revision 80), carried in a backup with the messages and empty on arrival; and `resent_copies`,
+    //     this phone's live re-sent DM copies toward set peers by an unkeyed tag (revisions 86 and 87), `resend_waits`,
+    //     the hold's waits (revision 91), and `resend_passes`, its pending second passes (revision 95), all device-local
+    //     and empty on arrival; and `spool_copies` / `spool_copy_refunds`, the spool plane's copy count per relay and
+    //     its refund floor (§11, revisions 112 to 120), and `spool_roster_key`, the roster tier's tie key (revision
+    //     119), device-local and empty on arrival; and `blocked_frames`, by (sender, id):
+    //     what a block hides stays hidden (revision 180), carried in a backup and empty on arrival; and
+    //     `held_receipts`, the DM ✓✓ this phone holds toward their authors (revision 177), device state left out of a
+    //     backup and empty on arrival. Migrated by KnitMigrations.MIGRATION_47_48.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds
@@ -431,6 +473,8 @@ abstract class KnitDatabase : RoomDatabase() {
 
     abstract fun loraDirectSeenDao(): LoraDirectSeenDao
 
+    abstract fun heldReceiptDao(): HeldReceiptDao
+
     abstract fun presenceKeyDao(): PresenceKeyDao
 
     abstract fun linkOwedResetDao(): LinkOwedResetDao
@@ -440,6 +484,10 @@ abstract class KnitDatabase : RoomDatabase() {
     abstract fun spoolUploadDao(): SpoolUploadDao
 
     abstract fun spoolAccountedDao(): SpoolAccountedDao
+
+    abstract fun spoolCopyDao(): SpoolCopyDao
+
+    abstract fun spoolRosterKeyDao(): SpoolRosterKeyDao
 
     abstract fun readMarkDao(): ReadMarkDao
 

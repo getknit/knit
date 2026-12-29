@@ -34,9 +34,10 @@ internal suspend fun MeshLab.goPostQuantum(vararg nodes: LabNode) {
 internal suspend fun MeshLab.awaitOneRoot(
     a: LabNode,
     b: LabNode,
+    timeoutMs: Long = MeshLab.AWAIT_MS,
 ) {
     val ok =
-        tryAwait(1) {
+        tryAwait(1, timeoutMs) {
             val ra = a.ratchetRow(b)
             val rb = b.ratchetRow(a)
             val one =

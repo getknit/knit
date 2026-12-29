@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.spool
 
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
+import app.getknit.knit.mesh.runCatchingUnlessCancelled
 
 /**
  * The scope-key material for one DM peer, already exported out of the ratchet layer — these are
@@ -22,6 +23,21 @@ class ScopeRoots(
     val prevPairwiseRoot: ByteArray? = null,
     val prevRootExpiresAt: Long = 0L,
     val pendingResetInit: ByteArray? = null,
+    /**
+     * A session-set peer's held sessions, in add order (`RatchetSessions.ExportedRoots.sessions`): one live scope each
+     * (the session-set contract §11, revision 100), and the other fields above are not read. Empty for a classical peer.
+     */
+    val sessions: List<SetSessionRoot> = emptyList(),
+)
+
+/**
+ * One held session of a set peer, as the ratchet exports it: its pairwise export root, its root tag (what a held re-seal
+ * is matched against) and its place in the peer's relay unit (the anchor 0, null outside it).
+ */
+class SetSessionRoot(
+    val exportRoot: ByteArray,
+    val rootTag: Long,
+    val unitIndex: Int?,
 )
 
 /**
@@ -29,12 +45,16 @@ class ScopeRoots(
  * [anchorKeys] are the id and outer seal of the peer's DM scope as our backup carried it, which the peer still reads;
  * [pairwiseRoot] is the root of our own flagged reset to the peer, still unanswered, and [resetInit] its init
  * ephemeral. Assembled by `DmScopeAnchors.restored` from armed anchors and `RatchetSessions.ownPendingResets`, so it
- * exists only while that reset waits and the anchor's window is open.
+ * exists only while that reset waits and the anchor's window is open. An **anchor-only** entry (revision 156) has neither
+ * root nor init, and an empty [anchorFrameIds]: the armed anchor alone, listed and subscribed, pushing nothing, until a
+ * minted declaration's entry replaces it.
  */
 class RestoredDmRoots(
     val peerId: String,
-    val pairwiseRoot: ByteArray,
-    val resetInit: ByteArray,
+    // Null on an anchor-only entry (the session-set contract §11, revision 156): the anchor is listed from the restore
+    // itself, before any declaration has a root or an init, and takes nothing until one does.
+    val pairwiseRoot: ByteArray?,
+    val resetInit: ByteArray?,
     val anchorId: ByteArray,
     val anchorKeys: ScopeCrypto.SealKeys,
     /**
@@ -44,6 +64,12 @@ class RestoredDmRoots(
      */
     val prevPairwiseRoot: ByteArray? = null,
     val prevRootExpiresAt: Long = 0L,
+    /**
+     * A set peer's declarations by frame id, the restore's and each §6 retry's: all the carried anchor takes (the
+     * session-set contract §11, revisions 153 and 154). Null for a classical reset, whose anchor takes its flagged frames
+     * by init alone.
+     */
+    val anchorFrameIds: Set<String>? = null,
 )
 
 /**
@@ -112,6 +138,17 @@ class GroupScopeRoots(
  * window the session is an ordinary unconfirmed initiation, and its peer leaves the table until it answers.
  * Nothing a stranger sends starts it: a reset toward a peer we hold no session with replaces no root.
  *
+ * **A restore's carried anchors** ([RestoredDmRoots], C-3.1-6) come from the backup, not the ratchet: each is the scope its
+ * peer still reads, retiring, beside our pending reset's or declaration's new root. From the restore itself, before any
+ * declaration (the session-set contract §11, revision 156), an armed anchor may be listed on its own, with no root or
+ * init, so the peer's frames there are heard while it takes nothing of ours.
+ *
+ * **A session-set peer** (the session-set contract §11) is the exception to both paragraphs above. Its roots come with
+ * [ScopeRoots.sessions], and each held session is a live scope of its own (revision 100), whatever its state: so a
+ * relay can link a set pair's scopes, and a session add shows as a new subscription. What bounds it instead is the
+ * export gate: `RatchetSessions.exportedRoots` lists a set peer only once the person accepted it (revision 113), so its
+ * scopes are not derived before then.
+ *
  * **Pair scopes** (spec §3.5) are the third source: one per peer an intro is pending with, keyed by the
  * identity-derived pair secret rather than a session root. They are ordinary DM-form scopes — same
  * frame-set rule, same `peerId` discriminator — so everything downstream (the seal, the push half, the
@@ -141,6 +178,9 @@ class ScopeRegistry(
     private val commons: suspend () -> List<CommonsRoots> = { emptyList() },
     private val restored: suspend () -> List<RestoredDmRoots> = { emptyList() },
     private val placement: suspend () -> ScopePlacement? = { null },
+    // Each DM peer's thread activity on this phone's clock (`ThreadActivity`), asked once per derivation with the DM
+    // peers' ids: what [RelayRank.activityAt] carries. The default knows none.
+    private val activity: suspend (Set<String>) -> Map<String, Long> = { emptyMap() },
     private val bounds: ScopeBounds = DEFAULT_BOUNDS,
 ) {
     /** Every scope this device participates in at [now], newest-secret first, de-duplicated by id. */
@@ -193,38 +233,77 @@ class ScopeRegistry(
         me: String,
         now: Long,
         placed: ScopePlacement?,
-    ): List<Scope> =
-        roots()
+    ): List<Scope> {
+        val all = roots()
+        val peers = all.mapTo(HashSet()) { it.peerId }
+        val active = if (peers.isEmpty()) emptyMap() else runCatchingUnlessCancelled { activity(peers) }.getOrDefault(emptyMap())
+        return all
             .flatMap { entry ->
                 val spools = placed?.forDm(entry.peerId)
+                // A set peer (the session-set contract §11, revision 100): a live scope per held session, ranked for a relay
+                // cap. Never retiring and with no reset init, so C-3.1-4's rule below is the classical row's alone.
+                if (entry.sessions.isNotEmpty()) return@flatMap setScopes(me, entry, spools, active[entry.peerId])
                 val prev = entry.prevPairwiseRoot?.takeIf { entry.prevRootExpiresAt > now }
                 // Our unanswered reset exports only beside the root it replaced (C-3.1-4): once that drain closes
                 // it is any other unconfirmed initiation, and its peer stays off the table until the answer.
                 if (entry.pendingResetInit != null && prev == null) return@flatMap emptyList()
+                // Ranked by activity alone: a classical peer's unit is its live scope ([SubscriptionPlan]).
+                val rank = RelayRank(entry.peerId, unit = null, activityAt = active[entry.peerId])
                 buildList {
-                    add(dmScope(me, entry.peerId, entry.pairwiseRoot, retiring = false, entry.pendingResetInit, spools))
-                    if (prev != null) add(dmScope(me, entry.peerId, prev, retiring = true, entry.pendingResetInit, spools))
+                    add(dmScope(me, entry.peerId, entry.pairwiseRoot, retiring = false, entry.pendingResetInit, spools, rank))
+                    if (prev != null) add(dmScope(me, entry.peerId, prev, retiring = true, entry.pendingResetInit, spools, rank))
                 }
             }
+    }
+
+    /** A set peer's scopes, one per held session in add order, each live and ranked ([RelayRank]). */
+    private fun setScopes(
+        me: String,
+        entry: ScopeRoots,
+        spools: Set<String>?,
+        activityAt: Long?,
+    ): List<Scope> =
+        entry.sessions.map { session ->
+            Scope(
+                id = ScopeCrypto.dmScopeId(session.exportRoot, me, entry.peerId),
+                keys = ScopeCrypto.dmSealKeys(session.exportRoot, me, entry.peerId),
+                bounds = bounds,
+                peerId = entry.peerId,
+                spools = spools,
+                set = true,
+                sessionTag = session.rootTag,
+                rank = RelayRank(entry.peerId, session.unitIndex, activityAt),
+            )
+        }
 
     /**
      * A restore's two scopes per peer (C-3.1-6): the pending reset's root live, where the peer's answer and re-seals
      * land, and the carried anchor retiring, where the peer still reads, both carrying the reset's init so the anchor
-     * takes that reset alone (C-3.1-5, `ScopeFrames.mayRefill`).
+     * takes that reset alone (C-3.1-5, `ScopeFrames.mayRefill`); a set peer's anchor takes its declaration by frame id
+     * (the session-set contract §11, revisions 153 and 154). An **anchor-only** entry (revision 156), the restore's armed
+     * anchor before any declaration, gives the anchor alone, with no init and an empty id list: subscribed, taking nothing.
+     * Each is ranked by its peer's activity, as a classical peer's scopes are, so a relay cap keeps the most active ones.
      */
     private suspend fun restoredScopes(
         me: String,
         now: Long,
         placed: ScopePlacement?,
-    ): List<Scope> =
-        restored().flatMap { entry ->
+    ): List<Scope> {
+        val entries = restored()
+        val peers = entries.mapTo(HashSet()) { it.peerId }
+        // Ranked by activity, as a classical peer's scopes are: under a relay cap a restorer keeps its most active contacts'
+        // anchors, not the lowest node ids (revision 156's anchor-only units included).
+        val active = if (peers.isEmpty()) emptyMap() else runCatchingUnlessCancelled { activity(peers) }.getOrDefault(emptyMap())
+        return entries.flatMap { entry ->
             val spools = placed?.forDm(entry.peerId)
+            val rank = RelayRank(entry.peerId, unit = null, activityAt = active[entry.peerId])
             val drained =
                 entry.prevPairwiseRoot?.takeIf { entry.prevRootExpiresAt > now }?.let {
-                    dmScope(me, entry.peerId, it, retiring = true, entry.resetInit, spools)
+                    dmScope(me, entry.peerId, it, retiring = true, entry.resetInit, spools, rank)
                 }
             listOfNotNull(
-                dmScope(me, entry.peerId, entry.pairwiseRoot, retiring = false, entry.resetInit, spools),
+                // An anchor-only entry (revision 156) has no live root: its anchor stands alone.
+                entry.pairwiseRoot?.let { dmScope(me, entry.peerId, it, retiring = false, entry.resetInit, spools, rank) },
                 Scope(
                     id = entry.anchorId,
                     keys = entry.anchorKeys,
@@ -233,10 +312,14 @@ class ScopeRegistry(
                     peerId = entry.peerId,
                     resetInit = entry.resetInit,
                     spools = spools,
+                    rank = rank,
+                    restoreAnchor = true,
+                    anchorFrameIds = entry.anchorFrameIds,
                 ),
                 drained,
             )
         }
+    }
 
     private suspend fun groupScopes(
         me: String,
@@ -261,6 +344,7 @@ class ScopeRegistry(
         retiring: Boolean,
         resetInit: ByteArray?,
         spools: Set<String>?,
+        rank: RelayRank? = null,
     ) = Scope(
         id = ScopeCrypto.dmScopeId(pairwiseRoot, selfId, peerId),
         keys = ScopeCrypto.dmSealKeys(pairwiseRoot, selfId, peerId),
@@ -269,6 +353,7 @@ class ScopeRegistry(
         peerId = peerId,
         resetInit = resetInit,
         spools = spools,
+        rank = rank,
     )
 
     private fun groupScope(

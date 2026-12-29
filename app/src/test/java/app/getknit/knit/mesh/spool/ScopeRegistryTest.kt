@@ -1,10 +1,14 @@
 package app.getknit.knit.mesh.spool
 
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
+import app.getknit.knit.mesh.protocol.RatchetHeader
+import app.getknit.knit.mesh.protocol.RatchetInit
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,6 +26,7 @@ class ScopeRegistryTest {
         pairs: List<PairScopeRoots> = emptyList(),
         commons: List<CommonsRoots> = emptyList(),
         restored: List<RestoredDmRoots> = emptyList(),
+        activity: Map<String, Long> = emptyMap(),
     ) = ScopeRegistry(
         selfId = { me },
         roots = { roots },
@@ -29,6 +34,7 @@ class ScopeRegistryTest {
         pairs = { pairs },
         commons = { commons },
         restored = { restored },
+        activity = { peers -> activity.filterKeys { it in peers } },
     )
 
     private fun root(seed: Byte) = ByteArray(32) { seed }
@@ -150,6 +156,50 @@ class ScopeRegistryTest {
             assertEquals(bob, anchor.peerId)
             assertFalse(anchor.pair)
             assertArrayEquals("the anchor takes the restore's reset and nothing else of ours", eph, anchor.resetInit)
+        }
+
+    /**
+     * The session-set contract §11, revision 156: an anchor-only entry, the restore's armed anchor before any declaration,
+     * is the one scope listed for its peer: retiring, an anchor, with no init and an empty id list, so it takes nothing of
+     * ours, a flagged frame included.
+     */
+    @Test
+    fun `an anchor-only entry is listed alone and takes nothing`() =
+        runTest {
+            val anchorId = ByteArray(32) { 7 }
+            val anchorKeys = ScopeCrypto.SealKeys(ByteArray(32) { 5 }, ByteArray(32) { 6 })
+            val entry = RestoredDmRoots(bob, null, null, anchorId, anchorKeys, anchorFrameIds = emptySet())
+            val anchor = registry(restored = listOf(entry)).scopes(0L).single()
+            assertArrayEquals(anchorId, anchor.id)
+            assertTrue(anchor.retiring)
+            assertTrue(anchor.restoreAnchor)
+            assertEquals(bob, anchor.peerId)
+            assertEquals(null, anchor.resetInit)
+            assertEquals(emptySet<String>(), anchor.anchorFrameIds)
+            val header =
+                RatchetHeader(1, ByteArray(32) { 3 }, 0, 0, RatchetInit(ByteArray(32) { 9 }, 1, 9L), RatchetHeader.FLAG_RESET)
+            val flagged = dmFrame("d0", from = me, to = bob, header = header).envelope
+            assertFalse("a flagged frame of ours", ScopeFrames.mayRefill(flagged, me, anchor))
+            assertFalse("a DM of ours", ScopeFrames.mayRefill(dmFrame("m1", from = me, to = bob).envelope, me, anchor))
+        }
+
+    /**
+     * Revision 156's anchor-only units under a relay cap: ranked by each contact's activity, as a classical peer's scopes
+     * are, so a cap smaller than the contacts keeps the most active one's anchor, not the lowest node id's.
+     */
+    @Test
+    fun `under a cap the most active contact's anchor is kept`() =
+        runTest {
+            val keys = ScopeCrypto.SealKeys(ByteArray(32) { 5 }, ByteArray(32) { 6 })
+            val quiet = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            val busy = "zzzzzzzzzzzzzzzzzzzzzzzzzz"
+            val entries =
+                listOf(quiet to 1, busy to 2).map { (peer, n) ->
+                    RestoredDmRoots(peer, null, null, ByteArray(32) { n.toByte() }, keys, anchorFrameIds = emptySet())
+                }
+            val scopes = registry(restored = entries, activity = mapOf(busy to 9L, quiet to 1L)).scopes(0L)
+            val kept = SubscriptionPlan.records(SubscriptionPlan.order(scopes), maxScopes = 1).first().single()
+            assertEquals(busy, kept.peerId)
         }
 
     /**
@@ -386,5 +436,54 @@ class ScopeRegistryTest {
                 }, roots = { emptyList() }, commons = { listOf(CommonsRoots(id, "wss://home.test/spool/v1", secret)) }).scopes(0L).single()
             assertEquals(mine.idHex, theirs.idHex)
             assertArrayEquals(mine.keys.sealKey, theirs.keys.sealKey)
+        }
+
+    @Test
+    fun `a set peer gets one live, ranked scope per held session`() =
+        runTest {
+            val sessions = listOf(SetSessionRoot(root(1), 11L, 0), SetSessionRoot(root(2), 12L, null), SetSessionRoot(root(3), 13L, 1))
+            val reg =
+                ScopeRegistry(
+                    selfId = { me },
+                    roots = { listOf(ScopeRoots(bob, root(1), sessions = sessions)) },
+                    activity = { peers -> peers.associateWith { 42L } },
+                )
+            val scopes = reg.scopes(0L)
+            assertEquals(3, scopes.size)
+            assertEquals(sessions.map { ScopeCrypto.dmScopeId(it.exportRoot, me, bob).toHex() }, scopes.map { it.idHex })
+            scopes.forEach {
+                assertTrue(it.set)
+                assertFalse(it.retiring)
+                assertEquals(null, it.resetInit)
+                assertEquals(42L, it.rank?.activityAt)
+            }
+            assertEquals(listOf(11L, 12L, 13L), scopes.map { it.sessionTag })
+            assertEquals(listOf(0, null, 1), scopes.map { it.rank?.unit })
+        }
+
+    @Test
+    fun `a set peer with a standing declaration exports every held session`() =
+        runTest {
+            // The classical rule drops an unanswered reset with no drain slot; a set peer takes the every-session path ahead of it.
+            val sessions = listOf(SetSessionRoot(root(1), 11L, 0), SetSessionRoot(root(4), 14L, 1))
+            val scopes =
+                registry(listOf(ScopeRoots(bob, root(1), pendingResetInit = ByteArray(32) { 9 }, sessions = sessions))).scopes(0L)
+            assertEquals(2, scopes.size)
+            assertTrue(scopes.all { it.set && !it.retiring && it.resetInit == null })
+        }
+
+    @Test
+    fun `a failed activity read still derives the table`() =
+        runTest {
+            val reg =
+                ScopeRegistry(
+                    selfId = { me },
+                    roots = { listOf(ScopeRoots(bob, root(1), sessions = listOf(SetSessionRoot(root(1), 1L, 0)))) },
+                    activity = { error("no database") },
+                )
+            val scope = reg.scopes(0L).single()
+            assertNotNull("still ranked", scope.rank)
+            assertEquals("the unit stands", 0, scope.rank?.unit)
+            assertNull("only the activity is missing", scope.rank?.activityAt)
         }
 }

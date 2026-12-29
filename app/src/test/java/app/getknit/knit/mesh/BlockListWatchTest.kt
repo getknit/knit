@@ -9,6 +9,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -158,5 +159,83 @@ class BlockListWatchTest {
 
             assertEquals(listOf("b"), unblocks)
             assertEquals(setOf("a"), acted)
+        }
+
+    /**
+     * `actingOnBlock` holds an id from its record until its hook ends: the record holds the id first (#270), and
+     * `InboundPipeline.unblockOwed` reads this.
+     */
+    @Test
+    fun actingOnBlockHoldsFromTheRecordUntilTheHookEnds() =
+        runTest {
+            val hook = CompletableDeferred<Unit>()
+            var actingInRecord = false
+            lateinit var watch: BlockListWatch
+            watch =
+                BlockListWatch(
+                    blocked,
+                    { acted },
+                    {
+                        acted = it
+                        actingInRecord = actingInRecord || watch.actingOnBlock("b")
+                    },
+                    onBlocked = {
+                        blocks += it
+                        hook.await()
+                    },
+                    onUnblocked = { unblocks += it },
+                    onFailure = { failures += it },
+                )
+            watch.start(backgroundScope)
+            runCurrent()
+
+            blocked.value = setOf("a", "b")
+            runCurrent()
+            assertTrue("acting when the id is recorded", actingInRecord)
+            assertTrue("acting while its hook runs", watch.actingOnBlock("b"))
+            assertFalse("an id already acted on isn't", watch.actingOnBlock("a"))
+            blocked.value = setOf("a")
+            runCurrent()
+            assertTrue("the next change waits for the hook", unblocks.isEmpty())
+
+            hook.complete(Unit)
+            runCurrent()
+
+            assertFalse(watch.actingOnBlock("b"))
+            assertEquals(listOf("b"), unblocks)
+            assertEquals(setOf("a"), acted)
+        }
+
+    /** A hook that throws, or a stop inside it, ends the round: the id isn't read as acted on after. */
+    @Test
+    fun aFailedOrStoppedHookEndsItsRound() =
+        runTest {
+            val session = Job(backgroundScope.coroutineContext[Job])
+            val stuck = CompletableDeferred<Unit>()
+            val watch =
+                BlockListWatch(
+                    blocked,
+                    { acted },
+                    { acted = it },
+                    onBlocked = {
+                        if (it == "b") error("hook failed")
+                        stuck.await()
+                    },
+                    onUnblocked = { unblocks += it },
+                    onFailure = { failures += it },
+                )
+            watch.start(backgroundScope + session)
+            runCurrent()
+
+            blocked.value = setOf("a", "b")
+            runCurrent()
+            assertFalse("a hook that threw", watch.actingOnBlock("b"))
+
+            blocked.value = setOf("a", "c")
+            runCurrent()
+            assertTrue(watch.actingOnBlock("c"))
+            session.cancel()
+            runCurrent()
+            assertFalse("a stop inside the hook", watch.actingOnBlock("c"))
         }
 }

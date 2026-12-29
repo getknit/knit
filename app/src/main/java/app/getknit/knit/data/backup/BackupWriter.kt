@@ -43,6 +43,9 @@ class BackupWriter(
     private val settings: SettingsStore,
     private val dataStore: DataStore<Preferences>,
     private val now: () -> Long = System::currentTimeMillis,
+    // Runs just before the identity file is read for the snapshot: the session set's answered-init writer flushes here
+    // (`AnsweredInitWriter.flush`, the session-set contract §3), so an answer pending in its window is in the backup.
+    private val beforeSnapshot: () -> Unit = {},
 ) {
     /**
      * Writes a backup to [out] under [recoveryKey]. [onProgress] gets (bytes sealed, bytes to seal) —
@@ -57,17 +60,11 @@ class BackupWriter(
         scratch.deleteRecursively()
         scratch.mkdirs()
         val live = context.getDatabasePath(KnitDatabase.DB_NAME)
-        val needed = live.length() + File(live.path + "-wal").length() + SPACE_MARGIN
-        // Allocatable counts the cache the system may clear for us; allocateBytes clears it now, not mid-export.
-        val storage = context.getSystemService(StorageManager::class.java)
-        val room =
-            runCatching { storage?.getAllocatableBytes(StorageManager.UUID_DEFAULT) }.getOrNull()
-                ?: context.noBackupFilesDir.usableSpace
-        if (room < needed) throw BackupException(BackupProblem.NO_SPACE, "need $needed B free")
-        val _ = runCatching { storage?.allocateBytes(StorageManager.UUID_DEFAULT, needed) }
+        reserveSpace(live.length() + File(live.path + "-wal").length() + SPACE_MARGIN)
         val passphrase = secretBytes(databaseKey.current(), "database passphrase")
         try {
             val nodeId = keystoreRead("identity keys") { identity.nodeId() } // mints the identity if this phone never had one
+            beforeSnapshot()
             val identityBytes = secretBytes(identitySecret.read(), "identity file")
             try {
                 val dbCopy = File(scratch, BackupFormat.ENTRY_DATABASE)
@@ -112,6 +109,17 @@ class BackupWriter(
             passphrase.fill(0)
             scratch.deleteRecursively()
         }
+    }
+
+    /** Fails the backup as [BackupProblem.NO_SPACE] unless [needed] bytes are free, and claims them before the export. */
+    private fun reserveSpace(needed: Long) {
+        // Allocatable counts the cache the system may clear for us; allocateBytes clears it now, not mid-export.
+        val storage = context.getSystemService(StorageManager::class.java)
+        val room =
+            runCatching { storage?.getAllocatableBytes(StorageManager.UUID_DEFAULT) }.getOrNull()
+                ?: context.noBackupFilesDir.usableSpace
+        if (room < needed) throw BackupException(BackupProblem.NO_SPACE, "need $needed B free")
+        val _ = runCatching { storage?.allocateBytes(StorageManager.UUID_DEFAULT, needed) }
     }
 
     /**

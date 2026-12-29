@@ -1,5 +1,6 @@
 package app.getknit.knit.identity
 
+import app.getknit.knit.data.crypto.AnsweredInit
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.crypto.PqSignedPrekey
 import app.getknit.knit.data.crypto.PqSpoolWrapper
@@ -52,6 +53,15 @@ class Identity(
 
     /** Rotates the signed prekey now, due or not (the first start after a restore); the caller bumps the version. */
     fun rotatePrekey(now: Long) = keyStore.rotatePrekey(now)
+
+    /** Option (d)'s answered-init record (the session-set contract §3) within its 48 h at [now]: `IdentityKeyStore.answeredInits`. */
+    fun answeredInits(now: Long): List<AnsweredInit> = keyStore.answeredInits(now)
+
+    /** Adds [answers] to the record in one write: `IdentityKeyStore.recordAnsweredInits`. The caller coalesces. */
+    fun recordAnsweredInits(
+        answers: List<AnsweredInit>,
+        now: Long,
+    ) = keyStore.recordAnsweredInits(answers, now)
 
     // Post-quantum (ADR 2026-11.d97g): the key store's own members, for `MeshManager`'s publish and the key answers.
 

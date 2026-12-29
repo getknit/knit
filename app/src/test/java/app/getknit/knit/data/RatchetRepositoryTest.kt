@@ -1,6 +1,7 @@
 package app.getknit.knit.data
 
 import app.getknit.knit.data.ratchet.RatchetLocalEpochEntity
+import app.getknit.knit.data.ratchet.RatchetRecvEpochEntity
 import app.getknit.knit.data.ratchet.RatchetRepository
 import app.getknit.knit.data.ratchet.RatchetSkippedKeyEntity
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
@@ -217,7 +218,7 @@ class RatchetRepositoryTest : RoomDbTest() {
             assertTrue(repo.recvEpochs(peer, 1).isEmpty()) // past the 48 h TTL
         }
 
-    /** The global cap's eviction names a row by its whole key, root tag included: two roots' keys at one index both go. */
+    /** The per-peer valve names a row by its whole key, root tag included: two roots' keys at one index both go. */
     @Test
     fun theSkippedKeyCapEvictsByTheWholeKey() =
         runTest {
@@ -230,9 +231,59 @@ class RatchetRepositoryTest : RoomDbTest() {
                     RatchetSkippedKeyEntity(peer, epoch = 1, idx = 1, rootTag = TAG, msgKey = ByteArray(32), createdAt = NOW),
                 ),
             )
-            db.ratchetDao().evictOldestSkippedKeys(2)
+            db.ratchetDao().evictOldestSkippedKeysOf(peer, 2)
             assertTrue(repo.skippedKeys(peer, 1, 0).isEmpty())
             assertEquals(1, repo.skippedKeys(peer, 1, 1).size)
+        }
+
+    /**
+     * The valves name a row by its fingerprint too (session-set contract revision 34): evicting one era's key or chain at
+     * an `(epoch, idx, tag)` leaves the other era's, so a valve never takes more rows than it counts.
+     */
+    @Test
+    fun theCapsEvictByTheFingerprintToo() =
+        runTest {
+            val peer = "peer0000"
+            repo.upsertSession(session(peer))
+            val dao = db.ratchetDao()
+            val fp = ByteArray(32) { 0x22 }
+            dao.insertSkippedKeys(
+                listOf(
+                    RatchetSkippedKeyEntity(peer, epoch = 1, idx = 0, rootTag = TAG, msgKey = ByteArray(32), createdAt = NOW - 1),
+                    RatchetSkippedKeyEntity(
+                        peer,
+                        epoch = 1,
+                        idx = 0,
+                        rootTag = TAG,
+                        msgKey = ByteArray(32),
+                        createdAt = NOW,
+                        ekFingerprint = fp,
+                    ),
+                ),
+            )
+            dao.evictOldestSkippedKeysOf(peer, 1)
+            val keys = dao.skippedKeys(peer, 1, 0)
+            assertEquals(1, keys.size)
+            assertArrayEquals(fp, keys.single().ekFingerprint)
+
+            dao.upsertRecvEpoch(
+                RatchetRecvEpochEntity(peer, epoch = 1, rootTag = TAG, chainKey = ByteArray(32), next = 1, lastUsedAt = NOW - 1),
+            )
+            dao.upsertRecvEpoch(
+                RatchetRecvEpochEntity(
+                    peer,
+                    epoch = 1,
+                    rootTag = TAG,
+                    chainKey = ByteArray(32),
+                    next = 1,
+                    lastUsedAt = NOW,
+                    ekFingerprint = fp,
+                ),
+            )
+            dao.evictLeastUsedRecvEpochsOf(peer, TAG, 1)
+            val chains = dao.recvEpochsMatching(peer, 1, TAG, fp)
+            assertEquals(1, chains.size)
+            assertArrayEquals(fp, chains.single().ekFingerprint)
         }
 
     @Test

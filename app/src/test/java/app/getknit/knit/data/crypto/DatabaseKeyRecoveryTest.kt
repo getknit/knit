@@ -33,13 +33,15 @@ class DatabaseKeyRecoveryTest {
     private val keyFile = File(context.filesDir, DatabaseKey.KEY_FILE)
     private val lostFile = File(context.noBackupFilesDir, DatabaseKey.KEY_FILE + KeystoreSecret.LOST_SUFFIX)
     private val secret = KeystoreSecret(context, DatabaseKey.KEY_ALIAS, DatabaseKey.KEY_FILE, cipher = cipher, sleep = {})
-    private val databaseKey = DatabaseKey(context, secret)
+    private val lossFile = File(context.noBackupFilesDir, DatabaseLossMark.FILE)
+    private val databaseKey = DatabaseKey(context, secret, clock = { LOST_AT })
 
     @After
     fun tearDown() {
         for (suffix in SUFFIXES) File(database.path + suffix).delete()
         keyFile.delete()
         lostFile.delete()
+        lossFile.delete()
     }
 
     private fun refusal() = InvalidKeyException("Keystore operation failed", ProviderException("KM_ERROR_UNKNOWN_ERROR"))
@@ -101,6 +103,34 @@ class DatabaseKeyRecoveryTest {
         assertFalse(old.contentEquals(fresh))
         assertEquals("a tag mismatch keeps the alias's key", 1, cipher.generated)
         assertArrayEquals(fresh, databaseKey.getOrCreate())
+    }
+
+    /**
+     * The session-set contract §3, revision 176: a proven loss records when it deleted the database, before the delete,
+     * for the next start's marks; a refusal, which deletes nothing, records nothing.
+     */
+    @Test
+    fun aProvenLossRecordsTheLossForTheNextStartAndARefusalRecordsNone() {
+        databaseKey.getOrCreate()
+        staleDatabase()
+        repeat(3) { cipher.openScript += refusal() }
+        assertThrows(KeystoreUnavailableException::class.java) { databaseKey.getOrCreate() }
+        assertFalse("a refusal records no loss", lossFile.exists())
+
+        cipher.keys[DatabaseKey.KEY_ALIAS] = FakeKeystoreCipher.newKey()
+        databaseKey.getOrCreate()
+        assertWiped()
+        assertEquals(LOST_AT, DatabaseLossMark.of(context).lostAt())
+        DatabaseLossMark.of(context).clear()
+        assertFalse(lossFile.exists())
+    }
+
+    /** A first run deletes no database, so it records no loss (revision 176). */
+    @Test
+    fun aFirstRunRecordsNoLoss() {
+        databaseKey.getOrCreate()
+        assertFalse(lossFile.exists())
+        assertEquals(null, DatabaseLossMark.of(context).lostAt())
     }
 
     @Test
@@ -185,6 +215,7 @@ class DatabaseKeyRecoveryTest {
     }
 
     private companion object {
+        const val LOST_AT = 1_800_000_000_000L
         val SUFFIXES = listOf("", "-wal", "-shm", "-journal")
     }
 }

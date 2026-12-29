@@ -15,8 +15,9 @@ import org.junit.Test
  * The post-quantum half of the epoch-ratchet state machine (crypto scheme v4, ADR 2026-11.d97g, the pqxdh contract §6 and
  * §8), driven through a two-party harness like `RatchetEngineTest`'s, whose sides also hold KEM prekeys and decapsulate as
  * `RatchetSessions.contextFor` does: one secret per open, a missing `kpkid` read as a missing prekey. Covers the v4
- * establish and confirm through the encapsulation seam, the bad headers, the lock, the kind rule in a race and the v4
- * remnant read.
+ * establish and confirm through the encapsulation seam, the bad headers, the races and the v4 remnant read, and the
+ * held-roots-only read of an admitted peer's init (the session-set contract §1, revisions 58 and 60). The lock and the kind
+ * rule went with §9 (revision 57).
  */
 class RatchetEnginePqTest {
     private val engine = RatchetEngine()
@@ -38,8 +39,8 @@ class RatchetEnginePqTest {
         val kemSeeds = mutableMapOf(1 to PqCrypto.mlKemNewSeed())
         var kemId = 1
 
-        /** Whether this side holds the peer's post-quantum pin (`OpenContext.peerLocked`). */
-        var locked = false
+        /** Whether this side reads the peer's inits under the roots held only (`OpenContext.heldRootsOnly`, set-contract rev 58). */
+        var heldRootsOnly = false
 
         var session: RatchetEngine.SessionState? = null
         val localEpochs = mutableMapOf<Int, RatchetEngine.LocalEpoch>()
@@ -102,6 +103,7 @@ class RatchetEnginePqTest {
             frame: Frame,
             now: Long,
             resetRequested: Boolean = frame.header.flags and FLAG_RESET != 0,
+            sealedSinceLostRace: Boolean = false,
         ): OpenOutcome {
             val init = frame.header.init
             val kemSecret = init?.pq?.let { pq -> kemSeeds[pq.kpkid]?.let { PqCrypto.mlKemDecapsulate(it, pq.kct) } }
@@ -117,8 +119,9 @@ class RatchetEnginePqTest {
                     peerIkPub = peer.ik.pub,
                     spkPrivForInit = init?.takeIf { it.pq == null || kemSecret != null }?.let { spk.priv },
                     kemSecretForInit = kemSecret,
-                    peerLocked = locked,
+                    heldRootsOnly = heldRootsOnly,
                     resetRequested = resetRequested,
+                    sealedSinceLostRace = sealedSinceLostRace,
                 )
             val outcome = engine.open(ctx, frame.header, frame.nonce, frame.ct, AAD, now)
             if (outcome is OpenOutcome.Opened) apply(outcome.delta, frame.header)
@@ -279,136 +282,6 @@ class RatchetEnginePqTest {
         assertNull(b.session)
     }
 
-    /**
-     * The lock (contract §8): a classical init from a peer whose post-quantum key is pinned never establishes a session,
-     * never replaces a post-quantum root, and never races ours — DOWNGRADE_REFUSED, nothing changed — while a classical
-     * session we already answered keeps opening, anchored frames included.
-     */
-    @Test
-    fun aClassicalInitNeverEstablishesOrReplacesAPostQuantumRootFromALockedPeer() {
-        // Establish.
-        val (a, b) = pair()
-        b.locked = true
-        a.initiate(T, pq = false)
-        assertSame(OpenOutcome.Failed.DOWNGRADE_REFUSED, b.open(a.seal("classical", T), T))
-        assertNull(b.session)
-
-        // Replace: Bob holds a post-quantum root with Alice; her classical reset never replaces it.
-        a.session = null
-        a.initiate(T)
-        assertEquals("pq", text(b.open(a.seal("pq", T), T)))
-        val held = checkNotNull(b.session)
-        val reset = a.reRoot(T + 2 * 60_000L, pq = false)
-        assertSame(OpenOutcome.Failed.DOWNGRADE_REFUSED, b.open(reset, T + 2 * 60_000L))
-        assertArrayEquals("the post-quantum root stands", held.root, checkNotNull(b.session).root)
-
-        // Race: both hold an unanswered init of their own; Alice's classical one never races Bob's post-quantum one. Her
-        // unflagged frame is read read-only (F4, revisions 22 and 25): delivered, never adopted, the root and slot untouched.
-        val (c, d) = pair()
-        d.locked = true
-        c.initiate(T, pq = false)
-        d.initiate(T)
-        val dRoot = checkNotNull(d.session).root
-        assertEquals("crossing", text(d.open(c.seal("crossing", T), T)))
-        assertArrayEquals(dRoot, checkNotNull(d.session).root)
-        assertNull("no slot taken by the read-only root", d.session?.prevRoot)
-    }
-
-    /**
-     * The verdict order (the stage 3 crypto review): a late race loser's classical frame Alice already read as a remnant,
-     * re-served after she pinned Bob, is her own delivered history — DUPLICATE, never a downgrade that buys a reset.
-     */
-    @Test
-    fun aRemnantAlreadyReadReServedAfterThePinIsADuplicate() {
-        val (a, b) = pair()
-        a.initiate(T, pq = false)
-        b.initiate(T + 5, pq = false)
-        val late = b.seal("bob's own first contact", T + 5)
-        assertEquals("from alice", text(b.open(a.seal("from alice", T), T + 10)))
-        assertEquals("answer", text(a.open(b.seal("answer", T + 20), T + 20)))
-        assertTrue(checkNotNull(a.session).confirmed)
-        assertEquals("bob's own first contact", text(a.open(late, T + 30)))
-
-        a.locked = true
-        assertSame(OpenOutcome.Failed.DUPLICATE, a.open(late, T + 40))
-    }
-
-    /**
-     * The lock's replace site alone (contract §8): over a *classical* root — which revision 10's "never over a post-quantum
-     * root" does not reach — a locked peer's classical reset is refused and the root stands.
-     */
-    @Test
-    fun aLockedPeersClassicalResetNeverReplacesAClassicalRoot() {
-        val (a, b) = classicalPair()
-        b.locked = true
-        val held = checkNotNull(b.session)
-        assertFalse(held.rootIsPq)
-        assertSame(OpenOutcome.Failed.DOWNGRADE_REFUSED, b.open(a.reRoot(T + 2 * 60_000L, pq = false), T + 2 * 60_000L))
-        assertArrayEquals(held.root, checkNotNull(b.session).root)
-    }
-
-    /**
-     * The anchor carve-out (contract §8): a classical init the locked side already answered — Alice unconfirmed, so her
-     * frames still carry it — keeps opening after the pin, through the idempotence anchor.
-     */
-    @Test
-    fun anAnsweredClassicalInitStillOpensThroughTheAnchorUnderTheLock() {
-        val (a, b) = pair()
-        a.initiate(T, pq = false)
-        assertEquals("hello", text(b.open(a.seal("hello", T), T)))
-        b.locked = true
-        val anchored = a.seal("anchored", T + 1)
-        assertNotNull("the frame still carries Alice's init", anchored.header.init)
-        assertEquals("anchored", text(b.open(anchored, T + 1)))
-    }
-
-    /** The lock sits past the anchor (contract §8): a classical session the locked side already answered still opens. */
-    @Test
-    fun aClassicalSessionAlreadyAnsweredStillOpensUnderTheLock() {
-        val (a, b) = classicalPair()
-        b.locked = true
-        assertEquals("still readable", "after the pin", text(b.open(a.seal("after the pin", T + 1), T + 1)))
-        assertEquals("both ways", "back", text(a.open(b.seal("back", T + 1), T + 1)))
-        assertFalse(checkNotNull(b.session).rootIsPq)
-    }
-
-    /**
-     * The kind rule (contract §8): a post-quantum init beats a classical one whatever the ids. Alice holds the smaller id
-     * and a classical init, Bob a post-quantum one: both end on Bob's root. Alice adopts it, gives up rule C on her
-     * classical init (moving back to it would be a downgrade), counts the root and owes the re-seal of her whole unacked
-     * window ([RatchetEngine.OpenDelta.abandonedOwnInitAt] = 0, revision 17); Bob keeps his own and reads Alice's frame
-     * read-only.
-     */
-    @Test
-    fun aPostQuantumInitWinsARaceWhateverTheIds() {
-        val (a, b) = pair()
-        a.initiate(T, pq = false)
-        b.initiate(T + 5)
-        val fromA = a.seal("alice classical", T)
-        val fromB = b.seal("bob pq", T + 5)
-
-        assertEquals("bob pq", text(a.open(fromB, T + 10)))
-        val sa = checkNotNull(a.session)
-        assertFalse(sa.weAreInitiator)
-        assertTrue(sa.rootIsPq)
-        assertFalse(sa.prevRootIsPq)
-        assertNull("rule C is off for a race lost by kind", sa.prevRootOwnInitAt)
-        val delta = checkNotNull(a.lastDelta)
-        assertTrue(delta.adoptedPqRoot)
-        assertEquals("the whole window, never from her init's stamp (revision 17)", 0L, delta.abandonedOwnInitAt)
-
-        assertEquals("bob keeps his own and reads hers read-only", "alice classical", text(b.open(fromA, T + 10)))
-        val sb = checkNotNull(b.session)
-        assertTrue(sb.weAreInitiator)
-        assertTrue(sb.rootIsPq)
-        assertFalse(sb.prevRootIsPq)
-        assertArrayEquals(sa.root, sb.root)
-
-        // Alice answers under Bob's root and Bob confirms.
-        assertEquals("answer", text(b.open(a.seal("answer", T + 20), T + 20)))
-        assertTrue(checkNotNull(b.session).confirmed)
-    }
-
     /** Between two post-quantum inits the smaller id wins, as ever (contract §8); rule C stands, and no re-seal is owed. */
     @Test
     fun twoPostQuantumInitsRaceByTheSmallerId() {
@@ -440,6 +313,7 @@ class RatchetEnginePqTest {
         val reRootA = a.reRoot(t)
         val reRootB = b.reRoot(t + 1_000)
         val messageB = b.seal("sealed on bob's own re-root", t + 1_000)
+        val laterB = b.seal("a second on bob's own re-root", t + 1_500)
 
         assertEquals("re-root", text(b.open(reRootA, t + 2_000)))
         assertFalse("bob adopted alice's", checkNotNull(b.session).weAreInitiator)
@@ -453,9 +327,9 @@ class RatchetEnginePqTest {
         assertArrayEquals("read-only: nothing moved", sa.root, after.root)
         assertTrue(after.confirmed)
         assertNull("and nothing anchored", after.peerInitEphPub)
-        // Bob's own flagged re-root, arriving last, is the crossing's other half: rule C (ADR 2026-10.4mjm) settles that
-        // one, as for two classical resets; `SessionLabTest` owes the pair's convergence (stage 4).
         assertNotNull(reRootB.header.init?.pq)
+        assertEquals("a second on bob's own re-root", text(a.open(laterB, t + 6_000)))
+        assertArrayEquals("read-only still", sa.root, checkNotNull(a.session).root)
     }
 
     /**
@@ -539,64 +413,51 @@ class RatchetEnginePqTest {
     }
 
     /**
-     * The lose branch re-seals whatever the anchor (the stage 3 crypto follow-up): our classical reset keeps a classical
-     * crossing init (the window re-sealed into our classical root, the anchor set), then the peer re-roots v4 and we lose
-     * by kind. The open hands back the whole window again (the re-seal itself is `RatchetSessions`' caller's), and both
-     * sides now share the adopted root.
+     * The session set's held roots only (contract §1, revisions 58 and 60): an admitted peer's init that reaches FSR §7
+     * unsigned, or with its entry failed, never replaces the root. Bob's classical reset reads `NO_SESSION` for Alice, and
+     * her session is as it was; the same frame read without the flag replaces it, as a classical pair's unsigned path does.
      */
     @Test
-    fun aKindLossAfterAKeepBranchRaceReSealsTheWindowAgain() {
+    fun aHeldRootsOnlyInitNeverReplacesTheRoot() {
         val (a, b) = classicalPair()
         val t = T + 10 * 60_000L
-        a.seal("before the reset", t)
-        a.reRoot(t + 1_000, pq = false)
-        val classical = b.reRoot(t + 2_000, pq = false)
-        assertEquals("re-root", text(a.open(classical, t + 3_000)))
-        assertTrue("alice kept hers by id", checkNotNull(a.session).weAreInitiator)
-        assertEquals(0L, checkNotNull(a.lastDelta).abandonedOwnInitAt)
+        val reset = b.reRoot(t, pq = false)
+        val before = checkNotNull(a.session)
+        a.heldRootsOnly = true
+        assertEquals(OpenOutcome.Failed.NO_SESSION, a.open(reset, t))
+        assertArrayEquals("the root stands", before.root, checkNotNull(a.session).root)
 
-        val pq = b.reRoot(t + 4_000)
-        assertEquals("re-root", text(a.open(pq, t + 5_000)))
-        assertFalse("lost by kind", checkNotNull(a.session).weAreInitiator)
-        assertEquals("the window again, whatever the anchor", 0L, checkNotNull(a.lastDelta).abandonedOwnInitAt)
-        assertEquals(
-            "both sides now share the adopted root",
-            "before the reset",
-            text(
-                b.open(
-                    a.seal("before the reset", t + 6_000),
-                    t + 6_000,
-                ),
-            ),
-        )
-        assertTrue(checkNotNull(b.session).rootIsPq)
+        a.heldRootsOnly = false
+        assertEquals("re-root", text(a.open(reset, t)))
+        assertFalse("a classical pair's reset replaces", before.root.contentEquals(checkNotNull(a.session).root))
+    }
+
+    /** Held roots only, with no session held: an init establishes nothing and reads `NO_SESSION`, whatever prekey it names. */
+    @Test
+    fun aHeldRootsOnlyInitEstablishesNothing() {
+        val (a, b) = pair()
+        a.initiate(T, pq = false)
+        b.heldRootsOnly = true
+        assertEquals(OpenOutcome.Failed.NO_SESSION, b.open(a.seal("hello", T), T))
+        assertNull(b.session)
     }
 
     /**
-     * The remnant guard reads the kind first, then the ids (the rule shared with iOS): Bob, the larger id, wins by kind
-     * with his v4 init over Alice's classical one. Alice's answer reaches him first, so he confirms; her classical opener
-     * then opens read-only under her losing root — never adopted, nothing recorded, no refusal — though her id is smaller.
+     * Held roots only, in a race: Bob's own unconfirmed reset stands against Alice's crossing classical reset, which races
+     * nothing, and the root Bob replaced still drains.
      */
     @Test
-    fun aClassicalOpenerThatLostByKindIsReadAsARemnantWhateverTheIds() {
-        val (a, b) = pair()
-        b.initiate(T)
-        a.initiate(T + 5, pq = false)
-        val fromB = b.seal("bob pq", T)
-        val opener = a.seal("alice's opener", T + 5)
-
-        assertEquals("bob pq", text(a.open(fromB, T + 10)))
-        assertFalse("alice adopted by kind", checkNotNull(a.session).weAreInitiator)
-        assertEquals("answer", text(b.open(a.seal("answer", T + 20), T + 20)))
-        val held = checkNotNull(b.session)
-        assertTrue(held.confirmed)
-        assertNull("bob never resolved her init", held.peerInitEphPub)
-
-        assertEquals("alice's opener", text(b.open(opener, T + 30)))
-        val after = checkNotNull(b.session)
-        assertArrayEquals("read-only", held.root, after.root)
-        assertNull("nothing anchored", after.peerInitEphPub)
-        assertFalse(checkNotNull(b.lastDelta).adoptedPqRoot)
+    fun aHeldRootsOnlyInitRacesNothing() {
+        val (a, b) = classicalPair()
+        val t = T + 10 * 60_000L
+        val bobs = checkNotNull(b.session)
+        b.reRoot(t, pq = false)
+        val crossing = a.reRoot(t + 1_000, pq = false)
+        b.heldRootsOnly = true
+        assertEquals(OpenOutcome.Failed.NO_SESSION, b.open(crossing, t + 2_000))
+        assertTrue("bob's own init stands", checkNotNull(b.session).weAreInitiator)
+        assertFalse(checkNotNull(b.session).confirmed)
+        assertArrayEquals("the previous root still drains", bobs.root, checkNotNull(b.session).prevRoot)
     }
 
     private companion object {

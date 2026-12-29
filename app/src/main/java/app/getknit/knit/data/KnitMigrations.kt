@@ -1029,6 +1029,149 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v47 → v48 (ADR 2026-12.p57z, the session-set contract §10 "The schema"): the session set's four tables, empty, and
+     * the epoch-key fingerprint as part of each receive row's key (§4, revisions 4 and 34), the empty-blob sentinel on
+     * every existing row, which matches any key as today's root-keyed lookup does. No peer enters the set here: §10's
+     * entry is a runtime step that commits with the event that makes §1 hold (revision 24), and stamps the fingerprint
+     * of the one row it can name. Two more from "re-sends travel": `messages.frameSentAt` (revision 81), taken from each
+     * row's `sentAt`, the empty `deleted_dms` (revision 80), and the empty `resent_copies` (revisions 86 and 87) and
+     * `resend_waits` (revision 91) and `resend_passes` (revision 95), the empty `blocked_frames` (revision 180) and the empty
+     * `held_receipts` (revision 177). The SQL
+     * must stay byte-equivalent to what Room generates for `app/schemas/**/48.json`.
+     */
+    val MIGRATION_47_48 =
+        object : Migration(47, 48) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                SESSION_SET_TABLES.forEach(connection::execSQL)
+                // The fingerprint joins each key (revision 34), so both tables are rebuilt: SQLite can't change a
+                // primary key in place. Every row keeps its bytes and takes the "any key" sentinel X''.
+                rebuild(
+                    connection,
+                    table = "ratchet_recv_epochs",
+                    columns = "`peerId`, `epoch`, `rootTag`, `chainKey`, `next`, `lastUsedAt`",
+                    create =
+                        "CREATE TABLE IF NOT EXISTS `ratchet_recv_epochs_v48` (`peerId` TEXT NOT NULL, `epoch` INTEGER NOT NULL, " +
+                            "`rootTag` INTEGER NOT NULL, `chainKey` BLOB NOT NULL, `next` INTEGER NOT NULL, " +
+                            "`lastUsedAt` INTEGER NOT NULL, `ekFingerprint` BLOB NOT NULL, " +
+                            "PRIMARY KEY(`peerId`, `epoch`, `rootTag`, `ekFingerprint`))",
+                    index = "CREATE INDEX IF NOT EXISTS `index_ratchet_recv_epochs_lastUsedAt` ON `ratchet_recv_epochs` (`lastUsedAt`)",
+                )
+                rebuild(
+                    connection,
+                    table = "ratchet_skipped_keys",
+                    columns = "`peerId`, `epoch`, `idx`, `rootTag`, `msgKey`, `createdAt`",
+                    create =
+                        "CREATE TABLE IF NOT EXISTS `ratchet_skipped_keys_v48` (`peerId` TEXT NOT NULL, `epoch` INTEGER NOT NULL, " +
+                            "`idx` INTEGER NOT NULL, `rootTag` INTEGER NOT NULL, `msgKey` BLOB NOT NULL, " +
+                            "`createdAt` INTEGER NOT NULL, `ekFingerprint` BLOB NOT NULL, " +
+                            "PRIMARY KEY(`peerId`, `epoch`, `idx`, `rootTag`, `ekFingerprint`))",
+                    index = "CREATE INDEX IF NOT EXISTS `index_ratchet_skipped_keys_createdAt` ON `ratchet_skipped_keys` (`createdAt`)",
+                )
+                // The latest copy's frame stamp (revision 81): a row written before it had one copy, its own.
+                connection.execSQL("ALTER TABLE `messages` ADD COLUMN `frameSentAt` INTEGER DEFAULT NULL")
+                connection.execSQL("UPDATE `messages` SET `frameSentAt` = `sentAt`")
+                // The deleted record (revision 80), empty: no delete before it was kept.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `deleted_dms` (`peerId` TEXT NOT NULL, `messageId` TEXT NOT NULL, " +
+                        "`deletedAt` INTEGER NOT NULL, PRIMARY KEY(`peerId`, `messageId`))",
+                )
+                // The quota hold's ledger (revisions 86 and 87), empty: no copy before it was counted.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `resent_copies` (`tag` TEXT NOT NULL, `stampedAt` INTEGER NOT NULL, PRIMARY KEY(`tag`))",
+                )
+                // The hold's waits (revision 91), empty: nothing was held before.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `resend_waits` (`seq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`peerId` TEXT NOT NULL, `kind` INTEGER NOT NULL, `ids` TEXT NOT NULL, `heldAt` INTEGER NOT NULL)",
+                )
+                // The hold's pending second passes (revision 95), empty: none was kept before.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `resend_passes` (`seq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`peerId` TEXT NOT NULL, `dueAt` INTEGER NOT NULL, `ids` TEXT NOT NULL, `unsealed` TEXT NOT NULL)",
+                )
+                // The spool plane's copy count and its refund floor (§11, revisions 112 to 120), empty: nothing was counted.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `spool_copies` (`spoolKey` TEXT NOT NULL, `countKey` TEXT NOT NULL, " +
+                        "`peerId` TEXT NOT NULL, `places` TEXT NOT NULL, `taken` TEXT NOT NULL, `pushes` INTEGER NOT NULL, " +
+                        "`bonus` TEXT, `expiresAt` INTEGER NOT NULL, PRIMARY KEY(`spoolKey`, `countKey`))",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `spool_copy_refunds` (`peerId` TEXT NOT NULL, `refundedAt` INTEGER NOT NULL, " +
+                        "`owedTag` INTEGER, PRIMARY KEY(`peerId`))",
+                )
+                // The roster tier's tie key (revision 119), empty: drawn at first use.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `spool_roster_key` (`id` INTEGER NOT NULL, `key` BLOB NOT NULL, PRIMARY KEY(`id`))",
+                )
+                // `blocked_frames` (revision 180), empty: nothing was recorded before it.
+                BLOCK_RECORD_TABLE.forEach(connection::execSQL)
+                // The held ✓✓ (revision 177), empty on arrival.
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `held_receipts` (`peerId` TEXT NOT NULL, `messageId` TEXT NOT NULL, " +
+                        "`firstDelivery` INTEGER NOT NULL, `onFault` INTEGER NOT NULL, `heldAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`peerId`, `messageId`))",
+                )
+            }
+        }
+
+    /** Create the `_v48` table, copy [columns] with the sentinel fingerprint, drop the old table, rename, re-index. */
+    private fun rebuild(
+        connection: SQLiteConnection,
+        table: String,
+        columns: String,
+        create: String,
+        index: String,
+    ) {
+        connection.execSQL(create)
+        connection.execSQL("INSERT INTO `${table}_v48` ($columns, `ekFingerprint`) SELECT $columns, X'' FROM `$table`")
+        connection.execSQL("DROP TABLE `$table`")
+        connection.execSQL("ALTER TABLE `${table}_v48` RENAME TO `$table`")
+        connection.execSQL(index)
+    }
+
+    /** v48's `blocked_frames` (the session-set contract §4, revision 180): its table and its eviction index. */
+    private val BLOCK_RECORD_TABLE =
+        listOf(
+            "CREATE TABLE IF NOT EXISTS `blocked_frames` (`peerId` TEXT NOT NULL, `frameId` TEXT NOT NULL, " +
+                "`bucket` TEXT NOT NULL, `kind` INTEGER NOT NULL, `seq` INTEGER NOT NULL, PRIMARY KEY(`peerId`, `frameId`))",
+            "CREATE INDEX IF NOT EXISTS `index_blocked_frames_bucket_kind_seq` ON `blocked_frames` (`bucket`, `kind`, `seq`)",
+        )
+
+    private val SESSION_SET_TABLES =
+        listOf(
+            "CREATE TABLE IF NOT EXISTS `ratchet_set_peers` (`peerId` TEXT NOT NULL, `enteredAt` INTEGER NOT NULL, " +
+                "`lossDeclaredAt` INTEGER, `declared` BLOB, `declaredSentAt` INTEGER, `stateLost` INTEGER NOT NULL, " +
+                "`owedDeclaration` TEXT, `resealAt` INTEGER, `resealDeferred` INTEGER NOT NULL, `retryAt` INTEGER, " +
+                "`undecryptable` TEXT NOT NULL, `lockRefusals` TEXT NOT NULL, `lockRefusedIds` TEXT NOT NULL, " +
+                "`lockResealedIds` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `resealGeneration` INTEGER NOT NULL, " +
+                "`openSeq` INTEGER, `pendingRefund` INTEGER NOT NULL DEFAULT 0, `pendingRefundTag` INTEGER, " +
+                "`pendingRefundAt` INTEGER, " +
+                "`reAnswersOwed` TEXT NOT NULL DEFAULT '[]', `stampLast` INTEGER, `stampLastClock` INTEGER, " +
+                "`declFrameSession` BLOB, `declFrameId` TEXT, " +
+                "PRIMARY KEY(`peerId`))",
+            "CREATE TABLE IF NOT EXISTS `ratchet_set_sessions` (`peerId` TEXT NOT NULL, `sessionId` BLOB NOT NULL, " +
+                "`position` INTEGER NOT NULL, `alias` BLOB, `kind` TEXT NOT NULL, `ours` INTEGER NOT NULL, `state` TEXT NOT NULL, " +
+                "`flagged` INTEGER NOT NULL, `initAt` INTEGER, `arrivedAt` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, " +
+                "`lastActivityAt` INTEGER NOT NULL, `agingSince` INTEGER, `prekeySpk` INTEGER, `prekeyKem` INTEGER, " +
+                "`rootTag` INTEGER, `migrated` INTEGER NOT NULL, `expiresAt` INTEGER, `lastPeerSentAt` INTEGER, " +
+                "`heardLoss` INTEGER NOT NULL, `lastOpenSeq` INTEGER, `root` BLOB NOT NULL, `confirmed` INTEGER NOT NULL, " +
+                "`initEphPub` BLOB, `initPkid` INTEGER NOT NULL, `initKpkid` INTEGER, `initKct` BLOB, `peerInitEphPub` BLOB, " +
+                "`peerBasePub` BLOB, `peerBaseEpoch` INTEGER NOT NULL, `sendEpoch` INTEGER NOT NULL, `sendEpochPub` BLOB, " +
+                "`sendChainKey` BLOB, " +
+                "`sendCount` INTEGER NOT NULL, `sendEpochStartedAt` INTEGER NOT NULL, `sendEpochBaseEpoch` INTEGER NOT NULL, " +
+                "`sendEpochExport` BLOB, `highestPeAcked` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`peerId`, `sessionId`))",
+            "CREATE TABLE IF NOT EXISTS `ratchet_set_dropped` (`peerId` TEXT NOT NULL, `sessionId` BLOB NOT NULL, " +
+                "`seq` INTEGER NOT NULL, `reason` TEXT NOT NULL, `droppedAt` INTEGER NOT NULL, `alias` BLOB, " +
+                "PRIMARY KEY(`peerId`, `sessionId`))",
+            "CREATE TABLE IF NOT EXISTS `ratchet_set_local_epochs` (`peerId` TEXT NOT NULL, `sessionId` BLOB NOT NULL, " +
+                "`epoch` INTEGER NOT NULL, `priv` BLOB NOT NULL, `pub` BLOB NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                "`mintSeq` INTEGER NOT NULL, `supersededAt` INTEGER, PRIMARY KEY(`peerId`, `sessionId`, `epoch`))",
+            "CREATE TABLE IF NOT EXISTS `ratchet_set_restored` (`peerId` TEXT NOT NULL, `restoredAt` INTEGER NOT NULL, " +
+                "`answered` BLOB, `lostKey` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`peerId`))",
+        )
+
     /** All migrations, applied by Room in order. */
     val ALL: Array<Migration> =
         arrayOf(
@@ -1078,5 +1221,6 @@ object KnitMigrations {
             MIGRATION_44_45,
             MIGRATION_45_46,
             MIGRATION_46_47,
+            MIGRATION_47_48,
         )
 }

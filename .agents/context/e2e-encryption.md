@@ -12,12 +12,23 @@ frames are v2 and v3 byte for byte under the post-quantum root, and everything d
 Ed25519 seed, never stored) come in the peer's `pqkeys` frame, not its profile: flooded once a week, never custodied,
 fetched by `KeyExchange` (`store-and-forward.md`). A sender seals v4 when it holds the peer's verified prekey from a
 frame under 28 days old (`PqReadiness`); the profile's `CAP_PQ` and `pqv` only say there is one to fetch. Pinning a
-peer's ML-DSA key **locks** it: its ratchet bits and prekey pin never clear, a classical init or a v1 DM from it is
-refused (`pqDowngradeRefused`, then a v4 reset at once within the 6 h floor), and an existing classical session
-re-roots through a `FLAG_RESET` v4 init carrying `CTL_PQ_ROOT`. A post-quantum init beats a classical one in a race,
-whatever the ids. The LoRa compact DM stays classical (Phase 1b), and so does every session with an iPhone below iOS 26
+peer's ML-DSA key **locks** it: its ratchet bits and prekey pin never clear, and a pinned peer enters the session set
+(below) at its first signed frame carrying an init, or its first signed v1 DM past the pin (the session-set contract §1,
+revision 57). There a kept peer's classical init or v1 DM is refused (`pqDowngradeRefused`) and the set declares a loss,
+minted once this phone is ready. FSR §7 keeps no lock and no kind rule. The `CTL_PQ_ROOT` re-root that once moved an existing classical session to a post-quantum one is deleted (the
+session-set contract §9, revision 186): ctl 14 is never sent and is a no-op on receipt. The LoRa compact DM stays classical (Phase 1b), and so does every session with an iPhone below iOS 26
 or an older build. The routing is `crypto.md`'s post-quantum entries; the normative form is FSR §5 and the ADR's
 2026-12-04 amendment.
+
+**The DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set`, debug builds with post-quantum on).** A
+phone whose post-quantum is on runs the set toward a peer whose ML-DSA key it pins, or from whom a v4 init opened, and
+never leaves it. The pair holds a small set of sessions instead of one root and one draining root: a frame opens under
+any it holds, the send session is recomputed from the set at each seal, adding one never destroys another, and only a
+declared loss (a `FLAG_RESET` v4 init carrying `CTL_SESSION_RESET`) retires a session (makes it receive-only), after
+which every unacked DM is re-sealed. Only age or the cap drops a session. `CTL_PQ_ROOT` is retired, and the race, re-root and
+downgrade-reset arms only such a pair reached are deleted. The core is the pure package `mesh/crypto/ratchet/set/`
+(`SessionSet`, stepped by `RatchetSessions`); the map is FSR §11, the routing `crypto.md`'s session-set entries, and the
+traces `vectors/session-set-v1.json`. Classical pairs keep FSR §7, frozen.
 
 **v3 — v2's DM form, compacted (ADR 059).** The same ratchet, chain, epochs and header as v2 below, with a
 derived nonce (`RatchetCrypto.messageNonce`; the `nonce` field rides empty so every fielded build still

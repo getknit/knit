@@ -3,6 +3,7 @@ package app.getknit.knit.mesh
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.annotation.WorkerThread
+import androidx.room3.withWriteTransaction
 import app.getknit.knit.BuildConfig
 import app.getknit.knit.TextLimits
 import app.getknit.knit.badge.BadgeIssuer
@@ -36,6 +37,7 @@ import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.PinRepository
 import app.getknit.knit.data.QuoteVerifier
 import app.getknit.knit.data.ReactionRepository
+import app.getknit.knit.data.crypto.DatabaseLossMark
 import app.getknit.knit.data.crypto.PublishedPqKeys
 import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.group.GroupEntity
@@ -60,6 +62,8 @@ import app.getknit.knit.data.message.writtenBy
 import app.getknit.knit.data.peer.MetPeerRepository
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.presencekey.PresenceKeyRepository
+import app.getknit.knit.data.ratchet.HeldReceiptRepository
+import app.getknit.knit.data.ratchet.HeldReceiptStore
 import app.getknit.knit.data.ratchet.LoraDirectSeenRepository
 import app.getknit.knit.data.reaction.ReactionEntity
 import app.getknit.knit.data.receipt.ReadMarkEntity
@@ -68,7 +72,9 @@ import app.getknit.knit.data.scopeconfig.ScopeConfigRepository
 import app.getknit.knit.data.settings.LoraBoard
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.data.spoolledger.RoomSpoolAccountedLedger
+import app.getknit.knit.data.spoolledger.RoomSpoolCopyLedger
 import app.getknit.knit.data.spoolledger.RoomSpoolUploadLedger
+import app.getknit.knit.data.spoolledger.RosterKey
 import app.getknit.knit.fieldlog.FieldLog
 import app.getknit.knit.fieldlog.FieldRecorder
 import app.getknit.knit.identity.Identity
@@ -94,14 +100,15 @@ import app.getknit.knit.mesh.crypto.admittedThumb
 import app.getknit.knit.mesh.crypto.b64
 import app.getknit.knit.mesh.crypto.b64d
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
-import app.getknit.knit.mesh.crypto.pq.PqOneOffWants
-import app.getknit.knit.mesh.crypto.pq.PqOwedResets
-import app.getknit.knit.mesh.crypto.pq.PqReRootPacer
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.ratchet.AnsweredInitWriter
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.LostDatabaseKey
 import app.getknit.knit.mesh.crypto.ratchet.RatchetCrypto
 import app.getknit.knit.mesh.crypto.ratchet.RatchetEngine
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
+import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.ratchet.set.SessionId
 import app.getknit.knit.mesh.crypto.readsCryptoV3
 import app.getknit.knit.mesh.crypto.scope.ScopeCrypto
 import app.getknit.knit.mesh.crypto.sealBytes
@@ -180,8 +187,12 @@ import app.getknit.knit.mesh.spool.HomeRefresher
 import app.getknit.knit.mesh.spool.IssuerGroup
 import app.getknit.knit.mesh.spool.MoveResult
 import app.getknit.knit.mesh.spool.PairScopeRoots
+import app.getknit.knit.mesh.spool.PlanPeers
 import app.getknit.knit.mesh.spool.PublicSpoolSource
+import app.getknit.knit.mesh.spool.ResealMarks
+import app.getknit.knit.mesh.spool.Resealed
 import app.getknit.knit.mesh.spool.RestoredDmRoots
+import app.getknit.knit.mesh.spool.RosterPeer
 import app.getknit.knit.mesh.spool.ScopeBlobs
 import app.getknit.knit.mesh.spool.ScopeConfigIssuer
 import app.getknit.knit.mesh.spool.ScopeConfigPolicy
@@ -190,15 +201,21 @@ import app.getknit.knit.mesh.spool.ScopeRegistry
 import app.getknit.knit.mesh.spool.ScopeRoots
 import app.getknit.knit.mesh.spool.ScopeSpools
 import app.getknit.knit.mesh.spool.ScopeSync
+import app.getknit.knit.mesh.spool.SetSessionRoot
+import app.getknit.knit.mesh.spool.SpoolCopies
 import app.getknit.knit.mesh.spool.SpoolDialer
 import app.getknit.knit.mesh.spool.SpoolPqKeys
 import app.getknit.knit.mesh.spool.SpoolStatus
 import app.getknit.knit.mesh.spool.SpoolTickets
+import app.getknit.knit.mesh.spool.SubscriptionPlan
+import app.getknit.knit.mesh.spool.ThreadActivity
+import app.getknit.knit.mesh.spool.ThreadHead
 import app.getknit.knit.mesh.spool.TicketIssuer
 import app.getknit.knit.mesh.spool.TicketKeyJournal
 import app.getknit.knit.mesh.spool.TicketRefresher
 import app.getknit.knit.mesh.spool.TurnIssue
 import app.getknit.knit.mesh.spool.fieldSample
+import app.getknit.knit.mesh.spool.hex
 import app.getknit.knit.moderation.ImageScreeningService
 import app.getknit.knit.moderation.ScopedTextModerator
 import app.getknit.knit.normalizeSingleLine
@@ -243,9 +260,11 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -628,6 +647,8 @@ class MeshManager(
     // The reader's durable read marks (ADR 2026-11.z6jw): what [readSync] tells authors. Stateless over [db], so the default is
     // what every rig wants; production hands in the Koin single.
     readMarks: ReadMarkRepository = ReadMarkRepository(db.readMarkDao(), db),
+    // The held DM ✓✓ (the session-set contract §8, revision 177): persisted so a hold outlives a restart. Over [db].
+    heldReceiptStore: HeldReceiptStore = HeldReceiptRepository(db),
     // How long an owed read waits for a ride toward a linked author, and toward an absent one before it doubles
     // ([ReadSync.LINKED_DEADLINE_MS], [ReadSync.ABSENT_BASE_MS]). Injectable for `mesh/lab` like [tickDebounceMs].
     readLinkedDeadlineMs: Long = ReadSync.LINKED_DEADLINE_MS,
@@ -645,6 +666,12 @@ class MeshManager(
     // The sealed DM ✓✓ ledger (ADR 2026-10.8hn6), handed to the inbound pipeline. In memory, so the default is what
     // production wants; a test seeds it to stage a tick that rode an init of ours.
     dmReAcks: DmReAckLedger = DmReAckLedger(),
+    // Option (d)'s coalesced writer of the session set's answered-init record (the session-set contract §3): flushed when
+    // the mesh stops, and told by [BlockListWatch] and a removal. Null in a rig that keeps no record.
+    private val answeredInits: AnsweredInitWriter? = null,
+    // A lost database key's mark (the session-set contract §3, revision 176), which `DatabaseKey`'s wipe writes: read at
+    // start, before the transport, to mark option (d)'s record ([markLostKeyIfPending]). Null in a rig that loses no key.
+    private val databaseLoss: DatabaseLossMark? = null,
 ) : MeshController,
     TransferSignals,
     UpdateSignals,
@@ -1056,7 +1083,17 @@ class MeshManager(
             blocked = settings.blockedNodeIds,
             actedOn = { settings.blockList.actedOn.first() },
             recordActed = { settings.blockList.setActedOn(it) },
-            onBlocked = { pipeline.onBlocked(it) },
+            onBlocked = {
+                // Each step guarded alone, so one that throws doesn't skip the other; the hook's throw still goes on to the
+                // watch, which then leaves the change owed to its retry.
+                val hook = runCatchingUnlessCancelled { pipeline.onBlocked(it) }
+                // A blocked peer receives nothing held (revision 68).
+                runCatchingUnlessCancelled { pipeline.dropReAnswersAtBlock(it) }
+                    .onFailure { e -> Log.w(TAG, "dropReAnswersAtBlock failed: ${e.javaClass.simpleName}") }
+                hook.getOrThrow()
+                // [BlockListWatch]'s hook takes the peer's answered inits from the session set's record (§3).
+                answeredInits?.forget(it)
+            },
             onUnblocked = {
                 pipeline.reapplyHeldProfile(it)
                 afterKeptByUser(it)
@@ -1159,6 +1196,10 @@ class MeshManager(
      */
     private val scopeAnchors = DmScopeAnchors(db.dmScopeAnchorDao(), clock, DmScopeAnchors.ARM_WINDOW_MS)
 
+    // The stored rows themselves, read only by the reconcile pass under [anchorPass] (revision 162: a row is written only
+    // where none is stored).
+    private val anchorRows = db.dmScopeAnchorDao()
+
     // What became of the pipeline's ack of each adopted seed, so the ack on a group's accept does not seal the same
     // epoch again ([ackSeedsOnGroupAccept], [SeedAckLedger]). In memory; a restart leaves the pass on its own rule.
     internal val seedAcks = SeedAckLedger()
@@ -1194,6 +1235,7 @@ class MeshManager(
             identity = identity,
             settings = settings,
             blockList = settings.blockList,
+            actingOnBlock = { blockListWatch.actingOnBlock(it) },
             messageCrypto = messageCrypto,
             notifier = notifier,
             metrics = metrics,
@@ -1211,6 +1253,9 @@ class MeshManager(
             originate = ::originateSigned,
             offerLoraReceipt = ::offerLoraReceipt,
             holdDeclinedTick = { authorId, ackId -> holdDeclinedTicks(authorId, listOf(ackId)) },
+            holdWithheldTick = { authorId, ackId -> holdWithheldTick(authorId, ackId) },
+            noteHeldOnFault = ::noteHeldOnFault,
+            answerAgain = { authorId, ids -> answerSealedAgain(authorId, ids) },
             releaseHeldTicks = { authorId, ids -> releaseHeldTicks(authorId, ids) },
             flushContestedTicks = ::flushContestedTicks,
             dmAcks = dmAcks,
@@ -1218,6 +1263,10 @@ class MeshManager(
             flushPending = ::flushPendingFor,
             classifyText = ::isTextFlagged,
             resealUnacked = ::resealRecentDmsTo,
+            resealSet = ::resealSetDmsTo,
+            onSealedTick = { peer, id -> noteSealedTick(peer, id) },
+            onResealRun = { peer, lossSessionTag, recordedAt -> scopeSync?.onResealRun(peer, lossSessionTag, recordedAt) ?: true },
+            floorEndRefundDue = { peer -> scopeSync?.floorEndRefundDue(peer) ?: false },
             // `router` is rebuilt per session (declared below); the lambda reads the current one.
             reopenFrame = { id, sender -> router.reopen(id, sender) },
             settleReopened = { id, sender -> router.settle(id, sender) },
@@ -1225,6 +1274,7 @@ class MeshManager(
             flushGroupKeys = ::flushPendingGroupKeysFor,
             replayGroupCustody = ::replayCustodiedGroupFrames,
             replaySeedCustody = ::replayCustodiedSeedDms,
+            onInitAnchored = ::replayAnchoredInit,
             flooredResets = flooredResets,
             adoptGroupRoot = ::adoptGroupRoot,
             onGroupRootCtl = ::onGroupRootCtl,
@@ -1275,10 +1325,6 @@ class MeshManager(
                 this.postQuantum.notePinned()
                 sessionScope?.launch { runRound({ Log.w(TAG, "after a post-quantum pin: ${it.message}") }) { afterPqPin(nodeId) } }
             },
-            onDowngradeWant = ::noteDowngradeWant,
-            // The want lives with its debt (the pqxdh contract §5, revision 42): settled, expired or given up, it ends.
-            onDowngradeWantEnded = { downgradeWantSet.remove(it) },
-            onResetAskedAgain = ::endRestoreHold,
             resealSince = ::resealSince,
             pendingEdits = pendingEdits,
             editSeen = editSeen,
@@ -1494,11 +1540,24 @@ class MeshManager(
                         selfId = { identity.nodeId() },
                         roots = {
                             ratchet.exportedRoots().map {
-                                ScopeRoots(it.peerId, it.pairwiseRoot, it.prevPairwiseRoot, it.prevRootExpiresAt, it.pendingResetInit)
+                                ScopeRoots(
+                                    it.peerId,
+                                    it.pairwiseRoot,
+                                    it.prevPairwiseRoot,
+                                    it.prevRootExpiresAt,
+                                    it.pendingResetInit,
+                                    // A set peer's every held session, each its own live scope (the session-set contract §11).
+                                    sessions =
+                                        it.sessions.map { session ->
+                                            SetSessionRoot(session.exportRoot, session.rootTag, session.unitIndex)
+                                        },
+                                )
                             }
                         },
                         groupRoots = ::groupScopeRoots,
                         pairs = ::pairScopeRoots,
+                        // A set peer's thread activity on our clock, for its relay unit's rank (§11, revisions 108, 117).
+                        activity = ::threadActivity,
                         commons = { commons?.roots().orEmpty() },
                         restored = ::restoredDmRoots,
                         placement = ::scopePlacement,
@@ -1524,7 +1583,17 @@ class MeshManager(
                 deferAttachment = attachmentDefer::defer,
                 provedAttachment = attachmentDefer::proved,
                 holdsForProof = attachmentDefer::holdsForProof,
-                deliver = { wire, env, from -> router.handleInbound(wire, env, from) },
+                sealedAgainCandidate = { env -> pipeline.sealedAgainCandidate(env) },
+                seenCopyRoom = ::seenCopyRoom,
+                deliver = { wire, env, from ->
+                    var untested = false
+                    val admitted = router.handleInbound(wire, env, from, onUntested = { untested = true })
+                    when {
+                        admitted -> ScopeSync.Bridged.ADMITTED
+                        untested -> ScopeSync.Bridged.UNTESTED
+                        else -> ScopeSync.Bridged.NOT_ADMITTED
+                    }
+                },
                 metrics = metrics,
                 clock = clock,
                 tickIntervalMs = spoolTickMs,
@@ -1552,6 +1621,39 @@ class MeshManager(
                 // reads no peer row for it.
                 ownPqKeys = { ttlMs -> spoolPqKeys.current(ttlMs) },
                 pqCapable = { peerId -> pqOn() && carriesPq(peerId) },
+                // A held re-seal leaves the spool plane once its DM's row is ticked (C-4.4-19): the tick is what a sealed
+                // receipt sets, and custody's `onAck` never sees one for a DM.
+                ackedAmong = { peerId, ids -> messages.ackedAmong(ids, identity.nodeId(), peerId) },
+                // And once its row is gone (revision 7): a DM the person deleted is never pushed.
+                existingAmong = { peerId, ids -> messages.presentAmong(ids, identity.nodeId(), peerId) },
+                // And once the session's root has moved past the one it was sealed under (read from the ratchet, never the
+                // table, which may lag the commit that moved it).
+                dmScopeOf = ::currentDmScopeOf,
+                // A set peer's held re-seals last while their session is held (relay-reroot rule 3 by session).
+                heldRootTags = ratchet::heldRootTags,
+                // A set peer's relay unit, for a unit move's re-rank: that peer's export alone, under the same gates.
+                unitOf = { peer -> ratchet.exportOf(peer)?.sessions?.associate { it.rootTag to it.unitIndex } },
+                // The table's peers' standing for the subscription plan (§11, revisions 117, 119, 121, 132 and 134).
+                standing = ::planPeers,
+                // The copy count per relay (the session-set contract §11), kept across a restart; never in a backup.
+                copyLedger = RoomSpoolCopyLedger(db, refundFloorMs = SpoolCopies.REFUND_FLOOR_MS),
+                openedHere = pipeline::openedHere,
+                rootGeneration = ratchet::rootGeneration,
+                // The hold's restart marks: message ids in the settings DataStore, never in a backup.
+                resealMarks =
+                    object : ResealMarks {
+                        override suspend fun load(): Set<String> = settings.resealMarks()
+
+                        override suspend fun add(ids: Collection<String>) = settings.addResealMarks(ids)
+
+                        override suspend fun remove(ids: Collection<String>) = settings.removeResealMarks(ids)
+
+                        override suspend fun restarted(): Set<String> = settings.resealRestarted()
+
+                        override suspend fun addRestarted(ids: Collection<String>) = settings.addResealRestarted(ids)
+
+                        override suspend fun removeRestarted(ids: Collection<String>) = settings.removeResealRestarted(ids)
+                    },
             ).also { sync -> fieldLog?.sampler(SPOOL_FIELD_SAMPLER) { sync.status().map { it.fieldSample() } } }
         }
 
@@ -1835,6 +1937,7 @@ class MeshManager(
     override fun start() {
         if (started) return
         started = true
+        readBeforeInbound()
         startSweepsDone = false
         profileSeedDone = false
         // A custody answer, a credit owed and a re-offer back-off are a session's, and the memo is in memory only (§6).
@@ -1850,8 +1953,7 @@ class MeshManager(
         // A holder passed over for a photo past its ceiling stays passed over past the session (ADR 2026-11.4ckq).
         partials.onMarked = { hash, holder -> session.launch { blobs.markOverCeiling(hash, holder) } }
         relayedPresence.start()
-        router = newRouter(session)
-        router.start()
+        startRouter(session)
         // Ahead of the transport: the LoRa plane's first compact DM finds its pair index built or building, and no MeshCore
         // room post can end before its end is listened for.
         watchLoraPlanes(session)
@@ -1888,6 +1990,8 @@ class MeshManager(
         fieldLog?.start(session, transportStatuses)
         session.launch { introSync.prime() }
         watchContactAcceptance(session)
+        // The session set's seal effects (contract §8, revisions 142 and 143): a seal's own step applies what it fired.
+        session.launch { pipeline.applySealedSetEffects() }
         // Replies held from before quotes were checked, or whose check a crash cut short, are judged against the
         // originals this phone holds (ADR 2026-10.gpa3) — after the own-profile seed, so first contact never waits.
         session.launch {
@@ -1896,13 +2000,27 @@ class MeshManager(
         }
         watchPresenceKeys(session, seeded)
         feedPresenceKeys(session)
-        scopeSync?.start(session)
+        startScopeSync(session)
         ticketRefresher?.start(session)
         badgeRefresher?.start(session)
         homeRefresher?.start(session)
         scopeIssuer?.start(session)
         watchRoute(session)
         watchScopeInputs(session)
+    }
+
+    /**
+     * What the start reads before anything inbound can run. A lost database key's marks (revision 176), then a restore's
+     * state-loss marks and option (d)'s restored record (revision 53): no frame of a peer the loss or the restore wiped may
+     * enter the set, or open on §7, ahead of its mark. The lost key's go first: they never replace a mark, and the restore
+     * narrows the identity file's record to its wiped peers. Then the held ✓✓ (revision 177), before anything inbound can
+     * hold or flush one, or the start's pass of what waits on consent.
+     */
+    private fun readBeforeInbound() {
+        runBlocking { runRound({ Log.w(TAG, "lost database key marks failed: ${it.message}") }) { markLostKeyIfPending() } }
+        runBlocking { runRound({ Log.w(TAG, "restore marks failed: ${it.message}") }) { markRestoreIfPending() } }
+        runBlocking { runRound({ Log.w(TAG, "restore holds failed: ${it.message}") }) { rebuildRestoreHolds() } }
+        runBlocking { loadHeld() }
     }
 
     /**
@@ -1915,6 +2033,7 @@ class MeshManager(
         session.launch {
             ratchet.rootChanges.collect { peer ->
                 runRound({ Log.w(TAG, "held reactions failed: ${it.message}") }) { flushHeldReactions(peer) }
+                metrics.onHeldRootPass()
             }
         }
         session.launch { runRound({ Log.w(TAG, "read restore failed: ${it.message}") }) { readSync.restore() } }
@@ -2084,7 +2203,8 @@ class MeshManager(
     }
 
     /**
-     * A confirmed, replaced or forgotten DM session is a scope-table input landing (`RatchetSessions.rootChanges`):
+     * A confirmed, replaced or forgotten DM session is a scope-table input landing (`RatchetSessions.rootChanges`), and so
+     * is a set peer's unit moving (`RatchetSessions.unitMoves`):
      * re-derive the table now rather than on the 60 s poll. The other inputs report through their own doors —
      * `IntroSync.onPairsChanged`, the group-root mint and adoption, a commons join, the relay editor. Armed only
      * with a plane to arm (ADR 2026-09.dcah).
@@ -2094,6 +2214,9 @@ class MeshManager(
         watchScopeAnchors(session)
         val sync = scopeSync ?: return
         session.launch { ratchet.rootChanges.collect { sync.onScopeTableChanged() } }
+        // A set peer's relay unit moving with no root change (the session-set contract §11): only that peer's scopes are
+        // re-ranked, and only for a peer the table holds, never a re-derivation.
+        session.launch { ratchet.unitMoves.collect { sync.onUnitMoved(it) } }
         // Where a scope lives (ADR 2026-10.8kfx): a config won or deferred into eligibility, a node declaring, the
         // directory moving. The home reports through [homeRefresher]'s own hook.
         val homes = homes ?: return
@@ -2114,9 +2237,16 @@ class MeshManager(
         val failed: (Exception) -> Unit = { Log.w(TAG, "scope anchors failed: ${it.message}") }
         session.launch {
             // Each settings projection re-emits on a write to any key: only a change of the set itself is an input here.
-            // The start's pass runs once the root changes are subscribed, so a confirmation landing meanwhile is not lost.
+            // Each session flow asks for a pass once it is subscribed, so a move landing before the later of the two
+            // subscriptions is read by that pass, whichever the merge subscribes last.
             merge(
                 ratchet.rootChanges.onSubscription { emit(START_PASS) }.map { },
+                // A set peer's anchor follows its first live session (the session-set contract §11, revision 158), which
+                // moves with a root change or on its own ([RatchetSessions.anchorMoves]: our own start confirmed beside the
+                // peer's live session). Unfiltered: an anchor move needs a session's state to change, so a stranger's unit
+                // flips never reach here, and the scope table, which holds no scope with the relays off, is not asked. The
+                // heal basket's pass is the backstop for any move neither reports.
+                ratchet.anchorMoves.onSubscription { emit(START_PASS) }.map { },
                 settings.blockedNodeIds
                     .distinctUntilChanged()
                     .drop(1)
@@ -2125,12 +2255,16 @@ class MeshManager(
                     .distinctUntilChanged()
                     .drop(1)
                     .map { },
-            ).collect { runRound(failed) { reconcileScopeAnchors() } }
+            )
+                // One pass covers every input that landed while the last ran: a burst of unit moves costs one more pass.
+                .conflate()
+                .collect { runRound(failed) { reconcileScopeAnchors() } }
         }
     }
 
     /**
-     * One pass of [DmScopeAnchors.reconcile]: the confirmed sessions' live roots, kept only for [anchorTargets]; the row of
+     * One pass of [DmScopeAnchors.reconcile]: the confirmed sessions' live roots ([RatchetSessions.ExportedRoots.restoreAnchorRoot]:
+     * a set peer's first live session, its row left as stored while our standing holds), kept only for [anchorTargets]; the row of
      * a peer whose session is our own unanswered reset left as it is, since that peer may still be on the root the row
      * names (round-1 finding C3); every blocked peer's row dropped, armed or not (S2). Skipped while a restore is still to
      * finish: every carried row is unarmed then and no session is confirmed, so a pass would delete the very anchors
@@ -2153,10 +2287,26 @@ class MeshManager(
     /** [reconcileScopeAnchors]' body, under [anchorPass]. */
     private suspend fun reconcileScopeAnchorsLocked() {
         val me = identity.nodeId()
-        val confirmed =
-            ratchet.exportedRoots().filter { it.confirmed }.map { DmScopeAnchors.Confirmed(it.peerId, it.pairwiseRoot) }
-        val pending = ratchet.ownPendingResets().mapTo(HashSet()) { it.peerId }
-        scopeAnchors.reconcile(me, confirmed, anchorTargets(me), keep = pending, dropped = settings.blockedNodeIds.first())
+        val exportedAll = ratchet.exportedRoots()
+        val exported = exportedAll.filter { it.confirmed }
+        // A set peer's row names the first live session in §5's order, and stays as stored while our standing holds
+        // (the session-set contract §11, revisions 158 and 161): no root to write, and kept, with a session confirmed or not.
+        val confirmed = exported.mapNotNull { roots -> roots.restoreAnchorRoot?.let { DmScopeAnchors.Confirmed(roots.peerId, it) } }
+        val standing = exportedAll.filter { it.restoreAnchorRoot == null }.map { it.peerId }
+        // Revision 162: a set peer whose row the rule above doesn't write (a standing, or only our own unconfirmed start) gets
+        // one when none is stored, unarmed; a stored row is left as it is, and kept.
+        val targets = anchorTargets(me)
+        val held = exportedAll.filter { it.seedAnchorRoot != null && (it.restoreAnchorRoot == null || !it.confirmed) }
+        val stored = anchorRows.all().mapTo(HashSet()) { it.peerId }
+        val seeded =
+            held.filter { it.peerId !in stored && it.peerId in targets }.map {
+                DmScopeAnchors.Confirmed(it.peerId, checkNotNull(it.seedAnchorRoot))
+            }
+        // A set peer's standing declaration keeps its anchor too (the session-set contract §11, revision 152).
+        val pending =
+            ratchet.ownPendingResets().mapTo(HashSet()) { it.peerId } + ratchet.ownPendingDeclarations().map { it.peerId } + standing +
+                held.map { it.peerId }
+        scopeAnchors.reconcile(me, confirmed + seeded, targets, keep = pending, dropped = settings.blockedNodeIds.first())
     }
 
     /**
@@ -2183,7 +2333,8 @@ class MeshManager(
     /**
      * The scope table's restore input (spec C-3.1-6): each armed anchor joined with our own unanswered flagged reset to its
      * peer ([RatchetSessions.ownPendingResets]), whatever root that reset replaced, so a reset that supersedes the
-     * restore's keeps the anchor (design-pass R1). A restore file is hostile input: a failure here costs the restore's
+     * restore's keeps the anchor (design-pass R1), and each other armed anchor of an [anchorTargets] peer on its own, with
+     * nothing to post (the session-set contract §11, revision 156). A restore file is hostile input: a failure here costs the restore's
      * scopes for one derivation, never the ScopeSync round that asked. Nothing while a restore is still to finish: the
      * rows then carry the file's own `armedUntil`, and only the restore that is running decides which anchors it uses
      * ([finishRestore]'s `arm`, round-2 finding 3). `internal` for `MeshManagerTest`.
@@ -2196,8 +2347,18 @@ class MeshManager(
                     reset.pendingResetInit?.let {
                         DmScopeAnchors.Pending(reset.peerId, reset.pairwiseRoot, it, reset.prevPairwiseRoot, reset.prevRootExpiresAt)
                     }
-                }
-            scopeAnchors.restored(pending)
+                } +
+                    // A set peer's restore declaration rides the anchor as a §7 restore reset does (the session-set contract
+                    // §11, revisions 152 to 154): the declared session's root and its init, and only the declaration's own
+                    // frame, posted once; nothing re-sends it.
+                    ratchet.ownPendingDeclarations().map {
+                        DmScopeAnchors.Pending(it.peerId, it.exportRoot, it.initEphPub, anchorFrameIds = setOfNotNull(it.frameId))
+                    }
+            // Revision 156: every armed anchor with nothing of ours pending is listed on its own from the restore itself, so a
+            // restorer that can't declare yet (the peer's post-quantum keys past their life) reads the peer's current ones
+            // there. The set's rows don't survive a backup, so set peers can't be told apart here; an armed row is the mark.
+            // A peer with a pending reset or declaration keeps its entry above, unchanged.
+            scopeAnchors.restored(pending, anchorOnlyPeers = anchorTargets(identity.nodeId()))
         } catch (e: CancellationException) {
             throw e
         } catch (
@@ -2222,11 +2383,11 @@ class MeshManager(
      * flooded reset per profile for the whole window. The heal basket ([resendRestoreResets]) sends one the floor held.
      *
      * The drain hands us every profile the scope still holds, oldest first, so the reset waits [PREKEY_RESET_SETTLE_MS] for
-     * the batch to land and is sealed once against the pin it settles on. The wait lives in memory; the heal basket is the
-     * backstop past a restart.
+     * the batch to land and is sealed once against the pin it settles on. The wait lives in memory; past a restart the next
+     * pin asks again, and the restore's own hold is rebuilt beside it ([rebuildRestoreHolds]).
      */
     private suspend fun resetOnRestoredPeersPrekey(peerId: String) {
-        val verdict = restoreReRootFor(peerId)
+        val verdict = restoreReRootFor(peerId, clock())
         if (verdict == RatchetSessions.RestoreReRoot.FLOORED || verdict == RatchetSessions.RestoreReRoot.CAPPED) {
             metrics.onDropped(DropReason.RESTORE_RESET_REFUSED)
         }
@@ -2243,15 +2404,24 @@ class MeshManager(
     /**
      * [RatchetSessions.restoreReRoot] for [peerId]'s armed anchor and its pinned prekey, or null when nothing is armed,
      * nothing is pinned, the peer is us or the restore has not finished.
+     *
+     * Judged at one reading, [now]: the anchor's window and the re-root's floor at once, as [restoreResendCause] judges
+     * its own. Read twice, a clock step between them could pair an armed window with an open floor: a forward step past
+     * the window clears the floor on the second reading, and a step back of more than a day reads neither armed nor
+     * floored. The seal still stamps its own time. Internal so a lab case can hand it a reading from before a step.
      */
-    private suspend fun restoreReRootFor(peerId: String): RatchetSessions.RestoreReRoot? {
-        if (peerId == identity.nodeId() || settings.restorePending.first() || !scopeAnchors.isArmed(peerId)) return null
+    @VisibleForTesting
+    internal suspend fun restoreReRootFor(
+        peerId: String,
+        now: Long,
+    ): RatchetSessions.RestoreReRoot? {
+        if (peerId == identity.nodeId() || settings.restorePending.first() || !scopeAnchors.isArmed(peerId, now)) return null
         if (restoreWaitsForPq(peerId)) return null
         val pinned = peers.find(peerId)?.prekeyId ?: return null
         return RatchetSessions.restoreReRoot(
             ratchet.sessionFor(peerId),
             pinned,
-            clock(),
+            now,
             restoreReRoots[peerId] ?: 0,
             readyKemId = readyKemId(peerId),
         )
@@ -2278,7 +2448,8 @@ class MeshManager(
 
     /** [resetOnRestoredPeersPrekey]'s reset, judged again against the pin that settled. */
     private suspend fun sendPrekeyReset(peerId: String) {
-        if (restoreReRootFor(peerId) != RatchetSessions.RestoreReRoot.SEND) return
+        // A fresh reading after the settle delay, never the one the pin's trigger took.
+        if (restoreReRootFor(peerId, clock()) != RatchetSessions.RestoreReRoot.SEND) return
         Log.i(TAG, "re-sending the restore reset to $peerId on its new prekey ${peers.find(peerId)?.prekeyId}")
         sendRestoreReRoot(peerId)?.let { Log.i(TAG, "no restore reset to $peerId on its new prekey: $it") }
         // A reset from no session fires no root change: its before and after views both export nothing.
@@ -2307,7 +2478,7 @@ class MeshManager(
         var sent = false
         for (reset in ratchet.ownPendingResets()) {
             val peer = reset.peerId
-            val cause = restoreResendCause(peer) ?: continue
+            val cause = restoreResendCause(peer, clock()) ?: continue
             Log.i(TAG, "re-sending the restore reset to $peer ($cause)")
             val declined =
                 if (cause == RatchetSessions.ResetCause.AFTER_WIPE) {
@@ -2325,19 +2496,29 @@ class MeshManager(
      * What [resendRestoreResets] owes [peer]'s armed anchor now: a re-rooted reset when [RatchetSessions.restoreReRoot]
      * allows one, the marker under the same init once the last copy is [DmScopeAnchors.RESEND_FLOOR_MS] old, or nothing —
      * nothing too while a re-root is owed but floored or capped, since the peer cannot open the init the marker carries.
+     *
+     * Judged at one reading, [now]: the anchor's window, the re-root's floor and the marker's due time all at once. Read
+     * twice, a pass under way when the clock steps past the window could find the anchor armed on the first reading and
+     * the copy due on the second, and re-send past the window's end (a lab clock jump showed it; a real clock steps too,
+     * when the person changes the time or a restore brings a phone whose clock is far off). Internal so a lab case can
+     * hand it a reading from before a step.
      */
-    private suspend fun restoreResendCause(peer: String): RatchetSessions.ResetCause? {
-        if (!scopeAnchors.isArmed(peer) || restoreWaitsForPq(peer)) return null
+    @VisibleForTesting
+    internal suspend fun restoreResendCause(
+        peer: String,
+        now: Long,
+    ): RatchetSessions.ResetCause? {
+        if (!scopeAnchors.isArmed(peer, now) || restoreWaitsForPq(peer)) return null
         val session = ratchet.sessionFor(peer)
         val readyKem = readyKemId(peer)
         val reRoot =
             peers.find(peer)?.prekeyId?.let {
-                RatchetSessions.restoreReRoot(session, it, clock(), restoreReRoots[peer] ?: 0, readyKemId = readyKem)
+                RatchetSessions.restoreReRoot(session, it, now, restoreReRoots[peer] ?: 0, readyKemId = readyKem)
             }
         return when {
             reRoot == RatchetSessions.RestoreReRoot.SEND -> RatchetSessions.ResetCause.AFTER_WIPE
             reRoot != null && reRoot != RatchetSessions.RestoreReRoot.NOT_OWED -> null
-            RatchetSessions.restoreResendDue(session, clock(), DmScopeAnchors.RESEND_FLOOR_MS) -> RatchetSessions.ResetCause.RESEND_OWN
+            RatchetSessions.restoreResendDue(session, now, DmScopeAnchors.RESEND_FLOOR_MS) -> RatchetSessions.ResetCause.RESEND_OWN
             else -> null
         }
     }
@@ -2384,6 +2565,8 @@ class MeshManager(
     override fun stop() {
         if (!started) return
         started = false
+        // The answered-init record's pending answers go into `identity.key` before the process may die (§3).
+        answeredInits?.flush()
         scopeSync?.stop()
         ticketRefresher?.stop()
         badgeRefresher?.stop()
@@ -2399,6 +2582,7 @@ class MeshManager(
         // The session's last metrics tick may be a minute away; bank what it credited before it dies.
         scope.launch { ledger.flush() }
         scope.launch { flushSeenStamps() }
+        scope.launch { runCatchingUnlessCancelled { held.persist() } }
         fieldLog?.let { log -> scope.launch { log.stop() } }
         session?.cancel()
         sessionScope = null
@@ -2407,6 +2591,109 @@ class MeshManager(
         relayedPresence.stop()
         talkRadioPaths.clear()
         callRadioPaths.clear()
+    }
+
+    /** A copy the router's dedup took for one already seen, queued for [InboundPipeline.checkSeenCopy]. */
+    private class SeenCopy(
+        val wire: WireEnvelope,
+        val env: RelayEnvelope,
+    )
+
+    /**
+     * This session's router, started, and beside it the queue for answering a sealed-again DM (the session-set contract
+     * §4, revision 66) off the router's dedup path: [SEEN_COPY_QUEUE] copies and one worker, which checks one copy at a
+     * time. A copy that finds the queue full is refused, not silently dropped ([queueSeenCopy] reports it): a channel that
+     * drops on overflow answers every offer as taken, and the copy would go untested with nothing to say so.
+     */
+    private fun startRouter(session: CoroutineScope) {
+        router = newRouter(session)
+        router.start()
+        val copies = Channel<SeenCopy>(SEEN_COPY_QUEUE)
+        seenCopies = copies
+        seenCopyDepth.set(0)
+        session
+            .launch {
+                seenCopiesOwnId = identity.nodeId()
+                loadSetPeers()
+                copies.consumeEach { c ->
+                    // A snapshot that failed to load is tried again at each copy; until it loads, copies queue by shape.
+                    if (ratchet.setPeersNow() == null) loadSetPeers()
+                    runRound({ Log.w(TAG, "sealed-again check failed: ${it.message}") }) { pipeline.checkSeenCopy(c.wire, c.env) }
+                    seenCopyDepth.decrementAndGet()
+                    metrics.onSeenCopyChecked()
+                }
+            }.invokeOnCompletion {
+                // Stopped: the queue goes with the worker, so a copy offered after reads as the start window does, never as a
+                // full queue's refusal.
+                if (seenCopies === copies) seenCopies = null
+            }
+    }
+
+    /** Loads the set's peers for [queueSeenCopy]'s filter; a failure is logged, and the worker tries again at its next copy. */
+    private suspend fun loadSetPeers() {
+        runCatchingUnlessCancelled { ratchet.loadSetPeersNow() }
+            .onFailure { Log.w(TAG, "set peers for the seen-copy queue failed to load: ${it.javaClass.simpleName}") }
+    }
+
+    // How many copies the seen-copy queue holds now: added at a queued copy, taken at a checked one. What the spool reads for
+    // the queue's room ([seenCopyRoom]).
+    private val seenCopyDepth =
+        java.util.concurrent.atomic
+            .AtomicInteger()
+
+    /**
+     * How many more copies the seen-copy queue takes before it is half full (none once it is). A copy the spool held back
+     * untested waits for room, and a round releases at most this many (the session-set contract §4): back-pressure from
+     * the queue's own drain.
+     */
+    private fun seenCopyRoom(): Int = (SEEN_COPY_QUEUE / 2 - seenCopyDepth.get()).coerceAtLeast(0)
+
+    /** This session's queue of seen copies to check, or null while the mesh is stopped. */
+    @Volatile
+    private var seenCopies: Channel<SeenCopy>? = null
+
+    // This phone's id, cached by the seen-copy worker at its start so [queueSeenCopy] can filter without waiting.
+    @Volatile
+    private var seenCopiesOwnId: String? = null
+
+    /**
+     * The router's dedup hook: a copy that could be a set peer's DM sealed again (a DM-form chat a peer sent us) is queued,
+     * never checked on the router's own path. The queue holds [SEEN_COPY_QUEUE] copies and one worker drains it, one check
+     * at a time (a signature, then the ratchet's peek and commit). A copy that finds it full is not queued: counted, and
+     * false, so the router tells a source that can bring the copy again (the spool holds it back and pulls it once more;
+     * the session-set contract §4, "every route reaches the test"). True for every copy that was queued or is not one to
+     * queue.
+     *
+     * A slot is only for a set sender's copy ([RatchetSessions.setPeersNow], read without waiting): anyone else's is not one
+     * to queue, counted as such, so a stranger's duplicates can't fill the queue ahead of a set peer's re-seal. The sender is
+     * the copy's claim, checked here before any signature: a forger naming a set peer still takes a slot, and the worker's
+     * signature check refuses it. Until the worker has started, and once it has stopped, a spool copy is reported as not
+     * handed on (the spool holds it back, as for a full queue) and any other is not queued. A running worker whose
+     * snapshot hasn't loaded queues by shape.
+     */
+    @Suppress("UnusedParameter", "UNUSED_PARAMETER") // the router's hook hands every fact of the copy; the check needs two
+    private fun queueSeenCopy(
+        wire: WireEnvelope,
+        env: RelayEnvelope,
+        fromNodeId: String,
+        kind: TransportKind,
+    ): Boolean {
+        // The shape only, nothing that waits: a DM-form chat to us from a set sender, against the id the worker cached at its
+        // start. DMs between two others never take a slot. The rest is the worker's.
+        val spool = ScopeSync.isSpoolSource(fromNodeId)
+        val me = seenCopiesOwnId ?: return !spool
+        if (env.type != FrameType.CHAT || env.group != null || env.recipientId != me) return true
+        // A snapshot not loaded yet (or failed) queues by shape: over-inclusive, and the worker's own reads decide.
+        val setPeers = ratchet.setPeersNow()
+        if (setPeers != null && env.senderId !in setPeers) {
+            metrics.onSeenCopyNotSet()
+            return true
+        }
+        val copies = seenCopies ?: return !spool
+        val queued = copies.trySend(SeenCopy(wire, env)).isSuccess
+        if (queued) seenCopyDepth.incrementAndGet()
+        metrics.onSeenCopyQueued(queued)
+        return queued
     }
 
     /** The one place the router is built, so both constructions report their relays to the ledger alike. */
@@ -2422,6 +2709,7 @@ class MeshManager(
             walkieBudget = IngressBudget.groupWalkie(clock),
             onRelayed = { env, to -> ledger.onHandedOff(env, to.filterTo(HashSet(), ::radioLinked)) },
             verifyReopened = pipeline::signedBySender,
+            onDuplicate = ::queueSeenCopy,
             verifyOneHop = pipeline::verifiesOneHop,
             onRadioAfterCast = ::radioAfterCast,
             onDeliver = pipeline::onDeliver,
@@ -2559,6 +2847,8 @@ class MeshManager(
      * opened while the group was a request stayed an unconfirmed initiator until a later trigger.
      */
     private fun watchContactAcceptance(session: CoroutineScope) {
+        // The rosters' half, for the held bounds: a roster change moves the keep set with no pass here.
+        watchGroupRosters(session)
         session.launch {
             val me = identity.nodeId()
             var last: AcceptanceInputs? = null
@@ -2597,6 +2887,13 @@ class MeshManager(
                     val before = last
                     last = now
                     runRound({ Log.w(TAG, "contact acceptance pass failed: ${it.message}") }) { onAcceptanceMoved(before, now) }
+                    // The subscription plan's standing reads these same inputs (the session-set contract §11, revision 134):
+                    // a peer or group accepted, `blockedNodeIds`, a group left or our first write in one moves who is
+                    // subscribed for,
+                    // so the table re-derives now rather than on the 60 s round. The first snapshot wakes it too: a change
+                    // committed between the sync's first reconcile and this watcher's first read is in it, and costs at most
+                    // one coalesced derivation (before the sync starts, the call does nothing).
+                    scopeSync?.onScopeTableChanged()
                     metrics.onAcceptancePass()
                 }
         }
@@ -2619,6 +2916,7 @@ class MeshManager(
             for (peer in settled - now.blocked) {
                 introSync.onAccepted(peer, mayRegister = true)
                 ratchet.exportPolicyChanged(peer)
+                pipeline.onPeerAccepted(peer)
             }
             // An accept made while the mesh was stopped, of someone whose init carried no request (an older build's, a
             // commons member's): no debt survived the stop, so answer on the session we hold if nothing of ours went out
@@ -2628,6 +2926,14 @@ class MeshManager(
                 if (!session.weAreInitiator && session.sendChainKey == null) introSync.onAccepted(peer, mayRegister = false)
             }
             answerHeldCoMembersAtStart(now.acceptedGroups, me, skip = added + settled)
+            // An accept or a `SettingsStore.unblock` made while the mesh was stopped has no diff to show it (revision
+            // 173): what waits toward
+            // a peer in the keep set goes now, read from state. The flushes are idempotent, so a peer kept all along costs
+            // a read of what it holds.
+            runRound({ Log.w(TAG, "start flush of what waited on consent failed: ${it.message}") }) {
+                sendWhatWaitedOnConsent(waitingInKeepSet())
+            }
+            releaseHeldRestoreResetsAtStart()
             return
         }
         val newlyAdded = added - before.added(me) - now.blocked
@@ -2649,17 +2955,186 @@ class MeshManager(
             // and no session there is no init of theirs to answer, an import or a scan registers its own marked intro, and a
             // commons sighting accepts thirty members at once, whose urgent intros would evict the user's own adds.
             introSync.onAccepted(peer, mayRegister = peer in requesters)
+            // An accept is an input (the session-set contract §6, revision 143): a declaration owed toward the peer goes now.
+            pipeline.onPeerAccepted(peer)
         }
-        for (peer in newlyAdded + removed) ratchet.exportPolicyChanged(peer)
+        // `blockedNodeIds` moves a set peer's export (the session-set contract §11, revision 113) as an accept does. A
+        // group's
+        // acceptance moving shows at the scope plane's next poll.
+        for (peer in newlyAdded + removed + newlyBlocked + (before.blocked - now.blocked)) ratchet.exportPolicyChanged(peer)
+        outsideKeepSetNow(removed + newlyBlocked, groupsGone = !now.acceptedGroups.containsAll(before.acceptedGroups))
         flushHeldSeedsTo(added - before.added(me))
         // The user's Accept of the group in this pass acks and flushes every member, as ADR 2026-12.ajfq's revisions 6 and 7
         // did; any other way in only the members we were quiet toward ([ackSeedsOnGroupAccept]).
         ackSeedsOnGroupsAccepted(newlyAcceptedGroups, me, explicit = explicit, neverSealed = neverSealed)
+        val coMembersAndUnblocked = membersOf(newlyAcceptedGroups, me) + (before.blocked - now.blocked)
+        acceptKeptOtherwise(coMembersAndUnblocked, newlyAdded + now.blocked)
+        // After every owed declaration this pass minted: what waited on each new member's consent goes now (revision 173).
+        val entered = enteredKeepSet(newlyAdded + coMembersAndUnblocked - now.blocked, before, me)
+        sendWhatWaitedOnConsent(entered)
+        sendWhatWaitedOnTheBlock(before.blocked - now.blocked, entered)
     }
 
     /**
-     * The members of [groupIds] (us aside, departed members included) whose row we hold as a responder and have never
-     * sealed on ([RatchetSessions.neverSealed]): the members we were quiet toward while those groups were requests, so the
+     * The session-set contract §6: an accept is a trigger for a held restore reset, and the retry pass only its backstop.
+     * An accept committed before the first acceptance snapshot (while the mesh was stopped, or ahead of the first pass)
+     * shows no diff, so at that snapshot each held reset whose peer is in the keep set now is released, through the same
+     * gates ([releaseRestoreReset]). No clock.
+     */
+    private suspend fun releaseHeldRestoreResetsAtStart() {
+        val keepSet = pqKeepSet()
+        for (peer in restoreResetsAwaitingPq.toList().filter { keepSet.keeps(it) }) {
+            runRound({ Log.w(TAG, "start release of the restore reset to $peer failed: ${it.message}") }) { releaseRestoreReset(peer) }
+        }
+    }
+
+    /**
+     * A blocked peer receives nothing held
+     * ([unblocked], [InboundPipeline.runOwedReseal], [IntroSync.onAccepted], the session-set contract §8).
+     * A peer that [entered] the keep set took the first with [sendWhatWaitedOnConsent].
+     */
+    private suspend fun sendWhatWaitedOnTheBlock(
+        unblocked: Set<String>,
+        entered: Set<String>,
+    ) {
+        for (peer in unblocked) {
+            if (peer !in entered) runRound({ Log.w(TAG, "owed re-seal to $peer failed: ${it.message}") }) { pipeline.runOwedReseal(peer) }
+            runRound({ Log.w(TAG, "init answer to $peer failed: ${it.message}") }) { introSync.onAccepted(peer, mayRegister = false) }
+        }
+    }
+
+    /**
+     * Of [candidates] (the session-set contract §8, revision 146's diff), those this pass brought into the keep set
+     * ([KeepSetEntry.entered]): kept now ([pqKeepSet]) and not under [before]'s inputs. The previous pass's co-members and
+     * the written-to set are read only when a candidate kept now wasn't in [before]'s `blocked`.
+     */
+    private suspend fun enteredKeepSet(
+        candidates: Set<String>,
+        before: AcceptanceInputs,
+        me: String,
+    ): Set<String> {
+        if (candidates.isEmpty()) return emptySet()
+        val keepSet = pqKeepSet()
+        val keptNow = candidates.filterTo(HashSet()) { keepSet.keeps(it) }
+        val reads = keptNow.any { it !in before.blocked }
+        return KeepSetEntry.entered(
+            candidates = candidates,
+            keptNow = keptNow,
+            blockedBefore = before.blocked,
+            addedBefore = before.added(me),
+            writtenTo = if (reads) messages.conversationsIAuthoredIn(me).toSet() else emptySet(),
+            coMembersBefore = if (reads) membersOf(before.acceptedGroups, me) else emptySet(),
+        )
+    }
+
+    /**
+     * The heal's flush of what is held (the session-set contract §8, revision 177): toward a kept peer everything, the ✓✓
+     * held for consent included; toward a peer the set doesn't govern its held answers and reactions, as before the set;
+     * toward a set peer outside the keep set only its held answers and reactions, and only when a read that seals nothing
+     * ([RatchetSessions.answerSessionOf]) finds a live session to take them, so the heal attempts no seal that could be
+     * declined ([healFlushes]). Its first-delivery ✓✓ waits for its entry or the start pass. An open from
+     * that author still releases its answers per open ([RatchetSessions.rootChanges]).
+     * A blocked peer receives nothing held.
+     */
+    @VisibleForTesting
+    internal suspend fun flushHeldOnHeal() {
+        val keepSet = pqKeepSet()
+        val blocked = settings.blockedNodeIds.first()
+        for (peer in (heldReactions.peers() + held.authors(firstDelivery = false) + withheldKept()).distinct() - blocked) {
+            // Each peer guarded alone: one whose read or flush throws doesn't end the walk for the rest.
+            runCatchingUnlessCancelled { if (healFlushes(peer, keepSet)) flushHeldReactions(peer) }
+                .onFailure { Log.w(TAG, "held answers to $peer failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /**
+     * Whether the heal flushes what is held for [peer] (revision 177): a kept peer always; a peer the set doesn't govern
+     * always, as before the set (a classical pair's receipts don't change, and the heal is its held answers' backstop when
+     * an open's flush failed); a set peer outside the keep set only when a read that seals nothing finds a live session. A
+     * set read that fails counts as the set's, so it waits for a live session.
+     */
+    private suspend fun healFlushes(
+        peer: String,
+        keepSet: PqKeepSet,
+    ): Boolean {
+        if (keepSet.keeps(peer)) return true
+        val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(peer) }.getOrDefault(true)
+        return !inSet || ratchet.answerSessionOf(peer) != null
+    }
+
+    /** The authors a first delivery's ✓✓ is held for that the keep set keeps: the only ones a heal walks (the security review). */
+    private suspend fun withheldKept(): List<String> {
+        val authors = held.authors(firstDelivery = true)
+        if (authors.isEmpty()) return authors
+        val keepSet = pqKeepSet()
+        return authors.filter { keepSet.keeps(it) }
+    }
+
+    /**
+     * The peers in the keep set something waits toward, read from state rather than from a change (the session-set contract
+     * §8, revision 173): a DM parked pendingKey, a ✓✓ or reaction held. The first acceptance pass after a start reads it, so
+     * an accept or a `SettingsStore.unblock` made while the mesh was stopped sends what it would have. An owed re-seal
+     * is not read here:
+     * the start's own step ([InboundPipeline.stepSetTimers], `Restarted`) runs every owed one.
+     */
+    private suspend fun waitingInKeepSet(): Set<String> {
+        val waiting = (messages.pendingRecipients() + held.authors() + heldReactions.peers()).toSet()
+        if (waiting.isEmpty()) return emptySet()
+        val keepSet = pqKeepSet()
+        return waiting.filterTo(HashSet()) { keepSet.keeps(it) }
+    }
+
+    /**
+     * What waited on the consent of each peer in [entered] goes now, as that peer's next `pqkeys` or profile would send it
+     * (the session-set contract §8, revision 173; iOS's `setTrigger`): the DMs parked
+     * pendingKey ([flushPendingFor]), the held ✓✓ and reactions ([flushHeldReactions], ticks first), and a re-seal still
+     * owed ([InboundPipeline.runOwedReseal]), in that order and after the pass minted any owed declaration. Each path takes
+     * what it holds once (the pending rows under [pendingFlush], the held sets detached, the run under its in-flight mark),
+     * so an item goes at most once, through its own quota and floors. Each step is guarded alone.
+     */
+    private suspend fun sendWhatWaitedOnConsent(entered: Set<String>) {
+        for (peer in entered) {
+            Log.i(TAG, "session set: $peer entered the keep set: sending what waited on its consent (contract §8, revision 173)")
+            runRound({ Log.w(TAG, "pending DMs to $peer failed: ${it.message}") }) { flushPendingFor(peer) }
+            runRound({ Log.w(TAG, "held answers to $peer failed: ${it.message}") }) { flushHeldReactions(peer) }
+            runRound({ Log.w(TAG, "owed re-seal to $peer failed: ${it.message}") }) { pipeline.runOwedReseal(peer) }
+        }
+    }
+
+    /**
+     * Every other way an acceptance pass made a peer kept is an accept too (the session-set contract §6, revision 143): a
+     * newly accepted group's co-members (revision 140 counts its roster as acceptance) and a peer that left `blocked`,
+     * [kept]. A declaration owed toward one goes now. [handled] — the newly added, whose own loop accepted them, and
+     * `newlyBlocked` — are left out.
+     */
+    private suspend fun acceptKeptOtherwise(
+        kept: Set<String>,
+        handled: Set<String>,
+    ) {
+        for (peer in kept - handled) pipeline.onPeerAccepted(peer)
+    }
+
+    /**
+     * The members of [groupIds], us aside, each group read apart: a failed read leaves it out. [GroupEntity.members] is the
+     * effective roster, so a member who left is not among them.
+     */
+    private suspend fun membersOf(
+        groupIds: Set<String>,
+        me: String,
+    ): Set<String> {
+        val members = HashSet<String>()
+        for (groupId in groupIds) {
+            runRound({ Log.w(TAG, "member read of ${groupId.take(GROUP_LOG_CHARS)} failed: ${it.message}") }) {
+                groups.find(groupId)?.takeIf { !it.left }?.let { members += GroupMembersStore.decode(it.members) }
+            }
+        }
+        return members - me
+    }
+
+    /**
+     * The members of [groupIds] (us aside; [GroupEntity.members] is the effective roster, so a member who left is not among
+     * them) whose row we hold as a responder and have never sealed on ([RatchetSessions.neverSealed]): the members we were
+     * quiet toward while those groups were requests, so the
      * ones whose seed acks were surely held. [onAcceptanceMoved] reads it once, before its own answers seal, and hands it to
      * [ackSeedsOnGroupAccept] (#387's follow-up). A read that fails leaves its group or member out rather than throw: it
      * runs ahead of the pass's DM half, which a throw here would cost, and a member left out is acked at the sender's next
@@ -2729,7 +3204,7 @@ class MeshManager(
      * write, or a DM accept of someone who posted there (#387). While the group was a request we were quiet toward its
      * members, so their seeds were adopted and their acks held ([InboundPipeline.ackGroupSeed]); left to the members'
      * re-sends, the ack would wait behind each sender's back-off, up to 8 h. Through the same builder and gate as every
-     * ack, which the accept now opens (a member blocked or not: the gate has no block clause). The user's Accept
+     * ack, which the accept now opens (the gate does not read `blockedNodeIds`). The user's Accept
      * ([explicit]) acks every member, and any other accept only the members we were quiet toward ([ackSeedsOnGroupAccept]),
      * [neverSealed] as [neverSealedMembersOf] read it before the pass sealed anything. Either way a member whose latest
      * adoption's ack the pipeline sealed at the epoch the pass would ack is left out ([SeedAckLedger], which the pass waits
@@ -2813,6 +3288,8 @@ class MeshManager(
      * their init waited for, so only their request clears and whatever the intro driver still owes them is settled.
      */
     private suspend fun onAuthoredDm(recipientId: String) {
+        // The authored set is no input of [watchContactAcceptance]'s, and the subscription plan's units tier reads it.
+        scopeSync?.onDmAuthored(recipientId)
         if (recipientId !in
             settings.contactRequests.standing
                 .first()
@@ -2837,7 +3314,15 @@ class MeshManager(
 
     override suspend fun cancelIntro(peerId: String) = introSync.cancel(peerId)
 
-    override suspend fun dropScopeAnchor(peerId: String) = anchorPass.withLock { scopeAnchors.remove(peerId) }
+    override suspend fun dropScopeAnchor(peerId: String) {
+        anchorPass.withLock { scopeAnchors.remove(peerId) }
+        // The contact's removal takes its answered inits from the session set's record too (§3).
+        answeredInits?.forget(peerId)
+    }
+
+    override fun forgetDeclinedRequest(peerId: String) {
+        answeredInits?.forget(peerId)
+    }
 
     override fun introState(peerId: String): Flow<IntroState?> = introSync.state(peerId)
 
@@ -2862,10 +3347,11 @@ class MeshManager(
                 hasPeerInitAnchor = session?.peerInitEphPub != null,
                 prevRootOwnInitAt = session?.prevRootOwnInitAt,
                 localEpochs = ratchet.debugLocalEpochs(peer.nodeId),
+                sessionSet = ratchet.debugSet(peer.nodeId),
             )
         }
 
-    override suspend fun forceRatchetReset(peerId: String): String? = pipeline.sendSessionReset(peerId, identity.nodeId(), clock())
+    override suspend fun forceRatchetReset(peerId: String): String? = pipeline.sendOnDemandReset(peerId, identity.nodeId(), clock())
 
     /**
      * The maintenance basket launched by [heal], or null before the first; a heal that finds it still running pokes
@@ -2907,7 +3393,8 @@ class MeshManager(
             sessionScope?.launch {
                 sweepExpired()
                 keyExchange.retryMissing()
-                (heldReactions.peers() + heldTicks.keys).distinct().forEach { flushHeldReactions(it) }
+                // Guarded: a throw here mustn't skip the rest of the basket.
+                runRound({ Log.w(TAG, "held flush at the heal failed: ${it.message}") }) { flushHeldOnHeal() }
                 ackSync.retryPending() // re-send broadcast/group ticks we still owe absent authors (+ age out old ones)
                 dmAcks.flushDue() // tick the LoRa-held DM receipts whose hold has run out (ADR 054)
                 readSync.flushDue() // reads past their deadline, and batches a decline left (ADR 2026-11.z6jw)
@@ -3037,7 +3524,7 @@ class MeshManager(
 
     /**
      * The post-quantum keep set over one read of acceptance and the block list ([PqKeepSet]): the predicate the `pqkeys`
-     * store's bounds, the want set, the key answers and (stage 3) the at-once re-root gate share.
+     * store's bounds, the want set, and the key answers share.
      */
     internal suspend fun pqKeepSet(): PqKeepSet = PqKeepSet.of(settings.blockedNodeIds.first(), acceptance()) { groups.active() }
 
@@ -3048,96 +3535,43 @@ class MeshManager(
      */
     internal suspend fun pqWants(): List<PqWant> {
         if (!pqOn()) return emptyList()
-        val keepSet = pqKeepSet()
-        val wants = PqReadiness.wants(on = true, rows = pqKeys.wantRows(), me = identity.nodeId(), now = clock(), keeps = keepSet::keeps)
-        val all = wants + downgradeWants(wants.mapTo(HashSet()) { it.n }, keepSet)
-        all.forEach { pipeline.reopenPqKeysFor(it.n) }
-        return all
+        val wants =
+            PqReadiness.wants(
+                on = true,
+                rows = pqKeys.wantRows(),
+                me = identity.nodeId(),
+                now = clock(),
+                keeps = pqKeepSet()::keeps,
+            )
+        wants.forEach { pipeline.reopenPqKeysFor(it.n) }
+        return wants
     }
-
-    /**
-     * The one-off wants (the pqxdh contract §5, revisions 8, 37 and 42): a locked peer whose classical init we refused while
-     * not ready toward it, asked for once its `pqkeys` while it is in the keep set (the entry stays outside it, and asking
-     * resumes on its return): past the frame held when one is (aged out), else at the pin's
-     * `versionFloor`, the frame a pool eviction took; the threshold-one reset can follow once it is pinned. Bounded
-     * ([MAX_DOWNGRADE_WANTS], [PqOneOffWants]: strangers out first) and in memory. A want lives while a downgrade reset is
-     * owed to its peer (revision 42, in place of an expiry): each not-ready retry raises it again, and it ends when the debt
-     * settles or expires (the pipeline's `onDowngradeWantEnded`, and here for an entry past its day or a hook that lost a
-     * race with the raise), at the pin ([afterPqPin]), or at readiness. [already] are the peers the ordinary want set asks for.
-     */
-    private suspend fun downgradeWants(
-        already: Set<String>,
-        keepSet: PqKeepSet,
-    ): List<PqWant> {
-        val peersWanted = downgradeWantSet.peers()
-        return peersWanted.mapNotNull { peerId ->
-            if (peerId in already) return@mapNotNull null
-            // Raised only for a locked peer, which is in the keep set (revision 10); one blocked or dropped since is not asked.
-            if (!keepSet.keeps(peerId)) return@mapNotNull null
-            // Ready again, or nothing owed any more (settled or past its day): the want ends with its debt (revision 42).
-            if (pqReady(peerId) || !pipeline.owesDowngradeReset(peerId)) {
-                downgradeWantSet.remove(peerId)
-                return@mapNotNull null
-            }
-            // A frame held (aged out) wants a newer one; none held (the pool evicted it) wants the floor's own frame again,
-            // which step 4 re-pins (`PeerPqRepository.staleFor`).
-            val held = pqKeys.keys(peerId)?.version
-            PqWant(peerId, held?.plus(1) ?: pqKeys.pin(peerId)?.versionFloor ?: 0L)
-        }
-    }
-
-    /** [downgradeWants]' peers, insertion order; see there. */
-    private val downgradeWantSet = PqOneOffWants(MAX_DOWNGRADE_WANTS)
-
-    /** [InboundPipeline]'s refusal hook: a locked peer we are not ready toward refused a classical init of ours to read. */
-    private fun noteDowngradeWant(peerId: String) {
-        sessionScope?.launch {
-            runRound({ Log.w(TAG, "post-quantum ask failed: ${it.message}") }) { raiseDowngradeWant(peerId) }
-        }
-    }
-
-    /** [noteDowngradeWant]'s body, off the session scope: raises [peerId]'s one-off want and asks at once when it is new. */
-    @VisibleForTesting
-    internal suspend fun raiseDowngradeWant(peerId: String) {
-        // Strangers are evicted first (the stage 3 security review): the keep set is read once, here.
-        if (downgradeWantSet.add(peerId, kept = pqKeepSet().keeps(peerId))) keyExchange.onPqTick()
-    }
-
-    /** The peers [downgradeWants] holds a one-off want for now, oldest first: a test's view of [downgradeWantSet]. */
-    @VisibleForTesting
-    internal fun downgradeWantPeers(): List<String> = downgradeWantSet.peers()
 
     /**
      * A peer's `pqkeys` frame just pinned or moved ([InboundPipeline]'s `onPqKeysPinned`): everything that waited on our
-     * readiness toward it goes now. The one-off want ends; DMs parked pendingKey under the lock flush ([flushPendingFor]); a
-     * downgrade reset owed to it since we refused one of its frames while not ready goes, whichever id is smaller and
-     * whether or not another copy of that frame ever comes ([InboundPipeline.retryOwedDowngrades], the stage 3 crypto
-     * review), through the same gates (the lock, the 6 h floor, the group-only budget, qerd) — before the restore's reset
-     * held for it, whose marker would floor it; dgj2's prekey trigger is asked again ([resetOnRestoredPeersPrekey],
-     * contract §8); and the smaller id's at-once re-root is tried ([reRootAtOnce]), which sends `CTL_PQ_ROOT` and so
-     * re-seals nothing — the owed reset, which does, goes first.
+     * readiness toward it goes now. DMs parked pendingKey flush ([flushPendingFor]); then the restore's reset held for it
+     * (the set's owed declaration, a lock's refusal's since the session-set contract's revision 57, is minted by the
+     * pipeline's own pin step, `InboundPipeline`'s `declarationDue` check); dgj2's prekey trigger is asked again
+     * ([resetOnRestoredPeersPrekey], contract §8). Last, the user's on-demand reset held for this readiness
+     * goes as a fresh tap ([InboundPipeline.releaseHeldOnDemandReset], the session-set contract §6, revision 38): at the
+     * pin rather than at the next pass, so the reset the user asked for doesn't wait up to a minute past the moment it can go.
      */
     private suspend fun afterPqPin(peerId: String) {
-        downgradeWantSet.remove(peerId)
         if (!pqReady(peerId)) return
         flushPendingFor(peerId)
-        // The owed downgrade reset first: a restore's marker over a confirmed classical session stamps our 6 h floor, which
-        // would defer it by six hours. The v4 reset does the restore's job (the peer's re-seal and seed flush), and the
-        // restore's own reset then declines ("a reset already went since the restore").
-        pipeline.retryOwedDowngrades(peerId, force = true)
         if (takeRestoreResetOwed(peerId)) sendTakenRestoreReset(peerId, "after its post-quantum keys")
         resetOnRestoredPeersPrekey(peerId)
-        reRootAtOnce(peerId, pqKeepSet())
+        // Last: the user's held on-demand reset goes as a fresh tap (the session-set contract §6, revision 38), after every
+        // reset above, whose declaration, if one went, covers it and drops it.
+        pipeline.releaseHeldOnDemandReset(peerId)
     }
 
     /**
      * Wiped peers whose restore reset waits for our readiness toward them (contract §8, revision 1): their pinned profile
-     * carries `CAP_PQ`, so a classical reset could meet their lock. [afterPqPin] sends it. In memory, and durable where it
-     * matters: a contact among them has its anchor armed (dgj2's persisted restore marker), and after a restart its pin
+     * carries `CAP_PQ`, so a classical reset could meet their lock. [afterPqPin] sends it. In memory; a restart rebuilds it
+     * from the restore's persisted marks ([rebuildRestoreHolds], the session-set contract §6), so the hold after a restart
+     * is the hold before it. A contact among them also has its anchor armed (dgj2's persisted restore marker), and its pin
      * reaches [resetOnRestoredPeersPrekey], which finds no session — owed — and sends the reset, v4 now that we are ready.
-     * A restart loses only the non-contacts (a group co-member with no DM): their next frames fail to open here with no
-     * session, and the heuristic's reset (v4 toward a ready peer) re-roots them, as it did for every wiped peer before
-     * dgj2's anchors.
      */
     internal val restoreResetsAwaitingPq: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -3162,35 +3596,19 @@ class MeshManager(
 
     /**
      * A DM accept or verify ([onAcceptanceMoved]'s newly added peers) or an unblock ([blockListWatch]) of [peerId] (the
-     * pqxdh contract §8, revision 42): the owed downgrade retry toward it runs forced, past its back-off, whether or not a
-     * restore hold exists, so a roster-only debt deferred on the shared group-only budget goes once the user accepts its
-     * sender (who is then a direct contact, never budgeted). Then the held restore reset is released, after the retry as
-     * revision 34 orders it, without running the retry a second time ([releaseRestoreReset]'s `owedRetried`).
+     * pqxdh contract §8, revision 42): the held restore reset is released. A lock's refusal owes nothing here since the
+     * session-set contract's revision 57: it is the core's, and the accept's own pass mints what the core owes.
      */
     internal suspend fun afterKeptByUser(peerId: String) {
-        pipeline.retryOwedDowngrades(peerId, force = true)
-        releaseRestoreReset(peerId, owedRetried = true)
+        releaseRestoreReset(peerId)
     }
 
     /**
      * Sends [peerId]'s held restore reset if it is owed and may go now ([takeRestoreResetOwed]) and we are ready toward it:
      * the release on an accept or an unblock, which the pin found not kept. True when it went to the reset.
-     *
-     * A downgrade reset owed to the peer goes first, forced, as at the pin ([afterPqPin], contract revision 23): an accept
-     * pass that lands after the pin would otherwise send the restore's marker ahead of the pin's owed retry, and the marker
-     * over a confirmed classical session stamps our 6 h floor, deferring the owed v4 reset by six hours (the lab writer's
-     * and the mesh-lab review's finding). The retry runs its own gates — the lock read again, the 6 h floor, the group-only
-     * budget for a peer kept only through a group, qerd — and only when the hold is about to be released, so at most once
-     * per hold; a frame another run holds right now (the pin's own retry, the 60 s tick) is left to that run. The v4 reset
-     * does the restore's job, and the restore's reset then declines ("a reset already went since the restore").
-     * [owedRetried]: the caller ([afterKeptByUser]) has just run that forced retry, so it doesn't run twice.
      */
-    internal suspend fun releaseRestoreReset(
-        peerId: String,
-        owedRetried: Boolean = false,
-    ): Boolean {
+    internal suspend fun releaseRestoreReset(peerId: String): Boolean {
         if (!restoreResetMayGo(peerId) || !pqReady(peerId)) return false
-        if (!owedRetried) pipeline.retryOwedDowngrades(peerId, force = true)
         if (!takeRestoreResetOwed(peerId)) return false
         sendTakenRestoreReset(peerId, "on its release")
         return true
@@ -3200,10 +3618,27 @@ class MeshManager(
      * A held restore reset whose release was declined for a reason that will clear (the pqxdh contract §8, revision 38):
      * how often, and from when the periodic pass ([retryDeclinedRestoreResets]) may retry it.
      */
-    private class RestoreRetry(
+    internal class RestoreRetry(
         val declines: Int,
         val notBefore: Long,
-    )
+    ) {
+        companion object {
+            /** The first retry after a decline: qerd's minute guard (the receiver's floor). */
+            const val FIRST_RETRY_MS = 60_000L
+
+            /** The backoff's ceiling: the 6 h undecryptable floor. */
+            const val MAX_RETRY_MS = 6 * 60 * 60_000L
+
+            // 60 s << 9 = 8.5 h > 6 h: a step past it would only overflow the shift.
+            private const val MAX_STEP = 9
+
+            /** When a reset declined for the [declines]th time (1 the first) may run again after [now]: 60 s doubling to 6 h. */
+            fun declineRetryAt(
+                now: Long,
+                declines: Int,
+            ): Long = now + (FIRST_RETRY_MS shl (declines - 1).coerceIn(0, MAX_STEP)).coerceAtMost(MAX_RETRY_MS)
+        }
+    }
 
     /**
      * The declined holds of [restoreResetsAwaitingPq] ([RestoreRetry]), the only ones the periodic pass retries: it is not a
@@ -3216,23 +3651,18 @@ class MeshManager(
     internal fun restoreResetRetryAt(peerId: String): Long? = restoreResetRetries[peerId]?.notBefore
 
     /**
-     * Ends [peerId]'s held restore reset and its declined-retry state (the pqxdh contract §8, revision 42): our reset's ask
-     * was just sealed again under a post-quantum root we adopted ([InboundPipeline]'s re-ask), so the peer runs the same
-     * reset arm the held reset would start — its re-seal and its seed flush — and the held reset would only floor ours.
-     * Called only for an ask that sealed and went; one that failed to seal keeps the hold.
+     * Whether this phone lost its state toward [peerId] outside the session set (contract §10, revision 4): a restore whose
+     * reset is held ([restoreResetsAwaitingPq], in memory), or whose anchor is still armed (dgj2, persisted, so a restart
+     * keeps it). The set's entry reads it; a peer answered since has its anchor disarmed by the reconcile.
      */
-    internal fun endRestoreHold(peerId: String) {
-        val held = restoreResetsAwaitingPq.remove(peerId)
-        restoreResetRetries.remove(peerId)
-        if (held) Log.i(TAG, "restore reset to $peerId ends: our reset's ask went again under its post-quantum root")
-    }
+    internal suspend fun restoreStateLost(peerId: String): Boolean = peerId in restoreResetsAwaitingPq || scopeAnchors.armedUnlocked(peerId)
 
     /**
      * Sends the restore reset whose hold a trigger just took ([takeRestoreResetOwed]): the pin ([afterPqPin]) or a release
      * ([releaseRestoreReset]). The pqxdh contract §8, revision 38: a decline for a reason that will clear — our own reset
      * still inside its floor, no usable prekey, a failed send — keeps the hold, retried on the next trigger at once and on
      * each periodic pass from its retry-not-before, backing off from 60 s and doubling to 6 h
-     * ([PqOwedResets.declineRetryAt], the owed downgrade reset's own schedule). A decline because a reset already went since
+     * ([RestoreRetry.declineRetryAt]). A decline because a reset already went since
      * the restore ends the hold: that reset did the restore's job, and after revision 34's order it is the usual outcome.
      * Any other decline ends it too, as before (nothing a retry is owed for). Before this, the take dropped the reset for
      * good on any decline. [why] names the trigger in the log.
@@ -3259,7 +3689,11 @@ class MeshManager(
 
                 is InboundPipeline.ResetSend.Declined -> {
                     Log.i(TAG, "no session reset to $peerId $why: ${sent.reason}")
-                    sent.kind == InboundPipeline.ResetSend.Kind.FLOORED || sent.kind == InboundPipeline.ResetSend.Kind.NO_PREKEY
+                    // A lock's declaration the group-only budget holds back waits on the same back-off as a missing prekey
+                    // (the session-set contract's revisions 189 and 190).
+                    sent.kind == InboundPipeline.ResetSend.Kind.FLOORED ||
+                        sent.kind == InboundPipeline.ResetSend.Kind.NO_PREKEY ||
+                        sent.kind == InboundPipeline.ResetSend.Kind.BUDGET_SPENT
                 }
             }
         if (!holds) {
@@ -3267,15 +3701,15 @@ class MeshManager(
             return
         }
         val declines = (restoreResetRetries[peerId]?.declines ?: 0) + 1
-        restoreResetRetries[peerId] = RestoreRetry(declines, PqOwedResets.declineRetryAt(now, declines))
+        restoreResetRetries[peerId] = RestoreRetry(declines, RestoreRetry.declineRetryAt(now, declines))
         restoreResetsAwaitingPq += peerId
         Log.i(TAG, "session reset to $peerId held again (decline $declines)")
     }
 
     /**
-     * The periodic pass over declined restore holds (the pqxdh contract §8, revision 38), from [pqReRootTick] after the
-     * owed downgrade retries: each hold whose retry-not-before has come goes through [releaseRestoreReset] again, its gates
-     * and the owed retry before it included. Only a hold that has already declined ([restoreResetRetries]); an entry whose
+     * The periodic pass over declined restore holds (the pqxdh contract §8, revision 38), from [pqRetryTick]: each hold whose
+     * retry-not-before has come goes through [releaseRestoreReset] again, its gates included. Only a hold that has
+     * already declined ([restoreResetRetries]); an entry whose
      * hold ended another way is dropped.
      */
     private suspend fun retryDeclinedRestoreResets() {
@@ -3291,85 +3725,16 @@ class MeshManager(
         }
     }
 
-    /** The at-once re-roots' pace ([PqReRootPacer], contract §9). */
-    private val pqReRootPacer = PqReRootPacer(clock = { clock() })
-
     /**
-     * The smaller id's at-once re-root toward [peerId] (the pqxdh contract §9, revisions 1 and 10): only when our node id is
-     * the smaller (ASCII order), the peer is in [keepSet] (accepted, never blocked or an open request), we are ready toward
-     * it, the session is active (a DM in the thread within [PQ_REROOT_ACTIVE_MS]), and we hold a session with it whose
-     * root is classical — and only within [pqReRootPacer]'s budget. The facade judges
-     * the session and readiness again under its lock ([RatchetSessions.sealPqReRoot]).
+     * The 60 s retry pass: the restore holds that declined for a reason that will clear ([retryDeclinedRestoreResets],
+     * revision 38). The pass once also ran the owed downgrade retries, deleted with the owed downgrade reset (the session-set
+     * contract §9, revision 57: a lock's refusal is the core's), and the smaller id's at-once `CTL_PQ_ROOT` re-roots,
+     * deleted with the re-root (revision 186); what it still hosts keeps that cadence. Internal for the tests that drive one
+     * round.
      */
-    private suspend fun reRootAtOnce(
-        peerId: String,
-        keepSet: PqKeepSet,
-    ) {
-        val me = identity.nodeId()
-        if (!reRootAtOnceOwed(peerId, me, keepSet)) return
-        val session = ratchet.sessionFor(peerId) ?: return
-        if (session.rootIsPq) return
-        val peer = peers.find(peerId) ?: return
-        val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return
-        if (!pqReRootPacer.tryStart(peerId)) return
-        val id = FrameId.new()
-        val now = clock()
-        val plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode()
-        val aad = MessageCrypto.header(id, me, now, peerId)
-        when (val sealed = ratchet.sealPqReRoot(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now)) {
-            is RatchetSessions.ResetSeal.Sealed -> {
-                pqReRootPacer.started(peerId, ratchet.rootTagFor(peerId))
-                floodPqReRoot(peerId, id, me, now, sealed.envelope, "at once", sealed.abandonedRootTag)
-            }
-
-            is RatchetSessions.ResetSeal.Declined -> {
-                pqReRootPacer.cancel(peerId)
-                Log.d(TAG, "no post-quantum re-root to $peerId yet: ${sealed.reason}")
-            }
-
-            RatchetSessions.ResetSeal.NoPrekey -> {
-                pqReRootPacer.cancel(peerId)
-            }
-        }
-    }
-
-    /** [reRootAtOnce]'s gates before the session is read: the smaller id, the keep set, readiness, an active thread. */
-    private suspend fun reRootAtOnceOwed(
-        peerId: String,
-        me: String,
-        keepSet: PqKeepSet,
-    ): Boolean {
-        // Node ids compare as ASCII strings (contract §9): only the smaller re-roots at once.
-        if (me >= peerId || !keepSet.keeps(peerId) || !pqReady(peerId)) return false
-        // Only an active session re-roots at once (the pqxdh contract §9, revision 10): a DM sealed or opened with the peer
-        // in the last 7 days. A dormant one re-roots at the next DM either side sends, which loses no protection.
-        val newest = messages.newestSentAt(peerId) ?: return false
-        return newest >= clock() - PQ_REROOT_ACTIVE_MS
-    }
-
-    /**
-     * The at-once re-roots' 60 s round: free the slots whose re-root confirmed, moved or aged out, then try every classical
-     * session the trigger now holds for (the pacer bounds how many go). Catches a trigger that first held while nothing
-     * else looked — an acceptance, a restart, a prekey that came back into its 28 days. Internal for the tests that drive
-     * one round.
-     */
-    internal suspend fun pqReRootTick() {
+    internal suspend fun pqRetryTick() {
         if (!pqOn()) return
-        // Downgrade resets owed past a floor or a decline that has since ended, with no copy of the refused frame to wake
-        // them ([InboundPipeline.retryOwedDowngrades]).
-        pipeline.retryOwedDowngrades()
-        // Then the restore holds that declined for a reason that will clear (revision 38), after the owed retries as every
-        // trigger orders them (revision 34).
         retryDeclinedRestoreResets()
-        pqReRootPacer.settle { peerId, tag ->
-            val session = ratchet.sessionFor(peerId)
-            session != null && !session.confirmed && session.weAreInitiator && RatchetCrypto.rootTag(session.root) == tag
-        }
-        val me = identity.nodeId()
-        val candidates = ratchet.classicalSessionPeers().filter { it > me }
-        if (candidates.isEmpty()) return
-        val keepSet = pqKeepSet()
-        candidates.forEach { reRootAtOnce(it, keepSet) }
     }
 
     /**
@@ -3450,6 +3815,13 @@ class MeshManager(
      */
     private suspend fun finishRestore() {
         if (!settings.restorePending.first()) return
+        // The marks went in at start ([markRestoreIfPending]). One that failed there is written now, late but before the
+        // resets; one that fails again leaves the restore pending, so the next start tries it all again (revision 53
+        // makes the marks law, and clearing the flag below would lose them for good).
+        if (!restoreMarksWritten) {
+            runRound({ Log.w(TAG, "restore marks failed again, the restore stays pending: ${it.message}") }) { markRestoreIfPending() }
+            if (!restoreMarksWritten) return
+        }
         val me = identity.nodeId()
         Log.i(TAG, "finishing a backup restore: fresh prekey, session resets, profile bump")
         identity.rotatePrekey(clock())
@@ -3458,6 +3830,7 @@ class MeshManager(
         // for the wiped peers that are the person's contacts ([anchorTargets]). Every other row is disarmed: only this
         // restore decides which anchors it uses, whatever the file said.
         anchorPass.withLock { scopeAnchors.arm(anchorTargets(me) intersect wiped) }
+        // The state-loss marks and option (d)'s record went in at start, before the transport ([markRestoreIfPending]).
         restoreReRoots.clear()
         // The direct contacts no flooded reset covers — card-, QR- or accept-only, no DM thread, no shared group — get
         // theirs over the first link instead (ADR 2026-11.xp6d, "Restore"): a flood would list them to every relay.
@@ -3485,6 +3858,89 @@ class MeshManager(
         // [restoredDmRoots] gives nothing while the restore is pending, and a derivation then would find nothing new.
         scopeSync?.onScopeTableChanged()
     }
+
+    /**
+     * A restore's marks (the session-set contract §10 revisions 4 and 31, §3's option (d), revision 53), written at start
+     * before the router, the planes and the transport run: no inbound frame of a peer the restore wiped can enter the set
+     * or open on FSR §7 before its mark. Every wiped peer, contact or not, enters the set carrying the state loss, even
+     * after a restart (dgj2 arms only the contacts, and the restore hold is in memory). The restored `identity.key`'s
+     * answered inits go with each mark, read now within their 48 h, and only for wiped peers: the rest of the record is
+     * dropped from the file too, off this thread through the writer ([AnsweredInitWriter.keepOnly]), so a peer the user
+     * removed before the backup leaves nothing behind, nor in a backup taken next. Needs only the restored `knit.db`
+     * ([wipedPeers]) and `identity.key`. Sets [restoreMarksWritten] once the marks are in, or when no restore is
+     * pending; [finishRestore] redoes it otherwise. Idempotent: a re-mark restamps.
+     */
+    private suspend fun markRestoreIfPending() {
+        restoreMarksWritten = false
+        if (!settings.restorePending.first()) {
+            restoreMarksWritten = true
+            return
+        }
+        val wiped = wipedPeers(identity.nodeId())
+        val now = clock()
+        val answered =
+            identity
+                .answeredInits(now)
+                .filter { it.alias.size == SessionId.SIZE && it.peerId in wiped }
+                .groupBy({ it.peerId }, { SessionId.of(it.alias) })
+        ratchet.markRestored(wiped, now, answered)
+        restoreMarksWritten = true
+        answeredInits?.keepOnly(wiped)
+    }
+
+    /**
+     * A lost database key's marks (the session-set contract §3, revisions 176 and 183), written at start before the router, the
+     * planes and the transport run, as a restore's are ([markRestoreIfPending]). The loss deleted `knit.db`, contacts and
+     * pins included, and kept `identity.key`: its option (d) record, read for the loss's time ([LostDatabaseKey.marks]: 48 h
+     * before it), is marked per peer with a state loss (revision 183) and no reset after the wipe: its declaration waits for
+     * the peer's accept and `pqkeys`, then goes as v4. The marks wait for each
+     * peer's entry, whatever brings it: a peer re-pinned by first use can enter on a re-served frame before any accept.
+     * The mark ([DatabaseLossMark]) is cleared only once the marks commit. A start that fails to write them keeps it, so the
+     * next start tries again (idempotent: a peer already marked or in the set is left as it is). Unlike a restore, whose
+     * pending flag holds its finish until its marks are in, this run's transport then starts unmarked: a re-served answered
+     * init can re-add its session until the next start, §13's known cost of a missing record. The database is open by
+     * now: this manager's repositories opened it, and the open is what found the key lost and recorded it.
+     */
+    private suspend fun markLostKeyIfPending() {
+        val loss = databaseLoss ?: return
+        val lostAt = loss.lostAt() ?: return
+        // The record read for the loss's time: 48 h before it, nothing ahead dropped (a clock stepped back since an answer).
+        val marks = LostDatabaseKey.marks(identity.answeredInits(lostAt), lostAt)
+        ratchet.markAnsweredBeforeLoss(marks, clock())
+        loss.clear()
+        Log.i(TAG, "lost database key: ${marks.values.sumOf { it.size }} answered init(s) marked toward ${marks.size} peer(s)")
+    }
+
+    /**
+     * The session-set contract §6 (a restore declares a loss), across a restart: [restoreResetsAwaitingPq] is in memory, and
+     * a restart changes nothing, so the start rebuilds it to what it held before. A held restore reset is a wiped peer's
+     * whose pinned profile carries `CAP_PQ` and which hasn't entered the set yet: waiting for its `pqkeys`, taken and put
+     * back on a decline that will clear, or past its pin and held by [restoreResetMayGo] until the keep set takes the peer
+     * ([releaseRestoreReset]). So each peer holding a restore's own state-loss
+     * mark ([RatchetSessions.markRestored], never a lost key's) with no set record and a `CAP_PQ` profile is held again,
+     * never ourselves, and nothing while a restore is still pending ([finishRestore] holds then). A peer with a set record
+     * has entered, and its debt or declaration lives on the record; a classical peer was never held (its reset went at
+     * [finishRestore]), so none is held now, nor one whose classical reset went since the restore and which carries
+     * `CAP_PQ` only since ([RatchetSessions.restoreMarkedOutsideTheSet] reads its `lastResetSentAt`). One
+     * we are ready toward already met its pin, so its hold is also given a
+     * retry entry due now: the periodic pass ([retryDeclinedRestoreResets]) releases it through [releaseRestoreReset], whose
+     * gates decide as they did before the restart. The take's rule is unchanged: [restoreResetMayGo] (ADR 010's co-member rule,
+     * otherwise the keep set), then the seal's readiness and consent. No clock and no timer: the marks'
+     * 30-day sweep ends it.
+     */
+    private suspend fun rebuildRestoreHolds() {
+        if (settings.restorePending.first() || !pqOn()) return
+        val me = identity.nodeId()
+        val now = clock()
+        val held = ratchet.restoreMarkedOutsideTheSet(now).filter { peer -> peer != me && carriesPq(peer) }
+        restoreResetsAwaitingPq += held
+        held.filter { pqReady(it) }.forEach { restoreResetRetries.putIfAbsent(it, RestoreRetry(declines = 0, notBefore = now)) }
+        if (held.isNotEmpty()) Log.i(TAG, "restore resets held again after a restart: ${held.size} peer(s)")
+    }
+
+    // Whether this start's restore marks are in ([markRestoreIfPending]); [finishRestore] holds the restore pending without.
+    @Volatile
+    private var restoreMarksWritten = false
 
     /**
      * Everyone a restore left without a session who could have sealed something to us under the old one: DM
@@ -3676,6 +4132,8 @@ class MeshManager(
                 authorReads = langs.reads,
                 // Local only, never framed: the frame reads the declared pair alone (ADR 2026-10.t2h6).
                 draftTranslatedFrom = draftTranslatedFrom,
+                // Its first copy's stamp; a later copy raises it (`resealAndFlood`, the session-set contract §6, revision 81).
+                frameSentAt = sentAt,
             ).withReply(replyTo)
                 // A video's duration, size and poster, sealed with the rest (ADR 2026-10.hmfe).
                 .withVideo(attachment?.video)
@@ -3693,7 +4151,21 @@ class MeshManager(
         // The picture's thumb ingest computed (ADR 2026-11.sv25); the row holds none, so the store below is what every later
         // seal of this DM reads it back from.
         val thumb = admittedThumb(attachment?.thumb, sealedAttachment?.hash, attachment?.mime)
-        val sealing = sealEnvelopeFor(id, me, sentAt, recipientId, group, row.sealedContent(thumb), inline.signedAcks, inline.signedMask)
+        val userConsents = userConsentsTo(recipientId, group)
+        // Read before the row is saved: the DM that brings its peer into the keep set (§6) sends what waited (revision 173).
+        val entering = enteringByDm(recipientId, userConsents)
+        val sealing =
+            sealEnvelopeFor(
+                id,
+                me,
+                sentAt,
+                recipientId,
+                group,
+                row.sealedContent(thumb),
+                inline.signedAcks,
+                inline.signedMask,
+                userConsents = userConsents,
+            )
         val seal = (sealing as? ChatSealing.Sealed)?.seal
         releaseUncarriedReads(inline, seal?.envelope)
         if (inlineIds.isNotEmpty() && recipientId != null) {
@@ -3721,7 +4193,10 @@ class MeshManager(
             if (saved) keepOwnThumb(me, id, thumb, PreviewThumbs.Partition.PRIVATE)
             return saved
         }
-        messages.save(row.copy(pendingKey = false, sealedConfirmed = seal.confirmed))
+        // The seal's stamp is the DM's written time and its first copy's (the session-set contract §8, revision 147): a set
+        // peer's draw, so the first flight carries no `ot`; toward anyone else the [sentAt] it was sealed with.
+        val stamped = row.copy(sentAt = seal.sentAt, frameSentAt = seal.sentAt)
+        messages.save(stamped.copy(pendingKey = false, sealedConfirmed = seal.confirmed))
         keepOwnThumb(me, id, thumb, PreviewThumbs.Partition.PRIVATE)
         val envelope = seal.envelope
         if (recipientId != null && group == null) {
@@ -3740,7 +4215,7 @@ class MeshManager(
                 chatEnvelope(
                     id,
                     me,
-                    sentAt,
+                    seal.sentAt,
                     recipientId,
                     group,
                     ChatContent(
@@ -3754,7 +4229,7 @@ class MeshManager(
             tellInlineReads(recipientId, inline, envelope, seal.rootTag, sent)
         }
         offerChatLoraDirect(
-            row,
+            stamped,
             group,
             envelope,
             inlineIds,
@@ -3762,6 +4237,8 @@ class MeshManager(
             loraHeld = inlineAcks.dmAll,
             loraRiding = inlineAcks.dmRiding,
         )
+        // After the DM's own frame, which carries any declaration its seal minted: what waited goes behind it.
+        sendWhatWaitedOnConsent(setOfNotNull(entering))
         return true
     }
 
@@ -3825,7 +4302,7 @@ class MeshManager(
         if (!messages.applyOwnEdit(write, draftTranslatedFrom, row.conversationId)) return EditOutcome.Refused
         val edited = messages.find(messageId) ?: return EditOutcome.Refused
         // Replies quoting it keep the words they answered, here as on every receiver (ADR 2026-12.awwd's quote amendment).
-        sendEditFrame(edited, reRoot = true, compact = true)
+        sendEditFrame(edited, firstFlight = true, compact = true)
         return EditOutcome.Sent
     }
 
@@ -3839,7 +4316,9 @@ class MeshManager(
      */
     private suspend fun sendEditFrame(
         row: MessageEntity,
-        reRoot: Boolean,
+        // Whether this edit's id has never gone out (the edit's own send, or one that waited for a key): every other send is
+        // a re-send, which seals as [resealAndFlood]'s re-seals do (`resend`).
+        firstFlight: Boolean,
         compact: Boolean,
     ): Boolean {
         val me = identity.nodeId()
@@ -3849,18 +4328,22 @@ class MeshManager(
         val recipientId = row.recipientId
         val group = if (recipientId == null) heldGroupInfo(row.conversationId) ?: return false else null
         val content = editContent(row)
-        val sealing = sealEnvelopeFor(editId, me, sentAt, recipientId, group, content, reRoot = reRoot)
+        val sealing = sealEnvelopeFor(editId, me, sentAt, recipientId, group, content, resend = !firstFlight)
         val seal = (sealing as? ChatSealing.Sealed)?.seal
         if (seal == null) {
             // Left unsent ([MessageEntity.editSent]): [flushPendingFor] sends it once someone it can be sealed to is pinned.
             Log.w(TAG, "edit ${editId.take(GROUP_LOG_CHARS)} of ${row.id.take(GROUP_LOG_CHARS)} not sealed yet")
             return false
         }
-        originateSigned(chatEnvelope(editId, me, sentAt, recipientId, group, ChatContent(enc = seal.envelope)))
+        // The stamp the seal went out on: a set peer's seal draws its own and binds its AAD to it (the session-set contract
+        // §8, revision 147), as [sendChat] and [resealAndFlood] carry it. The row's `editSentAt`, read before the seal, failed
+        // every set peer's AEAD.
+        val stamp = seal.sentAt
+        originateSigned(chatEnvelope(editId, me, stamp, recipientId, group, ChatContent(enc = seal.envelope)))
         // Marked only once it went, as flushPendingFor's resealAndFlood → clearPending: a crash in between re-sends it, and
         // the reader absorbs that (same edit id and number).
         messages.markEditSent(editId, me)
-        if (compact && recipientId != null) offerLoraDirect(recipientId, editId, sentAt, content, DirectKind.MESSAGE)
+        if (compact && recipientId != null) offerLoraDirect(recipientId, editId, stamp, content, DirectKind.MESSAGE)
         return true
     }
 
@@ -3891,7 +4374,7 @@ class MeshManager(
 
     /** Re-sends [rows]' current edits to [recipientId] under their own ids and stamps, sealed on the root found now. */
     private suspend fun resealEdits(rows: List<MessageEntity>) {
-        rows.forEach { row -> sendEditFrame(row, reRoot = false, compact = false) }
+        rows.forEach { row -> sendEditFrame(row, firstFlight = false, compact = false) }
     }
 
     /**
@@ -3902,6 +4385,28 @@ class MeshManager(
         album: Album?,
         attachment: AttachmentStore.Ingested?,
     ): Album? = album?.takeIf { attachment?.mime?.startsWith("image/") == true }
+
+    /**
+     * [recipientId] when the DM the user is sending ([userConsents]: a DM to a peer outside `blockedNodeIds`) brings it
+     * into the keep set
+     * (the session-set contract §6: written to), read before the row is saved; null when it is already in it. The reply to
+     * a request is the case: once its DM is out, what waited on the peer's consent goes ([sendWhatWaitedOnConsent],
+     * revision 173).
+     */
+    private suspend fun enteringByDm(
+        recipientId: String?,
+        userConsents: Boolean,
+    ): String? = recipientId?.takeIf { userConsents && !pqKeepSet().keeps(it) }
+
+    /**
+     * Whether the DM the user is sending to [recipientId] is its own consent at its seal (the session-set contract §6,
+     * revision 170): a DM, toward a peer outside `blockedNodeIds`. The row the keep set would count is saved only after
+     * the seal.
+     */
+    private suspend fun userConsentsTo(
+        recipientId: String?,
+        group: GroupInfo?,
+    ): Boolean = group == null && recipientId != null && recipientId !in settings.blockedNodeIds.first()
 
     /**
      * Holds our own message's [thumb] under [id] once its row is saved (ADR 2026-11.sv25): what our bubble draws, and what
@@ -4047,6 +4552,8 @@ class MeshManager(
     private class ChatSeal(
         val envelope: EncEnvelope,
         val confirmed: Boolean,
+        // The stamp it went out on: a set peer's seal's draw (the session-set contract §8, revision 147), else the caller's.
+        val sentAt: Long,
         // The root a DM ratchet seal committed under (what a read it carries is told under); null for every other form.
         val rootTag: Long? = null,
     )
@@ -4108,21 +4615,28 @@ class MeshManager(
         inlineAcks: List<String> = emptyList(),
         // Their read mask (ADR 2026-11.z6jw), with them and only with them.
         readMask: Long? = null,
-        // Whether this DM's seal may carry the next-seal re-root ([sealDmRatchet]): only a DM the user sends, or its flush.
-        reRoot: Boolean = true,
+        // Whether [id] has gone out before ([resealAndFlood]'s re-seals): its seal never mints a declaration (revision 168).
+        resend: Boolean = false,
+        // [sendChat]'s DM toward a peer outside `blockedNodeIds`: its own consent at a set peer's seal
+        // ([sealDmRatchet], revision 170).
+        userConsents: Boolean = false,
     ): ChatSealing {
         val thread = group?.id ?: recipientId.orEmpty()
         val aad = MessageCrypto.header(id, me, sentAt, thread)
         if (group == null && recipientId != null && recipientId != me) {
             val acks = inlineAcks.takeIf { it.isNotEmpty() }
-            sealDmRatchet(recipientId, content.copy(acks = acks, rm = readMask.takeIf { acks != null }), aad, reRoot)?.let {
+            // Toward a set peer the seal draws the frame's stamp under its lock (the session-set contract §8, revision 147),
+            // so the AAD is built from that draw; toward anyone else from [sentAt], as before.
+            val dmAad = RatchetSessions.SealAad(sentAt, id) { MessageCrypto.header(id, me, it, thread) }
+            val dmContent = content.copy(acks = acks, rm = readMask.takeIf { acks != null })
+            sealDmRatchet(recipientId, dmContent, dmAad, resend, userConsents)?.let {
                 return ChatSealing.Sealed(it)
             }
         }
         var v1Group = group
         if (group != null && recipientId == null) {
             when (val sealing = sealGroupRatchet(group, me, content, aad)) {
-                is GroupSealing.Sealed -> return ChatSealing.Sealed(ChatSeal(sealing.env, confirmed = false))
+                is GroupSealing.Sealed -> return ChatSealing.Sealed(ChatSeal(sealing.env, confirmed = false, sentAt = sentAt))
 
                 GroupSealing.Gone -> return ChatSealing.GroupGone
 
@@ -4141,7 +4655,7 @@ class MeshManager(
             } else {
                 messageCrypto.seal(content.encode(), aad, recipientBundles(recipientId, v1Group, me))
             }
-        return sealed?.let { ChatSealing.Sealed(ChatSeal(it, confirmed = false)) } ?: ChatSealing.Keyless
+        return sealed?.let { ChatSealing.Sealed(ChatSeal(it, confirmed = false, sentAt = sentAt)) } ?: ChatSealing.Keyless
     }
 
     /**
@@ -4155,7 +4669,9 @@ class MeshManager(
         me: String,
     ): Boolean {
         val dm = group == null && recipientId != null && recipientId != me
-        return dm && pqLocked(checkNotNull(recipientId))
+        // A set peer's DM waits too (the session-set contract §1): with no session to seal under, a set phone holds the DM
+        // and never sends it outside the set, whatever its pins and keep set read now.
+        return dm && (pqLocked(checkNotNull(recipientId)) || ratchet.isInSet(recipientId))
     }
 
     /**
@@ -4163,15 +4679,22 @@ class MeshManager(
      * first use, with whether that session was already confirmed. Null — the caller takes the v1 wrap — for a peer whose
      * pin lacks a bundle or [Protocol.CAP_RATCHET], or when the seal itself cannot run.
      *
-     * [reRoot]: whether the seal may send the next-seal re-root first. The pqxdh contract §9 (revision 10) names that seal
-     * the next DM the user sends, the flush of a DM that waited included, and never a re-seal: a reset's 24 h window, its
-     * second pass and the kind-loss re-seal ([reseal]) pass false and seal on the root they find.
+     * [resend]: the frame's id has gone out before (a re-seal, its second pass, a marked id at start). Toward a set peer whose
+     * start would then be flagged, the seal mints the declaration first in a ctl-1 frame of its own under a fresh id, floods
+     * it, and seals the re-send under it (the session-set contract §6, revision 168, [floodDeclarationFirst]).
+     *
+     * [userConsents]: the DM the user is sending, toward a peer outside `blockedNodeIds`. Toward a set peer it counts
+     * as consent at its own
+     * seal (the session-set contract §6, revision 170), so a start the core would flag goes for it even toward a peer
+     * outside the keep set: its row, which the keep set reads, is stored only after this seal. A flushed DM's row is
+     * stored by then, and every other frame reads the keep set as it stands.
      */
     private suspend fun sealDmRatchet(
         recipientId: String,
         content: MessageContent,
-        aad: ByteArray,
-        reRoot: Boolean,
+        aad: RatchetSessions.SealAad,
+        resend: Boolean = false,
+        userConsents: Boolean = false,
     ): ChatSeal? {
         val peer = peers.find(recipientId)
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) }
@@ -4179,15 +4702,6 @@ class MeshManager(
         val (plaintext, scheme) = content.sealBytes(peer.readsCryptoV3())
         val now = clock()
         val me = identity.nodeId()
-        val reRootId = FrameId.new()
-        // The next-seal re-root (the pqxdh contract §9): judged and sealed under the seal's own lock; it goes out first.
-        val reRootFrame =
-            RatchetSessions
-                .PqReRootFrame(
-                    aad = MessageCrypto.header(reRootId, me, now, recipientId),
-                    plaintext = MessageContent(body = "", ctl = MessageContent.CTL_PQ_ROOT).encode(),
-                    flood = { frame, abandoned -> floodPqReRoot(recipientId, reRootId, me, now, frame, "the next seal", abandoned) },
-                ).takeIf { reRoot }
         val sealed =
             ratchet.sealDmTagged(
                 recipientId,
@@ -4198,7 +4712,8 @@ class MeshManager(
                 now,
                 scheme,
                 named = content::encode,
-                pqReRoot = reRootFrame,
+                declareFirst = if (resend) declarationFrame(recipientId, me, now) else null,
+                userConsents = userConsents,
             )
         if (sealed == null) {
             metrics.onDmSealedV1Fallback()
@@ -4206,47 +4721,47 @@ class MeshManager(
         }
         metrics.onDmSealedV2()
         if (sealed.envelope.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
-        return ChatSeal(sealed.envelope, sealed.confirmed, sealed.rootTag)
+        return ChatSeal(sealed.envelope, sealed.confirmed, sealed.sentAt, sealed.rootTag)
     }
 
     /**
-     * Floods a sealed post-quantum re-root ([RatchetSessions.sealDmTagged]'s, or [reRootAtOnce]'s) to [peerId] under [id], the
-     * id its AAD was built with: an ordinary DM frame, custodied and spool-eligible like a reset. With [abandonedRootTag] (it
-     * abandoned our own pending classical init under that root, the pqxdh contract §8 (A)) our whole unacked 24 h window to
-     * the peer is re-sealed under the new root after it, and the ✓✓ that rode the abandoned init are re-acked, off the send
-     * path that may be calling.
+     * A re-send's frame for a declaration of its own ([RatchetSessions.DeclarationFrame], the session-set contract §6,
+     * revision 168): a `CTL_SESSION_RESET` under a fresh id, flooded as [InboundPipeline.sendSessionResetTyped] floods a
+     * minted declaration, before the re-send behind it. The seal uses it only when the re-send would start a flagged
+     * session; its id is the declaration's frame a restore's anchor takes (§11).
      */
-    @Suppress("LongParameterList") // the frame's own fields, why, and the init it abandoned
-    private suspend fun floodPqReRoot(
+    private fun declarationFrame(
+        peerId: String,
+        me: String,
+        now: Long,
+    ): RatchetSessions.DeclarationFrame {
+        val id = FrameId.new()
+        return RatchetSessions.DeclarationFrame(
+            aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) },
+            plaintext = MessageContent(body = "", ctl = MessageContent.CTL_SESSION_RESET).encode(),
+            flood = { envelope, sentAt -> floodDeclarationFirst(peerId, id, me, sentAt, envelope) },
+        )
+    }
+
+    /** Floods a re-send's own declaration ([declarationFrame]) under [id], as a reset frame: custodied and spool-eligible. */
+    private suspend fun floodDeclarationFirst(
         peerId: String,
         id: String,
         me: String,
-        now: Long,
+        sentAt: Long,
         envelope: EncEnvelope,
-        why: String,
-        abandonedRootTag: Long?,
     ) {
-        Log.i(TAG, "re-rooting the session with $peerId post-quantum ($why)")
+        Log.i(TAG, "session set: declared a loss to $peerId ahead of a re-send, in frame $id (contract §6)")
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sentAt,
                 recipientId = peerId,
                 payload = WireCodec.encodePayload(ChatContent(enc = envelope)),
             ),
         )
-        if (abandonedRootTag != null) {
-            sessionScope?.launch {
-                runRound(
-                    { Log.w(TAG, "re-root re-seal to $peerId failed: ${it.message}") },
-                ) {
-                    resealSince(peerId, 0L)
-                    pipeline.reAckAbandonedEra(peerId, me, abandonedRootTag)
-                }
-            }
-        }
     }
 
     /** What [sealGroupRatchet] made of one group frame. */
@@ -4423,7 +4938,7 @@ class MeshManager(
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, memberId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, memberId) }
         val sealed =
             when (
                 val outcome =
@@ -4440,7 +4955,7 @@ class MeshManager(
                     )
             ) {
                 is RatchetSessions.AnswerSeal.Sealed -> {
-                    outcome.env
+                    outcome
                 }
 
                 RatchetSessions.AnswerSeal.Quiet -> {
@@ -4457,8 +4972,10 @@ class MeshManager(
                     return true
                 }
 
-                // Declined never comes back without `answer`; CannotSeal is the old null.
-                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal -> {
+                // Declined and NotSent never come back without `answer`; CannotSeal is the old null.
+                RatchetSessions.AnswerSeal.Declined, RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.NotSent,
+                RatchetSessions.AnswerSeal.Withheld,
+                -> {
                     return false
                 }
             }
@@ -4472,9 +4989,9 @@ class MeshManager(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = memberId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
             ),
         )
         return true
@@ -5118,7 +5635,10 @@ class MeshManager(
         authorId: String,
         ackIds: List<String>,
         readRiderLimit: Int = 0,
-    ): SealedTick? = (sealTick(authorId, ackIds, answer = false, readRiderLimit = readRiderLimit) as? TickSeal.Sealed)?.tick
+        // False for the live-link form, which goes unsigned when it seals v3 ([sealDeliveryTick]).
+        carriesInit: Boolean = true,
+    ): SealedTick? =
+        (sealTick(authorId, ackIds, answer = false, readRiderLimit = readRiderLimit, carriesInit = carriesInit) as? TickSeal.Sealed)?.tick
 
     /**
      * [sealDeliveryTickEnvelope]'s body. With [answer] — a ✓✓ for DMs a compact LoRa copy delivered (ADR 2026-10.x9fa) —
@@ -5138,6 +5658,12 @@ class MeshManager(
         // Whether a held ✓✓ for these ids counts as answered once sealed. False for a best-effort copy ([quickReads]): one
         // that may be lost must not release the only carrier a declined ✓✓ has (crypto review, 2026-11-16).
         releasesHeld: Boolean = true,
+        // Toward a set peer, false for a form that may go out unsigned and so can't carry an init (the session-set contract
+        // §5, revisions 49 and 52): it goes only under a live session, or is not sent ([TickSeal.NotSent]).
+        carriesInit: Boolean = true,
+        // False for a classical first delivery's ✓✓ released after a set-store fault ([releaseOutsideSet]): sealed as the
+        // delivery's own ✓✓ is (`InboundPipeline.acknowledge`), with no quiet gate (a DM ✓✓ is sc3w's accepted cost).
+        quietGate: Boolean = true,
     ): TickSeal {
         val peer = peers.find(authorId) ?: return TickSeal.CannotSeal
         if ((peer.capabilities ?: 0L) and Protocol.CAP_RATCHET == 0L) return TickSeal.CannotSeal
@@ -5145,7 +5671,7 @@ class MeshManager(
         val me = identity.nodeId()
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, authorId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, authorId) }
         val riders =
             readSync.takeRiders(authorId, peer.capabilities, minOf(readRiderLimit, ReadMask.MAX_IDS - ackIds.size), exclude = ackIds)
         val listed = ackIds + riders
@@ -5170,8 +5696,9 @@ class MeshManager(
                             aad,
                             now,
                             scheme,
-                            acceptedPeer = if (answer) null else acceptedPeerGate(authorId),
+                            acceptedPeer = if (answer || !quietGate) null else acceptedPeerGate(authorId),
                             named = receipt::encode,
+                            carriesInit = carriesInit,
                         )
                 ) {
                     is RatchetSessions.AnswerSeal.Sealed -> {
@@ -5189,7 +5716,6 @@ class MeshManager(
                 sealed,
                 id,
                 me,
-                now,
                 authorId,
                 riders,
                 read.orEmpty().intersect(listed.take(ReadMask.MAX_IDS).toSet()),
@@ -5210,6 +5736,18 @@ class MeshManager(
             // every caller's cleartext receipt; Declined would hold the tick.
             RatchetSessions.AnswerSeal.Quiet -> {
                 metrics.onReceiptQuiet()
+                TickSeal.CannotSeal
+            }
+
+            // A set peer with no live session (the session-set contract §5, revision 52): dropped, held nowhere.
+            RatchetSessions.AnswerSeal.NotSent -> {
+                TickSeal.NotSent
+            }
+
+            // Consent withheld a set peer's start (revision 173): nothing sealed and no seal failed. Each caller keeps what it
+            // did with CannotSeal: AckSync's group and room ticks their cleartext entries (ADR 010's baseline), and a
+            // consent-held DM ✓✓ ([flushWithheldTicks]) goes back to its hold.
+            RatchetSessions.AnswerSeal.Withheld -> {
                 TickSeal.CannotSeal
             }
 
@@ -5251,7 +5789,6 @@ class MeshManager(
         sealed: RatchetSessions.AnswerSeal.Sealed,
         id: String,
         me: String,
-        now: Long,
         authorId: String,
         riders: List<String>,
         read: Set<String>,
@@ -5269,7 +5806,7 @@ class MeshManager(
                         type = FrameType.CHAT,
                         id = id,
                         senderId = me,
-                        sentAt = now,
+                        sentAt = sealed.sentAt,
                         recipientId = authorId,
                         payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
                     ),
@@ -5290,6 +5827,13 @@ class MeshManager(
         data object Declined : TickSeal
 
         data object CannotSeal : TickSeal
+
+        /**
+         * A set peer's live-link tick with no live session to go under (the session-set contract §5, revisions 49 to 52): not
+         * sent, and nothing holds it — no held tick, no cleartext receipt, no compact copy. The DM it answers draws its ✓✓
+         * again from its sender's next copy (revision 65 §4).
+         */
+        data object NotSent : TickSeal
     }
 
     /**
@@ -5322,7 +5866,8 @@ class MeshManager(
         authorId: String,
         ackIds: List<String>,
     ): WireEnvelope? =
-        sealDeliveryTickEnvelope(authorId, ackIds)?.let { tick ->
+        // Never under an init: the v3 form goes unsigned, and an unsigned frame carries none (revision 49, a set peer's).
+        sealDeliveryTickEnvelope(authorId, ackIds, carriesInit = false)?.let { tick ->
             if (tick.v3) unsigned(tick.env).also { metrics.onTickUnsigned() } else sign(tick.env, relay = false)
         }
 
@@ -5345,6 +5890,10 @@ class MeshManager(
         fromBoard: Boolean = false,
         // Sealed as an answer without the compact offer: a held ✓✓'s retry ([flushHeldTicks]).
         answer: Boolean = fromBoard,
+        // A DM ✓✓, recorded in the 8hn6 ledger: every answer, and a consent-held ✓✓ sealed as a tick ([flushWithheldTicks]).
+        dmReceipt: Boolean = answer,
+        // [sealTick]'s: false only for a first delivery's ✓✓ released by the classical path ([releaseOutsideSet]).
+        quietGate: Boolean = true,
         // What the compact copies cover when that is more than the signed tick seals: a batch's answered ids still air
         // ([flushDmAcks]), in the same offer and under this tick's id.
         compactIds: List<String> = ackIds,
@@ -5365,6 +5914,7 @@ class MeshManager(
                         ackIds + riding,
                         answer = answer,
                         readRiderLimit = riderCap - ackIds.size - riding.size,
+                        quietGate = quietGate,
                     )
             ) {
                 is TickSeal.Sealed -> {
@@ -5380,6 +5930,11 @@ class MeshManager(
                     ackSync.giveBackRiding(authorId, riding)
                     return TickSent.CANNOT_SEAL
                 }
+
+                TickSeal.NotSent -> {
+                    ackSync.giveBackRiding(authorId, riding)
+                    return TickSent.NOT_SENT
+                }
             }
         val readRiders = tick.riders
         var handed = false
@@ -5389,7 +5944,7 @@ class MeshManager(
         } finally {
             if (!handed) readSync.giveBack(readRiders)
         }
-        if (answer) {
+        if (dmReceipt) {
             metrics.onDmReceiptSealed(if (fromBoard) DmReceiptPath.COALESCER_FLUSH else DmReceiptPath.HELD_FLUSH)
             pipeline.recordDmReceipts(authorId, ackIds, tick.rootTag, tick.env.id, tick.env.sentAt)
         }
@@ -5402,7 +5957,7 @@ class MeshManager(
         readSync.told(authorId, tick.read, tick.rootTag, riders = readRiders.size)
         // A root that moved between the seal and the record (the stage 3 crypto review): held again for the flush, under the
         // caller's claim, after the bookkeeping above since it suspends.
-        if (answer) pipeline.reHoldIfRootMoved(authorId, ackIds, tick.rootTag)
+        if (dmReceipt) pipeline.reHoldIfRootMoved(authorId, ackIds, tick.rootTag)
         // Its compact copies for the LoRa plane (ADR 2026-10.x9fa): the same ids, in one-packet ticks — the DM path only.
         // The DM ids alone: the room ticks riding the signed tick never air (ADR 2026-10.rp3s), and one past ten would cost
         // the compact ✓✓ a second packet.
@@ -5430,7 +5985,8 @@ class MeshManager(
                 ReadSync.Sent.Declined
             }
 
-            TickSeal.CannotSeal -> {
+            // Not sent toward a set peer with no live session: the reads stay owed in [readSync], the frame isn't kept.
+            TickSeal.CannotSeal, TickSeal.NotSent -> {
                 ReadSync.Sent.CannotSeal
             }
         }
@@ -5477,8 +6033,8 @@ class MeshManager(
         return ReadSync.Sent.Told(tick.rootTag)
     }
 
-    /** What [originateDeliveryTick] did with a tick. */
-    private enum class TickSent { SENT, DECLINED, CANNOT_SEAL }
+    /** What [originateDeliveryTick] did with a tick; `NOT_SENT`: a set peer's with no live session (revision 52), held nowhere. */
+    private enum class TickSent { SENT, DECLINED, CANNOT_SEAL, NOT_SENT }
 
     /**
      * The ride deadline's spool form (ADR 2026-09.y5f3): the same sealed tick, **signed** and `relay = false`
@@ -5639,12 +6195,11 @@ class MeshManager(
                     offerLoraTicks(authorId, FrameId.new(), clock(), ackIds)
                 }
 
+                // A set peer with no live session (revision 52): nothing goes and nothing is held.
+                TickSent.NOT_SENT -> {}
+
                 TickSent.CANNOT_SEAL -> {
-                    val me = identity.nodeId()
-                    unanswered.forEach { pipeline.ackCleartext(it, me) }
-                    // The answered ids keep their compact ticks: no signed tick went to carry them.
-                    val answered = ackIds - unanswered.toSet()
-                    if (answered.isNotEmpty()) offerLoraTicks(authorId, FrameId.new(), clock(), answered)
+                    flushDmAcksUnsealed(authorId, ackIds, unanswered)
                 }
             }
         } finally {
@@ -5754,16 +6309,29 @@ class MeshManager(
         // The thread is left: nothing held for it will fold any more (ADR 2026-12.awwd).
         runCatchingUnlessCancelled { pendingEdits.forgetConversation(groupId) }
             .onFailure { Log.w(TAG, "held edits drop failed: ${it.message}") }
-        originateSigned(
+        val env =
             RelayEnvelope(
                 type = FrameType.GROUP_LEAVE,
                 id = FrameId.new(),
                 senderId = me,
                 sentAt = clock(),
                 payload = WireCodec.encodePayload(GroupLeaveContent(groupId)),
-            ),
-        )
+            )
+        val wire = sign(env)
+        originateWire(wire, env)
+        // Into the group's scope before the caller marks the group left: the leave purges the root, and a derivation then
+        // drops the only scope the leave may ride (`ScopeFrames.eligibleForGroup`), whether or not a push round ran first.
+        val pushed = runCatchingUnlessCancelled { scopeSync?.pushGroupLeave(groupId, env, wire) }.getOrNull()
+        if (pushed == false) Log.i(TAG, "group leave ${env.id} for $groupId reached no relay before the leave")
     }
+
+    override suspend fun leaveGroup(groupId: String) =
+        // Off the caller's thread (the group screen's is Main): signing, custody and the tombstone run on the session's.
+        withContext(NonCancellable + sessionDispatcher) {
+            // One order, one place: the leave is told (and in the group's scope, bounded) before the tombstone purges it.
+            sendGroupLeave(groupId)
+            groups.leave(groupId)
+        }
 
     /** The caller's own freshly minted [frameId] (`MeshController.sendChat`), or a new one; never a malformed id. */
     private fun mintedOrNew(frameId: String?): String {
@@ -5807,7 +6375,9 @@ class MeshManager(
         }
         val me = identity.nodeId()
         val next = if (reactions.currentEmoji(messageId, me) == emoji) null else emoji
-        val now = clock()
+        // Above our own row's stamp: a seal toward a set peer stamps the row with its draw (§8, revision 147), which can run
+        // up to θ ahead of the clock, and a change made inside that would otherwise lose to the state it replaces.
+        val now = maxOf(clock(), (reactions.updatedAt(messageId, me) ?: Long.MIN_VALUE) + 1)
         reactions.apply(ReactionEntity(messageId, me, next, now))
         if (sealReaction(messageId, next, me, now, recipientId, group)) return
         if (recipientId != null || group != null) metrics.onReactionSealedFallback()
@@ -5893,140 +6463,500 @@ class MeshManager(
         val capable = bundle != null && (peer.capabilities ?: 0L) and Protocol.CAP_RATCHET != 0L
         if (!capable) return false
         val id = FrameId.new()
-        val aad = MessageCrypto.header(id, me, now, recipientId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, recipientId) }
         val (plaintext, scheme) = content.sealBytes(peer.readsCryptoV3())
+        // The keep set reads DataStore and Room: read before the unit opens, never inside it (RatchetSessions' `pqKept`).
+        val kept = ratchet.keptForSeal(recipientId)
         val sealed =
             when (
                 val outcome =
-                    ratchet.sealAnswer(
-                        recipientId,
-                        bundle.dhPublicKey(),
-                        ratchetPrekeyOf(peer),
-                        plaintext,
-                        aad,
-                        now,
-                        scheme,
-                        named = content::encode,
-                    )
+                    writeTx.transact {
+                        ratchet
+                            .sealAnswer(
+                                recipientId,
+                                bundle.dhPublicKey(),
+                                ratchetPrekeyOf(peer),
+                                plaintext,
+                                aad,
+                                now,
+                                scheme,
+                                named = content::encode,
+                                keptRead = kept,
+                            ).also { stampOwnReaction(it, content, me) }
+                    }
             ) {
                 is RatchetSessions.AnswerSeal.Sealed -> {
-                    outcome.env
+                    outcome
                 }
 
                 // A reaction answers the peer (ADR 2026-10.x9fa): with no session they hold yet it must not open one, nor
                 // fall back to the cleartext flood. Its compact copy airs now; the signed one waits for the session.
                 RatchetSessions.AnswerSeal.Declined -> {
                     if (!retry) offerLoraDirect(recipientId, FrameId.new(), now, content, DirectKind.REACTION)
-                    heldReactions.hold(recipientId, content, now)
+                    holdReaction(recipientId, content, now)
                     return true
                 }
 
-                // Quiet only comes from a gated [RatchetSessions.sealCtl], never from sealAnswer: exhaustive only.
-                RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet -> {
+                // Exhaustive only: an answer toward a set peer with no live session is held as [Declined] (revision 65 §5).
+                RatchetSessions.AnswerSeal.NotSent -> {
+                    holdReaction(recipientId, content, now)
+                    return true
+                }
+
+                // Quiet and Withheld only come from a gated or init-carrying [RatchetSessions.sealCtl], never from sealAnswer:
+                // exhaustive only.
+                RatchetSessions.AnswerSeal.CannotSeal, RatchetSessions.AnswerSeal.Quiet, RatchetSessions.AnswerSeal.Withheld -> {
                     return false
                 }
             }
-        if (sealed.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        if (sealed.env.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = recipientId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.env)),
             ),
         )
         metrics.onReactionSealed()
-        // A held reaction's retry: its compact copy aired when it was first declined.
-        if (!retry) offerLoraDirect(recipientId, id, now, content, DirectKind.REACTION)
+        // A held reaction's retry: its compact copy aired when it was first declined. Otherwise it shares the signed copy's stamp.
+        if (!retry) offerLoraDirect(recipientId, id, sealed.sentAt, content, DirectKind.REACTION)
         return true
     }
 
     /**
+     * Our own reaction row for [content]'s message takes the stamp [outcome] went out on, in the seal's own unit (the
+     * session-set contract §8, revision 147), so row and frame keep one clock: our frame echoed back ties and changes
+     * nothing, and our next change stamps after it ([sendReaction]). Always applied: last-writer-wins per (message,
+     * reactor) refuses a stamp at or below the row's, so a classical seal on the tap's own time is a no-op, and a flush
+     * whose draw equals the clock still moves a row that holds the earlier tap time. The emoji is the one sealed, which
+     * is our current state.
+     *
+     * The seal's own critical section ends before this unit commits, and hands its sending effects on then
+     * ([RatchetSessions]' `locked`). So if this write throws, the unit rolls back the seal while an effect it fired (a
+     * re-seal run) may already have gone; the run's generation check absorbs it.
+     */
+    private suspend fun stampOwnReaction(
+        outcome: RatchetSessions.AnswerSeal,
+        content: MessageContent,
+        me: String,
+    ) {
+        val stamp = (outcome as? RatchetSessions.AnswerSeal.Sealed)?.sentAt ?: return
+        val rp = content.rp ?: return
+        reactions.apply(ReactionEntity(rp.messageId, me, rp.emoji, stamp))
+    }
+
+    /**
      * DM reactions whose signed copy [sealDmReaction] declined — no session the peer holds yet (ADR 2026-10.x9fa) — kept
-     * until one is: re-sealed under their original stamp when the session's root moves ([RatchetSessions.rootChanges])
-     * and on every heal, the newest per message only (a reaction is last-writer-wins on its stamp). In memory: a process
-     * that dies first loses the signed copy, while the compact copy already aired; the peer's next frame confirms and a
-     * later reaction goes signed as ever.
+     * until one is: re-sealed when the session's root moves ([RatchetSessions.rootChanges]) and on every heal, the newest
+     * per message only (a reaction is last-writer-wins on its stamp). Toward a set peer the flush seals our current state
+     * under a fresh stamp ([flushHeldReactions], revision 147); toward anyone else the held copy under its original stamp.
+     * In memory: a process that dies first loses the signed copy, while the compact copy already aired; the peer's next
+     * frame confirms and a later reaction goes signed as ever.
      */
     private val heldReactions = HeldReactions()
 
+    /** Whether a reaction to [peerId] is held now: read by tests. */
+    internal fun holdsReactionFor(peerId: String): Boolean = peerId in heldReactions.peers()
+
+    /**
+     * Holds [content] toward [peerId] ([heldReactions]); past the budget of peers outside the keep set (revision 177, its own
+     * of the same size as the held ✓✓'s), the peer held longest that the keep set doesn't keep loses its holds.
+     */
+    private suspend fun holdReaction(
+        peerId: String,
+        content: MessageContent,
+        at: Long,
+    ) {
+        if (!heldReactions.hold(peerId, content, at)) return
+        val evicted = heldReactions.trim(outsideKeepSet(heldReactions.peers()))
+        if (evicted.isNotEmpty()) Log.i(TAG, "held reactions: ${evicted.size} peer(s) past the cap evicted, oldest first")
+    }
+
+    /**
+     * Of [authors], those outside the keep set (revision 177's budget): empty when the keep set can't be read, so the bounds
+     * then apply the total alone.
+     */
+    private suspend fun outsideKeepSet(authors: Collection<String>): Set<String> =
+        runCatchingUnlessCancelled {
+            val keepSet = pqKeepSet()
+            authors.filterTo(HashSet()) { !keepSet.keeps(it) }
+        }.getOrElse {
+            Log.w(TAG, "held bounds: the keep set can't be read, the total alone applies: ${it.javaClass.simpleName}")
+            emptySet()
+        }
+
+    /**
+     * Sends what is held toward [peerId]: the ✓✓ held for its consent, then the held answers, then the held reactions.
+     * A blocked peer receives nothing held (the session-set contract §8, revision 177).
+     */
     internal suspend fun flushHeldReactions(peerId: String) {
+        if (peerId in settings.blockedNodeIds.first()) return
+        // A ✓✓ held for consent first (revision 173): its frame may carry our flagged start, which the answers then follow.
+        flushWithheldTicks(peerId)
         flushHeldTicks(peerId)
+        if (peerId in settings.blockedNodeIds.first()) return
         val held = heldReactions.take(peerId)
         if (held.isEmpty()) return
         val me = identity.nodeId()
+        // Toward a set peer the reactor's current state goes under a fresh stamp (the session-set contract §8, revision 147):
+        // what we hold now, never the held copy's emoji or time. Toward anyone else the held copy, under its own stamp.
+        val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(peerId) }.getOrDefault(true)
         held.forEach { (content, at) ->
-            if (!sealDmReaction(peerId, me, at, content, retry = true)) Log.w(TAG, "held reaction to $peerId could not be sealed")
+            val messageId = content.rp?.messageId
+            val sealed =
+                if (inSet && messageId != null) {
+                    val current =
+                        MessageContent(
+                            body = "",
+                            ctl = MessageContent.CTL_REACTION,
+                            rp = ReactionPayload(messageId, reactions.currentEmoji(messageId, me)),
+                        )
+                    sealDmReaction(peerId, me, clock(), current, retry = true)
+                } else {
+                    sealDmReaction(peerId, me, at, content, retry = true)
+                }
+            if (!sealed) Log.w(TAG, "held reaction to $peerId could not be sealed")
         }
     }
 
     /**
-     * The ✓✓ ids whose signed tick was declined — no session the author holds yet (ADR 2026-10.x9fa) — kept per author
-     * until one is, and sealed then as one answer, with no compact copy (theirs already aired, or was covered). Without
-     * this a decline at the coalescer's flush or at the signed copy's re-ack, with the session answered only later, lost
-     * the signed ✓✓ for good wherever the compact one could not cross. In memory, like [heldReactions]; bounded per author.
+     * Every DM ✓✓ held toward its author, a first delivery's and an answer alike, persisted and bounded ([HeldReceipts]; the
+     * session-set contract §8, revision 177). An answer's signed tick was declined — no session the author holds yet (ADR
+     * 2026-10.x9fa) — or couldn't seal toward a set peer, and is sealed once a session takes it as one answer, with no
+     * compact copy (theirs already aired, or was covered). Without this a decline at the coalescer's flush or at the signed
+     * copy's re-ack, with the session answered only later, lost the signed ✓✓ for good wherever the compact one could not
+     * cross. A first delivery's goes at its author's entry into the keep set ([flushWithheldTicks]).
      */
-    private val heldTicks = ConcurrentHashMap<String, MutableSet<String>>()
+    private val held = HeldReceipts(heldReceiptStore, clock)
+
+    // Wakes the held store's writer ([writeHeld]): a hold, a release or a mark changed it. Conflated: one write covers many.
+    private val heldChanged = Channel<Unit>(Channel.CONFLATED)
+
+    // Wakes the held store's trim ([trimHeld]): a hold that can't read the keep set itself went past a bound. Apart from
+    // the writer, so a bound never waits on a write.
+    private val heldOver = Channel<Unit>(Channel.CONFLATED)
+
+    // A delete in a one-to-one thread ([MessageRepository.heldReceiptsDropped]): the held ✓✓ of DMs no longer held go.
+    private val heldDmsGone = Channel<Pair<String, Boolean>>(Channel.UNLIMITED)
 
     /**
-     * Holds [ids] for [authorId]'s signed ✓✓ until a session they hold exists; the pipeline's re-ack lands here too. A
-     * concurrent [flushHeldTicks] may detach the set between the lookup and the lock, and an id landed in a detached set
-     * would be lost, so it retries into a fresh one (`DmAckCoalescer.hold`'s guard): a path that gave way to a claim
-     * rests on this hold.
+     * [peers] left the keep set: the held bounds count them outside from now on. [groupsGone]: a group is no longer
+     * accepted, which takes co-members the held bounds can't name with it, so every author counts as outside until the
+     * next trim ([keepSetMayHaveShrunk]).
+     */
+    private fun outsideKeepSetNow(
+        peers: Set<String>,
+        groupsGone: Boolean,
+    ) {
+        when {
+            groupsGone -> {
+                keepSetMayHaveShrunk()
+            }
+
+            peers.isNotEmpty() -> {
+                held.noLongerKept(peers)
+                heldMoved()
+            }
+        }
+    }
+
+    /**
+     * The keep set may have lost co-members of a group ([pqKeepSet] keeps an accepted group's): the held bounds count every
+     * author as outside until the next trim reads the keep set once ([HeldReceipts.forgetKept], revision 177's crypto review).
+     */
+    private fun keepSetMayHaveShrunk() {
+        held.forgetKept()
+        heldMoved()
+    }
+
+    /**
+     * Every roster route out of the keep set: a group left or deleted, or a member's departure from a roster, which the
+     * acceptance pass doesn't see (it watches group ids, not rosters). On every emission of the groups' rows, the first
+     * included, [keepSetMayHaveShrunk]: no diff and no distinct operator. Room's flow keeps only the latest rows, so a member
+     * added and gone between two emissions is in neither, and the second can equal the first (a join and a leave, ry36),
+     * while a trim between them may have read him as kept (round 17's trace, the crypto review of round 18). Room re-queries
+     * and emits after every invalidation of `groups`, equal rows or not, so a write after such a trim's read always brings
+     * an emission, and its forget either bumps the mark past that read or clears what it promoted. Below the budget the
+     * forget costs nothing; over it, the trims coalesce through the conflated [heldOver].
+     */
+    private fun watchGroupRosters(session: CoroutineScope) {
+        session.launch {
+            groups
+                .observeGroups()
+                .retryWhen { e, _ ->
+                    // Fails closed: every author counts as outside until a trim reads the keep set, and the watch comes
+                    // back after a minute rather than ending for the session (revision 177's reviews).
+                    Log.w(TAG, "held bounds: the rosters can't be watched, retried: ${e.javaClass.simpleName}")
+                    keepSetMayHaveShrunk()
+                    delay(ROSTER_WATCH_RETRY_MS)
+                    true
+                }.collect {
+                    keepSetMayHaveShrunk()
+                    metrics.onRosterPass()
+                }
+        }
+    }
+
+    /** The held store changed: its writer runs, and its trim if a bound may be past. Never suspends, so any path may call it. */
+    private fun heldMoved() {
+        if (held.overBound()) heldOver.trySend(Unit)
+        heldChanged.trySend(Unit)
+    }
+
+    /** The held store's writer: every author changed since. A write that fails stays owed to the next wake and the 60 s pass. */
+    private suspend fun writeHeld() {
+        val failed = held.persist()
+        if (failed.isNotEmpty()) {
+            Log.w(TAG, "held ✓✓: ${failed.size} write(s) failed, owed to the next pass: ${failed.first().javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Applies the held store's bounds past the per-author one, the keep set read once (revision 177) for the authors held
+     * before the read: one held during it, or a keep set that moved or couldn't be read, counts as outside until a later trim.
+     */
+    private suspend fun trimHeld() {
+        val moves = held.keepSetMark()
+        val read = held.authors()
+        val outside =
+            runCatchingUnlessCancelled {
+                val keepSet = pqKeepSet()
+                read.filterTo(HashSet()) { !keepSet.keeps(it) }
+            }.getOrElse {
+                Log.w(TAG, "held bounds: the keep set can't be read, the total alone applies: ${it.javaClass.simpleName}")
+                null
+            }
+        val evicted = held.trim(read, outside, moves)
+        if (evicted.isEmpty()) return
+        Log.i(TAG, "held ✓✓: ${evicted.size} past the bounds evicted, oldest first")
+        heldChanged.trySend(Unit)
+    }
+
+    /**
+     * [heldDmsGone]'s handler: [author]'s held ✓✓ whose DM rows from [author] are gone go too. Any delete in the thread may
+     * take [author] out of the keep set (a peer kept only because we wrote to them, our messages deleted), so the held
+     * bounds count [author] as outside until the next trim reads the keep set ([HeldReceipts.noLongerKept]; revision 177's
+     * crypto and security reviews): it can only overstate the outside count.
+     */
+    private suspend fun dropHeldOfGoneDms(author: String) {
+        held.noLongerKept(listOf(author))
+        heldMoved()
+        // Only the ids whose row from [author] is gone, whole thread or not: a hold that lands after the delete stays.
+        val ids = held.ids(author, firstDelivery = true) + held.ids(author, firstDelivery = false)
+        if (ids.isEmpty()) return
+        val present = messages.idsFrom(author, ids)
+        held.release(author, ids - present)
+        heldMoved()
+    }
+
+    /**
+     * Reads the held store into memory before anything inbound can hold or flush (the start's first step). A read that fails
+     * leaves the store unwritten until the 60 s pass reads it ([HeldReceipts.persist]).
+     */
+    private suspend fun loadHeld() {
+        runCatchingUnlessCancelled { held.load() }.onFailure {
+            Log.w(
+                TAG,
+                "held ✓✓: the store can't be read yet: ${it.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /**
+     * Holds [ids] for [authorId]'s signed ✓✓ until a session they hold exists; the pipeline's re-ack lands here too. Never
+     * suspends, so a path inside the DM's claim can hold: the bounds past the per-author one are applied by the writer.
      */
     internal fun holdDeclinedTicks(
         authorId: String,
         ids: Collection<String>,
     ) {
-        while (true) {
-            val held = heldTicks.computeIfAbsent(authorId) { java.util.Collections.synchronizedSet(LinkedHashSet()) }
-            val landed =
-                synchronized(held) {
-                    if (heldTicks[authorId] !== held) return@synchronized false
-                    held += ids
-                    while (held.size > MAX_HELD_TICKS) held.remove(held.first())
-                    true
-                }
-            if (landed) return
-        }
+        held.hold(authorId, ids, firstDelivery = false)
+        heldMoved()
     }
 
     /** The ✓✓ held for [authorId] now: read by tests. */
-    internal fun heldTicksFor(authorId: String): Set<String> = heldTicks[authorId]?.let { synchronized(it) { it.toSet() } }.orEmpty()
+    internal fun heldTicksFor(authorId: String): Set<String> = held.ids(authorId, firstDelivery = false)
+
+    /** Whether the held store counts a bound as past now ([HeldReceipts.overBound]): read by tests. */
+    internal fun heldOverBound(): Boolean = held.overBound()
 
     /** Drops [ids] from [authorId]'s held ✓✓: a tick or a receipt covering them was just sealed and sent. */
     internal fun releaseHeldTicks(
         authorId: String,
         ids: Collection<String>,
     ) {
-        val held = heldTicks[authorId] ?: return
-        synchronized(held) { held.removeAll(ids.toSet()) }
+        held.release(authorId, ids)
+        heldMoved()
     }
 
     /**
-     * Seals the held ✓✓ for [authorId], the ids nothing else answered meanwhile. The set is detached first, so
-     * [releaseHeldTicks] finds nothing from here on and only the claim stands between this and a path sealing the same
-     * id: a root change wakes this while the commit that moved it carries on to its own re-ack (#300). What a throw leaves
-     * unsettled goes back to the hold, or a detached id would be gone with nothing to ask for it again.
+     * Holds [ackId]'s ✓✓ for [authorId] until the author enters the keep set. Past the budget of authors outside the keep
+     * set the one held longest goes, never a kept one (the security review): its ✓✓ is lost if the user accepts it later.
      */
-    private suspend fun flushHeldTicks(authorId: String) {
-        val held = heldTicks.remove(authorId) ?: return
-        val ids = synchronized(held) { held.toList() }
+    @VisibleForTesting
+    internal suspend fun holdWithheldTick(
+        authorId: String,
+        ackId: String,
+    ) {
+        if (held.hold(authorId, listOf(ackId), firstDelivery = true)) trimHeld()
+        heldChanged.trySend(Unit)
+    }
+
+    /** The ✓✓ held for [authorId]'s consent now: read by tests. */
+    internal fun withheldTicksFor(authorId: String): Set<String> = held.ids(authorId, firstDelivery = true)
+
+    /** The authors a ✓✓ is held for until they enter the keep set: read by tests. */
+    internal fun withheldAuthors(): List<String> = held.authors(firstDelivery = true)
+
+    /** How many ✓✓ are held in all, of both kinds: read by tests. */
+    internal fun heldTickCount(): Int = held.size()
+
+    /**
+     * Of [entries], detached from the hold for a flush, those to seal: one `blocked_frames` names is dropped (revision 180:
+     * a recorded frame never has a row, so this guards a state no path makes), and a read that fails holds them all again.
+     * Null when nothing is left to seal.
+     */
+    private suspend fun sealable(
+        authorId: String,
+        entries: List<HeldReceipts.Held>,
+    ): List<HeldReceipts.Held>? {
+        if (entries.isEmpty()) return null
+        val recorded =
+            runCatchingUnlessCancelled { entries.filterTo(HashSet()) { messages.isBlockRecorded(authorId, it.id) } }.getOrElse {
+                held.restore(entries)
+                heldMoved()
+                return null
+            }
+        if (recorded.isNotEmpty()) {
+            Log.i(TAG, "held ✓✓: ${recorded.size} in blocked_frames dropped")
+            heldMoved()
+        }
+        return (entries - recorded).ifEmpty { null }
+    }
+
+    /**
+     * Seals the ✓✓ held for [authorId]'s consent, the ids nothing answered meanwhile, as delivery ticks that may carry an
+     * init: toward a peer now in the keep set its frame may start our flagged session (revision 173). One not sealed (still
+     * withheld, no session, a seal that failed) goes back to the hold, never in the clear. Detached first, so only the claim
+     * stands between this and another path sealing the same id.
+     */
+    private suspend fun flushWithheldTicks(authorId: String) {
+        // A peer outside the keep set would only be withheld again: a heal or a root move never seals toward one (the
+        // security review). Its entry or the start's pass sends them.
+        if (!held.holds(authorId, firstDelivery = true) || !pqKeepSet().keeps(authorId)) return
+        val entries = sealable(authorId, held.take(authorId, firstDelivery = true)) ?: return
         var settled = 0
         try {
-            ids.chunked(DmAckCoalescer.MAX_LORA_TICK_ACKS).forEach { chunk ->
-                val unanswered = pipeline.claimUnansweredDmAcks(authorId, chunk)
-                try {
-                    if (unanswered.isNotEmpty()) flushHeldChunk(authorId, unanswered)
-                } finally {
-                    pipeline.releaseDmAcks(authorId, unanswered)
-                }
+            for (chunk in entries.chunked(DmAckCoalescer.MAX_LORA_TICK_ACKS)) {
+                // A blocked peer receives nothing held (revision 177).
+                if (authorId in settings.blockedNodeIds.first()) break
+                sealWithheldChunk(authorId, chunk.map { it.id })
                 settled += chunk.size
             }
         } finally {
-            if (settled < ids.size) holdDeclinedTicks(authorId, ids.drop(settled))
+            if (settled < entries.size) held.restore(entries.drop(settled))
+            heldMoved()
+        }
+    }
+
+    /**
+     * One chunk of first deliveries' ✓✓ held for [authorId] ([flushWithheldTicks], [releaseOutsideSet]), under its claim:
+     * sealed as a tick that may carry an init. One that doesn't go is held again toward a set peer; toward a peer the set
+     * doesn't govern, which a ✓✓ held on a failed set read can be (revisions 174 and 177), it goes as the cleartext receipt,
+     * today's classical fallback, never held again. [quietGate]: false for a release by the classical path, which seals as
+     * the delivery's own ✓✓ does.
+     */
+    private suspend fun sealWithheldChunk(
+        authorId: String,
+        chunk: List<String>,
+        quietGate: Boolean = true,
+    ) {
+        val unanswered = pipeline.claimUnansweredDmAcks(authorId, chunk)
+        try {
+            val sent =
+                unanswered.isEmpty() ||
+                    originateDeliveryTick(authorId, unanswered, riderCap = chunk.size, dmReceipt = true, quietGate = quietGate) ==
+                    TickSent.SENT
+            when {
+                sent -> {}
+
+                pipeline.readsSealedInSet(authorId, holding = unanswered) -> {
+                    held.hold(authorId, unanswered, firstDelivery = true)
+                    heldMoved()
+                }
+
+                else -> {
+                    val me = identity.nodeId()
+                    unanswered.forEach { pipeline.ackCleartext(it, me) }
+                }
+            }
+        } finally {
+            pipeline.releaseDmAcks(authorId, unanswered)
+        }
+    }
+
+    /**
+     * [flushDmAcks]' fallback when the signed ✓✓ couldn't seal. Toward a set peer, which reads a sealed ✓✓ and drops a
+     * cleartext answer (the session-set contract, revision 173), the ids are held as a decline's are and the board's
+     * compact ticks go. Toward an author who can't read a sealed one, the cleartext receipt, and the answered ids keep
+     * their compact ticks, as before.
+     */
+    private suspend fun flushDmAcksUnsealed(
+        authorId: String,
+        ackIds: List<String>,
+        unanswered: List<String>,
+    ) {
+        if (pipeline.readsSealedInSet(authorId, holding = unanswered)) {
+            holdDeclinedTicks(authorId, unanswered)
+            offerLoraTicks(authorId, FrameId.new(), clock(), ackIds)
+            return
+        }
+        val me = identity.nodeId()
+        unanswered.forEach { pipeline.ackCleartext(it, me) }
+        // The answered ids keep their compact ticks: no signed tick went to carry them.
+        val answered = ackIds - unanswered.toSet()
+        if (answered.isNotEmpty()) offerLoraTicks(authorId, FrameId.new(), clock(), answered)
+    }
+
+    /**
+     * Seals the held ✓✓ for [authorId], the ids nothing else answered meanwhile. The answers are detached first, so
+     * [releaseHeldTicks] finds nothing from here on and only the claim stands between this and a path sealing the same
+     * id: a root change wakes this while the commit that moved it carries on to its own re-ack (#300). What a throw leaves
+     * unsettled goes back to the hold, or a detached id would be gone with nothing to ask for it again.
+     * A blocked peer receives nothing held (revision 177).
+     */
+    private suspend fun flushHeldTicks(authorId: String) {
+        if (!held.holds(authorId, firstDelivery = false) || authorId in settings.blockedNodeIds.first()) return
+        val entries = sealable(authorId, held.take(authorId, firstDelivery = false)) ?: return
+        val ids = entries.map { it.id }
+        // The same ids a sealed-again answer still owes go with this flush, not again on the pacer's minute. The answered
+        // record keeps them: they were answered. Off the disk only as each chunk seals: a kill or a throw before it leaves
+        // them owed there (revision 68 §4), and a chunk not sealed gives them back to the pacer.
+        pipeline.forgetOwedReAnswers(authorId, ids)
+        var settled = 0
+        try {
+            for (chunk in ids.chunked(DmAckCoalescer.MAX_LORA_TICK_ACKS)) {
+                if (authorId in settings.blockedNodeIds.first()) break
+                val unanswered = pipeline.claimUnansweredDmAcks(authorId, chunk)
+                val sealed =
+                    try {
+                        // Not sent (a set peer with no live session, at a heal): held again, never dropped (revision 65 §5).
+                        unanswered.isEmpty() || flushHeldChunk(authorId, unanswered)
+                    } finally {
+                        pipeline.releaseDmAcks(authorId, unanswered)
+                    }
+                if (sealed) pipeline.sealedOwedReAnswers(authorId, chunk) else pipeline.unsettledOwedReAnswers(authorId, chunk)
+                settled += chunk.size
+            }
+        } finally {
+            if (settled < ids.size) {
+                held.restore(entries.drop(settled))
+                withContext(NonCancellable) { pipeline.unsettledOwedReAnswers(authorId, ids.drop(settled)) }
+            }
+            heldMoved()
         }
     }
 
@@ -6040,25 +6970,140 @@ class MeshManager(
         }
     }
 
+    /**
+     * The pipeline's sealed-again ✓✓ batch ([InboundPipeline.checkSeenCopy], revision 66): sealed as the held flush's
+     * chunk, and its ids leave the hold first, so a held answer and a re-answer never both seal a ✓✓ for one id.
+     */
+    internal suspend fun answerSealedAgain(
+        authorId: String,
+        ids: List<String>,
+    ) {
+        releaseHeldTicks(authorId, ids)
+        // Revision 65 §5: an answer is held, never dropped. A re-answer that doesn't seal (no live session: NOT_SENT) goes
+        // back to the hold its pre-release took it from.
+        flushHeldChunk(authorId, ids)
+    }
+
+    /**
+     * The 60 s pass's flush of answers held for a set peer that now has a live session to seal them under: the hold
+     * otherwise flushes only on a root change or a heal, so an answer held just as a session went live waited for the next
+     * root move. Then the release of what a fault held, and the held store's write, so one that failed is retried each
+     * minute.
+     * A blocked peer receives nothing held (revision 177).
+     */
+    @VisibleForTesting
+    internal suspend fun flushHeldTicksNowLive() {
+        // Reactions too (the supervisor's ruling on revision 174): a confirmation moves no root, so without this pass a
+        // reaction held while our declaration was pending waited for the next heal. [flushHeldReactions] takes the ✓✓ held
+        // for consent (a kept peer's only), then the held ✓✓, then the reactions. Each peer is guarded alone: one whose
+        // read or flush throws doesn't end the walk for the rest.
+        val blocked = settings.blockedNodeIds.first()
+        for (peerId in (held.authors(firstDelivery = false) + heldReactions.peers()).distinct() - blocked) {
+            runCatchingUnlessCancelled { if (ratchet.answerSessionOf(peerId) != null) flushHeldReactions(peerId) }
+                .onFailure { Log.w(TAG, "held answers to $peerId failed: ${it.javaClass.simpleName}") }
+        }
+        releaseHeldOnFault(blocked)
+        if (held.overBound() || held.keepSetUnread()) trimHeld()
+        writeHeld()
+    }
+
+    /** [InboundPipeline]'s hook: [authorId]'s set read failed while its ✓✓ [ids] were routed, so they were held. */
+    private fun noteHeldOnFault(
+        authorId: String,
+        ids: Collection<String>,
+    ) {
+        held.markOnFault(authorId, ids)
+        heldMoved()
+    }
+
+    /**
+     * Each author a ✓✓ was held for on a failed set read, read again: still failing, it waits for the next pass; a set peer
+     * keeps its holds, which are its rule, and loses only the marks; one the set doesn't govern has the marked ids released
+     * by today's classical path ([releaseOutsideSet]), so none waits for a set session that will never exist. Each author is
+     * guarded alone.
+     * A blocked peer receives nothing held ([blocked], revision 177).
+     */
+    private suspend fun releaseHeldOnFault(blocked: Set<String>) {
+        for (author in held.faultAuthors() - blocked) {
+            runCatchingUnlessCancelled {
+                val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(author) }.getOrNull() ?: return@runCatchingUnlessCancelled
+                if (inSet) {
+                    held.clearFault(author)
+                    heldMoved()
+                } else {
+                    releaseOutsideSet(author, held.takeFaultFirstDeliveries(author))
+                }
+            }.onFailure { Log.w(TAG, "release of the ✓✓ held for $author failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /**
+     * Sends what was held for [author], a peer the set doesn't govern, on the failed read as today's classical path would
+     * have: the first deliveries' ✓✓ [taken] with their marks ([HeldReceipts.takeFaultFirstDeliveries]) sealed as the
+     * delivery's own ✓✓ is, or, failing that, as the cleartext receipt; never a ✓✓ held for its consent (round 6, the
+     * security review). A chunk that throws, and every one after it, goes back to the hold still marked, so the next pass
+     * retries it (crypto and security, round 6).
+     * Then its held answers through the held flush, as the heal flushes a peer the set doesn't govern.
+     */
+    private suspend fun releaseOutsideSet(
+        author: String,
+        taken: List<HeldReceipts.Held>,
+    ) {
+        heldMoved()
+        // Still marked, so a record read that fails, or a chunk that throws, holds them back for this path.
+        val withheld = sealable(author, taken).orEmpty()
+        var settled = 0
+        try {
+            for (chunk in withheld.chunked(DmAckCoalescer.MAX_LORA_TICK_ACKS)) {
+                if (author in settings.blockedNodeIds.first()) break
+                sealWithheldChunk(author, chunk.map { it.id }, quietGate = false)
+                settled += chunk.size
+            }
+        } finally {
+            if (settled < withheld.size) held.restore(withheld.drop(settled))
+            heldMoved()
+        }
+        flushHeldTicks(author)
+    }
+
+    /**
+     * Whether [chunk]'s ✓✓ went: sealed, or as the legacy receipt. One declined or not sent goes back to the hold (revision
+     * 65 §5: held, never dropped): the flush's chunks were detached from it, and a re-answer's were pre-released.
+     */
     private suspend fun flushHeldChunk(
         authorId: String,
         chunk: List<String>,
-    ) {
+    ): Boolean =
         when (originateDeliveryTick(authorId, chunk, riderCap = chunk.size, answer = true)) {
-            TickSent.SENT -> {}
+            TickSent.SENT -> {
+                true
+            }
+
+            TickSent.NOT_SENT -> {
+                holdDeclinedTicks(authorId, chunk)
+                false
+            }
 
             TickSent.DECLINED -> {
                 holdDeclinedTicks(authorId, chunk)
+                false
             }
 
-            // The author can no longer read a sealed tick at all (no pin, or the ratchet bit gone): the legacy receipt,
-            // as `flushDmAcks` sends one — the only ✓✓ such a peer reads.
+            // An author who can no longer read a sealed tick at all (no pin, or the ratchet bit gone) gets the legacy receipt,
+            // as `flushDmAcks` sends one: the only ✓✓ such a peer reads. A set peer reads a sealed ✓✓ and drops a cleartext
+            // answer (the session-set contract, revision 173): its chunk is held, as a decline's is. FSR §7's pairs as
+            // before.
             TickSent.CANNOT_SEAL -> {
-                val me = identity.nodeId()
-                chunk.forEach { pipeline.ackCleartext(it, me) }
+                if (pipeline.readsSealedInSet(authorId, holding = chunk)) {
+                    holdDeclinedTicks(authorId, chunk)
+                    false
+                } else {
+                    val me = identity.nodeId()
+                    chunk.forEach { pipeline.ackCleartext(it, me) }
+                    true
+                }
             }
         }
-    }
 
     /**
      * The person saw [messageIds] (ADR 2026-11.z6jw). Kept: someone else's conversational message, in a DM or a private
@@ -6619,6 +7664,7 @@ class MeshManager(
             commons?.sweepOutbox(clock() - ScopeRegistry.COMMONS_DEFAULT_TTL_MS) // the room has long expired them
             sweepLocalStorage()
             readSync.prune() // owed reads past a day, told ones past the spool's two (ADR 2026-11.z6jw)
+            messages.pruneResentCopies(clock()) // re-sent copies aged out of every carrier (revision 87)
         }
     }
 
@@ -6667,7 +7713,15 @@ class MeshManager(
         // The room sweep's known senders: a DM's conversation id *is* its peer's node id, so the three DM
         // signals double as the set of people the user talks to — the rule [Conversations.isAccepted] applies
         // to a group's senders. Group and room ids in the set never match a sender and are harmless.
-        messages.sweepRetention(now, protectedIds, knownSenders = accepted + verified + authored + me)
+        val dropped = messages.sweepRetention(now, protectedIds, knownSenders = accepted + verified + authored + me)
+        // A stranger's request thread swept whole is a request discarded: its answered inits leave the session set's
+        // record too, as a decline takes them (§3). A group's id never names a peer.
+        val droppedDms = dropped.filterTo(HashSet()) { Conversations.kindFor(it) == ConversationKind.DM }
+        if (droppedDms.isNotEmpty()) answeredInits?.forgetAll(droppedDms)
+        // So does every ✓✓ held toward that peer (the security review of revision 174, revision 177): only entering the keep
+        // set could release them, and nothing is left to accept.
+        held.drop(droppedDms)
+        heldMoved()
         // A pin evicted takes its cached proof of key with it (#234), or the cache would serve what the store dropped.
         keyExchange.forget(peers.sweepCap(protectedIds + requesters))
         // The post-quantum pins and frames keep their own bounds (ADR 2026-11.d97g): never swept with `peers`, whose eviction
@@ -6769,11 +7823,17 @@ class MeshManager(
         // First, and outside the link-set guards: a reset's second re-seal is due by the clock, not by a link, and a
         // pass due with nobody linked still takes its long-range and coordination-plane sends (ADR 2026-10.dmgw).
         resealSecondPass()
+        // The session set's time-driven rules (contract §8's D4): a deferred re-seal, age and expiry drops, the 48 h retry.
+        runRound({ Log.w(TAG, "session set tick failed: ${it.message}") }) { pipeline.stepSetTimers(clock(), restarted = false) }
+        runRound({ Log.w(TAG, "held answers flush failed: ${it.message}") }) { flushHeldTicksNowLive() }
         // Clock-driven too, and outside the link-set guards: a held reset re-opens from its own bytes (ADR 2026-11.sfms).
         reopenFlooredResets()
+        // And a spool-only copy our incidental floor refused is pulled again once that floor has ended (the relay-reroot
+        // contract's rule 4, revision 15).
+        repullFloorWaits()
         // The post-quantum asks' own tick (ADR 2026-11.d97g): the want set is re-read and what is due is asked.
         runRound({ Log.w(TAG, "post-quantum asks failed: ${it.message}") }) { keyExchange.onPqTick() }
-        runRound({ Log.w(TAG, "post-quantum re-roots failed: ${it.message}") }) { pqReRootTick() }
+        runRound({ Log.w(TAG, "post-quantum retries failed: ${it.message}") }) { pqRetryTick() }
         val neighbors = transport.neighbors.value
         // Before the blob re-ask below, so a want the 30-min sweep reclaimed is back in the memo it
         // reads from; skipped with nobody linked, where a want has nowhere to go anyway.
@@ -7003,6 +8063,8 @@ class MeshManager(
             rotatePrekeyIfDue()
             finishRestore()
             sweepKeyRetention()
+            // The session set's restart step (revision 31): the sweep at this instant, and any re-seal a kill interrupted.
+            runRound({ Log.w(TAG, "session set restart step failed: ${it.message}") }) { pipeline.stepSetTimers(clock(), restarted = true) }
             replayUndeliveredGroupCustody()
             // At startup too, not only on the 15-min heartbeat: this is where a device that just enabled
             // the Internet plane (or just finished its mint grace while the app was closed) actually mints.
@@ -7977,7 +9039,7 @@ class MeshManager(
         val me = identity.nodeId()
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val tagged =
             ratchet.sealDmTagged(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), content.encode(), aad, now, confirmedOnly = true)
                 ?: return null
@@ -7986,7 +9048,7 @@ class MeshManager(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = tagged.sentAt,
                 recipientId = peerId,
                 payload = WireCodec.encodePayload(ChatContent(enc = tagged.envelope)),
             )
@@ -8067,19 +9129,19 @@ class MeshManager(
         val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         // The named v2 layout: the compact one has no label for `sc` (MessageContentV2 refuses it).
         val sealed =
-            ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), content.encode(), aad, now, confirmedOnly = true)
+            ratchet.sealDmTagged(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), content.encode(), aad, now, confirmedOnly = true)
                 ?: return false
         originateSigned(
             RelayEnvelope(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = peerId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.envelope)),
             ),
         )
         return true
@@ -8163,14 +9225,14 @@ class MeshManager(
         val me = identity.nodeId()
         val id = FrameId.new().take(FrameId.TALK_LENGTH)
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val scheme = if (peer.readsCryptoV3()) EncEnvelope.VERSION_DM_V3 else EncEnvelope.VERSION_RATCHET
         // Only inside a confirmed session (confirmedOnly): the radio copy goes unsigned, and no unsigned frame may carry an
         // init, classical or post-quantum (the pqxdh contract §6, revision 10). With no session, or while our own init is
         // unanswered, the walkie seals nothing and the row stays as it was; the init's answer confirms it in seconds, and a
         // responder's row is confirmed from its first open. allowV4 false stays as the v4 half of the same rule.
         val sealed =
-            ratchet.sealDm(
+            ratchet.sealDmTagged(
                 peerId,
                 bundle.dhPublicKey(),
                 ratchetPrekeyOf(peer),
@@ -8181,9 +9243,11 @@ class MeshManager(
                 confirmedOnly = true,
                 allowV4 = false,
             ) ?: return null
-        val compact = sealed.r?.takeIf { sealed.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, sealed.ct) }
-        val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = sealed))
-        val env = RelayEnvelope(type = FrameType.TALK, id = id, senderId = me, sentAt = now, recipientId = peerId, payload = payload)
+        val enc = sealed.envelope
+        val compact = enc.r?.takeIf { enc.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, enc.ct) }
+        val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = enc))
+        val env =
+            RelayEnvelope(type = FrameType.TALK, id = id, senderId = me, sentAt = sealed.sentAt, recipientId = peerId, payload = payload)
         val wire = WireEnvelope(ttl = if (neighbour != null) 0 else TALK_TTL, sig = ByteArray(0), signed = WireCodec.encodeEnvelope(env))
         if (links.isNotEmpty()) router.sendOwn(wire, id, neighbour, live = true)
         val castTook = if (cast) castTalk(peerId, peerTicketed, env, wire) else 0
@@ -8299,7 +9363,7 @@ class MeshManager(
         val bundle = peer?.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val gt = GroupTalkKeyPayload(sid = sid, kid = key.kid, k = key.k.copyOf(), g = groupId)
         val plain =
             try {
@@ -8309,7 +9373,7 @@ class MeshManager(
             }
         val sealed =
             try {
-                ratchet.sealDm(
+                ratchet.sealDmTagged(
                     peerId,
                     bundle.dhPublicKey(),
                     ratchetPrekeyOf(peer),
@@ -8332,9 +9396,9 @@ class MeshManager(
                 type = FrameType.GROUP_CALL,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = peerId,
-                payload = WireCodec.encodePayload(ChatContent(enc = sealed)),
+                payload = WireCodec.encodePayload(ChatContent(enc = sealed.envelope)),
             )
         val wire = signedOneHop(env)
         if (lane != null) {
@@ -8833,6 +9897,14 @@ class MeshManager(
     /** Whether this phone holds a cast ticket on a connected spool that carries casts — what its walkie signal says. */
     fun castTicketed(): Boolean = scopeSync?.castTicketed() == true
 
+    /** [countKey]'s spool copy count on every relay ([ScopeSync.copyCountOf]), for the lab scenarios. */
+    @VisibleForTesting
+    internal fun spoolCopyCountOf(countKey: String): List<SpoolCopies.EntryView> = scopeSync?.copyCountOf(countKey).orEmpty()
+
+    /** Whether every relay worker is idle ([ScopeSync.relaysIdle]), for the lab scenarios. */
+    @VisibleForTesting
+    internal fun spoolRelaysIdle(): Boolean = scopeSync?.relaysIdle() ?: true
+
     /**
      * Whether a direct link's signal to [peerId] could leave now (`docs/DIRECT_LINKS.md` L-1-3): as a sig through a
      * connected spool that advertises sigs and carries the pair's DM scope ([ScopeSync.canSig], C-7.8-17), or over a phone
@@ -8918,14 +9990,16 @@ class MeshManager(
         if (peerId == me) return null
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val scheme = if (peer.readsCryptoV3()) EncEnvelope.VERSION_DM_V3 else EncEnvelope.VERSION_RATCHET
         val sealed =
-            ratchet.sealDm(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now, scheme, confirmedOnly = true)
+            ratchet.sealDmTagged(peerId, bundle.dhPublicKey(), ratchetPrekeyOf(peer), plaintext, aad, now, scheme, confirmedOnly = true)
                 ?: return null
-        val compact = sealed.r?.takeIf { sealed.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, sealed.ct) }
-        val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = sealed))
-        val env = RelayEnvelope(type = FrameType.LINK, id = id, senderId = me, sentAt = now, recipientId = peerId, payload = payload)
+        val enc = sealed.envelope
+        val compact = enc.r?.takeIf { enc.v == EncEnvelope.VERSION_DM_V3 }?.let { TalkSeal.encode(it, enc.ct) }
+        val payload = compact ?: WireCodec.encodePayload(ChatContent(enc = enc))
+        val env =
+            RelayEnvelope(type = FrameType.LINK, id = id, senderId = me, sentAt = sealed.sentAt, recipientId = peerId, payload = payload)
         val signed = WireCodec.encodeEnvelope(env)
         return env to WireEnvelope(ttl = 0, relay = false, sig = messageCrypto.signRaw(signed), signed = signed)
     }
@@ -9058,12 +10132,12 @@ class MeshManager(
         val bundle = peer.pubKey?.let { PublicKeyBundle.decode(it) } ?: return false
         val id = FrameId.new()
         val now = clock()
-        val aad = MessageCrypto.header(id, me, now, peerId)
+        val aad = RatchetSessions.SealAad(now, id) { MessageCrypto.header(id, me, it, peerId) }
         val v3 = peer.readsCryptoV3()
         val (plaintext, scheme) = shape(v3).sealBytes(v3)
         // A row sealing v4 takes the named layout, shaped as for a v2 reader (the pqxdh contract §6).
         val sealed =
-            ratchet.sealDm(
+            ratchet.sealDmTagged(
                 peerId,
                 bundle.dhPublicKey(),
                 ratchetPrekeyOf(peer),
@@ -9074,7 +10148,7 @@ class MeshManager(
                 named = { shape(false).encode() },
             )
                 ?: return false
-        if (sealed.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
+        if (sealed.envelope.v == EncEnvelope.VERSION_DM_V3) metrics.onDmSealedV3()
         metrics.onCtlDmSealed(purpose)
         onId(id)
         originateSigned(
@@ -9082,7 +10156,7 @@ class MeshManager(
                 type = FrameType.CHAT,
                 id = id,
                 senderId = me,
-                sentAt = now,
+                sentAt = sealed.sentAt,
                 recipientId = peerId,
                 payload =
                     WireCodec.encodePayload(
@@ -9090,7 +10164,7 @@ class MeshManager(
                         // addresses the blob by hash, and the mime only told a carrier what class of image
                         // this control frame carries.
                         ChatContent(
-                            enc = sealed,
+                            enc = sealed.envelope,
                             attachmentHash = avatarHash,
                         ),
                     ),
@@ -10042,43 +11116,80 @@ class MeshManager(
     /**
      * Retransmits DMs to [recipientId] that were composed before their key was known (saved pendingKey
      * by [sendChat]). Now that [handleProfile] has pinned the key, each is re-sealed and flooded (and
-     * captured for carry via [originate]); a still-unresolvable or now-blocked recipient is left pending.
+     * captured for carry via [originate]); a still-unresolvable recipient, or one in `blockedNodeIds`, is left pending.
+     * Run too when the user's act brings the recipient into the keep set ([sendWhatWaitedOnConsent], revision 173): a
+     * DM left pending goes then, not at its next keys.
      */
-    internal suspend fun flushPendingFor(recipientId: String) {
-        if (recipientId in settings.blockedNodeIds.first()) return
-        val me = identity.nodeId()
-        messages.pendingForRecipient(recipientId).forEach { row ->
-            // This DM never flew, and custody takes these fresh bytes. Its compact copy goes too (ADR 2026-10.x9fa), unless
-            // it waited past the window the far phone takes one in.
-            if (resealAndFlood(row, recipientId, me, reRoot = true)) {
-                messages.clearPending(row.id)
-                offerLoraDirect(recipientId, row.id, row.sentAt, row.sealedContent(previewThumbs.get(me, row.id)), DirectKind.MESSAGE)
+    internal suspend fun flushPendingFor(recipientId: String) =
+        pendingFlush[Math.floorMod(recipientId.hashCode(), PENDING_FLUSH_STRIPES)].withLock {
+            if (recipientId in settings.blockedNodeIds.first()) return@withLock
+            val me = identity.nodeId()
+            messages.pendingForRecipient(recipientId).forEach { row ->
+                // This DM never flew, and custody takes these fresh bytes. Its compact copy goes too (ADR 2026-10.x9fa), unless
+                // it waited past the window the far phone takes one in.
+                val copy = resealAndFlood(row, recipientId, me, firstFlight = true)
+                if (copy != null) {
+                    messages.clearPending(row.id)
+                    // The signed copy's stamp, which the compact copy shares (the session-set contract §8, revision 147).
+                    val stamp = copy.frame.envelope.sentAt
+                    offerLoraDirect(recipientId, row.id, stamp, row.sealedContent(previewThumbs.get(me, row.id)), DirectKind.MESSAGE)
+                }
+            }
+            // An edit whose seal found no key (ADR 2026-12.awwd) goes now, under its own id and stamp, its compact copy too: a DM
+            // to this peer, and a group message in a group this peer is in. Persisted ([MessageEntity.editSent]), so a restart
+            // between the edit and the pin loses nothing.
+            messages.unsentEditsFor(recipientId, me).forEach { row ->
+                val forThisPeer =
+                    row.recipientId == recipientId ||
+                        (row.recipientId == null && heldGroupInfo(row.conversationId)?.members?.contains(recipientId) == true)
+                if (forThisPeer) sendEditFrame(row, firstFlight = row.recipientId != null, compact = true)
             }
         }
-        // An edit whose seal found no key (ADR 2026-12.awwd) goes now, under its own id and stamp, its compact copy too: a DM
-        // to this peer, and a group message in a group this peer is in. Persisted ([MessageEntity.editSent]), so a restart
-        // between the edit and the pin loses nothing.
-        messages.unsentEditsFor(recipientId, me).forEach { row ->
-            val forThisPeer =
-                row.recipientId == recipientId ||
-                    (row.recipientId == null && heldGroupInfo(row.conversationId)?.members?.contains(recipientId) == true)
-            if (forThisPeer) sendEditFrame(row, reRoot = row.recipientId != null, compact = true)
-        }
-    }
-
-    /** One reset's re-seal, owed a second pass once the routers' dedup window has run out ([resealSecondPass]). */
-    private class SecondPass(
-        val dueAt: Long,
-        val ids: Set<String>,
-    )
 
     /**
-     * Per peer, the DM ids its last reset re-sealed, owed one more seal at [SecondPass.dueAt] (#171, ADR
-     * 2026-10.dmgw). A later reset of the same peer replaces its entry; the second pass never records one, so
-     * nothing loops. In memory only: a process that restarts inside the window loses its second pass, and the
-     * DMs it would have carried reach a peer behind a relay only on the next reset's re-seal.
+     * [flushPendingFor]'s locks, striped by recipient (the session-set contract §8, revisions 173 and 174): a `pqkeys` pin,
+     * an accept or `SettingsStore.unblock`, a reply and a start may flush one peer at once, and each reads the pending
+     * rows under its
+     * stripe, so a row cleared by one isn't sealed again. Fixed in number, so no stranger's pin grows it, and a long flush
+     * holds up only the peers sharing its stripe (the security review).
      */
-    private val pendingSecondReseal = ConcurrentHashMap<String, SecondPass>()
+    private val pendingFlush = Array(PENDING_FLUSH_STRIPES) { Mutex() }
+
+    /**
+     * Every re-seal's second pass, owed once the routers' dedup window has run out ([resealSecondPass]; #171, ADR
+     * 2026-10.dmgw): a classical reset's replaces that peer's earlier one, and each batch of a set run has its own
+     * (revision 75). The second pass never records one, so nothing loops. In memory only: a process that restarts inside
+     * the window loses its second pass, and the DMs it would have carried reach a peer behind a relay only on the next
+     * reset's re-seal.
+     */
+    private val secondPasses = SecondPasses()
+
+    /** The session set's re-seal runs (revisions 68 and 71): batches of the newest 50, each released by a ✓✓. */
+    private val resealRuns = ResealRuns()
+
+    /**
+     * The database transaction the quota hold and the stored passes open before their own locks (transaction outer, mutex
+     * inner, as [RatchetSessions] does): Room joins an enclosing one, so a caller already inside a transaction just falls
+     * through, and no path can hold one of these locks while it waits for the connection another holds.
+     */
+    private val writeTx: SessionTransactor =
+        object : SessionTransactor {
+            override suspend fun <T> transact(block: suspend () -> T): T = db.withWriteTransaction { block() }
+        }
+
+    /**
+     * The quota hold on re-sent copies toward set peers (revisions 86 and 87): every batch of a run, and of the start pass,
+     * waits for room under half a carrier's per-sender quota. Counted in `resent_copies`, so a restart keeps it.
+     */
+    private val resendQuota = ResendQuota(ResendQuotaStore(messages) { identity.nodeId() }, transact = writeTx)
+
+    /**
+     * A user's deletes of DMs, for the quota hold's waits and the stored passes to let go of (revisions 92 and 95). The
+     * repository's hook only enqueues here, never takes a lock: it can run inside a caller's write transaction (a group
+     * leave deletes its thread in one), and this side's locks are taken transaction first. Drained on [scope] by
+     * [onDmsDeleted]. Until it drains, a hold of an id just deleted may write it back to its wait; the drain strips it.
+     */
+    private val deletedDms = Channel<Pair<String, Collection<String>?>>(Channel.UNLIMITED)
 
     /**
      * Re-seals our recent unacked DMs to [recipientId] under the CURRENT session state — the recovery
@@ -10093,54 +11204,515 @@ class MeshManager(
      * [reofferToNeighbors]), when any window this pass ran into has lapsed (#171, ADR 2026-10.dmgw). The peer's own
      * router keeps a DM it could not open unmarked until a copy opens (`SeenSet.reopen`'s guard, #347), so a copy of
      * an original that reaches it between the passes no longer costs it the second. A peer reachable live at neither
-     * pass still misses them: custody serves only the originals. So does one behind a relay that first saw an original
+     * pass still misses them on the radios, where custody serves only the originals; a relay carries each pass's re-seal
+     * ([reseal] → `ScopeSync.onReseal`, spec C-4.4-19). So does one behind a relay that first saw an original
      * after the reset (a custody pull inside the window), whose own window can cover the second pass too.
      */
     internal suspend fun resealRecentDmsTo(recipientId: String) {
-        val rows = unackedToReseal(recipientId)
+        // Toward a peer whose seal goes through the set (in it, or admitted at this seal) every re-send travels, so it goes
+        // as the set's run does, under the quota hold (revisions 86 to 92).
+        // A standing that can't be read reads as in the set, never classical (revision 95); should the run's first batch then
+        // read the peer out of the set, the classical re-seal still goes ([sealOwedBatch]).
+        val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(recipientId) }
+        if (inSet.getOrDefault(true)) {
+            resealSetDmsTo(recipientId, fellBack = inSet.isFailure)
+            return
+        }
+        val rows = unackedToReseal(recipientId, RESEAL_WINDOW_MS)
         // Our unacked edits too (ADR 2026-12.awwd): an edit writes no row on the peer, so nothing else re-sends it, and one
         // sealed under the era the reset ended is lost to it for good. Same id and stamp, fresh seal, as the DMs.
-        val edits = unackedEditsToReseal(recipientId)
-        // Recorded before the first copy leaves, so whoever sees one (a scenario's oracle) sees the pass owed too. A
-        // row that cannot seal now (no key) is owed the second try with the rest; it is still unacked.
-        if (rows.isNotEmpty() || edits.isNotEmpty()) {
-            val ids = rows.mapTo(HashSet()) { it.id }.apply { edits.mapNotNullTo(this) { it.editId } }
-            pendingSecondReseal[recipientId] = SecondPass(clock() + ResetReseal.SECOND_PASS_MS, ids)
-        }
-        reseal(rows, recipientId)
-        resealEdits(edits)
+        sealPass(recipientId, rows, RESEAL_WINDOW_MS, replaces = true, edits = unackedEditsToReseal(recipientId))
     }
 
     /**
-     * The second pass of every reset re-seal now due ([pendingSecondReseal]): the ids that pass recorded and that
-     * are still unacked — not one acked since, not a DM sent after the reset (that one flew under the new
-     * session). Once per reset; it records nothing, so it never re-arms. Run from the 60 s tick whether or not
-     * anyone is linked, since a due entry would otherwise wait for a link to come back. Each re-seal costs one
-     * chain key per DM still unacked at ~11 min.
+     * The session set's re-seal (knit-pair contract `session-set` §6, revisions 64, 68, 71 and 75): every DM to the peer
+     * still unacked, bounded by the peer's ✓✓ and never by a clock, in batches. This starts a run ([ResealRuns], replacing
+     * one still going) and seals its first batch, the newest [ResealRuns.BATCH]; each later batch goes at the first pass
+     * after a ✓✓ for a DM of the one before ([releaseResealBatches]). Each batch has its own second pass. Run once per core
+     * `Reseal` or `ArmedReseal` effect, each of which the core holds to once a minute, and for a classical ctl-1 reset toward a
+     * peer whose seal goes through the set ([resealRecentDmsTo]). Each copy travels on a fresh stamp ([resealAndFlood]).
+     * Returns whether the run had a DM to seal ([sealOwedBatch]): an armed run flushes the seeds only then (revision 167).
+     */
+    internal suspend fun resealSetDmsTo(
+        recipientId: String,
+        // A classical reset here only because the peer's standing couldn't be read ([resealRecentDmsTo]).
+        fellBack: Boolean = false,
+    ): Boolean {
+        val generation = resealRuns.start(recipientId, fellBack)
+        // The run it replaces ends; its waits don't (revision 92). A held batch's place goes to the new run's batch.
+        return sealOwedBatch(ResealRuns.Owed(recipientId, generation))
+    }
+
+    /**
+     * Seals the batch [owed]'s run owes when quota admits it ([ResendQuota], revisions 86 and 87): the newest
+     * [ResealRuns.BATCH] unacked DMs it hasn't sealed, with their second pass. A batch quota holds stays owed and is tried
+     * again at each pass; a run with nothing left, or toward a peer in `blockedNodeIds` since, ends. Returns whether
+     * the run had an unacked
+     * DM left to seal, sealed now or waiting for quota (what an armed run's seed flush waits on, the session-set contract §6,
+     * revision 167).
+     */
+    private suspend fun sealOwedBatch(owed: ResealRuns.Owed): Boolean {
+        // A peer in `blockedNodeIds`, out of the set or outside the keep set takes its run and its waits with it
+        // (revision 92).
+        val blocked = owed.peer in settings.blockedNodeIds.first()
+        val gone = blocked || ratchet.resendReadiness(owed.peer, clock()) == RatchetSessions.ResendReadiness.GONE
+        if (gone) {
+            endGonePeer(owed.peer, blocked)
+            return false
+        }
+        val rows = unackedToReseal(owed.peer, NO_RESEAL_WINDOW)
+        val batch =
+            resealRuns.peek(owed.peer, owed.generation, rows.map { ResealRuns.Candidate(it.id, it.sentAt) }) ?: return rows.isNotEmpty()
+        // Nothing left: the run ends, and a batch it held leaves the queue rather than hold it up.
+        if (batch.isEmpty()) resendQuota.drop(owed.peer, ResendQuota.WaitKind.BATCH)
+        val kind = ResendQuota.WaitKind.BATCH
+        if (batch.isNotEmpty() && !resendQuota.admit(owed.peer, kind, identity.nodeId(), batch, clock())) {
+            Log.d(TAG, "re-seal run to ${owed.peer}: a batch of ${batch.size} waits for room in carriers' quota")
+            return true
+        }
+        if (!resealRuns.commit(owed.peer, owed.generation, batch)) return batch.isNotEmpty()
+        val ids = batch.toSet()
+        val unsealed = sealPass(owed.peer, rows.filter { it.id in ids }.sortedBy { it.sentAt }, NO_RESEAL_WINDOW, replaces = false)
+        // What went no longer waits as a straggler; what couldn't seal never reached the peer, and waits durably, retried at
+        // every pass with no ✓✓ (revisions 90 and 91).
+        resendQuota.forget(owed.peer, ResendQuota.WaitKind.RETRY, ids - unsealed)
+        if (unsealed.isNotEmpty()) resendQuota.hold(owed.peer, ResendQuota.WaitKind.RETRY, unsealed.toList(), clock())
+        return batch.isNotEmpty()
+    }
+
+    /**
+     * Ends everything toward [peer], read out of the set or outside the keep set (or [blocked]): its run, its waits and its
+     * passes (revision 92). A run that was a classical reset on the set's route only because the standing couldn't be read
+     * ([ResealRuns.takeFellBack]) first runs FSR §7's re-seal, once, unless [blocked].
+     */
+    private suspend fun endGonePeer(
+        peer: String,
+        blocked: Boolean,
+    ) {
+        val fellBack = resealRuns.takeFellBack(peer)
+        resealRuns.end(peer)
+        resendQuota.drop(peer)
+        dropPassesOf(peer)
+        if (fellBack && !blocked) sealPass(peer, unackedToReseal(peer, RESEAL_WINDOW_MS), RESEAL_WINDOW_MS, replaces = true)
+    }
+
+    /**
+     * A run's batch held from before a restart (revision 91): the run itself is in memory and begins again when the core
+     * asks, but its held batch keeps its place and goes, still unacked, when quota admits it, with its second pass.
+     */
+    private suspend fun sealStoredBatch(wait: ResendQuota.Wait) {
+        val rows = unackedToReseal(wait.peer, NO_RESEAL_WINDOW).filter { it.id in wait.ids }.sortedBy { it.sentAt }
+        if (rows.isEmpty()) {
+            resendQuota.drop(wait.peer, wait.kind)
+            return
+        }
+        if (!resendQuota.admit(wait.peer, wait.kind, identity.nodeId(), rows.map { it.id }, clock())) return
+        val unsealed = sealPass(wait.peer, rows, NO_RESEAL_WINDOW, replaces = false)
+        // What couldn't seal never reached the peer: it waits durably, retried at every pass (revision 90).
+        if (unsealed.isNotEmpty()) resendQuota.hold(wait.peer, ResendQuota.WaitKind.RETRY, unsealed.toList(), clock())
+    }
+
+    /**
+     * Ids a second pass couldn't fit (revisions 88, 90 and 91), still unacked: sealed when quota admits them, at whatever
+     * pass, whether or not their run still goes. The wait goes once they have, or once none is still unacked. A retry's ids
+     * never sealed before: a sealed id is live through its own second pass, so that pass always fits it, barring a forward
+     * clock step past custody's TTL.
+     */
+    private suspend fun sealRetryWait(wait: ResendQuota.Wait) {
+        val rows = unackedToReseal(wait.peer, NO_RESEAL_WINDOW).filter { it.id in wait.ids }.sortedBy { it.sentAt }
+        if (rows.isEmpty()) {
+            resendQuota.drop(wait.peer, wait.kind)
+            return
+        }
+        if (!resendQuota.admit(wait.peer, wait.kind, identity.nodeId(), rows.map { it.id }, clock(), keep = true)) return
+        val went = rows.map { it.id } - reseal(rows, wait.peer)
+        // What went leaves the wait and needs no second copy from a run going now; what couldn't seal waits on, in place.
+        resendQuota.forget(wait.peer, wait.kind, went + (wait.ids - rows.mapTo(HashSet()) { it.id }))
+        resealRuns.noteSealed(wait.peer, went)
+        // Their one second pass is the one owed now: a pass pending from the batch whose seal failed leaves them alone.
+        forgetPassIds(wait.peer, went)
+        owePass(wait.peer, went)
+    }
+
+    /**
+     * A second pass for [ids] first sealed toward [peer] now, off a run's own batch: a retry, a start chunk, or a held wait
+     * that went (revisions 93 and 94). Due 11 min after this seal, never replacing a pending one, and gated by the quota as
+     * any set pass is.
+     */
+    private suspend fun owePass(
+        peer: String,
+        ids: Collection<String>,
+    ) {
+        if (ids.isEmpty()) return
+        addPass(SecondPasses.Pass(peer, clock() + ResetReseal.SECOND_PASS_MS, ids.toSet(), NO_RESEAL_WINDOW, replaces = false))
+    }
+
+    /** Whether the passes stored before this process started are back in [secondPasses] (revision 95). */
+    @Volatile private var passesRestored = false
+
+    /**
+     * Puts back the set's second passes stored before a restart (revision 95), once per process: each runs at the first
+     * pass after it falls due.
+     */
+    private suspend fun restorePasses() = writeTx.transact { passesMutex.withLock { restorePassesLocked() } }
+
+    /**
+     * Guards [restorePasses] and [addPass] together (crypto review): a pass added while the stored ones are still being read
+     * would gain its row after the read and be put back a second time under it.
+     */
+    private val passesMutex = Mutex()
+
+    // After every field the drain reads, so a delete it handles finds them set.
+    init {
+        // The held ✓✓'s writer and the deletes that drop them (revision 177), off every caller's path and transaction.
+        messages.heldReceiptsDropped = { peer, whole -> heldDmsGone.trySend(peer to whole) }
+        scope.launch {
+            for ((peer, _) in heldDmsGone) {
+                runCatchingUnlessCancelled { dropHeldOfGoneDms(peer) }
+                    .onFailure { Log.w(TAG, "held ✓✓ after a delete: ${it.javaClass.simpleName}") }
+            }
+        }
+        scope.launch {
+            heldOver.receiveAsFlow().collect {
+                runCatchingUnlessCancelled { if (held.overBound()) trimHeld() }
+                    .onFailure { e -> Log.w(TAG, "held ✓✓ bounds: ${e.javaClass.simpleName}") }
+            }
+        }
+        scope.launch {
+            heldChanged.receiveAsFlow().collect {
+                runCatchingUnlessCancelled { writeHeld() }.onFailure { e -> Log.w(TAG, "held ✓✓ write: ${e.javaClass.simpleName}") }
+            }
+        }
+        messages.resendWaitsDropped = { peer, ids -> deletedDms.trySend(peer to ids) }
+        scope.launch {
+            for ((peer, ids) in deletedDms) {
+                runCatchingUnlessCancelled {
+                    onDmsDeleted(
+                        peer,
+                        ids,
+                    )
+                }.onFailure { Log.w(TAG, "re-send waits after a delete: ${it.message}") }
+            }
+        }
+    }
+
+    /** [restorePasses] under [passesMutex]. */
+    private suspend fun restorePassesLocked() {
+        if (passesRestored) return
+        // Each pass keeps only ids still present and unacked: a delete whose drain the last process never ran leaves none
+        // behind. A pass with none left loses its row.
+        val owed = HashMap<String, Set<String>>()
+        val stored =
+            messages.resendPasses().mapNotNull { row ->
+                val held = owed.getOrPut(row.peerId) { unackedToReseal(row.peerId, NO_RESEAL_WINDOW).mapTo(HashSet()) { it.id } }
+                val ids = row.ids.split(',').filterTo(HashSet()) { it.isNotEmpty() && it in held }
+                val unsealed = row.unsealed.split(',').filter { it.isNotEmpty() && it in ids }
+                if (ids.isEmpty()) {
+                    messages.removeResendPass(row.seq)
+                    return@mapNotNull null
+                }
+                if (ids.size < row.ids.split(',').count { it.isNotEmpty() }) messages.updateResendPass(row.seq, ids.toList(), unsealed)
+                SecondPasses.Pass(row.peerId, row.dueAt, ids, NO_RESEAL_WINDOW, false).also {
+                    it.seq = row.seq
+                    it.unsealed += unsealed
+                }
+            }
+        secondPasses.restore(stored)
+        passesRestored = true
+    }
+
+    /** Owes [pass], and stores a set pass (revision 95) so a restart before it falls due keeps it. */
+    private suspend fun addPass(pass: SecondPasses.Pass) =
+        writeTx.transact {
+            passesMutex.withLock {
+                restorePassesLocked()
+                if (!pass.replaces) pass.seq = messages.addResendPass(pass.peer, pass.dueAt, pass.ids.toList(), pass.unsealed.toList())
+                secondPasses.add(pass)
+            }
+        }
+
+    /** Writes [pass]'s stored row after its ids or unsealed ids changed; a pass with none left loses its row. */
+    private suspend fun storePass(pass: SecondPasses.Pass) {
+        if (pass.seq != 0L) messages.updateResendPass(pass.seq, pass.ids.toList(), pass.unsealed.toList())
+    }
+
+    /** Takes [ids] out of every pass pending toward [peer], stored rows included (a retry sealed them, or a delete). */
+    private suspend fun forgetPassIds(
+        peer: String,
+        ids: Collection<String>,
+    ) {
+        // The stored passes first, so one from before a restart is reached too.
+        restorePasses()
+        secondPasses.forgetIds(peer, ids).forEach { storePass(it) }
+    }
+
+    /**
+     * A user deleted [peer]'s DMs [ids] (null: the whole thread): the quota hold's waits and the pending second passes let
+     * go of them, in memory and in the store together (revisions 92 and 95). [MessageRepository.resendWaitsDropped]'s
+     * hook; `internal` so a test can call it as the repository does.
+     */
+    @VisibleForTesting
+    internal suspend fun onDmsDeleted(
+        peer: String,
+        ids: Collection<String>?,
+        quota: ResendQuota = resendQuota,
+    ) {
+        // The stored passes first: a delete before the first tick still reaches them.
+        restorePasses()
+        if (ids == null) {
+            quota.drop(peer)
+            dropPassesOf(peer)
+        } else {
+            quota.forgetIds(peer, ids)
+            forgetPassIds(peer, ids)
+        }
+    }
+
+    /** Drops every pass pending toward [peer], stored rows included: the peer is gone, in `blockedNodeIds`, or removed. */
+    private suspend fun dropPassesOf(peer: String) {
+        secondPasses.dropPeer(peer)
+        messages.forgetResendPassesOf(peer)
+    }
+
+    /**
+     * Seals [rows] once and owes them a second pass ([secondPasses]). Recorded before the first copy leaves, so whoever sees
+     * one (a scenario's oracle) sees the pass owed too. A row that cannot seal now (no key) is owed the second try with the
+     * rest; it is still unacked. The ids that couldn't seal.
+     */
+    private suspend fun sealPass(
+        recipientId: String,
+        rows: List<MessageEntity>,
+        windowMs: Long,
+        replaces: Boolean,
+        // A classical reset's unacked edits (ADR 2026-12.awwd), re-sent beside [rows] and owed the same second pass.
+        edits: List<MessageEntity> = emptyList(),
+    ): Set<String> {
+        if (rows.isEmpty() && edits.isEmpty()) return emptySet()
+        val ids = rows.mapTo(HashSet()) { it.id }.apply { edits.mapNotNullTo(this) { it.editId } }
+        val pass = SecondPasses.Pass(recipientId, clock() + ResetReseal.SECOND_PASS_MS, ids, windowMs, replaces)
+        addPass(pass)
+        val unsealed = reseal(rows, recipientId)
+        resealEdits(edits)
+        if (unsealed.isNotEmpty()) {
+            pass.unsealed += unsealed
+            storePass(pass)
+        }
+        return unsealed
+    }
+
+    /**
+     * The second pass of every re-seal now due ([secondPasses]): the ids that pass recorded and that are still unacked —
+     * not one acked since, not a DM sent after the reset (that one flew under the new session) — and whose latest copy a
+     * carrier may still be serving ([ResealRuns.servable], revision 69; a set pass's only), or which the first pass could not
+     * seal. Once per
+     * pass; it records nothing, so it never re-arms. Run from the 60 s tick whether or not anyone is linked, since a due
+     * entry would otherwise wait for a link to come back. Each re-seal costs one chain key per DM still unacked at ~11 min.
+     * Then the set's runs whose last batch drew a ✓✓ seal their next one ([releaseResealBatches]).
      */
     private suspend fun resealSecondPass() {
+        restorePasses()
         val now = clock()
-        pendingSecondReseal.entries.toList().forEach { (peer, pass) ->
-            if (now < pass.dueAt) return@forEach
-            // Conditional: a reset that replaced the entry since the snapshot keeps its own.
-            if (!pendingSecondReseal.remove(peer, pass)) return@forEach
-            // Removed before it runs, so a failure costs this pass and never repeats it; caught, so it never ends
-            // the 60 s loop that runs it.
+        secondPasses.takeDue(now).forEach { pass ->
+            // Taken out before it runs, so a failure costs this pass and never repeats it; caught, so it never ends the 60 s
+            // loop that runs it. Its stored row goes with it.
             try {
-                val rows = unackedToReseal(peer).filter { it.id in pass.ids }
-                val edits = unackedEditsToReseal(peer).filter { it.editId in pass.ids }
-                Log.d(TAG, "reset re-seal second pass to $peer: ${rows.size + edits.size} of ${pass.ids.size} still unacked")
-                reseal(rows, peer)
+                if (pass.seq != 0L) messages.removeResendPass(pass.seq)
+                // A set pass toward a peer gone from the set or outside the keep set ends there (revision 95).
+                if (!pass.replaces && ratchet.resendReadiness(pass.peer, now) == RatchetSessions.ResendReadiness.GONE) {
+                    endGonePeer(pass.peer, blocked = false)
+                    return@forEach
+                }
+                // The widest window either re-seal uses: the pass's own ids are what select.
+                val unacked = unackedToReseal(pass.peer, pass.windowMs)
+                val due =
+                    unacked.filter {
+                        it.id in pass.ids &&
+                            // Revision 69's filter is the set's: a classical pass keeps FSR §7's second pass as it was.
+                            (pass.replaces || it.id in pass.unsealed || ResealRuns.servable(it.frameSentAt ?: it.sentAt, now))
+                    }
+                // A set pass seals only ids that are live, or that fit under the quota hold; the rest go back into the run
+                // for a later batch (revision 88).
+                val rows =
+                    if (pass.replaces) {
+                        due
+                    } else {
+                        val fits = resendQuota.fitting(identity.nodeId(), due.map { it.id }, now)
+                        val left = due.map { it.id }.filterNot { it in fits }
+                        if (left.isNotEmpty()) resendQuota.hold(pass.peer, ResendQuota.WaitKind.RETRY, left, now)
+                        due.filter { it.id in fits }
+                    }
+                // A classical pass's edits (ADR 2026-12.awwd): the ids it recorded, still unacked.
+                val edits = if (pass.replaces) unackedEditsToReseal(pass.peer).filter { it.editId in pass.ids } else emptyList()
+                Log.d(TAG, "reset re-seal second pass to ${pass.peer}: ${rows.size + edits.size} of ${pass.ids.size} still unacked")
+                reseal(rows, pass.peer)
                 resealEdits(edits)
             } catch (e: CancellationException) {
                 throw e
             } catch (
                 @Suppress("TooGenericExceptionCaught") e: Exception, // never ends the re-offer loop
             ) {
-                Log.w(TAG, "reset re-seal second pass to $peer failed: ${e.message}")
+                Log.w(TAG, "reset re-seal second pass to ${pass.peer} failed: ${e.message}")
+            }
+        }
+        // [MessageRepository.writePendingBlocked] (revision 180): at every pass until one lands.
+        guardedPass("writePendingBlocked") { messages.writePendingBlocked() }
+        releaseResealBatches()
+    }
+
+    /**
+     * Each set run whose last batch drew a ✓✓ since owes its next batch (revision 68: the first pass after the ✓✓; revision
+     * 71: only a ✓✓ releases one). A ✓✓ counts when the database ticks a DM of the batch, or when a sealed ✓✓ for one was
+     * noted in memory ([ResealRuns.noteTick]), so a batch whose ✓✓'d DMs were deleted since still releases (D8). Then
+     * every owed batch, of a run or of the start pass, goes as quota admits ([sealHeldBatches]). Caught per peer, as the
+     * second pass is.
+     */
+    private suspend fun releaseResealBatches() {
+        val me = identity.nodeId()
+        for (awaiting in resealRuns.awaiting()) {
+            try {
+                if (awaiting.ticked || messages.ackedAmong(awaiting.ids, me, awaiting.peer).isNotEmpty()) {
+                    Log.d(TAG, "re-seal run to ${awaiting.peer}: a ✓✓ released the next batch")
+                    resealRuns.markOwed(awaiting.peer, awaiting.generation)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (
+                @Suppress("TooGenericExceptionCaught") e: Exception, // never ends the re-offer loop
+            ) {
+                Log.w(TAG, "re-seal run to ${awaiting.peer} failed: ${e.message}")
+            }
+        }
+        sealHeldBatches()
+    }
+
+    /**
+     * Every wait of the quota hold, in the order it was held (revision 87: first held, first admitted), whether or not its
+     * peer is otherwise due (revision 91), then every run's batch owed since. A wait toward a peer in `blockedNodeIds`
+     * or no longer in
+     * the set goes with that peer's run. Once no start chunk is left, the start pass ends.
+     */
+    private suspend fun sealHeldBatches() {
+        val owed = resealRuns.owed().associateBy { it.peer }
+        val visited = HashSet<String>()
+        val stalled = markStalledWaits()
+        val waits = resendQuota.waits()
+        // A peer whose seal would wait has its run's batch passed over too.
+        visited += waits.filter { it.seq in stalled }.map { it.peer }
+        for (wait in waits.filterNot { it.seq in stalled }) {
+            guardedPass("held re-seal batch toward ${wait.peer}") { visitWait(wait, owed[wait.peer], visited) }
+        }
+        owed.values.filter { visited.add(it.peer) }.forEach { run ->
+            guardedPass("re-seal run to ${run.peer}") { sealOwedBatch(run) }
+        }
+        endStartPassOnceDone()
+    }
+
+    /**
+     * Revision 92's "able to go", read for every wait's peer before the pass visits them: a peer in `blockedNodeIds`,
+     * out of the set or
+     * outside the keep set takes its waits and its run with it; one whose DM seal would wait keeps its waits in place,
+     * passed over ([ResendQuota.markStalled]). The waits passed over, by sequence.
+     */
+    private suspend fun markStalledWaits(): Set<Long> {
+        val blocked = settings.blockedNodeIds.first()
+        val stalled = HashSet<Long>()
+        val readiness = HashMap<String, RatchetSessions.ResendReadiness>()
+        for (wait in resendQuota.waits()) {
+            val ready =
+                if (wait.peer in blocked) {
+                    RatchetSessions.ResendReadiness.GONE
+                } else {
+                    readiness.getOrPut(wait.peer) { ratchet.resendReadiness(wait.peer, clock()) }
+                }
+            when (ready) {
+                RatchetSessions.ResendReadiness.GONE -> {
+                    endGonePeer(wait.peer, blocked = wait.peer in blocked)
+                }
+
+                RatchetSessions.ResendReadiness.WAITS -> {
+                    // Passed over, but it keeps only ids still present and unacked: one whose ids are all gone is released
+                    // (revision 92).
+                    if (keepsOwedIds(wait)) stalled += wait.seq
+                }
+
+                RatchetSessions.ResendReadiness.GOES -> {}
+            }
+        }
+        resendQuota.markStalled(stalled)
+        return stalled
+    }
+
+    /** Takes out of [wait] its ids no longer present and unacked; false when none is left and the wait went. */
+    private suspend fun keepsOwedIds(wait: ResendQuota.Wait): Boolean {
+        val owed = unackedToReseal(wait.peer, NO_RESEAL_WINDOW).mapTo(HashSet()) { it.id }
+        val gone = wait.ids.filterNot { it in owed }
+        if (gone.isEmpty()) return true
+        resendQuota.forget(wait.peer, wait.kind, gone)
+        return gone.size < wait.ids.size
+    }
+
+    /** [sealHeldBatches]' step for one [wait]: [run] is its peer's run owing a batch, if any; [visited] the runs tried. */
+    private suspend fun visitWait(
+        wait: ResendQuota.Wait,
+        run: ResealRuns.Owed?,
+        visited: MutableSet<String>,
+    ) {
+        when (wait.kind) {
+            ResendQuota.WaitKind.BATCH -> {
+                when {
+                    run == null -> sealStoredBatch(wait)
+                    visited.add(wait.peer) -> sealOwedBatch(run)
+                }
+            }
+
+            ResendQuota.WaitKind.START -> {
+                sealStartChunks(wait.peer, wait.ids)
+            }
+
+            ResendQuota.WaitKind.RETRY -> {
+                sealRetryWait(wait)
             }
         }
     }
+
+    /** Runs [block], one step of the 60 s pass, so that a throw is logged as [what] and never ends the re-offer loop. */
+    private suspend fun guardedPass(
+        what: String,
+        block: suspend () -> Unit,
+    ) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Exception, // never ends the re-offer loop
+        ) {
+            Log.w(TAG, "$what failed: ${e.message}")
+        }
+    }
+
+    /** Ends the start pass ([StartMarks.endPass]) once no start chunk waits: the marks it never re-sealed go then. */
+    private suspend fun endStartPassOnceDone() {
+        val marks = startMarks ?: return
+        if (resendQuota.waits().any { it.kind == ResendQuota.WaitKind.START }) return
+        startMarks = null
+        marks.endPass()
+    }
+
+    /** A sealed ✓✓ from [peer] for our DM [id] arrived (D8): a run's release reads it, row or none ([ResealRuns.noteTick]). */
+    @VisibleForTesting
+    internal fun noteSealedTick(
+        peer: String,
+        id: String,
+    ) = resealRuns.noteTick(peer, id)
+
+    /** Whether a set run toward [peerId] is going (the tests' read). */
+    @VisibleForTesting
+    internal fun resealRunGoing(peerId: String): Boolean = resealRuns.running(peerId)
+
+    /** The second passes still pending toward [peerId], each its ids (the tests' read). */
+    @VisibleForTesting
+    internal fun secondPassesPending(peerId: String): List<Set<String>> = secondPasses.pendingFor(peerId).map { it.ids }
 
     /**
      * Re-opens every peer reset our replacement floor refused and held, now that the floor is open (ADR 2026-11.sfms,
@@ -10150,11 +11722,8 @@ class MeshManager(
      * confirms the resetter. A re-open that floors again (another adoption from that peer since) holds again inside the
      * failure, so this is at most one re-open per floor. `internal` so `mesh/lab` can drive it without the whole tick.
      *
-     * Adopted — the session anchored on the held init's ephemeral — it then replays the backlog: the resetter's DMs to us
-     * still in custody with no message row, sealed under the reset's root (their header carries its init), which failed
-     * while we held it and nobody re-serves, our digest folding them. Selected by that ephemeral, never by a `sentAt`
-     * window, which would compare two clocks; oldest first, so the chain walks forward. A frame that opened since stops at
-     * the exists-gate or drops as a duplicate.
+     * Adopted — the session anchored on the held init's ephemeral — its commit replays the backlog through the one trigger
+     * every adoption takes ([replayAnchoredInit], the relay-reroot contract's rule 4), so the re-open scans custody once.
      */
     internal suspend fun reopenFlooredResets() {
         pipeline.dueFlooredResets().forEach { held ->
@@ -10170,9 +11739,6 @@ class MeshManager(
                         held.frame.kind,
                     )
                 }
-                if (ratchet.sessionFor(peer)?.peerInitEphPub?.contentEquals(held.initEph) == true) {
-                    replayFlooredResetBacklog(peer, held.initEph, except = held.frame.env.id)
-                }
             } catch (e: CancellationException) {
                 throw e
             } catch (
@@ -10183,30 +11749,25 @@ class MeshManager(
         }
     }
 
-    /** [reopenFlooredResets]'s backlog: [peer]'s ratchet DMs to us in custody, rowless, whose header carries [initEph]. */
-    private suspend fun replayFlooredResetBacklog(
+    /**
+     * What an adoption replays ([AnchorReplay], the relay-reroot contract's rule 4): [peer]'s rowless custodied DMs to us
+     * carrying the init [initEph] it newly anchored (`InboundPipeline`'s `onInitAnchored`, after its answer), each through
+     * [InboundPipeline.onDeliver] (`relay = false`), then the spool's re-pull ([ScopeSync.repullOpenable]). `internal` so
+     * `mesh/lab` can run it a second time, the idempotence case.
+     */
+    internal suspend fun replayAnchoredInit(
         peer: String,
         initEph: ByteArray,
         except: String,
     ) {
-        val me = identity.nodeId()
-        forwardStore
-            .liveFrames(clock())
-            .filter { frame ->
-                val env = frame.envelope
-                env.id != except && env.type == FrameType.CHAT && env.recipientId == me && env.group == null && env.senderId == peer
-            }.filter { frame ->
-                WireCodec
-                    .decodePayload<ChatContent>(frame.envelope.payload)
-                    ?.enc
-                    ?.takeIf { EncEnvelope.isDmRatchetVersion(it.v) }
-                    ?.r
-                    ?.init
-                    ?.eph
-                    ?.contentEquals(initEph) == true
-            }.sortedBy { it.envelope.sentAt }
-            .forEach { frame ->
-                if (delivered(frame.envelope)) return@forEach
+        anchorReplay.replay(peer, identity.nodeId(), initEph, except, clock())
+    }
+
+    private val anchorReplay =
+        AnchorReplay(
+            custody = forwardStore,
+            rowExists = { id, sender -> delivered(id, sender) },
+            deliver = { frame ->
                 withContext(NonCancellable) {
                     pipeline.onDeliver(
                         WireEnvelope(relay = false, sig = frame.sig, signed = frame.signed),
@@ -10214,7 +11775,19 @@ class MeshManager(
                         frame.envelope.senderId,
                     )
                 }
-            }
+            },
+            repull = { scopeSync?.repullOpenable(it) },
+            log = { Log.d(TAG, it) },
+        )
+
+    /**
+     * The 60 s tick's half of rule 4's spool re-pull (the relay-reroot contract, revision 15): each sender whose incidental
+     * replacement floor refused an unflagged init, and whose floor has ended since ([InboundPipeline.dueFloorWaits]), has its
+     * floor-refused spool copies pulled again at the next connected round. An adoption pulls them sooner ([replayAnchoredInit]).
+     */
+    private fun repullFloorWaits() {
+        val sync = scopeSync ?: return
+        pipeline.dueFloorWaits().forEach { sync.repullOpenable(it) }
     }
 
     /**
@@ -10222,30 +11795,335 @@ class MeshManager(
      * edit of its sender's under it that a door applied or held (`edit_seen`, ADR 2026-12.awwd), since an edit writes no
      * row and would otherwise be re-entered on every pass.
      */
-    private suspend fun delivered(env: RelayEnvelope): Boolean = messages.exists(env.id) || editSeen.seen(env.id, env.senderId)
+    private suspend fun delivered(env: RelayEnvelope): Boolean = delivered(env.id, env.senderId)
 
-    /** Our unacked DMs of the last [RESEAL_WINDOW_MS] to [recipientId]; none for a blocked peer. */
-    private suspend fun unackedToReseal(recipientId: String): List<MessageEntity> {
+    private suspend fun delivered(
+        id: String,
+        senderId: String,
+    ): Boolean = messages.exists(id) || editSeen.seen(id, senderId)
+
+    /**
+     * Our unacked DMs of the last [windowMs] ([RESEAL_WINDOW_MS] by default) to [recipientId]; none toward `blockedNodeIds`.
+     */
+    private suspend fun unackedToReseal(
+        recipientId: String,
+        windowMs: Long = RESEAL_WINDOW_MS,
+    ): List<MessageEntity> {
         if (recipientId in settings.blockedNodeIds.first()) return emptyList()
-        return messages.unackedDmsTo(recipientId, identity.nodeId(), since = clock() - RESEAL_WINDOW_MS)
+        val since = if (windowMs == NO_RESEAL_WINDOW) Long.MIN_VALUE else clock() - windowMs
+        return messages.unackedDmsTo(recipientId, identity.nodeId(), since = since)
     }
 
+    /** Seals each of [rows] again ([resealAndFlood]) and hands the pass to the spool plane; the ids it could not seal. */
     private suspend fun reseal(
         rows: List<MessageEntity>,
         recipientId: String,
-    ) {
+    ): Set<String> {
         val me = identity.nodeId()
         // No compact copy: a reset repairs the ratchet, and the compact leg never rode it (ADR 2026-10.x9fa). The DMs
         // still unacked are the LoRa plane's to re-air from its own source — its re-probe and its resend on hearing.
         // Never a re-root either (the pqxdh contract §9, revision 10): a re-seal seals on the root it finds.
-        rows.forEach { row -> resealAndFlood(row, recipientId, me, reRoot = false) }
+        // Each re-seal also goes to the spool plane (the relay-reroot contract §3, spec C-4.4-19): custody keeps the first
+        // bytes under the id (ADR 2026-10.dmgw), so a peer that meets us only through a relay would otherwise never see it.
+        // Not [flushPendingFor]'s first flight, whose bytes custody does take.
+        // Each is tagged with the DM scope its root derives. Toward a classical peer that is the root read right after the
+        // seal, and the re-seal rides that scope alone (spec C-4.4-19), whatever the scope table says while it catches up
+        // with the commit that moved the root. Toward a set peer it is the session the seal committed under, and the entry
+        // carries that session's tag: it rides every scope of the peer while that session is held (relay-reroot rule 3 by
+        // session, the session-set contract §11, revision 100).
+        // The pass goes to the hold together, so its restart marks are one write.
+        val sync = scopeSync
+        val scopeByTag = HashMap<Pair<Boolean, Long?>, String?>()
+        val resealed = ArrayList<Resealed>()
+        val unsealed = HashSet<String>()
+        rows.forEach { row ->
+            val copy = resealAndFlood(row, recipientId, me, firstFlight = false)
+            if (copy == null) {
+                unsealed += row.id
+                return@forEach
+            }
+            if (sync == null) return@forEach
+            // Read per copy, after its seal: the pass's first seal may enter the peer into the set (§10's entry at seal), and
+            // every copy after it is then the set's.
+            val inSet = runCatchingUnlessCancelled { ratchet.isInSet(recipientId) }.getOrDefault(false)
+            resealed +=
+                if (inSet) {
+                    val tag = copy.rootTag
+                    Resealed(
+                        copy.frame,
+                        scopeByTag.getOrPut(true to tag) { tag?.let { dmScopeOfSession(recipientId, it) } },
+                        sessionTag = tag,
+                    )
+                } else {
+                    // Keyed on the root the seal committed under: when the session has moved past it by this read, the copy
+                    // is held with no scope rather than tagged with the newer root's. A copy sealed outside the ratchet (a v1
+                    // fallback) names no root and takes the current scope, as before.
+                    val tag = copy.rootTag
+                    val current = ratchet.rootTagFor(recipientId)
+                    val scope =
+                        if (tag == null || tag == current) scopeByTag.getOrPut(false to current) { currentDmScopeOf(recipientId) } else null
+                    Resealed(copy.frame, scope)
+                }
+        }
+        if (sync != null && resealed.isNotEmpty()) sync.onReseal(recipientId, resealed)
+        return unsealed
     }
+
+    /**
+     * Starts the Internet plane, then re-seals once, under the current roots, the DMs its hold was carrying when the last
+     * process died ([resealMarkedAtStart], spec C-4.4-19).
+     */
+    private fun startScopeSync(session: CoroutineScope) {
+        val sync = scopeSync ?: return
+        sync.start(session)
+        session.launch {
+            runCatchingUnlessCancelled { resealMarkedAtStart() }.onFailure { Log.w(TAG, "re-seal marks at start failed: ${it.message}") }
+        }
+    }
+
+    /**
+     * The start's re-seal of every DM the spool plane's hold was carrying when the last process died (spec C-4.4-19, the
+     * relay-reroot contract §3, revisions 4 and 5): of the ids `ScopeSync.takeStartReseals` hands over — once per process,
+     * none it holds, none an earlier start re-sealed — one whose row is still ours, unacked, and inside the scope's TTL is
+     * re-sealed once more through [reseal] (new bytes, its id, the root current now), which holds and marks it again. Any
+     * other mark goes. A mark is cleared once every relay of the placement took the re-seal, so a restart after the push
+     * re-seals nothing, and a pause and resume is no start; a mark costs at most one start re-seal ever.
+     */
+    internal suspend fun resealMarkedAtStart() {
+        try {
+            resealMarkedAtStartCounted()
+        } finally {
+            metrics.onSpoolResealStartPass()
+        }
+    }
+
+    /** [resealMarkedAtStart]'s pass. */
+    private suspend fun resealMarkedAtStartCounted() {
+        val sync = scopeSync ?: return
+        val marked = sync.takeStartReseals()
+        if (marked.isEmpty()) return
+        resealStartIds(
+            marked,
+            object : StartMarks {
+                override suspend fun unmark(ids: Collection<String>) = sync.unmarkReseals(ids)
+
+                override suspend fun endPass() = sync.endStartPass()
+            },
+        )
+    }
+
+    /** The spool plane's restart marks as the start pass moves them ([ScopeSync.unmarkReseals], [ScopeSync.endStartPass]). */
+    internal interface StartMarks {
+        suspend fun unmark(ids: Collection<String>)
+
+        suspend fun endPass()
+    }
+
+    /** The marks the start pass now running moves; null outside one. */
+    @Volatile private var startMarks: StartMarks? = null
+
+    /**
+     * [resealMarkedAtStart]'s pass over [marked], the ids `ScopeSync.takeStartReseals` handed over, moving [marks]: `internal`
+     * so a test hands the ids in as the spool plane would.
+     */
+    @VisibleForTesting
+    internal suspend fun resealStartIds(
+        marked: Set<String>,
+        marks: StartMarks,
+    ) {
+        startMarks = marks
+        val sync = marks
+        val me = identity.nodeId()
+        val now = clock()
+        val blocked = settings.blockedNodeIds.first()
+        val stale = ArrayList<String>()
+        val due = HashMap<String, MutableList<MessageEntity>>()
+        for (id in marked) {
+            val row = messages.find(id)?.takeIf { stillOwedAtStart(it, me, now, blocked) }
+            val peer = row?.recipientId
+            if (row == null || peer == null) {
+                stale += id
+                continue
+            }
+            due.getOrPut(peer) { ArrayList() } += row
+        }
+        sync.unmark(stale)
+        Log.d(TAG, "re-seal marks at start: ${due.values.sumOf { it.size }} to re-seal, ${stale.size} cleared")
+        val waiting = resendQuota.waits().filter { it.kind == ResendQuota.WaitKind.START }.associate { it.peer to it.ids }
+        due.forEach { (peer, rows) ->
+            val sorted = rows.sortedBy { it.sentAt }
+            // Toward a set peer the pass goes in chunks under the quota hold (revision 87), after a chunk an earlier process
+            // left held (revision 91).
+            if (ratchet.sealsInSet(peer)) {
+                sealStartChunks(peer, (waiting[peer].orEmpty() + sorted.map { it.id }).distinct())
+            } else {
+                reseal(sorted, peer)
+            }
+        }
+        // What the pass could not re-seal (no key) leaves it, and its mark goes; a chunk quota holds keeps its marks, and
+        // the pass ends once a later pass has sealed the last of them ([sealHeldBatches]).
+        endStartPassOnceDone()
+    }
+
+    /**
+     * Seals [ids], [peer]'s start-pass ids, in chunks of [ResealRuns.BATCH], oldest first, while quota admits them (revision
+     * 87); what it holds stays as [peer]'s start wait, its marks kept (revision 91). An id no longer owed
+     * ([stillOwedAtStart]) loses its mark.
+     */
+    private suspend fun sealStartChunks(
+        peer: String,
+        ids: List<String>,
+    ) {
+        val me = identity.nodeId()
+        val blocked = settings.blockedNodeIds.first()
+        var left = ids
+        while (left.isNotEmpty()) {
+            val now = clock()
+            val chunk = left.take(ResealRuns.BATCH)
+            val rows = chunk.mapNotNull { id -> messages.find(id)?.takeIf { stillOwedAtStart(it, me, now, blocked) } }
+            val gone = chunk - rows.mapTo(HashSet()) { it.id }
+            if (gone.isNotEmpty()) startMarks?.unmark(gone)
+            left = left - gone.toSet()
+            val sending = rows.map { it.id }
+            if (sending.isNotEmpty() && !resendQuota.admit(peer, ResendQuota.WaitKind.START, me, sending, now, waiting = left)) {
+                Log.d(TAG, "re-seal marks at start to $peer: a chunk of ${sending.size} waits for room in carriers' quota")
+                return
+            }
+            left = left - sending.toSet()
+            if (rows.isNotEmpty()) {
+                // Every first seal gets its second pass (revision 94), and only that one: a pass for the same ids restored from
+                // before a restart lets go of them.
+                val sent = sending - reseal(rows, peer)
+                forgetPassIds(peer, sent)
+                owePass(peer, sent)
+            }
+        }
+        resendQuota.drop(peer, ResendQuota.WaitKind.START)
+    }
+
+    /**
+     * Whether [row], marked at start, is still ours to re-seal: our own sent DM, unacked, its peer outside
+     * `blockedNodeIds`, and inside the scope's
+     * TTL toward a classical peer. Toward a peer in the session set, or one §1 admits at its seal, there is no TTL gate (the
+     * contract §6, revision 68):
+     * its re-seal travels on a fresh stamp ([resealAndFlood]), so its age says nothing about whether a relay can carry it.
+     */
+    private suspend fun stillOwedAtStart(
+        row: MessageEntity,
+        me: String,
+        now: Long,
+        blocked: Set<String>,
+    ): Boolean {
+        val peer = row.recipientId ?: return false
+        val owed = row.senderId == me && !row.received && !row.pendingKey
+        if (!owed || peer in blocked) return false
+        return row.sentAt + ScopeRegistry.DEFAULT_TTL_MS > now || ratchet.sealsInSet(peer)
+    }
+
+    /**
+     * The id hex of the DM scope [peerId]'s current session root derives (`ScopeRegistry`'s live DM scope, spec §3.1), or
+     * null while that session exports none: what a held re-seal rides, and what ends one sealed under an older root.
+     */
+    private suspend fun currentDmScopeOf(peerId: String): String? {
+        val root = ratchet.exportedRoots().firstOrNull { it.peerId == peerId }?.pairwiseRoot ?: return null
+        return hex(ScopeCrypto.dmScopeId(root, identity.nodeId(), peerId))
+    }
+
+    /**
+     * [peerIds]' DM thread activity on this phone's clock ([ThreadActivity], the session-set contract §11, revisions 108 and
+     * 117): our own newest message, or the peer's newest arrival in a thread we accepted. A request thread's arrivals count
+     * for nothing.
+     */
+    private suspend fun threadActivity(peerIds: Set<String>): Map<String, Long> {
+        val me = identity.nodeId()
+        val heads = messages.threadHeads(peerIds, me).map { ThreadHead(it.peerId, it.ownSentAt, it.peerArrivedAt) }
+        val acceptance = AcceptanceSnapshot.of(settings, peers, messages, me)
+        val accepted = acceptance.acceptedAmong(heads.map { it.peerId }).toSet()
+        return ThreadActivity.of(heads) { it in accepted }
+    }
+
+    private val rosterKey by lazy { RosterKey(db.spoolRosterKeyDao()) }
+
+    /**
+     * [peerIds]' standing for the subscription plan (the session-set contract §11, revisions 117 #2, 119 #3, 121, 132 and 134):
+     * the peers accepted on their own DM thread and outside `blockedNodeIds` (the units tier), and the peers present
+     * only through the
+     * roster of an accepted group we haven't left (the roster tier). Each roster peer carries its groups' newest activity on
+     * our clock, the vouchers of those groups (a sender of the group accepted on its own DM, on its current roster and
+     * outside `blockedNodeIds`; our own node for a group we accepted or wrote in), and its keyed tie. A key that can't
+     * be read throws, so the
+     * scope table stays as it was.
+     */
+    private suspend fun planPeers(peerIds: Set<String>): PlanPeers {
+        if (peerIds.isEmpty()) return PlanPeers(accepted = emptySet())
+        val me = identity.nodeId()
+        val acceptance = AcceptanceSnapshot.of(settings, peers, messages, me)
+        val blocked = settings.blockedNodeIds.first()
+        val (accepted, others) = peerIds.filterNot { it in blocked }.partition { acceptance.isAccepted(it) }
+        if (others.isEmpty()) return PlanPeers(accepted = accepted.toSet())
+        val counted = groups.active().filter { acceptance.isAccepted(it.groupId) }
+        // Each group's roster decoded once, then turned around: peer → the groups it is on.
+        val rosters = counted.associate { it.groupId to GroupMembersStore.decode(it.members).toSet() }
+        val groupsOf = HashMap<String, MutableList<String>>()
+        rosters.forEach { (groupId, roster) -> roster.forEach { groupsOf.getOrPut(it) { ArrayList() } += groupId } }
+        val ownVouch = settings.acceptedConversations.first() + messages.conversationsIAuthoredIn(me)
+        val vouchers =
+            rosters.mapValues { (groupId, roster) ->
+                val own = if (groupId in ownVouch) setOf(me) else emptySet()
+                own + messages.sendersIn(groupId).filterTo(HashSet()) { it in roster && it !in blocked && acceptance.isAccepted(it) }
+            }
+        val heads = messages.threadHeads(rosters.keys, me).associateBy { it.peerId }
+        val key = rosterKey.get()
+        val roster =
+            others
+                .mapNotNull { peer ->
+                    // Positive: on the roster of an accepted, active group (its one acceptance, since not accepted on its DM).
+                    val joined = groupsOf[peer] ?: return@mapNotNull null
+                    val activity =
+                        joined
+                            .mapNotNull { g ->
+                                heads[g]?.let { listOfNotNull(it.ownSentAt, it.peerArrivedAt).maxOrNull() }
+                            }.maxOrNull()
+                    peer to
+                        RosterPeer(activity, joined.flatMapTo(HashSet()) { vouchers.getValue(it) }, SubscriptionPlan.rosterTie(key, peer))
+                }.toMap()
+        return PlanPeers(accepted = accepted.toSet(), roster = roster)
+    }
+
+    /**
+     * The id hex of the DM scope a set peer's held session [rootTag] derives, or null while it exports none: what a re-seal
+     * sealed under that session rides ([reseal]), whichever session the export ranks first.
+     */
+    private suspend fun dmScopeOfSession(
+        peerId: String,
+        rootTag: Long,
+    ): String? {
+        val scope =
+            ratchet
+                .exportedRoots()
+                .firstOrNull { it.peerId == peerId }
+                ?.sessions
+                ?.firstOrNull { it.rootTag == rootTag } ?: return null
+        return hex(ScopeCrypto.dmScopeId(scope.exportRoot, identity.nodeId(), peerId))
+    }
+
+    /** One copy [resealAndFlood] flooded: the signed frame, and the root tag its DM ratchet seal committed under, if any. */
+    private class ResealedCopy(
+        val frame: CarriedFrame,
+        val rootTag: Long?,
+    )
 
     /**
      * Rebuilds one stored DM row's plaintext, seals it through the [sealEnvelopeFor] chokepoint under
      * whatever session state exists NOW (v2 when the peer is ratchet-capable, else v1), and floods it
-     * under the ORIGINAL id/sentAt (so receivers dedup and the AEAD header matches). False when nobody
-     * addressable holds a key yet.
+     * under the ORIGINAL id (so receivers dedup). Its stamp is [ResendStamp]'s, the one rule every send of a DM takes: toward a
+     * peer in the session set a re-seal, and a first flight going out more than the skew from the DM's write, takes our clock
+     * as its `sentAt`, in the AAD and the envelope alike, and carries the written time in `MessageContent.ot` (the
+     * session-set contract §6, revisions 68 and 80); every other copy keeps the written time, as before. A restamped copy
+     * writes its stamp to the row's `frameSentAt`, the latest copy's, which the second pass reads ([ResealRuns.servable]), and
+     * counts toward the quota hold ([ResendQuota.recordCopy]).
+     * Returns the signed frame it flooded, with the root tag the seal committed under ([ChatSeal.rootTag]), which [reseal]
+     * hands to the spool plane; null when nobody addressable holds a key yet.
      *
      * The row's [MessageEntity.sealedConfirmed] says every copy under the id was sealed inside a confirmed session, so a
      * copy sealed outside one — under our reset's init, after a restore, or as a v1 fallback — clears it before it
@@ -10253,30 +12131,46 @@ class MeshManager(
      * before it held our bit. A row that never flew (pendingKey) was saved false and stays so: with no key pinned there was
      * no session, so its first copy here carries our init.
      *
-     * [reRoot] is true only for [flushPendingFor]'s DM that waited, which the pqxdh contract §9 (revision 10) counts as the
-     * user's next DM; a re-seal ([reseal]) never re-roots.
+     * [firstFlight] is true only for [flushPendingFor]'s DM that waited, whose id has never gone out; every other caller
+     * ([reseal]) re-sends an id that has.
      */
     private suspend fun resealAndFlood(
         row: MessageEntity,
         recipientId: String,
         me: String,
-        reRoot: Boolean,
-    ): Boolean {
+        firstFlight: Boolean,
+    ): ResealedCopy? {
         // The one builder sendChat seals through too, so a re-seal carries every sealed field the first send did
         // (a file's name and size were dropped here once — #131). A re-seal after a restart finds no thumb (ADR 2026-11.sv25:
         // the store is in memory) and goes without one.
-        val content = row.sealedContent(previewThumbs.get(me, row.id))
+        // A standing that can't be read reads as in the set (revision 95): the copy travels.
+        val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(recipientId) }.getOrDefault(true)
+        val stamp = ResendStamp.of(row.sentAt, clock(), inSet)
+        val content = row.sealedContent(previewThumbs.get(me, row.id)).copy(ot = stamp.ot)
         val seal =
-            (sealEnvelopeFor(row.id, me, row.sentAt, recipientId, group = null, content = content, reRoot = reRoot) as? ChatSealing.Sealed)
-                ?.seal
-                ?: return false
+            (
+                sealEnvelopeFor(
+                    row.id,
+                    me,
+                    stamp.classicalSentAt,
+                    recipientId,
+                    group = null,
+                    content = content,
+                    // Every caller but [flushPendingFor]'s first flight re-sends an id that went out (revision 168).
+                    resend = !firstFlight,
+                ) as? ChatSealing.Sealed
+            )?.seal
+                ?: return null
         val envelope = seal.envelope
         if (!seal.confirmed && row.sealedConfirmed) messages.clearSealedConfirmed(row.id)
-        originateSigned(
+        // The latest copy's frame stamp (revision 81): toward a set peer every copy goes on its seal's draw (§8, revision 147),
+        // so it is raised whether or not this copy counts toward the quota; a classical copy keeps the written time.
+        if (stamp.ot != null) messages.raiseFrameSentAt(row.id, me, seal.sentAt)
+        val env =
             chatEnvelope(
                 row.id,
                 me,
-                row.sentAt,
+                seal.sentAt,
                 recipientId,
                 group = null,
                 // Same cleartext-hash exposure as sendChat — hash only, mime sealed — so a re-sealed DM's
@@ -10285,9 +12179,17 @@ class MeshManager(
                     enc = envelope,
                     attachmentHash = row.attachmentHash,
                 ),
-            ),
-        )
-        return true
+            )
+        // A re-sent copy toward a set peer, and a first send more than the skew off its written time, count toward the quota
+        // hold (revisions 80, 82, 86 and 87), recorded before it floods. Lateness decides, never whether `ot` rides: under
+        // revision 147 a first send that waited a few seconds carries `ot` and is no late first send.
+        if (stamp.ot != null && ResendStamp.counts(row.sentAt, seal.sentAt, firstSend = firstFlight)) {
+            resendQuota.recordCopy(me, row.id, seal.sentAt)
+        }
+        // [originateSigned]'s path, keeping the signed wire it floods.
+        val wire = sign(env)
+        originateWire(wire, env)
+        return ResealedCopy(CarriedFrame(env, wire.sig, wire.signed), seal.rootTag)
     }
 
     private suspend fun flushSeenStamps() {
@@ -10326,15 +12228,6 @@ class MeshManager(
     }
 
     private companion object {
-        /**
-         * The one-off post-quantum wants a refused downgrade may raise at once (the pqxdh contract §5, revision 8): bounded so a
-         * swarm of locked strangers can't grow it, and far under `KeyExchange`'s 32 wants an ask.
-         */
-        const val MAX_DOWNGRADE_WANTS = 16
-
-        /** How recent a DM must be for an at-once re-root (the pqxdh contract §9, revision 10): 7 days. */
-        const val PQ_REROOT_ACTIVE_MS = 7 * 24 * 60 * 60_000L
-
         /**
          * How long a restore's prekey trigger waits for the rest of a drained batch of profiles before it re-roots
          * ([resetOnRestoredPeersPrekey], ADR 2026-11.dgj2): one pull lands its blobs within milliseconds of each other.
@@ -10389,6 +12282,9 @@ class MeshManager(
         private const val SPOOL_FIELD_SAMPLER = "spool"
 
         const val METRICS_LOG_INTERVAL_MS = 60_000L
+
+        // How long the roster watch ([watchGroupRosters]) waits after a failed read before it reads again.
+        const val ROSTER_WATCH_RETRY_MS = 60_000L
         const val FORWARD_SWEEP_INTERVAL_MS = 10 * 60_000L
 
         // Re-run the neighbor re-offer hooks (custody digest + blob/key re-asks) for currently-linked neighbors
@@ -10429,8 +12325,14 @@ class MeshManager(
 
         const val RESEAL_WINDOW_MS = 24 * 60 * 60_000L
 
-        /** Most ✓✓ ids held per author while no session they hold exists ([heldTicks]); the oldest go first. */
-        private const val MAX_HELD_TICKS = 64
+        /** How many seen copies wait for [InboundPipeline.checkSeenCopy] at most ([queueSeenCopy]). */
+        const val SEEN_COPY_QUEUE = 64
+
+        /** No window: the session set's re-seal takes every unacked DM to the peer (contract §6, revision 64). */
+        const val NO_RESEAL_WINDOW = -1L
+
+        /** [pendingFlush]'s stripes. */
+        private const val PENDING_FLUSH_STRIPES = 64
 
         /** Meshtastic's broadcast address (`0xFFFFFFFF`): never a board a profile can name. */
         private const val BROADCAST_NODE = 0xFFFF_FFFFL
@@ -10574,20 +12476,47 @@ private fun decodeStamped(entries: Set<String>): Map<String, Long> =
 
 private fun encodeStamped(map: Map<String, Long>): Set<String> = map.mapTo(mutableSetOf()) { (peerId, stamp) -> "$peerId|$stamp" }
 
-/** [MeshManager]'s declined DM reactions, per peer and message, the newest stamp only. */
-internal class HeldReactions {
-    private val byPeer = HashMap<String, LinkedHashMap<String, Pair<MessageContent, Long>>>()
+/**
+ * [MeshManager]'s declined DM reactions, per peer and message, the newest stamp only. Bounded (the session-set contract §8,
+ * revision 177): [maxPerPeer] per peer, and at most [maxOutsidePeers] peers outside the keep set, a budget of its own the
+ * same size as the held ✓✓'s. Past it, [trim] drops the peer held longest. A kept peer never loses anything to an outside
+ * one.
+ */
+internal class HeldReactions(
+    private val maxOutsidePeers: Int = HeldReceipts.MAX_OUTSIDE_AUTHORS,
+    private val maxPerPeer: Int = MAX_PER_PEER,
+) {
+    // Peer → message → the newest reaction held; the peer held longest first.
+    private val byPeer = LinkedHashMap<String, LinkedHashMap<String, Pair<MessageContent, Long>>>()
 
+    /** Holds [content] toward [peerId]. True when more peers are held than the outside budget, so the caller should [trim]. */
     @Synchronized
     fun hold(
         peerId: String,
         content: MessageContent,
         at: Long,
-    ) {
-        val messageId = content.rp?.messageId ?: return
+    ): Boolean {
+        val messageId = content.rp?.messageId ?: return false
         val held = byPeer.getOrPut(peerId) { LinkedHashMap() }
         if ((held[messageId]?.second ?: Long.MIN_VALUE) <= at) held[messageId] = content to at
-        while (held.size > MAX_PER_PEER) held.remove(held.keys.first())
+        while (held.size > maxPerPeer) held.remove(held.keys.first())
+        return byPeer.size > maxOutsidePeers
+    }
+
+    /** Drops the peers held longest among [outside] until at most [maxOutsidePeers] of them remain. The peers dropped. */
+    @Synchronized
+    fun trim(outside: Set<String>): List<String> {
+        val evicted = ArrayList<String>()
+        var count = byPeer.keys.count { it in outside }
+        val order = byPeer.keys.iterator()
+        while (count > maxOutsidePeers && order.hasNext()) {
+            val peer = order.next()
+            if (peer !in outside) continue
+            order.remove()
+            evicted += peer
+            count--
+        }
+        return evicted
     }
 
     @Synchronized

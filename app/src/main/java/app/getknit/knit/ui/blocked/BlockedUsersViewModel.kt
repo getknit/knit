@@ -2,10 +2,14 @@ package app.getknit.knit.ui.blocked
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.getknit.knit.R
 import app.getknit.knit.data.PeerRepository
 import app.getknit.knit.data.settings.SettingsStore
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -43,7 +47,15 @@ class BlockedUsersViewModel(
                 }.sortedBy { it.displayName.lowercase() }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private val _events = MutableSharedFlow<Int>(extraBufferCapacity = 1)
+
+    /** One-shot string resources the screen shows as a snackbar: `R.string.unblock_failed`. */
+    val events: SharedFlow<Int> = _events.asSharedFlow()
+
+    /** `SettingsStore.unblock` for [nodeId]; when it answers false (revision 180), says so. */
     fun unblock(nodeId: String) {
-        viewModelScope.launch { settings.unblock(nodeId, peers.find(nodeId)?.deviceTag) }
+        viewModelScope.launch {
+            if (!settings.unblock(nodeId, peers.find(nodeId)?.deviceTag)) _events.tryEmit(R.string.unblock_failed)
+        }
     }
 }

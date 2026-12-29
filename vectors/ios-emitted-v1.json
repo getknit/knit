@@ -1,5 +1,5 @@
 {
-  "about" : "Frames the iOS port emits: Carol's identity from fixed keys, her signed profile and room post, a v1 DM she seals to Bob from keyed-v1.json, their safety number, and a group she makes with Alice and Bob: a v1 group message, her rename and her leave. With the ratchet (A10): her ratchet profile, and what her mesh engine sends Bob and Alice with the ratchet on: a v3 DM that opens a session, inline acks, a sealed receipt, profile, reaction and retraction, seeds for a group of the three, a group-form message and a group-form reaction, and her presence keys in a ctl 11 padded to 128 bytes (ADR 2026-11.prsp); ratchet says how to open them. Carol's link proofs as dialer and responder, under link, with every HELLO at caps 40009 (link-hello-proof), and her sealed links as dialer and responder, under link.seal, with every HELLO at caps 140009 (link-seal). Post-quantum (the pqxdh contract): her pqkeys frame, her profile with CAP_PQ, a v4 init she seals to Alice and her v3 answer to Alice's, under pq. Written by knit-ios with KNIT_WRITE_VECTORS=1; IosEmittedVectorTest checks it. See vectors/README.md.",
+  "about" : "Frames the iOS port emits: Carol's identity from fixed keys, her signed profile and room post, a v1 DM she seals to Bob from keyed-v1.json, their safety number, and a group she makes with Alice and Bob: a v1 group message, her rename and her leave. With the ratchet (A10): her ratchet profile, and what her mesh engine sends Bob and Alice with the ratchet on: a v3 DM that opens a session, inline acks, a sealed receipt, profile, reaction and retraction, seeds for a group of the three, a group-form message and a group-form reaction, and her presence keys in a ctl 11 padded to 128 bytes (ADR 2026-11.prsp), and her first DM sent again as a re-send to a peer in the session set is, on a fresh sentAt with its original time ot under label 24 (carolResentDmToBob); ratchet says how to open them. Carol's link proofs as dialer and responder, under link, with every HELLO at caps 40009 (link-hello-proof), and her sealed links as dialer and responder, under link.seal, with every HELLO at caps 140009 (link-seal). Post-quantum (the pqxdh contract): her pqkeys frame, her profile with CAP_PQ, a v4 init she seals to Alice and her v3 answer to Alice's, under pq. Written by knit-ios with KNIT_WRITE_VECTORS=1; IosEmittedVectorTest checks it. See vectors/README.md.",
   "frames" : {
     "carolContactRequestToBob" : {
       "recipient" : "bob",
@@ -275,6 +275,25 @@
       "sender" : "carol",
       "version" : 2,
       "wire" : "a263736967584092ae8d21493eb959a1c4242894f630d0db90e5fc7e74110cc68b4e7eb8137016302f9d01b288c813454706d15ea8ab5cdea3db5dc16bfbaf78578b45d0e3aa08667369676e65645901dba564747970656770726f66696c65626964783070726f66696c652d37766f33706e6c6b63666265337168617736376671626f7933342d313735363230303030363030306873656e6465724964781a37766f33706e6c6b63666265337168617736376671626f7933346673656e7441741b00000198e5ad7170677061796c6f6164590158a8646e616d65654361726f6c66737461747573715365616c65642066726f6d205377696674667075624b657978706f6d5a7a6157645164574a5949423733327354514a59696f496c566c736544767a763764785057666579355653542b62547a422b4e4854795a3268776132565164574a59494b5757302f3567564969326f66586f6a386165754b466679646e6e586e73564c476136617a552b4e714a356964657669636554616770373335646238666133643166373662396c70726f746f56657273696f6e016c6361706162696c697469657319015f667072656b6579a362696401637075625820739034ca47db791ad25277c619601febfaac6119c5acd16301017ee7de05825563736967584074e7bc87f9ee6970480b64e3a696959ba1553bd25ae1222fdba7f06a4c86e17fb5d3d1d395a2fdea2be67402b928c64b1288516bdca158e648efac035295ec0b6776657273696f6e02"
+    },
+    "carolResentDmToBob" : {
+      "body" : "Hi Bob, sealed from Swift",
+      "recipient" : "bob",
+      "sealed" : {
+        "content" : {
+          "body" : "Hi Bob, sealed from Swift",
+          "ot" : 1756200011000
+        },
+        "form" : "dm",
+        "n" : 6,
+        "pe" : 1,
+        "plaintext" : "a2017819486920426f622c207365616c65642066726f6d20537769667418181b00000198e5ad84f8",
+        "plaintextSchema" : "MessageContentV2",
+        "se" : 2,
+        "v" : 3
+      },
+      "sender" : "carol",
+      "wire" : "a263736967584072b530eab22583bd228a3476719085b570c74bccfdb9272e639e273dff18bd6c59a438a0e16528aa37be8889fd903d6bf2481486385564c620e926b583b12d01667369676e6564590112a66474797065646368617462696476436c3741765545724b455445655461575854506a4f676873656e6465724964781a37766f33706e6c6b63666265337168617736376671626f7933346673656e7441741b00000198e61b5e106b726563697069656e744964781a7261756e7a7034337333736e63796f6a69657a676737756c6e61677061796c6f61645886a163656e63a5617603656e6f6e6365406263745838c50a66838ff8f9ad0a77b3fbdfd283005c6ae94acc6bbde73fef520ad0b648497a13c0cb2dd47c022febbb59d216767b55079d132817b151646b657973806172a46273650262656b58205d66629a5a111c84dc3b1245c2a43f7c94ec70ee8d5954bec3dee58173975a2a62706501616e06"
     },
     "carolRoomPost" : {
       "body" : "Hello from Swift",
@@ -622,7 +641,7 @@
     }
   },
   "ratchet" : {
-    "about" : "Carol's ratchet frames (A10): what the iOS port's mesh engine sends with the ratchet on, from fixed draws (carolDraws; keyPair is an X25519 private key fixtureBytes(32, seed), iv fixtureBytes(12, seed), groupSeed fixtureBytes(32, seed), groupIv fixtureBytes(12, seed), presenceKey fixtureBytes(32, seed)). To check them, each reader in replay is a fresh RatchetSessions holding its prekey from prekeys, beside a fresh GroupRatchetSessions, and takes its steps in order at each frame's sentAt: open is a DM-form frame opened and committed through the session layer (peek, then commit), then for a CTL_GROUP_KEY its seeds adopted from the sender; seal is the reader's own frame from seals, sealed at its sentAt on its draws, whose signed bytes must come out as listed; openGroup is a group-form frame opened through GroupRatchetSessions. Nothing is sent back: no tick, no init answer, no key ack. Each frame's sealed says what it must open to: plaintext exactly, as plaintextSchema lays it out, with the fields in content.",
+    "about" : "Carol's ratchet frames (A10): what the iOS port's mesh engine sends with the ratchet on, from fixed draws (carolDraws; keyPair is an X25519 private key fixtureBytes(32, seed), iv fixtureBytes(12, seed), groupSeed fixtureBytes(32, seed), groupIv fixtureBytes(12, seed), presenceKey fixtureBytes(32, seed)). To check them, each reader in replay is a fresh RatchetSessions holding its prekey from prekeys, beside a fresh GroupRatchetSessions, and takes its steps in order at each frame's sentAt: open is a DM-form frame opened and committed through the session layer (peek, then commit), then for a CTL_GROUP_KEY its seeds adopted from the sender; seal is the reader's own frame from seals, sealed at its sentAt on its draws, whose signed bytes must come out as listed; openGroup is a group-form frame opened through GroupRatchetSessions. Nothing is sent back: no tick, no init answer, no key ack. Each frame's sealed says what it must open to: plaintext exactly, as plaintextSchema lays it out, with the fields in content. carolResentDmToBob is her first DM sent again (the session-set contract, revision 68): its own id, a fresh sentAt, and content.ot its original time, under label 24.",
     "carolDraws" : [
       {
         "kind" : "keyPair",
@@ -758,6 +777,10 @@
         },
         {
           "frame" : "carolPresenceKeysToBob",
+          "op" : "open"
+        },
+        {
+          "frame" : "carolResentDmToBob",
           "op" : "open"
         }
       ]

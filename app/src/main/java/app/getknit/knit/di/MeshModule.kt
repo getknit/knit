@@ -17,6 +17,7 @@ import app.getknit.knit.call.GroupLaneTicket
 import app.getknit.knit.call.LaneKeyLookup
 import app.getknit.knit.call.TurnTargets
 import app.getknit.knit.crash.ProcessExitReasons
+import app.getknit.knit.data.GroupRepository
 import app.getknit.knit.data.KnitDatabase
 import app.getknit.knit.data.MeshBlobStore
 import app.getknit.knit.data.MessageRepository
@@ -80,9 +81,12 @@ import app.getknit.knit.mesh.crypto.LoraDirectSeal
 import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
 import app.getknit.knit.mesh.crypto.pq.PqReadiness
+import app.getknit.knit.mesh.crypto.pq.PqResetBudget
+import app.getknit.knit.mesh.crypto.ratchet.AnsweredInitWriter
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.SessionTransactor
+import app.getknit.knit.mesh.crypto.ratchet.pinnedPrekeyOf
 import app.getknit.knit.mesh.link.LinkClaims
 import app.getknit.knit.mesh.lora.BoardDirectory
 import app.getknit.knit.mesh.lora.BoardKind
@@ -423,6 +427,20 @@ val meshModule =
                 override suspend fun <T> transact(block: suspend () -> T): T = db.withWriteTransaction { block() }
             }
         }
+        // Option (d)'s coalesced writer of the answered-init record into `identity.key` (the session-set contract §3).
+        single {
+            val identityKeys = get<IdentityKeyStore>()
+            val settings = get<SettingsStore>()
+            AnsweredInitWriter(
+                scope = CoroutineScope(get<CoroutineScope>().coroutineContext + Dispatchers.IO),
+                write = identityKeys::recordAnsweredInits,
+                forgetStored = identityKeys::forgetAnsweredWhere,
+                clock = System::currentTimeMillis,
+                log = { line -> Log.w("AnsweredInitWriter", line) },
+                // `BlockListWatch` took the peer out of the record; its next init must not put it back.
+                blocked = { peerId -> peerId in settings.blockedNodeIds.first() },
+            )
+        }
         // The DM epoch-ratchet session service (crypto scheme v2). Identity access is lambda-mediated so
         // the service itself stays Android-free and plain-JVM-testable; the store is the Room-backed
         // RatchetStore bound in appModule.
@@ -449,10 +467,31 @@ val meshModule =
                 onPqRoot = { metrics.onPqRoot() },
                 // The lock binds only the keep set (contract §8, revision 10), read outside the facade's lock.
                 pqKept = { peerId -> get<MeshManager>().pqKeepSet().keeps(peerId) },
+                // pqxdh revision 16's group-only budget, drawn at a lock declaration's mint toward a peer whose DM isn't
+                // accepted (kept only through a roster; the session-set contract's revisions 189 and 190), read outside the lock.
+                groupOnlyBudget = PqResetBudget(RatchetSessions.GROUP_ONLY_RESETS_PER_HOUR),
+                drawsOnGroupBudget = { peerId ->
+                    !AcceptanceSnapshot
+                        .of(get<SettingsStore>(), get<PeerRepository>(), get<MessageRepository>(), get<Identity>().nodeId())
+                        .isAccepted(peerId)
+                },
                 mutex = get(ratchetMutex),
                 transact = get(),
                 log = { line -> Log.w("RatchetSessions", line) },
                 onReclaimed = { metrics.onRatchetReclaimed() },
+                // The session set (ADR 2026-12.p57z): its store is the Room repository bound as `store` (`RatchetRepository`
+                // implements both seams), the peer's pinned prekey id for §5's candidacy, and a restore's held reset as §10's
+                // state loss. Resolved at call time, like the rest.
+                peerSpkId = { peerId -> get<PeerRepository>().find(peerId)?.prekeyId },
+                // §5 (revision 175): the pinned signed prekey a set seal decides on, read under its lock.
+                pinnedPrekey = { peerId -> get<PeerRepository>().find(peerId)?.let(::pinnedPrekeyOf) },
+                stateLostToward = { peerId -> get<MeshManager>().restoreStateLost(peerId) },
+                // Option (d)'s record (§3): each v4 init answered in the set joins `identity.key`, the rewrites coalesced.
+                // The restored record reaches the entry through the restore mark (`ratchet_set_restored.answered`).
+                onAnswered = get<AnsweredInitWriter>()::record,
+                // §1's seal-side entry reads our own post-quantum switch; §12's counters (contract §12).
+                pqOn = { get<PostQuantumSwitch>().isOn() },
+                onSetCounted = { counter -> metrics.onSessionSet(counter) },
                 // A session the peer started and we never sealed on exports only for a DM the user accepted (ADR
                 // 2026-11.sc3w): the same predicate the intro answer gate reads. Resolved at call time, like the rest.
                 exportsQuiet = { peerIds ->
@@ -464,6 +503,20 @@ val meshModule =
                             get<Identity>().nodeId(),
                         )
                     peerIds.filterTo(HashSet()) { acceptance.isAccepted(it) }
+                },
+                // A set peer's scopes export only for a peer the user accepted (the session-set contract §11, revision 113):
+                // its DM accepted, verified or written to, or a member of an active group the same rule accepts, and never a
+                // peer in `blockedNodeIds`. One snapshot and one read of the groups per call.
+                exportsSet = { peerIds ->
+                    val acceptance =
+                        AcceptanceSnapshot.of(
+                            get<SettingsStore>(),
+                            get<PeerRepository>(),
+                            get<MessageRepository>(),
+                            get<Identity>().nodeId(),
+                        )
+                    val active = get<GroupRepository>().active()
+                    acceptance.admitsSetExport(peerIds, get<SettingsStore>().blockedNodeIds.first()) { active }
                 },
             )
         }
@@ -831,6 +884,10 @@ val meshModule =
                 sendsPresenceKeys = BuildConfig.PRESENCE_KEYS,
                 // The reader's read marks (ADR 2026-11.z6jw): the Koin single the UI's mark path shares.
                 readMarks = get(),
+                // The session set's answered-init writer (§3): flushed at stop, told by `BlockListWatch` and a removal.
+                answeredInits = get(),
+                // A lost database key's mark (revision 176): read at start, before the transport, then cleared.
+                databaseLoss = get(),
             ).also { manager ->
                 // The compact LoRa DM (ADR 2026-10.x9fa), where the build carries the plane: the transport is reached at
                 // call time, the seam the two constructions need one late edge for. Unbound, the profile never claims it.

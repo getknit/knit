@@ -2,14 +2,19 @@ package app.getknit.knit.data
 
 import app.getknit.knit.data.changes.DataChange
 import app.getknit.knit.data.changes.DataChangeSink
+import app.getknit.knit.data.forward.ForwardRepository
 import app.getknit.knit.data.message.AttachmentFetchRow
 import app.getknit.knit.data.message.AttachmentIdentityRow
 import app.getknit.knit.data.message.AttachmentNamer
+import app.getknit.knit.data.message.BlockedFrame
+import app.getknit.knit.data.message.BlockedFrameEntity
 import app.getknit.knit.data.message.CommonsAttachmentRow
 import app.getknit.knit.data.message.ConversationActivity
 import app.getknit.knit.data.message.ConversationAt
+import app.getknit.knit.data.message.ConversationKind
 import app.getknit.knit.data.message.ConversationSender
 import app.getknit.knit.data.message.Conversations
+import app.getknit.knit.data.message.DeletedDmEntity
 import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.message.MessageEntity
@@ -19,7 +24,14 @@ import app.getknit.knit.data.message.OwnPost
 import app.getknit.knit.data.message.PeerAttachment
 import app.getknit.knit.data.message.PeerSentAt
 import app.getknit.knit.data.message.QuoteSettlement
+import app.getknit.knit.data.message.ResendPassEntity
+import app.getknit.knit.data.message.ResendWaitEntity
+import app.getknit.knit.data.message.ThreadHeadRow
+import app.getknit.knit.data.ratchet.SessionSetRows
 import app.getknit.knit.data.search.SearchQuery
+import app.getknit.knit.mesh.protocol.Protocol
+import app.getknit.knit.mesh.runCatchingUnlessCancelled
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -33,7 +45,7 @@ import kotlinx.coroutines.flow.map
  * ([observeNewestMessages]) and the list screens read per-thread summaries ([observeNewestPerConversation]
  * and its companions), so a thread's length costs nothing at open.
  */
-@Suppress("TooManyFunctions") // one thin delegate per query the screens and the mesh read, as MessageDao has
+@Suppress("TooManyFunctions", "LargeClass") // one thin delegate per query the screens and the mesh read, as MessageDao has
 class MessageRepository(
     private val dao: MessageDao,
     private val nearbyMaxMessages: Int = DEFAULT_NEARBY_MAX_MESSAGES,
@@ -44,7 +56,89 @@ class MessageRepository(
     private val maxPendingThreads: Int = DEFAULT_MAX_PENDING_THREADS,
     // Told the id of each row a write here touches, after the write (`DataChange`); a no-op outside a debug build.
     private val changes: DataChangeSink = DataChangeSink.NONE,
+    // The write transaction a delete and the owed re-answers it drops share (revision 69 §4); the database's in the app.
+    private val writeTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() },
+    // When a user's delete lands in the deleted record (the session-set contract §4, revision 80).
+    private val clock: () -> Long = System::currentTimeMillis,
+    // Whether a delete in [peerId]'s thread joins the deleted record: a peer the session set holds, or one it would enter at
+    // a seal (revisions 82 and 85). Asked before the delete's transaction, never inside it. None outside the app's wiring.
+    private val recordsDeletesOf: suspend (peerId: String) -> Boolean = { false },
+    // `blocked_frames`' bounds (the session-set contract §4, revision 180): parameters only so a case can reach them.
+    private val blockedPerEntry: Int = BLOCKED_KEPT_PER_ENTRY,
+    private val blockedTotal: Int = BLOCKED_KEPT_TOTAL,
 ) {
+    /**
+     * Runs a delete in [conversationId] and drops, in the same write transaction, the owed sealed-again ✓✓ ids it removed
+     * (the session-set contract §4, revision 69: an owed re-answer goes with its message). An owed id is always a DM in
+     * its sender's one-to-one thread, whose id is the sender's (revision 68's binding), so only that peer's row is read.
+     */
+    private suspend fun <T> deletingIn(
+        conversationId: String,
+        // The whole thread goes: the peer's in-memory re-answer state goes whole too.
+        wholeThread: Boolean = false,
+        delete: suspend () -> T,
+    ): T {
+        var result: T? = null
+        var gone: List<String> = emptyList()
+        writeTransaction {
+            result = delete()
+            gone = dropOwedReAnswersGone(conversationId)
+            // A ✓✓ held toward the thread's author goes with its DM too (revision 177).
+            if (Conversations.kindFor(conversationId) == ConversationKind.DM) dao.dropHeldReceiptsGone(conversationId)
+        }
+        // Revision 72: the pacer's in-memory copy follows, after the commit (it only ever drops).
+        if (wholeThread) {
+            owedReAnswersDropped?.invoke(conversationId, null)
+        } else if (gone.isNotEmpty()) {
+            owedReAnswersDropped?.invoke(conversationId, gone)
+        }
+        if (Conversations.kindFor(conversationId) == ConversationKind.DM) heldReceiptsDropped?.invoke(conversationId, wholeThread)
+        @Suppress("UNCHECKED_CAST") // assigned inside the lambda, which ran
+        return result as T
+    }
+
+    /** Drops [peerId]'s owed sealed-again ✓✓ ids whose rows are gone; the ids it dropped. */
+    private suspend fun dropOwedReAnswersGone(peerId: String): List<String> {
+        val stored = dao.owedReAnswersOf(peerId) ?: return emptyList()
+        val owed = SessionSetRows.decodeIds(stored)
+        if (owed.isEmpty()) return emptyList()
+        val present = owed.chunked(ACKED_AMONG_CHUNK).flatMap { dao.idsPresent(it) }.toSet()
+        val gone = owed.filter { it !in present }
+        if (gone.isNotEmpty()) dao.storeOwedReAnswersOf(peerId, SessionSetRows.encodeIds(owed - gone.toSet()))
+        return gone
+    }
+
+    /**
+     * Told, after a delete's commit, which of a peer's owed sealed-again ✓✓ ids went with their messages (null: the
+     * whole thread, so everything of the peer's): the inbound pipeline's pacer and answered record forget them
+     * (revision 72). Set once by the pipeline; null outside the app.
+     */
+    @Volatile
+    var owedReAnswersDropped: ((peerId: String, ids: Collection<String>?) -> Unit)? = null
+
+    /**
+     * Told, after a delete's commit in a one-to-one thread, that some of the author's DMs went ([wholeThread]: all of them),
+     * so the ✓✓ held toward that author for DMs no longer held go too (the session-set contract §8, revision 177). Called
+     * possibly inside a caller's write transaction, so it takes no lock: the mesh only enqueues. Set once by the mesh.
+     */
+    @Volatile
+    var heldReceiptsDropped: ((peerId: String, wholeThread: Boolean) -> Unit)? = null
+
+    /** Which of [ids] still have a message row from [senderId]. */
+    suspend fun idsFrom(
+        senderId: String,
+        ids: Collection<String>,
+    ): Set<String> = ids.chunked(ACKED_AMONG_CHUNK).flatMapTo(HashSet()) { dao.idsFrom(senderId, it) }
+
+    /**
+     * Told which ids of a peer's DMs a delete took (null: the whole thread): the quota hold takes them out of its waits and
+     * passes, in its queue and its store together (revisions 92 and 95). It may be called inside a caller's write
+     * transaction (a group leave), so it must take no lock of its own: the mesh's only enqueues. Set once by the mesh; with
+     * none set, the store's waits are edited here. Only a one-to-one thread's deletes reach it.
+     */
+    @Volatile
+    var resendWaitsDropped: (suspend (peerId: String, ids: Collection<String>?) -> Unit)? = null
+
     /**
      * The newest [limit] messages in a thread, oldest first — the chat screen's window. Reversing here keeps
      * the ascending shape the screen folds; `asReversed` is a view, not a copy. See
@@ -327,11 +421,34 @@ class MessageRepository(
         since: Long,
     ): List<MessageEntity> = dao.unackedEditsTo(recipientId, me, since)
 
+    /** Every recipient with a DM still awaiting its key or its consent ([pendingForRecipient]). */
+    suspend fun pendingRecipients(): List<String> = dao.pendingRecipients()
+
     suspend fun unackedDmsTo(
         recipientId: String,
         me: String,
         since: Long,
     ): List<MessageEntity> = dao.unackedDmsTo(recipientId, me, since)
+
+    /** Which of [ids] are our DMs to [peer] present and ticked ([MessageDao.receivedAmong]), in chunks under the bind limit. */
+    suspend fun ackedAmong(
+        ids: Collection<String>,
+        me: String,
+        peer: String,
+    ): Set<String> = ids.chunked(ACKED_AMONG_CHUNK).flatMapTo(HashSet()) { dao.receivedAmong(it, me, peer) }
+
+    /** [peerIds]' DM thread heads on our clock ([MessageDao.threadHeads]), in chunks under the bind limit. */
+    suspend fun threadHeads(
+        peerIds: Collection<String>,
+        me: String,
+    ): List<ThreadHeadRow> = peerIds.chunked(ACKED_AMONG_CHUNK).flatMap { dao.threadHeads(it, me) }
+
+    /** Which of [ids] are our DMs to [peer] still present ([MessageDao.presentAmong]), in chunks under the bind limit. */
+    suspend fun presentAmong(
+        ids: Collection<String>,
+        me: String,
+        peer: String,
+    ): Set<String> = ids.chunked(ACKED_AMONG_CHUNK).flatMapTo(HashSet()) { dao.presentAmong(it, me, peer) }
 
     /** Our own DMs sent in [since]..[until] still unticked, by peer and time ([MessageDao.unackedDmsBetween]). */
     suspend fun unackedDmsBetween(
@@ -361,6 +478,15 @@ class MessageRepository(
         until: Long,
     ): List<OwnPost> = dao.ownGroupPostsBetween(me, Conversations.GROUP_ID_PREFIX + "%", since, until)
 
+    /** Raises [senderId]'s row [id]'s latest-copy stamp to [at] when later ([MessageDao.raiseFrameSentAt]). */
+    suspend fun raiseFrameSentAt(
+        id: String,
+        senderId: String,
+        at: Long,
+    ) {
+        dao.raiseFrameSentAt(id, senderId, at)
+    }
+
     /** Clears the pending-key flag once a stuck DM has finally been sealed and flooded. */
     suspend fun clearPending(id: String) {
         dao.clearPending(id)
@@ -382,19 +508,320 @@ class MessageRepository(
         return marked
     }
 
-    /** Deletes a single message from this device only. */
+    /**
+     * Deletes a single message from this device only: the user's delete. A DM to us in its sender's one-to-one thread, a
+     * set peer's ([recordsDeletesOf]), joins the deleted record in the same write ([DeletedDmEntity], the session-set
+     * contract §4, revisions 80, 82 and 85), so a later copy of it files nothing. A classical peer's delete is not recorded:
+     * §13's known edge, such a DM can file once more after its sender enters the set and sends it again.
+     */
     suspend fun delete(id: String) {
-        // The thread is read first only for a reader of the change, which can no longer look it up afterwards.
-        val conversation = if (changes === DataChangeSink.NONE) null else dao.conversationOf(id)
-        dao.deleteById(id)
+        // The thread is read first: for a reader of the change, which can no longer look it up afterwards, and for the record.
+        val conversation = dao.conversationOf(id)
+        if (conversation == null) {
+            dao.deleteById(id)
+        } else {
+            val remember = recordsDeletesOf(conversation)
+            deletingIn(conversation) {
+                if (remember) {
+                    dao.rememberDeleted(id, clock())
+                    dao.trimDeleted(conversation, DELETED_KEPT_PER_PEER)
+                }
+                dao.deleteById(id)
+                if (resendWaitsDropped == null) forgetWaitingIds(conversation, setOf(id))
+            }
+            owedReAnswersDropped?.invoke(conversation, listOf(id))
+            dropResendWaits(conversation, listOf(id))
+        }
         changes.emit(DataChange.Message(id, conversation))
     }
 
-    /** Deletes all messages in a thread from this device only (used when leaving a group). */
-    suspend fun deleteByConversation(conversationId: String) {
-        dao.deleteByConversation(conversationId)
+    /**
+     * Deletes all messages in a thread from this device only: the user's delete of a whole conversation, or leaving a group.
+     * A set peer's DMs to us in it join the deleted record (revisions 80, 82 and 85), unless [remember] is false: removing
+     * the contact drops the record instead ([forgetDeletedFrom]). Retention's trims never come through here.
+     */
+    suspend fun deleteByConversation(
+        conversationId: String,
+        remember: Boolean = true,
+    ) {
+        val records = remember && recordsDeletesOf(conversationId)
+        deletingIn(conversationId, wholeThread = true) {
+            if (records) {
+                dao.rememberDeletedIn(conversationId, clock())
+                dao.trimDeleted(conversationId, DELETED_KEPT_PER_PEER)
+            }
+            dao.deleteByConversation(conversationId)
+            // Every DM the quota hold's waits toward this peer named is gone with the thread (revision 92).
+            if (resendWaitsDropped == null) {
+                dao.deleteResendWaitsOf(conversationId)
+                dao.deleteResendPassesOf(conversationId)
+            }
+        }
+        dropResendWaits(conversationId, null)
         changes.emit(DataChange.ThreadTrimmed(conversationId))
     }
+
+    /** Writes or raises the re-sent copy [tag] at [at] ([ResentCopyEntity], revisions 86 and 87). */
+    suspend fun recordResentCopy(
+        tag: String,
+        at: Long,
+    ) = dao.recordResentCopy(tag, at)
+
+    /**
+     * The tags of the re-sent copies live at [now] (revision 87): stamped no earlier than custody's DM TTL plus the skew
+     * before it, and no later than the skew after it. Prunes the aged ones first, so no row outlives the window.
+     */
+    suspend fun liveResentCopies(now: Long): Set<String> {
+        val from = now - ForwardRepository.DEFAULT_TTL_MS - Protocol.MAX_FUTURE_SKEW_MS
+        dao.pruneResentCopies(from)
+        return dao.resentCopiesIn(from, now + Protocol.MAX_FUTURE_SKEW_MS).toSet()
+    }
+
+    /** Adds a wait of the quota hold ([ResendWaitEntity], revision 91) at the queue's tail: its sequence. */
+    suspend fun addResendWait(
+        peerId: String,
+        kind: Int,
+        ids: List<String>,
+        heldAt: Long,
+    ): Long = dao.insertResendWait(ResendWaitEntity(peerId = peerId, kind = kind, ids = ids.joinToString(","), heldAt = heldAt))
+
+    /** Rewrites the ids wait [seq] still owes. */
+    suspend fun updateResendWait(
+        seq: Long,
+        ids: List<String>,
+    ) = dao.updateResendWait(seq, ids.joinToString(","))
+
+    /** Drops wait [seq]. */
+    suspend fun removeResendWait(seq: Long) = dao.deleteResendWait(seq)
+
+    /** Drops every wait toward [peerId] (its run ended, or it was removed or is in `blockedNodeIds`). */
+    suspend fun forgetResendWaitsOf(peerId: String) = dao.deleteResendWaitsOf(peerId)
+
+    /**
+     * Tells the quota hold [ids] of [conversationId]'s DMs went (null: the whole thread), through [resendWaitsDropped]: only
+     * for a one-to-one thread, since a group's or a room's ids never sit in its waits or passes.
+     */
+    private suspend fun dropResendWaits(
+        conversationId: String,
+        ids: Collection<String>?,
+    ) {
+        if (Conversations.kindFor(conversationId) != ConversationKind.DM) return
+        resendWaitsDropped?.invoke(conversationId, ids)
+    }
+
+    /** Takes [ids], deleted, out of [peerId]'s waits; a wait left with none goes (revision 92). */
+    private suspend fun forgetWaitingIds(
+        peerId: String,
+        ids: Set<String>,
+    ) {
+        for (wait in dao.resendWaits().filter { it.peerId == peerId }) {
+            val held = wait.ids.split(',').filter { it.isNotEmpty() }
+            val left = held.filterNot { it in ids }
+            when {
+                left.size == held.size -> {}
+
+                left.isEmpty() -> {
+                    dao.deleteResendWait(wait.seq)
+                }
+
+                else -> {
+                    dao.updateResendWait(wait.seq, left.joinToString(","))
+                }
+            }
+        }
+    }
+
+    /** Adds a pending second pass ([ResendPassEntity], revision 95): its row. */
+    suspend fun addResendPass(
+        peerId: String,
+        dueAt: Long,
+        ids: Collection<String>,
+        unsealed: Collection<String>,
+    ): Long =
+        dao.insertResendPass(
+            ResendPassEntity(peerId = peerId, dueAt = dueAt, ids = ids.joinToString(","), unsealed = unsealed.joinToString(",")),
+        )
+
+    /** Rewrites pass [seq]; with no id left, drops it. */
+    suspend fun updateResendPass(
+        seq: Long,
+        ids: Collection<String>,
+        unsealed: Collection<String>,
+    ) = if (ids.isEmpty()) dao.deleteResendPass(seq) else dao.updateResendPass(seq, ids.joinToString(","), unsealed.joinToString(","))
+
+    /** Drops pass [seq]. */
+    suspend fun removeResendPass(seq: Long) = dao.deleteResendPass(seq)
+
+    /** Drops every pass toward [peerId]. */
+    suspend fun forgetResendPassesOf(peerId: String) = dao.deleteResendPassesOf(peerId)
+
+    /** Every pending pass. */
+    suspend fun resendPasses(): List<ResendPassEntity> = dao.resendPasses()
+
+    /** Every wait of the quota hold, first held first. */
+    suspend fun resendWaits(): List<ResendWaitEntity> = dao.resendWaits()
+
+    /** Drops the re-sent copies past custody's DM TTL plus the skew at [now] (the 10-min sweep). */
+    suspend fun pruneResentCopies(now: Long) = dao.pruneResentCopies(now - ForwardRepository.DEFAULT_TTL_MS - Protocol.MAX_FUTURE_SKEW_MS)
+
+    /** Whether [senderId]'s DM [id] is in the deleted record ([DeletedDmEntity]): matched on sender and id, never id alone. */
+    suspend fun isDeleted(
+        senderId: String,
+        id: String,
+    ): Boolean = dao.isDeleted(senderId, id)
+
+    /** Drops [peerId]'s deleted record whole: the contact was removed (revision 80). [BlockListWatch] doesn't drop it. */
+    suspend fun forgetDeletedFrom(peerId: String) = dao.forgetDeletedFrom(peerId)
+
+    /**
+     * Records [frames] in `blocked_frames` ([BlockedFrameEntity], ADR 2026-09.bts9's 2026-12-18 amendment) in one
+     * write, each
+     * at a new sequence: a frame already recorded is seen again. Every entry still pending from an earlier failed write
+     * ([pendingBlocked]) goes in the same write, first. Then each bucket it touched keeps its newest
+     * [BLOCKED_KEPT_PER_ENTRY] and the record its newest [BLOCKED_KEPT_TOTAL]: past the total, frames from someone other
+     * than their bucket's owner go first wherever they are, then the largest bucket gives way; within a bucket, others'
+     * frames go first, then the owner's group posts, then the rest, each oldest first. A failure throws, and nothing of the
+     * write lands; [frames] stay pending, read as recorded until a later write lands them ([BlockedFrames] fails
+     * closed).
+     */
+    suspend fun recordBlocked(
+        frames: Collection<BlockedFrame>,
+        // Which pending entries go with this write: every one (the gate's write, the frequent pass), or only those of these
+        // buckets ([BlockedFrames.recordBeforeUnblock]'s, so one fault elsewhere never holds it up).
+        pendingOf: Set<String>? = null,
+    ) {
+        val pending = pendingBlockedSnapshot().filter { pendingOf == null || it.bucket in pendingOf }
+        val all = (pending + frames).distinctBy { it.peerId to it.frameId }
+        if (all.isEmpty()) return
+        try {
+            writeTransaction { writeBlocked(all) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Exception, // kept pending, then thrown on for the caller to fail closed
+        ) {
+            keepPending(frames)
+            throw e
+        }
+        forgetPending(all)
+    }
+
+    /**
+     * Writes the entries a failed write left pending (the 60 s pass, revision 180's pending record); how many went. A
+     * failure throws and keeps them pending.
+     */
+    suspend fun writePendingBlocked(): Int {
+        val pending = pendingBlockedSnapshot()
+        if (pending.isNotEmpty()) recordBlocked(emptyList())
+        return pending.size
+    }
+
+    private suspend fun writeBlocked(frames: List<BlockedFrame>) {
+        var seq = dao.latestBlockedSeq()
+        dao.putBlocked(
+            frames.map {
+                val kind =
+                    when {
+                        it.foreign -> BlockedFrameEntity.KIND_FOREIGN
+                        it.group -> BlockedFrameEntity.KIND_GROUP
+                        else -> BlockedFrameEntity.KIND_DIRECT
+                    }
+                BlockedFrameEntity(it.peerId, it.frameId, it.bucket, kind, ++seq)
+            },
+        )
+        for (bucket in frames.map { it.bucket }.distinct()) {
+            val over = dao.blockedIn(bucket) - blockedPerEntry
+            if (over > 0) dao.evictBlocked(bucket, over)
+        }
+        // Past the total, others' entries go first in any bucket (revision 180): a forger's posts across several
+        // creators' buckets never push out an owner's own. Then the largest bucket gives way, by its own tiers.
+        val over = dao.blockedTotal() - blockedTotal
+        if (over > 0) dao.evictOldestForeign(over)
+        while (true) {
+            val left = dao.blockedTotal() - blockedTotal
+            val largest = if (left > 0) dao.largestBlockedBucket() else null
+            if (largest == null) break
+            dao.evictBlocked(largest, 1)
+        }
+    }
+
+    /**
+     * Whether [peerId]'s frame [id] is in `blocked_frames`, read for a frame about to be judged: true raises it to a
+     * new
+     * sequence (a sighting keeps an id still being sent from giving way). An entry still pending answers true with no
+     * sighting. A sighting that fails to write still answers true.
+     */
+    suspend fun heldByBlockRecord(
+        peerId: String,
+        id: String,
+    ): Boolean {
+        if (isPendingBlocked(peerId, id)) return true
+        if (!dao.isBlockRecorded(peerId, id)) return false
+        runCatchingUnlessCancelled { writeTransaction { dao.sightBlocked(peerId, id, dao.latestBlockedSeq() + 1) } }
+        return true
+    }
+
+    /**
+     * The pending record (the session-set contract §4, revision 180's ruling (a)): entries whose write failed, in memory,
+     * read as recorded by every check until a later write lands them. Bounded as the record is, in memory: per bucket, then
+     * in all, where the oldest entry from someone other than its bucket's owner goes first anywhere, then the bucket with
+     * the most entries gives way by its tiers (others' frames, group posts, the rest), oldest first. A restart loses them.
+     */
+    private val pendingBlocked = LinkedHashMap<Pair<String, String>, BlockedFrame>()
+
+    private fun pendingBlockedSnapshot(): List<BlockedFrame> = synchronized(pendingBlocked) { pendingBlocked.values.toList() }
+
+    private fun isPendingBlocked(
+        peerId: String,
+        id: String,
+    ): Boolean = synchronized(pendingBlocked) { pendingBlocked.containsKey(peerId to id) }
+
+    private fun keepPending(frames: Collection<BlockedFrame>) =
+        synchronized(pendingBlocked) {
+            for (frame in frames) {
+                val key = frame.peerId to frame.frameId
+                pendingBlocked.remove(key)
+                pendingBlocked[key] = frame
+                val inBucket = pendingBlocked.values.filter { it.bucket == frame.bucket }
+                if (inBucket.size > PENDING_BLOCKED_PER_ENTRY) evictPending(inBucket)
+            }
+            while (pendingBlocked.size > PENDING_BLOCKED_MAX) {
+                val foreign = pendingBlocked.values.firstOrNull { it.foreign }
+                val victim =
+                    foreign ?: pendingBlocked.values
+                        .groupBy { it.bucket }
+                        .maxBy { (_, entries) -> entries.size }
+                        .value
+                        .let(::tierFirst)
+                pendingBlocked.remove(victim.peerId to victim.frameId)
+            }
+        }
+
+    /** Drops [bucket]'s first entry by the record's tiers (others' frames, group posts, the rest), oldest first. */
+    private fun evictPending(bucket: List<BlockedFrame>) {
+        val victim = tierFirst(bucket)
+        pendingBlocked.remove(victim.peerId to victim.frameId)
+    }
+
+    /** The entry of [entries] that gives way first: others' frames, then group posts, then the rest, oldest first. */
+    private fun tierFirst(entries: List<BlockedFrame>): BlockedFrame =
+        entries.firstOrNull { it.foreign } ?: entries.firstOrNull { it.group } ?: entries.first()
+
+    private fun forgetPending(frames: Collection<BlockedFrame>) =
+        synchronized(pendingBlocked) { frames.forEach { pendingBlocked.remove(it.peerId to it.frameId) } }
+
+    /**
+     * Whether [peerId]'s frame [id] is in `blocked_frames` or still pending its write, with no sighting: matched on
+     * sender and
+     * id, never id alone.
+     */
+    suspend fun isBlockRecorded(
+        peerId: String,
+        id: String,
+    ): Boolean = isPendingBlocked(peerId, id) || dao.isBlockRecorded(peerId, id)
+
+    /** `blocked_frames` whole, oldest sequence first. */
+    suspend fun blockedFrames(): List<BlockedFrameEntity> = dao.blockedFrames()
 
     /** Number of messages still referencing [hash] (0 once an attachment's last message is gone). */
     suspend fun countByAttachmentHash(hash: String): Int = dao.countByAttachmentHash(hash)
@@ -603,6 +1030,9 @@ class MessageRepository(
      *  - a **stranger's request** thread keeps only its newest few and is dropped once stale; and the number of
      *    live request threads is itself capped (a DM-flood is many one-message threads), oldest-by-activity first.
      *
+     * Returns the request threads it dropped whole, by conversation id, so the caller can let go of what it keeps for
+     * those senders (a DM's id is its peer's node id).
+     *
      * The bridged room must take the room rule and not the default one: it is nobody's request thread, so the
      * stale-drop branch below would delete a whole neighbourhood's history a week after the board came off,
      * and the newest-few cap would leave it fifty posts deep. It is also the higher-volume of the two rooms —
@@ -622,7 +1052,8 @@ class MessageRepository(
         now: Long,
         protected: Set<String>,
         knownSenders: Set<String> = emptySet(),
-    ) {
+    ): Set<String> {
+        val dropped = HashSet<String>()
         // The fixed rooms plus every commons with history: a commons is a room by the same rule (its authors
         // are a whole relay's membership, and it is nobody's request thread), but its ids are dynamic.
         val activity = dao.conversationActivity()
@@ -638,10 +1069,12 @@ class MessageRepository(
             if (id in rooms || id in protected) continue
 
             if (conv.lastSentAt < now - pendingThreadMaxAgeMs) {
-                dao.deleteByConversation(id) // a stale request thread — drop it wholesale
+                deletingIn(id, wholeThread = true) { dao.deleteByConversation(id) } // a stale request thread — drop it wholesale
+                dropResendWaits(id, null)
+                dropped += id
                 changes.emit(DataChange.ThreadTrimmed(id))
             } else {
-                if (conv.count > maxPerPendingThread && dao.deleteOldestInConversation(id, maxPerPendingThread) > 0) {
+                if (conv.count > maxPerPendingThread && deletingIn(id) { dao.deleteOldestInConversation(id, maxPerPendingThread) } > 0) {
                     changes.emit(DataChange.ThreadTrimmed(id))
                 }
                 pending += conv
@@ -652,10 +1085,13 @@ class MessageRepository(
                 .sortedByDescending { it.lastSentAt }
                 .drop(maxPendingThreads)
                 .forEach {
-                    dao.deleteByConversation(it.conversationId)
+                    deletingIn(it.conversationId, wholeThread = true) { dao.deleteByConversation(it.conversationId) }
+                    dropResendWaits(it.conversationId, null)
+                    dropped += it.conversationId
                     changes.emit(DataChange.ThreadTrimmed(it.conversationId))
                 }
         }
+        return dropped
     }
 
     /** [sweepRetention]'s room rule for one room (age, then per stranger, then count); how many rows it deleted. */
@@ -664,40 +1100,66 @@ class MessageRepository(
         now: Long,
         knownSenders: Set<String>,
     ): Int {
-        var trimmed = dao.deleteOlderThan(room, now - nearbyMaxAgeMs)
-        for (sender in dao.sendersOverIn(room, roomMaxPerStranger)) {
-            if (sender !in knownSenders) trimmed += dao.deleteOldestBySenderInConversation(room, sender, roomMaxPerStranger)
+        // A room holds no DM, so no owed re-answer; the drop runs all the same, so no trim path is left out.
+        return deletingIn(room) {
+            var trimmed = dao.deleteOlderThan(room, now - nearbyMaxAgeMs)
+            for (sender in dao.sendersOverIn(room, roomMaxPerStranger)) {
+                if (sender !in knownSenders) trimmed += dao.deleteOldestBySenderInConversation(room, sender, roomMaxPerStranger)
+            }
+            val over = dao.countIn(room) - nearbyMaxMessages
+            if (over > 0) trimmed += dao.deleteOldestFromStrangersIn(room, knownSenders, over)
+            trimmed += dao.deleteOldestInConversation(room, nearbyMaxMessages) // the last resort: over cap on known senders alone
+            trimmed
         }
-        val over = dao.countIn(room) - nearbyMaxMessages
-        if (over > 0) trimmed += dao.deleteOldestFromStrangersIn(room, knownSenders, over)
-        trimmed += dao.deleteOldestInConversation(room, nearbyMaxMessages) // the last resort: over cap on known senders alone
-        return trimmed
     }
 
-    private companion object {
+    companion object {
+        /**
+         * Deleted DM ids kept per peer (the session-set contract §4, revision 68: at least 1,000), the oldest deleted
+         * forgotten first.
+         */
+        const val DELETED_KEPT_PER_PEER = 1_000
+
+        /**
+         * `blocked_frames` entries kept per bucket (the session-set contract §4, revision 180): 2,048, others' frames
+         * going
+         * first, then group posts, then the rest, oldest sequence first.
+         */
+        const val BLOCKED_KEPT_PER_ENTRY = 2_048
+
+        /** `blocked_frames` entries kept in all (revision 180): past it the largest bucket gives way. */
+        const val BLOCKED_KEPT_TOTAL = 16_384
+
+        /** Pending `blocked_frames` entries kept in memory in all, and per bucket: `PendingInbound`'s bounds. */
+        private const val PENDING_BLOCKED_MAX = 512
+        private const val PENDING_BLOCKED_PER_ENTRY = 200
+
+        /** Ids per [ackedAmong] and [presentAmong] query: well under SQLite's 999 bind variables. */
+        private const val ACKED_AMONG_CHUNK = 500
+
         /** The public rooms, which take the count-and-age cap rather than the per-thread request rules. */
-        val ROOMS = setOf(Conversations.NEARBY, Conversations.MESHTASTIC, Conversations.MESHCORE_PUBLIC)
+        private val ROOMS = setOf(Conversations.NEARBY, Conversations.MESHTASTIC, Conversations.MESHCORE_PUBLIC)
 
         /** Newest broadcast-room messages retained locally (ambient chatter — the primary unbounded vector). */
-        const val DEFAULT_NEARBY_MAX_MESSAGES = 2_000
+        private const val DEFAULT_NEARBY_MAX_MESSAGES = 2_000
 
         /** Broadcast-room messages older than this are reclaimed regardless of count. */
-        const val DEFAULT_NEARBY_MAX_AGE_MS = 30L * 24 * 60 * 60_000 // 30 days
+        private const val DEFAULT_NEARBY_MAX_AGE_MS = 30L * 24 * 60 * 60_000 // 30 days
 
         /**
          * Newest room posts kept per stranger — custody's per-identity quota
          * ([app.getknit.knit.data.forward.ForwardRepository.DEFAULT_MAX_PER_SENDER]) applied to what is kept.
          */
-        const val DEFAULT_ROOM_MAX_PER_STRANGER = 200
+        private const val DEFAULT_ROOM_MAX_PER_STRANGER = 200
 
         /** A stranger's request thread keeps at most this many newest messages. */
-        const val DEFAULT_MAX_PER_PENDING_THREAD = 50
+        private const val DEFAULT_MAX_PER_PENDING_THREAD = 50
 
         /** A request thread with no activity in this long is dropped wholesale. */
-        const val DEFAULT_PENDING_THREAD_MAX_AGE_MS = 7L * 24 * 60 * 60_000 // 7 days
+        private const val DEFAULT_PENDING_THREAD_MAX_AGE_MS = 7L * 24 * 60 * 60_000 // 7 days
 
         /** Cap on the number of live request threads (a Sybil DM-flood is many one-message threads). */
-        const val DEFAULT_MAX_PENDING_THREADS = 100
+        private const val DEFAULT_MAX_PENDING_THREADS = 100
     }
 }
 

@@ -116,6 +116,7 @@ internal object MessageContentV2 {
             thumb = content.thumb?.bytes,
             ed = content.ed,
             al = content.al?.bytes,
+            ot = content.ot,
         )
 
     private fun replyRefOf(ref: ReplyRef): ReplyRefV2 =
@@ -190,6 +191,7 @@ internal object MessageContentV2 {
                 ed = w.ed,
                 // Any length decodes; `MessageContent.normalized` drops all but a well-formed tag beside an image.
                 al = w.al?.let(::AlbumTag),
+                ot = w.ot,
             )
         }.getOrNull()?.normalized()
 
@@ -221,7 +223,8 @@ internal object MessageContentV2 {
      * edit, so those encode byte-identically to before it (two bytes up to the 23rd edit). `23` is a picture's album tag
      * (`MessageContent.al`, ADR 2026-12.tpnz), the named layouts' `"al"`: its five raw bytes, absent on a picture sent alone,
      * and a byte string forever; any length decodes and [MessageContent.normalized] keeps only a well-formed tag beside an
-     * image. Never recycle a label.
+     * image. `24` is a re-sent copy's original time (`MessageContent.ot`, the session-set contract §6, revisions 69 and
+     * 80): a CBOR unsigned integer in ms, absent unless set, and the last label of the layout. Never recycle a label.
      * The nested layouts are append-only too: `ProfileV2`'s label 5 is the open-to-chat flag (defaulted, so
      * elided while off — a profile without it decodes as before), label 6 the bound LoRa board's node
      * number (nullable, elided while unbound) and label 7 that board's signing key (32 raw bytes here, base64
@@ -286,6 +289,8 @@ internal object MessageContentV2 {
         val ed: Long? = null,
         @CborLabel(23)
         val al: ByteArray? = null,
+        @CborLabel(24)
+        val ot: Long? = null,
     )
 
     /** [VideoInfo] (label 16, ADR 2026-10.hmfe): its own layout, like every nested type here. */

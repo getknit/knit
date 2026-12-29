@@ -826,4 +826,22 @@ class ProfileDetailsViewModelTest {
         const val NOW = 100L * 60 * 60_000L
         const val UNNAMED_GROUP = "Unnamed group"
     }
+
+    /** `SettingsStore.unblock` answering false shows `R.string.unblock_failed` (revision 180); true shows nothing. */
+    @Test
+    fun unblockFailedShowsWhenSettingsStoreAnswersFalse() =
+        runTest {
+            val vm = vm()
+            val events = mutableListOf<Int>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { events += it } }
+            coEvery { settings.unblock(any(), any()) } returns false
+            vm.unblock()
+            advanceUntilIdle()
+            assertEquals(listOf(R.string.unblock_failed), events)
+
+            coEvery { settings.unblock(any(), any()) } returns true
+            vm.unblock()
+            advanceUntilIdle()
+            assertEquals(listOf(R.string.unblock_failed), events)
+        }
 }

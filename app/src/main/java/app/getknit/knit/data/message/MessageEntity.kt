@@ -381,6 +381,16 @@ data class MessageEntity(
     val albumId: Int? = null,
     val albumIndex: Int? = null,
     val albumCount: Int? = null,
+    /**
+     * The frame `sentAt` of the latest copy of this message this phone sent or opened (the session-set contract §6,
+     * revision 81), clamped as [sentAt] is: what carriers age the message by, while [sentAt] is when it was written. The
+     * two differ only once a copy went out later than the message was written (`MessageContent.ot`). Written with the row
+     * at delivery and at our own send, and raised by every later copy that files nothing ([MessageDao.raiseFrameSentAt]):
+     * our own re-send, and a peer's re-sent copy of a row held here. An attachment's pull-through deadline reads it alone
+     * (`PullThroughGate`), as a re-seal's second pass does (`ResealRuns.servable`). Null reads as [sentAt]: every row
+     * written before v48 was migrated to it. **Local only**.
+     */
+    val frameSentAt: Long? = null,
 ) {
     companion object {
         // [originSigned] values. Append-only like every other registry here: the value is stored on the row.

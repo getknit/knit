@@ -82,7 +82,9 @@ class ContactRemoverTest {
                 notifier.forgetConversation(RIVER)
                 // Before the thread goes: a waiting update ask must not write its card back into it (ADR 2026-11.29m7).
                 forgetUpdates(RIVER)
-                messages.deleteByConversation(RIVER)
+                // The thread goes without joining the deleted record, and the peer's record goes with it (session-set §4).
+                messages.deleteByConversation(RIVER, remember = false)
+                messages.forgetDeletedFrom(RIVER)
                 mesh.dropScopeAnchor(RIVER)
                 drafts.clear(RIVER)
                 // The deleted thread's mute goes with it (ADR 2026-11.sp7k).
@@ -138,7 +140,7 @@ class ContactRemoverTest {
             remover().remove(ME)
 
             coVerify(exactly = 0) { settings.unaccept(any()) }
-            coVerify(exactly = 0) { messages.deleteByConversation(any()) }
+            coVerify(exactly = 0) { messages.deleteByConversation(any(), any()) }
             coVerify(exactly = 0) { peers.setVerified(any(), any()) }
             confirmVerified(mesh)
             assertEquals(emptySet<String>(), removals.pending.value)
@@ -187,7 +189,8 @@ class ContactRemoverTest {
             gate.complete(Unit)
             advanceUntilIdle()
 
-            coVerify { messages.deleteByConversation(RIVER) }
+            coVerify { messages.deleteByConversation(RIVER, remember = false) }
+            coVerify { messages.forgetDeletedFrom(RIVER) }
             coVerify { settings.unaccept(RIVER) }
             assertEquals(setOf(RIVER), removals.pending.value)
         }

@@ -459,8 +459,9 @@ class PqKeysLabTest {
      * Revisions 3, 5 and 10: a pair joined only through the relay. Alice and Bob meet by radio with every `pqkeys` frame
      * lost, so the spool is the only path. Alice's round pushes her one persisted wrapper into their DM scope; Bob pins
      * it, and never floods it on to Carol, his radio neighbour. Dan, a member of another of Alice's scopes whose build has
-     * post-quantum off, gets no `pqkeys` blob. A day later Alice re-wraps once, never pulls her old wrapper back, and both
-     * members' scopes converge.
+     * post-quantum off, gets no `pqkeys` blob. The pair then settles on its post-quantum session (a DM each way), which
+     * moves its DM scope. A day later Alice re-wraps once, into the scope the pair is on, never pulls her old wrapper back,
+     * and both members' scopes converge.
      */
     @Test
     fun aSpoolOnlyPairTakesTheWrapperWhichIsReWrappedOnceADayAndNeverReflooded() =
@@ -483,16 +484,32 @@ class PqKeysLabTest {
             lab.awaitPinned(bob, alice, alice.publishedVersion(), timeoutMs = MeshLab.SPOOL_AWAIT_MS)
             lab.awaitPinned(alice, bob, bob.publishedVersion(), timeoutMs = MeshLab.SPOOL_AWAIT_MS)
             val firstId = awaitWrapperIn(alice, bob, spool)
-            val firstBlob =
-                alice
-                    .dmScopeFrameIds(bob, spool)
-                    .entries
-                    .single { it.value == firstId }
-                    .key
-            val pullsBefore = pullsOf(spool, firstBlob)
 
-            val wrappers = setOf(firstId, reWrapADayOn(alice, bob, spool))
-            assertEquals("alice never pulled her old wrapper back", pullsBefore, pullsOf(spool, firstBlob))
+            // A set pair's wrapper goes into every scope of the pair (the session-set contract §11), so it sits in each of
+            // them: Alice's own pulls of every one of its blobs are counted, now and again before the oracle.
+            suspend fun firstBlobs() = alice.dmScopeFrameIds(bob, spool).filterValues { it == firstId }.keys
+            val pullsBefore = firstBlobs().associateWith { spool.pullsBy(alice.name, it) }
+            // The session set moves the pair's DM scope when it enters at the next seal (its exported root), so settle the
+            // pair on its post-quantum session first, a DM each way over the relay: the first wrapper stays in the scope
+            // it went to, and the day's re-wrap goes into the one the pair is on then (a wrapper is the pair's current
+            // scope's, which the peer reads; it never follows into a later one).
+            val firstScope = alice.dmScopeFrameIds(bob, spool)
+            assertTrue(alice.sendDm(bob, "settle from alice"))
+            assertTrue(bob.sendDm(alice, "settle from bob"))
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { bob.count(alice, "settle from alice") }
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { alice.count(bob, "settle from bob") }
+            assertTrue("the pair in the set", alice.sessionSetWith(bob) != null && bob.sessionSetWith(alice) != null)
+            lab.awaitDmScope(alice, bob)
+            lab.awaitDmScope(bob, alice)
+            // Both ✓✓s pushed before the day jump: `ScopeSync` builds its pushes from the frames live at the clock, so a ✓✓
+            // still waiting for its push when the day passes would age out unpushed. Minutes, not a day, may pass for it.
+            lab.awaitTicksOverPacedMinutes(alice, bob)
+
+            val wrappers = setOf(firstId, reWrapADayOn(alice, bob, spool, firstScope))
+            // Every copy of the first wrapper, those listed then and any listed since (counted from none): never pulled back.
+            for (blob in pullsBefore.keys + firstBlobs()) {
+                assertEquals("alice never pulled her old wrapper back from $blob", pullsBefore[blob] ?: 0, spool.pullsBy(alice.name, blob))
+            }
             assertTrue("dan's scope never got a pqkeys blob", alice.dmScopeFrameIds(dan, spool).values.none { it in wrappers })
             assertTrue(
                 "bob flooded a spool wrapper on his radio",
@@ -506,9 +523,42 @@ class PqKeysLabTest {
             listOf(alice, bob, carol, dan).forEach { it.heal() }
             lab.unlink(bob, carol)
             lab.linkAll(alice to bob, bob to carol, alice to dan)
+            reofferUntilCustodyMatches(alice, bob, carol, dan)
             lab.awaitAcquainted(alice, bob, carol, dan)
+            // A ✓✓ lost on the way comes back as in the field: on a paced re-answer, or past 8hn6's floor.
+            lab.awaitTicksOverPacedMinutes(alice, bob)
+            lab.awaitTicksOverPacedMinutes(alice, dan)
             lab.assertConverged(listOf(alice, bob), atLeast = 2, carriers = listOf(carol, dan), conversation = dmOf(alice, bob))
             lab.assertConverged(listOf(alice, dan), atLeast = 2, carriers = listOf(bob, carol), conversation = dmOf(alice, dan))
+        }
+
+    /**
+     * Round-4 (crypto review): a relay-only pair whose v4 starts don't cross. Bob reads Alice's init-carrying DM before he
+     * writes his own, so he seals everything under Alice's pending v4 session; it reaches her only if she pulls that
+     * session's scope, which the export's second slot carries whatever her primary.
+     *
+     * Oracle: both directions land, every ✓✓ in, and the pair converges.
+     */
+    @Test
+    fun aRelayOnlyPairWhoseV4StartsDoNotCrossConvergesBothWays() =
+        runBlocking {
+            val spool = FakeSpool()
+            val alice = lab.pqNode("alice", spool = spool, limits = PQ_LIMITS.calendarRounds())
+            val bob = lab.pqNode("bob", spool = spool, limits = PQ_LIMITS.calendarRounds())
+            meetWithoutPqKeys(alice, bob)
+            lab.awaitPinned(bob, alice, alice.publishedVersion(), timeoutMs = MeshLab.SPOOL_AWAIT_MS)
+            lab.awaitPinned(alice, bob, bob.publishedVersion(), timeoutMs = MeshLab.SPOOL_AWAIT_MS)
+
+            // Alice's init reaches Bob before he writes: his start never crosses hers.
+            assertTrue(alice.sendDm(bob, "from alice first"))
+            lab.await(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { bob.count(alice, "from alice first") }
+            assertTrue(bob.sendDm(alice, "bob answers after"))
+            assertTrue(
+                "bob's direction never landed over the relay\n${lab.report(listOf(alice, bob))}",
+                lab.tryAwait(1, timeoutMs = MeshLab.SPOOL_AWAIT_MS) { alice.count(bob, "bob answers after") },
+            )
+            lab.awaitTicksOverPacedMinutes(alice, bob)
+            lab.assertConverged(listOf(alice, bob), atLeast = 2, timeoutMs = MeshLab.SPOOL_AWAIT_MS, conversation = dmOf(alice, bob))
         }
 
     /** Waits until [author]'s spool wrapper is in the DM scope it shares with [peer]; returns the wrapper's frame id. */
@@ -531,6 +581,8 @@ class PqKeysLabTest {
         author: LabNode,
         peer: LabNode,
         spool: FakeSpool,
+        // The pair's scope before it settled, listed then: the first wrapper's.
+        earlier: Map<String, String> = emptyMap(),
     ): String {
         val first = checkNotNull(author.pqSpoolWrapper())
         lab.clock.advance(PQ_DAY_MS + PQ_SLACK_MS)
@@ -542,8 +594,8 @@ class PqKeysLabTest {
         lab.awaitDmScope(author, peer)
         lab.awaitDmScope(peer, author)
         val firstId = WireCodec.decodeEnvelope(first.signed)?.id
-        val wrappers = author.dmScopeFrameIds(peer, spool).values.filter { it == firstId || it == secondId }
-        assertEquals("one re-wrap in a day: two wrappers in the pair's scope", 2, wrappers.toSet().size)
+        val wrappers = (earlier.values + author.dmScopeFrameIds(peer, spool).values).filter { it == firstId || it == secondId }
+        assertEquals("one re-wrap in a day: two wrappers in the pair's scopes", 2, wrappers.toSet().size)
         assertEquals("and no third since", secondId, author.pqSpoolWrapper()?.signed?.let { WireCodec.decodeEnvelope(it)?.id })
         return secondId
     }
@@ -712,17 +764,22 @@ class PqKeysLabTest {
         lab.awaitDmScope(a, b)
         lab.awaitDmScope(b, a)
     }
+}
 
-    private fun pullsOf(
-        spool: FakeSpool,
-        blob: String,
-    ): Int {
-        while (true) {
-            try {
-                return ArrayList(spool.pulled).count { it == blob }
-            } catch (_: ConcurrentModificationException) {
-                // A pull landed mid-copy: read again.
-            }
+/** The forced re-offer rounds `aSpoolOnlyPair…` runs for custody parity after its day-on relink. */
+private const val CUSTODY_REOFFER_ROUNDS = 6
+
+/**
+ * A day-on relink's custody needs the product's 60 s re-offer, longer than `awaitAcquainted`'s parity wait (seed 1017,
+ * predating step 3a): forced re-offers on all [nodes], each drained, until custody matches or the rounds run out.
+ */
+private suspend fun reofferUntilCustodyMatches(vararg nodes: LabNode) {
+    var rounds = 0
+    while (nodes.map { it.custodyFingerprint() }.distinct().size != 1 && rounds++ < CUSTODY_REOFFER_ROUNDS) {
+        nodes.forEach { it.reoffer() }
+        withContext(Dispatchers.Default) {
+            nodes.forEach { it.transport.awaitDigestsAnswered() }
+            nodes.forEach { it.transport.awaitInboundDrained() }
         }
     }
 }

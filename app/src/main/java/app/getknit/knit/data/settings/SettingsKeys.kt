@@ -109,6 +109,15 @@ object SettingsKeys {
 
     fun spoolFreeIssuerKey(host: String) = stringPreferencesKey(SPOOL_FREE_ISSUER_PREFIX + host)
 
+    // The ids of our DMs whose re-seal the spool plane holds and no relay of its placement has taken yet (`ScopeSync`'s
+    // re-seal marks, spec C-4.4-19, the relay-reroot contract §3): a start re-seals each still unacked once, since the
+    // hold itself is in memory. Message ids only, never a peer id. About this phone's sessions, so in [TRANSIENT_PREFIXES].
+    const val SPOOL_RESEAL_MARKS = "spool_reseal_marks"
+
+    // The marked ids a start has already re-sealed once (`ScopeSync.takeStartReseals`): never re-sealed at a start again,
+    // so a relay that refuses every push costs one extra re-seal per mark. Ids only; in [TRANSIENT_PREFIXES] beside the marks.
+    const val SPOOL_RESEAL_RESTARTED = "spool_reseal_restarted"
+
     // The calls this phone saw end (`CallTombStore`, docs/VOICE_CALLS.md C-3.4-3): about this phone's calls, so in
     // [TRANSIENT_PREFIXES].
     const val CALL_TOMBS = "call_tombs"
@@ -196,6 +205,8 @@ object SettingsKeys {
      * Low-power mode (`low_power_mode`, ADR 2026-10.d44b) is about this phone's battery, not the person, and the Wi-Fi
      * Aware switch (`wifi_aware_enabled`, GitHub #44) about whether this phone's Wi-Fi can spare the airtime: a restored
      * phone starts with Aware as the restored [Preset] has it (on, unless Battery saver).
+     * `blocked_since` (`SettingsStore.blockedSince`) is on this phone's clock and about its own store:
+     * `blocked_node_ids` rides, `blocked_since` does not (revision 180).
      */
     val TRANSIENT_PREFIXES: List<String> =
         listOf(
@@ -220,6 +231,8 @@ object SettingsKeys {
             "spool_device",
             "spool_free_",
             SPOOL_DIRECTORY,
+            SPOOL_RESEAL_MARKS,
+            SPOOL_RESEAL_RESTARTED,
             CALL_TOMBS,
             DIRECT_HOST_PREFIX,
             CALL_CAPTURE_PREFIX,
@@ -231,5 +244,7 @@ object SettingsKeys {
             // The profile frame this phone signed last (#335): its own bytes, and a restored phone's first start mints a
             // fresh stamp before it reads them. Never shortened to "own_profile": the capabilities key beside it rides.
             "own_profile_frame",
+            // `SettingsStore.blockedSince` (revision 180). Never shortened to `"blocked"`: `blocked_node_ids` rides.
+            "blocked_since",
         )
 }

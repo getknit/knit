@@ -134,3 +134,67 @@ guard among them), `RestoreLabTest.aCopyOfTheOriginalBetweenThePassesNeverCostsT
 before this amendment), its twin and its two-custodian cases,
 `ResetOverRelayLabTest.aFollowUpAheadOfItsResetOpensAfterItsSignatureHasMetTheGuardFourTimes`, and
 `MaliciousForkLabTest.aFloodOfReopensFromOnePinnedIdentityNeverCostsAnotherSendersDmItsSecondPass`.
+
+## Amendment 2026-12-07 — a re-seal also reaches the relay (relay-reroot rule 3)
+
+Status: Accepted with the paired change `relay-reroot` (knit-next #392 and #325; the relay-reroot contract §3, revisions 3
+to 7). No wire, vector or schema change. It binds every DM re-seal, classical too, so it reaches release builds.
+
+**What was observed.** Every re-seal only floods, and every custody keeps the first bytes under an id, the re-sealer's own
+included, so `ScopeSync` pushes the original and never the re-seal. A peer that only a relay reaches never gets it. #325
+met it after a restore; #392 met it on a crossing of post-quantum re-roots, where the winner's re-seal of its own first
+DM was the only copy its peer could open.
+
+**What changed.**
+
+- **Every re-seal is also held by the spool plane** (`ScopeSync.onReseal`, `ResealHold`): the race-loss and keep
+  re-seal, the reset arm's, this ADR's second pass, and the kind rule's. Never the first flight of a DM that waited for a
+  key. In memory, per peer and frame id, newest bytes winning, each tagged with the DM scope its sealing root derives, read
+  from the ratchet right after the seal and never from the scope table.
+- **A held re-seal is folded as held** into the live DM scope whose id equals its tag (never a retiring, pair or
+  commons scope), while inside `sentAt` plus the scope's TTL. It is pushed when a listing lacks it, through the same
+  frame-set rule, dead-on-arrival guard and size bound as custody's frames, and every push is accounted (§9.6), so once
+  it leaves the hold it folds as accounted and is never pulled back. Spec C-4.4-19.
+- **It leaves the hold** when the session's root moves past its tag, when its row is acked or no longer exists (a read
+  that fails keeps it and pushes nothing that round), at `sentAt` plus the TTL, or under the bounds: 400 per peer, and
+  1,024 entries or 8 MiB overall, entries some relay already took evicted first.
+- **The seal memo is keyed by scope, frame id and signature**, so the original and its re-seal are two blobs; a re-seal
+  custody also holds collapses into one blob by blob id, and the fold never XORs a pair out.
+- **The receiver accounts a copy whose id custody holds under other bytes** (C-9.6-1, compared byte for byte). A CHAT
+  copy to us that the router did not admit, with no message row and no copy of these exact bytes in custody (none at all
+  included), is released and pulled again once past `SeenSet.DEFAULT_TTL_MS` and a tick, so a re-seal pulled inside the
+  dedup window opens once with its ordinary receipt; a second copy still not admitted is accounted in memory (C-9.6-5).
+- **A restart** loses the in-memory hold, so a transient settings key (`spool_reseal_marks`, message ids only, never
+  backed up, wiped at sign-out) marks each held re-seal until every relay of its placement took the newest bytes. At the
+  first start of a process, each marked DM still unacked and within 48 h that the hold does not hold is re-sealed once
+  more, and a mark is re-sealed at start at most once ever. A mesh stop and start inside one process is no restart, and
+  nothing is held or marked with no relay worker or no root tag. The cost is at most one extra re-seal per process death
+  between a re-seal and its push.
+
+**Why not the alternatives** (#325's options). Letting custody replace a frame's bytes when its author re-seals it changes
+every holder's keep-first rule and needs a forgery guard; a re-seal under a new frame id shows the DM twice to a peer
+that opened the original. Persisting the held bytes would carry a root that may have moved since, which is #325's own
+shape, and needs a schema change.
+
+**What it costs.** One more blob per re-seal in the peer's DM scope (a scope keeps 400 frames), one ack read and one
+row-existence read per held peer per round, and the bounds above. A peer that already opened the original pays one
+exists-gate re-ack per pulled re-seal past its window, as a flooded re-seal costs. Regression: `ResealHoldTest`,
+`ScopeSyncTest`'s re-seal cases, `ResealOverRelayLabTest`, `RestoreOverRelayLabTest`'s #325 case (un-ignored), and
+`PqSessionLabTest`'s relay-only crossings.
+
+## Amendment 2026-12-27 — in the session set the second pass rides each §6 run
+
+A pair in the DM session set (ADR 2026-12.p57z; the knit-pair contract `session-set` §6) re-seals on a declared loss
+only, as one run over every unacked DM under the send session, in batches gated on the peer's ✓✓. This ADR's second
+pass rides each batch, and keeps every id whose latest copy went out within custody's TTL plus 5 min (contract
+revision 69); the reset-triggered re-seal itself doesn't run for such a pair. Classical pairs keep this ADR as
+written, in FSR §7's frozen engine. Kept true by `ResealRunsTest` and the session-set lab cases.
+
+## Note 2026-12-29 — a re-seal both passes miss stays unread over radio (#434)
+
+A known limit of this ADR, recorded by the session-set contract's revision 196 and not new in the set. A re-seal goes
+out live at its two passes only, and every custody keeps the first bytes under an id, so a peer that neither pass
+reaches (both lost on the air, say) is served only the original by custody, sealed under the session its loss took, and
+reads the DM only after another loss draws another run. Over a relay the held re-seal covers it (the 2026-12-07
+amendment). The fix is for every pair, classical ones too, in a change of its own (#434);
+`ResealCopyCountLabTest.aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio` pins it and is ignored until then.

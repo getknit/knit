@@ -776,6 +776,12 @@
     <string name="chat_status_post_not_sent">Не надіслано</string>
     <string name="chat_status_post_unconfirmed">Можливо, допис не вийшов в ефір</string>
     <string name="chat_time_just_now">Щойно</string>
+    <string name="chat_time_arrived_late">%1$s · надійшло %2$s</string>
+    <string name="chat_time_arrived_late_weekday">%1$s · надійшло %2$s %3$s</string>
+    <string name="chat_time_arrived_late_date">%1$s · надійшло %2$s, %3$s</string>
+    <string name="chat_time_arrived_late_a11y">Надіслано: %1$s. Надійшло: %2$s</string>
+    <string name="chat_time_arrived_late_weekday_a11y">Надіслано: %1$s. Надійшло: %2$s, %3$s</string>
+    <string name="chat_time_arrived_late_date_a11y">Надіслано: %1$s. Надійшло: %2$s, %3$s</string>
     <string name="chat_day_today">Сьогодні</string>
     <string name="chat_day_yesterday">Учора</string>
     <string name="chat_action_copy">Копіювати текст</string>
@@ -845,6 +851,7 @@
     </plurals>
     <string name="chat_user_blocked">Користувача заблоковано</string>
     <string name="chat_user_unblocked">Користувача розблоковано</string>
+    <string name="unblock_failed">Не вдалося розблокувати. Спробуйте ще раз.</string>
     <string name="chat_mention_everyone_hint">Згадує всіх інших учасників групи та сповіщає їх</string>
     <string name="emoji_search_hint">Пошук емодзі</string>
     <string name="emoji_search_clear">Очистити пошук</string>

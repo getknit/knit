@@ -210,13 +210,9 @@ from", never a census.
 
 ## 6. Blocked-sender posture (ADR 010)
 
-Outbound: ticks and seeds to blocked authors still seal and send — withholding would reveal the
-block. Inbound: a blocked peer's sealed ctl dies at the chat blocked gate, which diverges from their
-cleartext receipt (accepted forever, no blocked gate) — a version-dependent asymmetry with no
-observable tell (nothing is emitted either way; only the blocker's own tick display differs).
-Residual, pre-existing class: a blocked member's sealed group *reaction* still draws a delivery tick
-(`ackBlockedRoomChat` runs pre-decrypt; we hold no chain for blocked members, their seed DMs die at
-the gate) — exactly as their undecryptable group chats already do since the group form shipped.
+A blocked peer receives nothing held, and what a block hides stays hidden (ADR 010, ADR 2026-09.bts9
+and its 2026-12-18 amendment; the session-set contract §4, revision 180, and §8, revision 177).
+A known, pre-existing residual is unchanged: `ackBlockedRoomChat` (`InboundPipeline`).
 
 ## 7. Security claim
 

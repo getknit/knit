@@ -115,7 +115,7 @@ class RequestHoldTest {
             sender: String,
             sentAt: Long,
             isDm: Boolean = true,
-        ) = AttachmentFetchRow("h", sender, null, approved = true, own = false, sentAt = sentAt, dm = isDm, conversationId = sender)
+        ) = AttachmentFetchRow("h", sender, null, approved = true, own = false, frameSentAt = sentAt, dm = isDm, conversationId = sender)
         val contactsWindow = 2_000L + ForwardRepository.DEFAULT_TTL_MS
         val stretched = listOf(dm(stranger, 1_000L), dm(contact, 2_000L), dm(stranger, 9_000_000L))
         assertEquals(contactsWindow, PullThroughGate.until(RequestHold.judging(stretched, acceptsContact)))

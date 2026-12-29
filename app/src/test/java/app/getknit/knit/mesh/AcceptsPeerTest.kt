@@ -107,4 +107,24 @@ class AcceptsPeerTest {
                 assertEquals("${row.name}: acceptsPeer equals the gate", gate, quiet)
             }
         }
+
+    /**
+     * [AcceptanceSnapshot.admitsSetExport], a set peer's export gate (the session-set contract §11, revision 113): every
+     * row [acceptsPeer][AcceptanceSnapshot.acceptsPeer] accepts exports and no other, and `blockedNodeIds` holds back
+     * even an accepted peer.
+     */
+    @Test
+    fun theSetExportGateIsAcceptsPeerMinusItsSecondArgument() =
+        runTest {
+            for (row in rows) {
+                val active = suspend { row.groups.filter { !it.left } }
+                val snapshot = AcceptanceSnapshot({ row.accepted }, { row.verified }, { row.authored }, { id -> row.senders[id].orEmpty() })
+                assertEquals(
+                    row.name,
+                    if (row.expected) setOf(peer) else emptySet<String>(),
+                    snapshot.admitsSetExport(listOf(peer), emptySet(), active),
+                )
+                assertEquals("${row.name}, listed", emptySet<String>(), snapshot.admitsSetExport(listOf(peer), setOf(peer), active))
+            }
+        }
 }

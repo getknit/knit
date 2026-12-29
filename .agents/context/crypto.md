@@ -23,9 +23,10 @@ LoRa plane (2026-09.ggq4).
 ## Entries
 
 - **Before adding a rule to `RatchetEngine.resolveSession` / `resolveRace`, a reset or re-root path, or the pqxdh
-  contract's §7 to §9:** READ ADR 2026-12.p57z (Proposed, not law). It proposes replacing those rules with a set of
-  sessions for a pair, and lists the issues it reads as one family. The rules below stay the law until it is accepted;
-  a fix that adds a repair rule says in its ADR why the proposal would not have covered it.
+  contract's §7 to §9:** READ ADR 2026-12.p57z (Accepted 2026-12-08, gate 1). For a pair in the session set (entered
+  when this phone's post-quantum is on and the peer's ML-DSA key is pinned or a v4 init from it has opened here; once
+  entered it stays, contract §1, revision 24), its rules are the law. For every other pair, FSR §7 and the pqxdh arms
+  a classical pair reaches stay the law, frozen.
 
 - **When touching `CryptoScheme`, `EncEnvelope.v`, `Protocol.CAP_RATCHET` / `CAP_CRYPTO_V3`, `RatchetCrypto.messageNonce`,
   `MessageContentV2`, `MessageCrypto`, or `InboundPipeline.verifyInbound` / `canCarry`:** READ ADR 005, ADR 016,
@@ -85,7 +86,8 @@ LoRa plane (2026-09.ggq4).
 - **When touching `RESET_TRIGGERING_DROPS`, `InboundPipeline.onRatchetFailure` / `isLiveEvidence` /
   `maybeRequestReset`, `RatchetSessions.RESET_DISTINCT_FRAMES` / `RESET_MIN_INTERVAL_MS` / `STRANDED_TAIL_MS`,
   `headerSane`, or a ratchet `DropReason`:** READ ADR 023, ADR 024, ADR 026, ADR 053 and ADR 2026-11.sfms (draft). The heuristic counts three
-  **distinct** frame ids of `NO_SESSION`, `EPOCH_GONE` or `AEAD_FAIL` from a pinned, signature-verified sender, each
+  **distinct** frame ids of `NO_SESSION`, `EPOCH_GONE` or `AEAD_FAIL` from a pinned, signature-verified sender (relay-reroot's
+  rule 1 added a fourth, the stale re-root, deleted with the re-root: the session-set contract §9, revision 186), each
   from the era it would abandon (exact when we responded; when we initiated, five minutes of skew, and past 48 h of
   session age the gate opens), and fires at most once per 6 h. `DUPLICATE` and `BAD_HEADER` never trigger:
   a consumed index proves the frame already opened, and a burst of duplicates is almost always a re-send cadence
@@ -110,6 +112,469 @@ LoRa plane (2026-09.ggq4).
   GFS §10. Retention orders by mint time, never by epoch number (a reset restarts numbering at 1), and a re-minted
   number replaces the dead era's key. The convergence constants mirror custody's — 200 messages an epoch is the
   per-sender quota, 24 h the TTL, 48 h twice it — so they change together or not at all.
+- **When touching the session set's pure core (`mesh/crypto/ratchet/set/`: `SessionSet` (`step`, `sendSession`,
+  `declaresFirst`, `viewSession`, `trialOrder`, `migrate`, `floorHeldAhead`), `AddRules`, `StaleInitRules`, `LossRules` (`minuteEnded`, `requestReseal`,
+  `declare`, `retryDue`, `retryStanding`, `countUndecryptable`), `LeaveRules` (`sweep`), `LockRules`, `SendRules`, `StepHandlers`,
+  `SessionModel` / `SessionEvents`, `LossRules.armReseal`):** READ ADR 2026-12.p57z and the whole session-set contract
+  (`knit-pair/orders/session-set/contract.md`, §1 to §8 and the revisions its clauses cite). The core is pure and total:
+  no clock but the event's, no store, no throw but `StepBuilder.build`'s check that a standing's declared session is held
+  (revision 175; a transition that breaks it is a core bug, and loaded state is repaired first); every timed event runs `LeaveRules.sweep` at its own instant first (§8's
+  D4), and a caller may peek a step and re-run it on the committed set. Shared law with iOS, pinned by
+  `vectors/session-set-v1.json` (never hand-edited; `SessionSetVectorTest` regenerates it under `KNIT_WRITE_VECTORS=1`).
+  The model (`SessionSetModelTest`, `SessionSetWorld`) records its count in p57z's amendment of 2026-12-27; its world
+  doesn't yet run revision 167's armed re-seal (`SessionEffect.ArmedReseal`), a parked follow-up that moves the figures.
+  §6's burst bound reads its minute only through `LossRules.minuteEnded`: a stamp ahead of this phone's clock means the
+  minute has ended once it is ahead by more than `LossRules.AHEAD_SKEW_MS` (`Protocol.MAX_FUTURE_SKEW_MS`, revisions 63 and
+  67), and the 6 h floor (`LossRules.floorOpen`) reads one the same way (revisions 65 §8 and 67): a step back past the
+  allowance holds neither a deferred re-seal nor a declaration, one inside it holds them at most that much longer;
+  `SessionSet.floorHeldAhead` is the model's count seam, counting the holds a stamp ahead by the allowance or less makes.
+  The 48 h retry reads its wait only through `LossRules.retryDue` (revision 178, §8): from `PeerSessions.retryWaitStamp`,
+  the declared session's `initAt`, or `retryAt` once restarted, and a stamp ahead by more than the allowance is read as now, so a step back
+  restarts the wait from the corrected clock and the retry is never due at the step, nor before this phone's clock has
+  passed the declared session's `initAt` (`now > initAt`, 178 as amended), and the 6 h floor stamped with the declaration
+  holds it until 6 h past that stamp: after a step back the retry falls due at the later of the restart plus 48 h and
+  `initAt` plus 6 h. `retryStanding` writes the restart
+  to `retryAt` in the step (persisted as `ratchet_set_peers.retryAt`), `declare` clears `retryAt` at every mint, and
+  `initAt` is never rewritten (the fold's minute and the overtaken test read it as minted). Revision 62: every new flagged init draws the re-seal — applied as a loss, added
+  receive-only as stale or overtaken (`AddRules`), or refused by the lock. Revision 84, (e′): an unflagged init whose
+  `at` is older than the `at` of a heard loss from that peer still held (`Session.heardLoss`) is added receive-only, no
+  loss, nothing re-sealed (`StaleInitRules.predatesHeardLoss`, §13's S2); flagged inits keep overtaken and the late
+  window. A refunding re-seal's cause (`ResealRefund`, §11, revisions 120, 127 and 163) names one session: a heard loss's
+  new session, or the session of our own declaration its confirmation ends; the spool plane frees one place for that
+  session's scope alone, under one 6 h floor for both causes, and the refund lapses once that session isn't held.
+  A run inside that floor (revisions 196 to 198 and 201) refunds nothing and opens a floor debt naming its session; while
+  the floor runs, the spool plane records every re-seal toward the peer sealed under that session, its id and signature,
+  at seal time, whatever path sealed it, and gives only those DMs that session's scope's place and, for a recorded copy,
+  held or carried by custody, one push past the 8 until the floor ends (`SpoolCopies.openDebt` / `recordReseals`,
+  `.agents/context/spool.md`). The radio half of a re-seal both passes miss is a known limit (#434, ADR 2026-10.dmgw's
+  2026-12-29 note).
+  Revision 168 (§6): a declaration is minted only on a frame id that has never gone out. `SendRules.declaresFirst` (via
+  `SessionSet.declaresFirst`) is true when a re-send's §5 choice is a start the core would flag (a declaration owed, a state
+  loss's, or the upgrade replacing a standing classical declaration, revision 175); `SetSealer` then answers `Outcome.DeclareFirst`
+  for a `Request.resend` and mints nothing, and the facade mints the declaration in a ctl-1 frame of its own under a fresh
+  id (`RatchetSessions.DeclarationFrame`, handed in by every re-send: `MeshManager.resealAndFlood` with `reRoot` false),
+  in the same lock, then seals the re-send under it; the declaration floods first. A DM's first send still mints, and an
+  unflagged start on a re-send stands. Why: carriers keep a re-send's first copy under its id and the peer's ✓✓ drops the
+  re-send from the hold (seeds 1087 and 2196 of the capped restore case). Not a step: the vectors don't carry it, and the
+  model (`SessionSetWorld`) doesn't apply it yet.
+  Revision 169 (§6): a start the core would flag is a declaration's mint whatever flags it, so consent gates a first
+  send's too. `SetSealer.withheldByConsent` (the one test the seal reads, after its `Tick`, on the raw context) is
+  `!consented && (owed || owesStateLoss || SendRules.upgradeReplacesDeclaration(...))`, and a withheld seal reads as not
+  ready: the seal goes under the standing declared session where one is held (nothing minted; with a declaration owed, the
+  debt stays), and waits only while a state loss is owed with nothing declared; toward a standing classical declaration the
+  upgrade is withheld and the seal goes under it. An unflagged start is never withheld. `DeclareFirst`'s own check keeps the folded context. Revision 170: the DM the user is sending
+  is its own consent at its seal unless the peer is in `blockedNodeIds` (`MeshManager.sendChat` → `sealEnvelopeFor` / `sealDmRatchet`
+  → `RatchetSessions.sealDmTagged`'s `userConsents`, the set path only), since Android seals it before its row exists and
+  the keep set's "wrote a DM to" half reads stored rows; a ✓✓, a seed, a re-send and every other control frame read the
+  keep set as it stands, and `flushPendingFor`'s row is stored already. No trace moves: consent reaches the core as
+  readiness. Regression: `RatchetSessionsSetTest` (the ✓✓ and user-DM cases), `UserDmConsentLabTest`.
+  Revision 175 (§5, §6, as amended): while our declaration stands it starts no init but one that replaces it.
+  `SendRules.topCandidate` gives the declared session whatever the peer's prekeys are now, so a prekey move mints nothing
+  and §7 never evicts or ages it (the cap and the age clock spare the send session); only the 48 h retry, the heuristic
+  past its 6 h floor, the user's on-demand reset from a minute after the mint, and the upgrade of a classical declaration
+  toward a peer in the keep set replace it
+  (`SendRules.upgradeReplacesDeclaration`, consent-gated). `StepBuilder.build` checks that a standing's declared session is
+  held on every transition; `LossRules.redeclareUnheld` runs first on loaded state, so a stored standing whose declared
+  session isn't held (only a build before 175 leaves one) re-declares at once as the retry does, never tripping the check.
+  `RatchetSessions.namesOwnPending` counts a ✓✓ under the standing declaration as current after a prekey move.
+  The on-demand fold (revision 175 as amended, the maintainer's W1, 2026-12-18): `RatchetSessions.foldOnDemand` reads
+  `SessionSet.onDemandReset` (a query: the core still has no on-demand input) on the set as the
+  seal's Tick leaves it, before the readiness check. A declaration owed (`OnDemandReset.FOLD_INTO_DEBT`) takes the reset
+  and nothing is sent (`ResetSeal.Declined`, `ALREADY_WENT`); a standing declared session whose `initAt` is under
+  `LossRules.ON_DEMAND_FOLD_MS` (1 min) old by our clock, read as `LossRules.minuteEnded` reads the burst minute (a stamp
+  ahead by up to `AHEAD_SKEW_MS` is within it, further ahead ends it), takes one ctl-1 frame under §5's choice, the
+  declared session, in the caller's fresh frame id (`ResetSeal.Sealed`, `reRooted = false`); from the minute on the reset
+  mints as before and replaces it. Each fold logs `on-demand reset to <peer> folds into the standing declaration <id>` or
+  `… folds into the owed declaration`. The fold's seal is §5's choice, so with a classical declared session toward a kept
+  peer we're ready toward it starts the upgrade, which replaces the declaration for its own reason: that seal returns
+  `reRooted = true` and logs `the fold's seal started the upgrade (§5), which replaces <id>` instead. The fold came from
+  Android's set soak seed 810, where a restore's declaration and the user's reset in the same step split the pair by id
+  order while the reset minted. Regression: `RatchetSessionsStandingTest` (810's shape each id order, the minute's edge,
+  a clock stepped back 30 s and 6 min, the debt, readiness, the upgrade once), `SessionSetLossTest`,
+  `StandingDeclarationLabTest`, `RatchetSoakSetTest` seed 810.
+  The decline and the held reset (revision 179, §6): `RatchetSessions.declareInSet` judges the user's on-demand reset
+  first (`declinesOnDemand`), before any entry, fold or mint: toward a peer outside the keep set (`pqKept` itself, read
+  before the lock; never `keptIfPinned`, whose pin test consent and every seal keep) or one with no signed prekey pinned
+  (`pinnedSpk` under the lock), it declines with 179's reason and the trace line `on-demand reset to <peer> declined:
+  outside the keep set` / `… no signed prekey pinned`; nothing is entered, folded, minted or owed. In production the
+  no-prekey case shows up as the pipeline's `no pinned prekey id` (`ResetSend.Kind.NO_PREKEY`): `pinnedSpk` falls back to
+  the caller's copy and `InboundPipeline.sendSessionResetTyped` declines first, so the facade's own line fires only for a
+  direct facade caller with no copy. Past the fold, a mint
+  this phone isn't post-quantum ready for declines as `DeclineKind.NOT_READY` (`ResetSend.Kind.NOT_READY`), which
+  replaces the old `ALREADY_WENT` "the session set mints the declaration once it is" for this cause alone (nothing was
+  owed). The caller holds it (revision 38): `InboundPipeline.sendOnDemandReset` (the only on-demand caller: the debug
+  bridge's `MeshManager.forceRatchetReset`; no UI control makes one) keeps one per peer in `HeldOnDemandResets`, in
+  memory (a restart drops it), with the peer's `RatchetSessions.lossMark` read before the tap; a later tap at the same
+  mark adds nothing (`held already`), one at a later mark replaces the held entry (`HeldOnDemandResets.hold`). `releaseHeldOnDemandReset`
+  runs at the pin (`MeshManager.afterPqPin`, last) and at the start and 60 s passes (`stepSetTimers`, after the owed
+  declarations): outside the keep set, or after any loss heard from the peer or declared toward it since the tap (the
+  mark moves on `LossHeard`, `DeclareLoss` and a minted declaration, `countSet`), it is dropped; ready
+  (`RatchetSessions.readyToward`), it goes through `declareInSet` as a fresh tap, so the fold and the decline apply then;
+  else it stays. Log lines: `holding the on-demand reset to <peer> …`, `sent the held on-demand reset to <peer>`,
+  `dropped the held on-demand reset to <peer>: …`. Regression: `RatchetSessionsStandingTest` (each decline, the
+  `NOT_READY` hold, the loss mark), `HeldOnDemandResetsTest`, `StandingDeclarationLabTest` (tap then pin, a heard loss,
+  a tap after a heard loss, the retry, a removal, `LabNode.block`).
+  Revision 167 (§6): a session that becomes live (an unflagged init added live, or our own start confirmed outside G2's
+  run, a declaration a heard loss already ended included) with no §6 run of its own arms one run a minute on
+  (`LossRules.armReseal`), unless one is due sooner; entry arms nothing, and nothing is armed once a run of either kind
+  went in the step (`StepBuilder.ran`, or `SessionSet.step`'s `afterRun` for the port's earlier core step on the same
+  frame). One due time serves both kinds (`PeerSessions.resealDueAt`, persisted in the old `resealDeferred` column, no
+  new column): a loss's deferred run is due exactly `resealAt` plus the minute and is assigned, replacing a sooner arm; a
+  loss's run at once clears it; an arm landing on a loss's millisecond takes the next. The sweep emits an arm's run as
+  `SessionEffect.ArmedReseal`: no stamp, no refund, no seed flush in the core; the port runs it as a `Reseal`
+  (`InboundPipeline.runSetReseal`) and flushes the seeds only when it has a DM to seal, by a mark tied to the request
+  (`RatchetSessions.armedRequests`, by re-seal generation, in memory: a restart flushes). Why: an unmarked loss (a restore
+  toward a contact newer than the backup, a lost database key) otherwise strands the peer's unacked DMs when the new
+  session's id is the smaller (`ArmedResealLabTest`). The model doesn't run `ArmedReseal` yet.
+  Regression: `SessionSetArmedRunTest`, `SessionSetResealRefundTest`, `SessionSetLossTest`,
+  `SessionSetSendTest` and the other `set/` tests, `SessionSetModelTest` (its known failures are listed in the stage
+  notes), `SessionSetVectorTest`.
+- **When touching a symbol that carries the session-set contract's revisions 175 to 184 (each listed below):** READ
+  ADR 2026-12.p57z's amendment for that revision, then the revision itself (`knit-pair/orders/session-set/contract.md`,
+  Revisions) and the section it amends. This entry routes symbol → ADR → revision; the entries above and below carry
+  the detail. Every symbol named here exists in `app/src/main` as of `058d9b5e6`.
+  - **175 (§5, §6):** while our declaration stands this phone starts no init but one that replaces it: the 48 h retry,
+    the heuristic past its 6 h floor, the user's on-demand reset a minute or more after the mint, or the upgrade of a
+    classical declaration toward a peer in the keep set. An on-demand reset inside that minute folds into the standing
+    (one ctl-1 frame under the declared session, nothing minted). A seal reads the peer's prekeys under the lock.
+    `SendRules.topCandidate` / `upgradeReplacesDeclaration`, `StepBuilder.build`'s held check,
+    `LossRules.redeclareUnheld` / `minuteEnded` / `ON_DEMAND_FOLD_MS`, `SessionSet.onDemandReset`,
+    `OnDemandReset.FOLD_INTO_DEBT`, `RatchetSessions.foldOnDemand` / `namesOwnPending` / `pinnedPrekey` (`pinnedSpk`),
+    the `STALE-SPK` line → the pure-core and seal-path entries → p57z, amendment of 2026-12-17 → revision 175.
+  - **176 and 183 (§3, §10, §13, Android only):** a lost database key marks option (d)'s answered-init ids per peer
+    (within 48 h before the loss, no upper bound) at the first start after it, before the restore's marks and the
+    transport, with a state loss of the lost key's kind toward each peer the record names; the exception is a peer
+    toward which this phone started a classical session after the loss and the peer confirmed it (`stateLostAt`).
+    Under that state loss our own unconfirmed classical session, a reset the lock refused included, never becomes the
+    declared session: the loss stays owed, is minted as v4 once the peer is kept and its `pqkeys` are held, never
+    before the accept, and a heard loss leaves it owed. Toward a peer the record doesn't name, the heuristic applies.
+    `DatabaseLossMark` (`knit.db.lost` under `noBackupFilesDir`, recorded by `DatabaseKey.wipeDatabase` before the
+    delete), `MeshManager.markLostKeyIfPending` (the mark cleared after the commit; a failed write retries at the next
+    start), `LostDatabaseKey.marks`, `RatchetSessions.markAnsweredBeforeLoss` / `entryFor`'s `lostKeyOnly`,
+    `SessionSetEntry.of`'s `ownResetDeclares`, `SessionSetStore.markAnswered` / `lostKeyMark`,
+    `SessionSetRestoredEntity.lostKey` (v48, unreleased; `countSetRestored` and `restoredMark` count both kinds).
+    Regression: `LostDatabaseKeyTest`, `RatchetSessionsSetTest`'s `revision176…` / `revision183…`,
+    `SessionSetRepositoryTest`, `DatabaseKeyRecoveryTest`, `MeshManagerTest`'s `aLostDatabaseKey…`,
+    `LostDatabaseKeyLabTest`, `LostDatabaseKeyOrderLabTest` (the order where the peer's ✓✓ arrive before its answered
+    init, in three shapes and both id orders), `RatchetSoakSetTest`. Measured alternatives (revision 183): the mark
+    alone, and dropping our own reset's floor at entry, each left a shape dark; reverting 176 was not chosen because
+    it lost a DM for good in the one-DM shape (4 of 21 runs), failed 176's lab and brought back the soak's re-adds →
+    the answered-init entry → p57z, amendments of 2026-12-17 and 2026-12-21 → revisions 176 and 183.
+  - **184 (§8, both ports; Android built, iOS after the Android handoff):** for the answered record's caps, an entry
+    stamped ahead of this phone's clock ranks as if stamped now, and of two that rank alike the one written last is
+    kept; reading is unchanged. Under a lost key this is §8's one exception to "never adds one": an entry kept longer
+    can add one declaration, after the accept, toward a peer this phone really answered.
+    `IdentityKeyStore.boundAnswered` (the record kept in write order) → the answered-init entry → p57z, amendment of
+    2026-12-22 → revision 184. Regression: `IdentityKeyStoreAnsweredTest`'s `revision184…` cases.
+  - **177 (§8):** a held ✓✓ toward a set peer survives a restart; held ✓✓ are bounded per author (64), across authors
+    outside the keep set (128) and in all (4,096); no periodic pass attempts a seal that could be declined toward an
+    author outside the keep set, while a held answer or an owed re-answer still goes under a live session. A held
+    reaction is an answer. The clear-or-sealed check reads only whether the set governs the peer. A blocked peer
+    receives nothing held. `HeldReceipts` (`MAX_PER_AUTHOR`, `MAX_OUTSIDE_AUTHORS`, `MAX_TOTAL`), `HeldReceiptBounds`,
+    `HeldReceiptRepository` / `held_receipts`, `MessageDao.dropHeldReceiptsGone`, `MeshManager.trimHeld` /
+    `flushHeldOnHeal` / `healFlushes`, `RatchetSessions.answerSessionOf`, `InboundPipeline.sendDueReAnswers` /
+    `readsSealedInSet` / `dropReAnswersAtBlock`, `ReceiptRoute` → the open-path entry → p57z, amendment of 2026-12-17
+    → revision 177.
+  - **178 (§8, as amended):** a standing declaration whose stamp is more than the skew bound ahead restarts its 48 h
+    retry from this phone's corrected clock; the retry never falls due at the step, nor before this phone's clock has
+    passed the declared stamp, and the 6 h floor stamped with the declaration still holds it.
+    `LossRules.retryDue` / `retryStanding` / `declare`, `PeerSessions.retryWaitStamp` / `retryAt`
+    (`ratchet_set_peers.retryAt`) → the pure-core entry → p57z, amendment of 2026-12-18 → revision 178.
+  - **179 (§6):** the user's on-demand reset toward a peer outside the keep set, or one with no prekey pinned, is
+    declined: nothing goes, nothing waits. One toward a kept peer this phone isn't ready for is held, one per peer, and
+    goes once ready; a heard loss, the 48 h retry or the peer's removal drops it. `RatchetSessions.declinesOnDemand` /
+    `lossMark` / `readyToward`, `DeclineKind.NOT_READY`, `HeldOnDemandResets`, `InboundPipeline.sendOnDemandReset` /
+    `releaseHeldOnDemandReset` → the pure-core entry's on-demand paragraph and the seal-path entry → p57z, amendment
+    of 2026-12-18 → revision 179.
+  - **180 (§4):** what a block hides stays hidden. `blocked_frames`, `mesh/BlockedFrames` (`recordAtGate`,
+    `recordBeforeUnblock`), `InboundPipeline.heldByBlockRecord`, `DropReason.BLOCK_RECORDED`,
+    `MessageRepository.writePendingBlocked`, `SettingsStore`'s `beforeUnblock` → the `blocked_frames` entry → ADR
+    2026-09.bts9's amendment of 2026-12-18 and p57z's of the same day → revision 180.
+  - **181 and 182 (§6):** a heard loss leaves every owed declaration owed, whatever its cause (the heuristic's, the
+    48 h retry's, the lock's), including one made while a minted state-loss standing stood. The debt keeps its cause
+    and its stamps, the 6 h floor's and the retry's included, and its init is minted once this phone is ready;
+    everything else a heard loss does is unchanged: live sessions go receive-only, the standing ends, the heuristic's
+    count empties (revision 181). Revision 182 amends it from Android's code: a lock declaration made while this phone
+    isn't ready is owed like any other (revision 28), so the heard loss leaves it owed too; a lock refusal the 6 h floor
+    holds still declares nothing then. 181's "(k) debt" is a heuristic or retry debt made during a minted state-loss
+    standing (the core has had no (k) since revision 22), and revision 12's gap-held refusals have nothing to apply to.
+    Together they replace revision 7's clearing. `LossRules.retireLive` keeps `PeerSessions.owedDeclaration` (only our
+    flagged start clears it, per its KDoc), with `lossDeclaredAt` and `retryAt` untouched; no new symbol, input, column
+    or constant. Regression: `SessionSetLossTest`'s `revision 181 - …` and `revision 182 - …` cases and
+    `an owed declaration covers a refusal until our flagged start mints it, and a heard loss leaves it owed` → the
+    pure-core entry → p57z, amendment of 2026-12-21 → revisions 181 and 182.
+- **When touching the session set's relay unit (`mesh/crypto/ratchet/set/RelayUnit.kt`: `RelayUnitRule`,
+  `RelayUnit.REVISION_118`, `RelayUnit.ownStart`; `RatchetSessions`' `relayUnit`; the open order, `PeerSessions.openSeq` /
+  `Session.lastOpenSeq` and `LeaveRules.noteOpen`):** READ the session-set contract's §11 (revisions 102, 104, 108, 111
+  and 114 to 118; `knit-pair/orders/session-set/contract.md`) and §5. The unit is the scopes a phone keeps for a set peer
+  ahead of every peer's other scopes under a relay's cap, member by member, anchor first. Main's rule (revisions 116 to
+  118): the anchor is the session, not `ownStart` (our own pending session, or the declared one while the declaration
+  stands), with the highest `lastOpenSeq`, else the first such in add order (`PeerSessions.sessions`, persisted as
+  `position`; after a §10 migration the current root before the previous); then `SessionSet.viewSession` when it differs.
+  The open order is this phone's own count of first opens under held sessions toward the peer, stepped in the core's
+  `FrameOpened` (a migrated previous root's drain aside), persisted with the set (`openSeq` / `lastOpenSeq`, DB v48),
+  null at §10's entry and after a wipe, never seeded from a clock; §13: a late first open under an older session moves
+  the anchor back. The trace vectors don't carry it. The export takes its rule as `RatchetSessions`' `relayUnit`. The
+  test-only controls (revision 104's oldest by add order, revision 101's single slot, iOS's newest-peer-`sentAt` anchor,
+  the unit of three, each also with an exclusion of our own never-answered receive-only sessions) live in
+  `SessionSetRelayUnits.kt`. A classical phone's unit is its live root, or P9b's pair while its own unanswered reset rides
+  (the replaced root first); its own unanswered root that is no reset exports nothing. Regression: `RelayUnitTest`,
+  `SessionSetRelayUnitTest` (iOS's 16 hand sequences and one from crypto review, each rule's disjoint steps pinned; the
+  control above 0), `SessionSetRepositoryTest`'s round trip, and the seeded model's report-only tally per rule
+  (`RelayUnitObserver`, `ModelStats.units` / `UnitTally`, by cause).
+- **When touching the session set's tables (`ratchet_set_peers`, `ratchet_set_sessions`, `ratchet_set_dropped`,
+  `ratchet_set_local_epochs`; `data/ratchet/SessionSetEntities.kt`, `SessionSetRows`, DB v48), `SessionSetStore` /
+  `SessionSetRecord` / `SessionKeys`, `RatchetRepository.storeSet` / `sweepSetLocalEpochs` /
+  `markSetLocalEpochsSuperseded`, or the receive rows' `ekFingerprint`:** READ ADR 2026-12.p57z and the session-set
+  contract's §2, §4, §7 and §10 (`knit-pair/orders/session-set/contract.md`, revisions 21 to 32). A peer's record
+  persists whole, the core's `PeerSessions` with each session's keys, and a restart clears none of it (revision 31);
+  the record's existence is §1's membership. A session that leaves takes its keys, its local epochs and its root's
+  receive rows (shape 3). The dropped list keeps the order its entries joined, which the cap of 32 evicts by (revision
+  30). A set session's local epochs rank by this phone's mint sequence (`mintSeq`, never the number or the clock); one
+  outside its session's newest three retires 48 h after its supersession (the first frame opened here sealed against a
+  newer epoch of the session, first stamp stands), at 30 days from its mint, or past the session's cap of 16; no
+  acked-past rule and no drain pause; the mint order is per session (revision 34), and §10's copies go through
+  `insertSetLocalEpochs`, sorted by their classical mint time. A fresh epoch commits in the same transaction as the
+  `storeSet` holding its session (or rides it), since the sweep deletes a session-less epoch. Classical rows keep ADR
+  027's rule (#397). The fingerprint is the peer's `ek` bytes and part of each receive row's and skipped key's key
+  (revision 34), so two eras' rows for one number under one root coexist; the empty blob `RatchetEngine.ANY_EK` is
+  "any key" on every classical row and every pre-entry row but the one §10 re-keys from `peerBasePub` (revision 24),
+  and set lookups read the exact key, then the sentinel. Storage bounds (revisions 33, 35, 36), set and classical
+  alike: 600 skipped keys and 1,024 receive chains per root tag as stored, 2,400 skipped keys per peer, 4,000 across
+  the table at the sweep, largest peer first. All four tables are `BackupTables.TRANSIENT`. Regression:
+  `SessionSetRepositoryTest`, `KnitDatabaseMigrationTest`'s 47 → 48 and 41 → 48, `BackupTablesTest`.
+- **When touching the session set's open path (`RatchetSessions.peekOpen` / `commitOpen`'s set branch, `commitSet`,
+  `commitSetFailure`, `enterOnFailure`, `enterOnV1Dm`, `goesToSet`, `admitted`, `isInSet`, `debugSet`; `SessionSetPath.kt`: `SetOpener`, `SessionSetEntry`,
+  `frameKey`; `RatchetEngine.openSession` / `rootOf`, `OpenDelta.fresh` / `openedFingerprint`;
+  `SessionSetStore.applySetOpen` / `classicalLocalEpochs`; `InboundPipeline.onSetFailure` / `goesToSet` / `applySetEffects` /
+  `refusesV1Dm` / `enterOnOpenedV1Dm`, `RatchetEngine.OpenContext.heldRootsOnly`,
+  `MeshManager.resealSetDmsTo` / `restoreStateLost`, `RatchetSessions.stepSetTimers` / `setResealRan`,
+  `SessionSetRecord.resealOwed`; `RatchetSessions.setEffects` / `SetEffects`, `InboundPipeline.applySealedSetEffects` /
+  `onPeerAccepted` / `runOwedReseal` / `readsSealedInSet`, `RatchetSessions.beginResealRun`'s `respectBackOffAt`,
+  `AnswerSeal.Withheld`, `SetSealer.Outcome.Waits.byConsent`, `MeshManager.enteredKeepSet` / `sendWhatWaitedOnConsent` /
+  `waitingInKeepSet` / `enteringByDm` / `flushWithheldTicks`, `InboundPipeline.holdUnsealedInSet`, `HeldReceipts`, `HeldReceiptBounds`,
+  `HeldReceiptRepository` / `held_receipts`, `HeldReactions`, `ReceiptRoute`, `KeepSetEntry.entered`):**
+  READ ADR 2026-12.p57z and the session-set contract's §1, §3, §4, §6 and §10
+  (revisions 24 to 46), then stage 2's order, step 2. One applier (`applySetEffects`) for every input that steps the core (revisions 142 and 143, §8): an open, a failure or
+  refusal, the minute pass, a seal (its sending effects leave by `setEffects` after the lock, collected from the mesh's
+  start), and an accept, which mints an owed declaration at once. Revision 173: the same act sends what waited on the
+  peer's consent, as its next `pqkeys` would: the acceptance pass narrows revision 146's diff (the newly added, a newly
+  accepted group's co-members, `coMembersAndUnblocked`) to the peers that just entered the keep set (`enteredKeepSet`:
+  kept now, and not kept under the previous pass's inputs), and for each, after
+  the declarations, runs `flushPendingFor` (one at a time, so a pin's flush and an accept's never seal a row twice), the
+  held ✓✓ and reactions (`flushHeldReactions`) and an owed re-seal (`runOwedReseal`, under a failed run's back-off,
+  read as the run is marked; `flushPendingFor` under one of 64 striped locks). The same flush runs at the first acceptance pass after a start, toward every kept peer
+  something waits toward (`waitingInKeepSet`: a change made while stopped), and after the user's DM that
+  brings its peer in (`enteringByDm`: a reply to a request). Revision 174: toward a set peer that reads sealed receipts
+  (`InboundPipeline.readsSealedInSet`) no ✓✓ falls back to the cleartext receipt (such a peer drops a cleartext answer from a sealing
+  peer). A first delivery's ✓✓ that didn't seal (consent withheld its start, or not ready) is held as a non-answer
+  (`holdUnsealedInSet` → `holdWithheldTick`) and goes at the entry, or at a heal, as a delivery tick that may carry the
+  flagged start (`flushWithheldTicks`); an answer that didn't seal is held as a decline. A gated ctl's seal reports a
+  consent-withheld start as `AnswerSeal.Withheld` (`SetSealer.Outcome.Waits.byConsent`), which its callers treat as
+  CannotSeal. FSR §7's pairs keep the cleartext fallback; AckSync's group and room ticks keep their cleartext entries.
+  Which hold is `ReceiptRoute`'s pure rule, keyed on the set store alone (`readsSealedInSet`; an unreadable standing reads
+  as in the set, so the ✓✓ is held). Every held ✓✓ lives in one store (`HeldReceipts`, revision 177): a first delivery's
+  (consent's) and an answer, each with its first-delivery mark, a per-id fault mark and the time held, in memory and
+  written through per author to `held_receipts` (`HeldReceiptRepository`, v48, `BackupTables.TRANSIENT`), read back at the
+  start before anything inbound, never written until that read succeeds. A row whose DM row is gone, or whose id
+  `blocked_frames` names, is never read back, and the write never takes a recorded id; a delete takes its held ids in its own write
+  (`MessageDao.dropHeldReceiptsGone`, then `MessageRepository.heldReceiptsDropped`). Bounded (`HeldReceiptBounds`, iOS's
+  `evictedHeldAcks`): 64 per author; 128 authors outside the keep set, the one held longest going whole (never a kept one;
+  an evicted stranger's ✓✓ is lost if accepted later); 4,096 in all, the largest outside holder losing its oldest, or the
+  largest holder whoever it is while the keep set can't be read. An author whose request thread the retention sweep drops
+  leaves with it. `HeldReactions` keeps its own budget of 128 peers outside the keep set. The outside count is read only
+  at a trim (`HeldReceipts.overBound`, `MeshManager.trimHeld`) and can only be overstated: an author held during the trim's
+  keep-set read, one that left the keep set since (`noLongerKept`, or `forgetKept` on any group route out of it:
+  `watchGroupRosters`, a group no longer accepted), and every author the last read didn't keep while the keep set can't be
+  read, count as outside; a trim that couldn't read it, or whose read a keep-set move overtook, promotes no one, and the
+  60 s pass trims again (`keepSetUnread`).
+  A blocked peer receives nothing held
+  (`HeldReceipts`, `flushHeldReactions`, `dropReAnswersAtBlock`).
+  A heal or a root move flushes the first-delivery holds for kept peers only. Revision 177's
+  pass clause: no periodic pass attempts a seal that could be declined toward an outside author. The heal
+  (`flushHeldOnHeal`) and the re-answer pacer (`InboundPipeline.sendDueReAnswers`) seal an outside author's held answers,
+  reactions and owed re-answers only when `answerSessionOf` finds a live session (`healFlushes`: a peer the set doesn't
+  govern is flushed at the heal as before the set); an open still releases them per open (`rootChanges`). Each peer of a
+  held flush is guarded alone, and the heal's flush under `runRound`; a due re-answer batch whose gate read throws is
+  given back, owed. A ✓✓ held on a failed set read (the id's fault mark, from `readsSealedInSet`) is read again at
+  the 60 s pass and, for a peer the set doesn't govern, released by today's classical path, those ids alone (`releaseOutsideSet`; a
+  first delivery's ✓✓ that can't seal goes in the clear to a non-set reader, `sealWithheldChunk`). The 60 s pass (`flushHeldTicksNowLive`) flushes held ✓✓ and held reactions for every
+  peer with a live answer session: a confirmation moves no root, so a reaction held while our declaration was pending
+  waited for a heal before. A run the core fires fresh starts on its input whatever
+  back-off a failed run left; the back-off holds only the pass's retry of an owed run. A peer with set rows opens every frame through the core: an init
+  names a held session by its alias, then by the id of the root it derives (held or dropped), and only one that names
+  neither meets the lock, keyed by that root id (revision 45), else §3 adds it — only with the frame that opened under
+  it; a key agreement that throws counts nothing (revision 43); a frame with no init is tried across the held sessions in `SessionSet.trialOrder`, each on its own
+  root with the receive rows of the header's `ek`, then the sentinel. The core's step is applied on commit only, and a
+  failure is stepped by `commitSetFailure` under the lock (never FSR §7's heuristic, era gates or downgrade path). §10's
+  entry commits with the v4 init that opened, whoever sent it (revision 46: consent gates what this phone sends —
+  seals, answers, a declaration's mint, scope exports — not entry), with `stateLost` from the restore hold or a still
+  armed dgj2 anchor, and our own pending flagged reset migrated as the declared session (revision 41). A failed v4 init
+  leaves the §7 row as it was. A re-seal the core asks for is persisted with its step (`resealOwed`) and cleared once it
+  ran; the 60 s tick and the start step every set peer (`Tick`, `Restarted`). The supersession stamp runs after the commit, for the
+  session opened under, from `pe` when the frame's `ek` is the row's era (fresh or exact, never the sentinel). A
+  consumed skipped key is deleted under its stored fingerprint. A set peer's signed frame that didn't open — the lock's
+  refusal, a miss under every held session, an answered init's entry — is reopened at the router, so the peer's re-seal of
+  its id after a declared loss opens (§4, revision 58). The lock's v1 half (`refusesV1Dm`) drops and counts every v1 DM
+  from a kept, pinned peer, and only one dated at or after the pin less `MAX_FUTURE_SKEW_MS` reaches `enterOnV1Dm` and
+  declares (revision 60). A locked peer's signed classical init has no such bound: it enters and steps the lock whatever
+  its date (revision 191, which withdrew revision 188's pin-time bound: it dropped a genuine classical DM sealed before
+  the pin and declared nothing, so nothing brought it back; a frame already opened is `DUPLICATE` and enters nothing, and
+  the 6 h floor and the 48 h per-init-id record allow one declaration per kept peer). **Entry by durable evidence** (§1, revision 57; the supervisor's rulings on the design pass): a
+  peer §1 admits with no set rows yet (`admitted`: its ML-DSA key pinned, kept or not, or its §7 row holding a v4 root
+  the peer started; our own v4 root and a draining `prevRoot` never count; never reads `pqOn()`, while `admitsAtSeal`
+  adds it) enters at its first signed frame carrying an init of any kind (`setPathFor`'s `Entering.byEvidence`, judged on
+  the migrated record in the frame's own `locked{}` unit before §3) and at its first signed v1 DM past the pin
+  (`enterOnV1Dm`, refused for a kept peer, or after a pinned stranger's v1 DM opened, `enterOnOpenedV1Dm`: it still
+  delivers, pqxdh revision 10). An open commits the entry with the frame (`commitSet`); a failure commits it with the
+  core's failure step (`commitSetFailure` → `enterOnFailure`), the lock's declaration owed with its 6 h floor stamp whatever
+  the group-only budget holds, and not at all for a `DUPLICATE` trial (a bad header steps nothing and still enters). The pipeline sends
+  such a failure to the set by `goesToSet` (member, or signed with an init and admitted), from `onRatchetFailure` and
+  `countSetMiss`. An unsigned frame never enters; from an admitted peer its init opens in §7 under the roots held alone
+  (`contextFor`'s `heldRootsOnly`: the anchor or `derivesPrevRoot`, else `NO_SESSION`, revisions 58 and 60), and a
+  classical pair's unsigned path is unchanged. Regression: `RatchetSessionsSetTest`'s `aClassicalInitFromAPeerWhoseV4RootWeAnsweredEntersByEvidence`,
+  `anAdmittedPeersUnsignedInitOpensOnlyUnderTheRootsHeld`, `aSignedDuplicateFromAnAdmittedPeerEntersNothing`,
+  `aClassicalPairsUnsignedPathIsUnchanged`, `aLockedPeersClassicalInitEntersWithTheRefusalStepped`,
+  `aLockRefusalAtEntryIsRecordedWhateverTheBudget`; `RatchetEnginePqTest`'s held-roots-only cases;
+  `SetEntryByEvidenceLabTest`;
+  `SetRestoreAnchorLabTest.aRestoredPhonesFirstFrameFromALockedPeerIsAClassicalInit`.
+  **The group-only budget is drawn at the mint** (pqxdh revision 16's budget; the session-set contract's revisions 189 and
+  190, a merge blocker): the lock's step (`stepSet`, `enterOnFailure`) records the owed declaration and its 6 h floor stamp
+  and draws nothing. The budget (`RatchetSessions`' `groupOnlyBudget`, a `PqResetBudget` of `GROUP_ONLY_RESETS_PER_HOUR`,
+  in memory) is checked inside the unit of whichever set seal carries the declaration — a DM, a tick, a seed DM, a
+  re-send's declare-first or the ctl-1 mint — through `SendContext.lockDebtMints` (`sealContext`, for a peer
+  `drawsOnBudget`: pinned, and, only while `SessionSetStore.owedDeclaration` reads the lock's debt, `drawsOnGroupBudget`,
+  its DM not accepted, read before the lock; with no debt seen it is `Draw.UNREAD`, which holds a debt that appears in
+  between for that seal). A seal whose flagged start mints the lock's own debt (`SetSealer.Outcome.Sealed.lockDebtMinted`,
+  from `LockRules.mintsLockDebt`: owed, nothing standing, a free token) reserves the token inside its unit under the mutex
+  (`noteSealed` → `PqResetBudget.reserve`, listed in `locked`'s `budgetReservations`), which `available` counts at once,
+  and `locked` commits it once the unit committed or releases it on a rollback: exact, so two units racing the last
+  token mint once (the review of revision 189's build; revision 190's overshoot bound stands, and `PqResetBudget.commit`
+  inserts in stamp order, since units commit in any order). A unit nested in a caller's own transaction commits its
+  reservation when it returns, even if the outer one rolls back: accepted, it errs to the cap's safe side. Paired
+  (revision 192): only a lock declaration's mint draws a token (a standing's, a state loss's or the user's on-demand
+  mint draws none, even one covering a lock's debt), and the periodic pass (`declarationsDue`) walks owed declarations of every kind
+  oldest first, by floor stamp (`lossDeclaredAt`), then by id, a stamp-less debt first: in that pass a fork's new debt
+  queues behind an older legitimate one. A trigger (link-up, fresh pin, group accept: `declarationDue`) may mint at once,
+  out of that order (revision 193); a fork timing its link-ups can take each hour's tokens ahead of an older honest lock
+  debt, a known limit no worse than before revision 189. Regression: `RatchetSessionsSetTest.owedDeclarationsAreWalkedOldestFirstWhateverTheirCause`.
+  With the budget empty `LossRules.owesMint` reads the lock's debt as absent: the seal goes out unflagged, as with no
+  debt, and the debt stays owed; the ctl-1 mint declines as `DeclineKind.BUDGET_SPENT` (`ResetSend.Kind.BUDGET_SPENT`,
+  which a restore hold re-holds on its bounded back-off as `NO_PREKEY`), and `declarationsDue` skips it until a token is
+  free. No refund, no new clock. A lock's debt toward a peer that left the keep set is dropped by the 60 s pass and the
+  start (`dropLockDebtsOutsideKeepSet` → `SessionSet.dropLockDebt`), its floor stamp kept. Any other debt (a state loss,
+  the heuristic, the retry) mints whatever the budget. Regression: `RatchetSessionsSetTest`'s
+  `aGroupOnlyLockRefusalWhileNotReadyDrawsNoToken`, `aDmToAGroupOnlyPeerWithTheBudgetSpentGoesUnflaggedAndTheDeclarationFollows`,
+  `aLockDebtIsDroppedWhenThePeerLeavesTheKeepSet`, `twoUnitsRacingTheLastGroupOnlyTokenMintOnce`,
+  `aStandingMintCoveringALockDebtWithTheBudgetEmptySpendsNothing`; `PqResetBudgetTest`; `SessionSetSendTest`'s held-debt
+  and lock-mint cases; `SessionSetLossTest`'s `dropLockDebt` case;
+  `MaliciousForkLabTest.forksAliceIsNotReadyTowardLeaveTheGroupOnlyBudgetWhole`,
+  `aSetContactsRefusalPastTheSpentBudgetDeclaresAtOnce` and `aLegitimatePeersHeldDeclarationGoesAheadOfNewerForkDebts`. A set peer's open reads our epoch privs from that session's own local epochs, then the
+  classical `ratchet_local_epochs` (a root §7 evicted can come back as a set session with none copied); a session's first
+  set epoch is numbered past every classical epoch held, so it never shadows one (`SetSealer`'s `epochFloor`, seed 9083);
+  no classical start, reset or re-root goes to a set
+  peer. Regression: `RatchetSessionsSetTest`, `SessionSetEntryTest`,
+  `InboundPipelineTest.aSetPeers…` / `aSetMembers…` / `anAnsweredInitsEntryReopensItsId`.
+- **When touching the session set's seal path (`SessionSetPath.kt`'s `SetSealer` / `SessionSetRecord.after`;
+  `RatchetSessions.setForSeal` / `entryFor` / `sealSetUnderLock` / `sealContext` / `pinnedSpk` / `pinnedPrekey` (`pinnedPrekeyOf`) / `setView` / `setExport` /
+  `declareInSet` / `declinesOnDemand` / `mintDeclaration` / `declarationsDue`, `lossMark`, `readyToward`, `DeclineKind.NOT_READY`, `HeldOnDemandResets`, `InboundPipeline.sendOnDemandReset` / `releaseHeldOnDemandReset`, `ResetCause.OWED_DECLARATION`, `AnswerSeal.NotSent`, `SetCounter` and `onSetCounted`,
+  `pqOn`; `InboundPipeline.mintOwedDeclaration`; `MeshManager`'s `TickSeal.NotSent` / `TickSent.NOT_SENT` and
+  `v1Barred`; `MeshMetrics.onSessionSet`):** READ ADR 2026-12.p57z and the session-set contract's §1, §5, §6, §10 and
+  §12 (revisions 41, 46, 47, 49, 51, 52 and 59), then stage 2's order, step 3. Every seal toward a set peer — a DM, a
+  ctl, a seed, an answer, a reset — reads the core's send decision under the lock, after a `Tick` at its instant:
+  `Seal(id)` seals under that session's own key state, chain and local epochs (`ratchet_set_local_epochs`, never
+  `ratchet_local_epochs`) and steps `Sealed`, all in one `storeSet`; `Start` mints only a v4 init (§1), fed back as
+  `Started`, flagged while a declaration stands or is owed; `Wait` seals nothing and the DM waits (`v1Barred` bars its v1
+  wrap); `NotSent` (a confirmed-only frame, the live-link tick that may go unsigned, a walkie chunk, with no live session)
+  seals and holds nothing — `AnswerSeal.NotSent`, `TickSeal.NotSent`: no held tick, no cleartext or compact copy (revision
+  52); an answer (a ✓✓, the LoRa compact copy's too) is held instead (`AnswerSeal.Declined`, revision 65 §5) and sealed
+  once a session is a candidate. Answering a sealed-again DM (revision 66 §4): a set peer's copy of a DM this phone holds
+  draws its ✓✓ again only when the ratchet opens it as a fresh seal (`InboundPipeline.answerIfSealedAgain` /
+  `stepSealedAgain`; DUPLICATE or no held session draws nothing), at every layer that sees it — the router's dedup
+  (`MeshRouter.onDuplicate` → `MeshManager.queueSeenCopy`, one worker, a queue of 64 → `InboundPipeline.checkSeenCopy`:
+  only DMs to this phone's id, cached at the worker's start; the cheap reads, then the memo, then the sender's
+  signature, then the ratchet; the memo keeps a forged signature, keys gone and a spent seal by id and whole signature,
+  keyed on SHA-256 of signature and signed bytes together, never the signature alone or a 32-bit hash, 1,024 kept,
+  evicting), `alreadyDelivered`'s exists gate and `loraDirectCopyTaken`'s marked row,
+  never 8hn6's ledger and never a compact copy. An exact copy (DUPLICATE) draws its ✓✓ again only once our own ✓✓
+  for it is no longer live (revision 72: 8hn6's `answeredInEra`, so the flood's immediate duplicate draws and records
+  nothing), then at most once per id per this phone's send session (revision 69: `AnsweredCopies`, per peer, keyed on
+  `RatchetSessions.answerSessionOf`, §5's first live session, nothing recorded with none live; 1,024 ids a peer, in
+  memory, refusing that peer when full; a new send session clears the peer's ids). §4's binding (revision 68, `holdsDmId`, or the deleted record through `heldOrDeleted`): a DM to us, never a
+  group frame, whose held row is the sender's in our one-to-one thread. One frame of at most 12 ids per peer per 60 s,
+  the minute's later ids owed to one frame at its end (`ReAnswerPacer`; the 60 s pass), no age limit; owed ids persist
+  in `ratchet_set_peers.reAnswersOwed` (outside `PeerSessions`, written in the open's commit, given back at a start,
+  re-owed when a send throws) and go with their message: every `MessageRepository` delete and retention trim drops
+  them in its own write transaction (revision 69) and tells the pacer (`owedReAnswersDropped` →
+  `InboundPipeline.forgetReAnswers`); a batch keeps only rows still held before it is sealed, and a peer
+  deleted or out of the set is dropped at the 60 s pass (revision 72).
+  A blocked peer receives nothing held
+  (`InboundPipeline.dropReAnswersAtBlock`, `stepSealedAgain`'s `owes`, `runSetResealOnce`, `sendWhatWaitedOnTheBlock`).
+  Revision 77 §1: toward a peer §1 admits with no set
+  rows, FSR §7's count of three enters it and steps the core's owe (`RatchetSessions.oweUnreadableOnEntry` →
+  `SessionSet.oweUnreadable` → `LossRules.oweUnreadable`: the member heuristic's guards, the 6 h floor stamped), minted
+  at once when ready or by the 60 s pass; a function beside `SessionSet.step` until the trace that uses it adds the
+  `SessionEvent` member (the vector test's encoder is exhaustive). A heard loss and
+  G2 re-seal every unacked DM, no window (`MeshManager.resealSetDmsTo`, revision 64). Every frame under our
+  own declared session carries `FLAG_RESET` while its init rides, from entry on (revision 41). Consent folds into
+  readiness (revisions 46 and 169): toward a pinned peer outside the keep set no flagged start is made
+  (`SetSealer.withheldByConsent`), an owed declaration included; the user's own DM is its consent (revision 170). Consent
+  gates a mint, never a seal under a session that is already a candidate (revision 175).
+  The peer's prekeys a seal decides on are read under the lock (§5, revision 175): the KEM prekey through `pqPeer`, the
+  signed prekey through `pinnedPrekey` (`pinnedSpk`), which wins over the caller's copy of the peer's row read before the
+  lock (`MeshManager.ratchetPrekeyOf`) for both the candidacy and a minted init's key, and logs `STALE-SPK toward …` when
+  the two differ. A seal that waited behind a profile pin once compared the old signed prekey, found our pending session
+  no candidate and minted on (old signed prekey, new KEM prekey). §13 keeps the one edge left: a seal between the peer's
+  `pqkeys` pin and its profile pin, outside a standing, mints once more, and the peer opens it. Regression:
+  `RatchetSessionsStandingTest.aSealReadsThePeersSignedPrekeyAsPinnedUnderTheLock`.
+  A seal enters a peer §1 admits (post-quantum on, and its ML-DSA key pinned or its §7 row's root a v4 one it started)
+  in the seal's unit; the migrated session takes the row's send chain and the row keeps none. An owed declaration is
+  minted at once on its step, or by the 60 s pass once ready, as `CTL_SESSION_RESET` in a frame of its own
+  (`ResetCause.OWED_DECLARATION`); an on-demand reset is our own flagged start, unless it folds (revision 175 as amended,
+  above); every other FSR §7 reset cause declines
+  for a set peer. The classical row is never written for a set peer: every reader of it reads `setView` (the send
+  session, `sendEpoch` per row for sc3w's quiet gate) and `setExport` (one `SessionScope` per held session with keys, in
+  add order, marked with its place in the relay unit; the per-peer `pairwiseRoot` is the unit anchor's root; the dgj2
+  restore anchor's `restoreAnchorRoot` is the first live session in §5's order (`SendRules.firstLive`), null while our
+  standing holds (a declaration, or a state loss owed: revision 161) so the stored row stays, else the unit anchor's
+  (revision 158; `MeshManager.reconcileScopeAnchors`; a move of it alone is a `RatchetSessions.anchorMoves` report, `ViewMoveKind.ANCHOR`, which the keeper takes unfiltered: the scope table holds no scope with the relays off, so a keeper that asked it heard the move only at the heal); with no row stored,
+  `seedAnchorRoot` writes one unarmed during a standing or with only our own start (revision 162); `confirmed`
+  whether a confirmed session is held, no drain slot; exported only while `exportsSet` admits the peer, revision 113). §12's `dmSessionsAdded` / `dmSessionsDropped` / `dmLossesDeclared` /
+  `dmLossesHeard` count each committed step. Regression: `RatchetSessionsSetTest`'s step-3 cases, `InboundPipelineTest`'s
+  `aSetPeers…` / `aSetMembers…`, `PqSessionLabTest.aWalkieChunkWithNoLiveSessionIsDroppedAndASignedTickRidesTheDeclaration`,
+  `ResealOverRelayLabTest.aDowngradeRefusedDmIsReSealedUnderTheDeclarationAndOpensOnArrival`,
+  `MaliciousForkLabTest.aSetContactsRefusalPastTheSpentBudgetDeclaresAtOnce`. A set database written before step 3a (step 2's bridge, which sealed
+  on the classical row) is not reconciled: no installed build ever held v48, so such a database is wiped, not migrated.
+- **When touching option (d)'s answered-init record (`AnsweredInit`, `IdentityKeyStore.answeredInits` /
+  `recordAnsweredInits` / `forgetAnswered` / `forgetAnsweredWhere` / `boundAnswered`, `AnsweredInitWriter`,
+  `RatchetSessions`' `onAnswered`, `SessionSetRestoredEntity.answered`, `SessionSetStore.restoredAnswered`,
+  `MeshManager.markRestoreIfPending` / `markLostKeyIfPending`, `DatabaseLossMark`, `LostDatabaseKey`,
+  `RatchetSessions.markAnsweredBeforeLoss`, `SessionSetStore.markAnswered` / `lostKeyMark`,
+  `SessionSetRestoredEntity.lostKey`, `MeshController.forgetDeclinedRequest`, `BackupWriter`'s `beforeSnapshot`):** READ
+  ADR 2026-12.p57z and the session-set contract's §3 (d), §8, §10 and §13 (revisions 37, 46, 48, 53, 176, 183 and
+  184), and
+  `docs/BACKUP_FORMAT.md`'s `identity.key` row. Every init of the peer's, of either kind, that this phone answered in
+  the set (added a session from, or entered on) is recorded after its transaction commits, never under the lock, and
+  never for a peer in `blockedNodeIds` (`AnsweredInitWriter`'s `blocked`: an init opens ahead of `InboundPipeline`'s
+  `blockedNodeIds` read); the writes into `identity.key` coalesce, one
+  rewrite per 30 s at most, flushed at the mesh's stop and before a backup's snapshot, since any peer whose v4 init
+  opens enters the set (revision 46). The record is bounded (8 per peer, 256 in all, 48 h by this phone's clock), and a
+  stamp ahead of the clock is kept until the clock passes it by 48 h (§8, revisions 63 and 65). For the caps, an entry
+  stamped ahead ranks as if stamped now, and of two that rank alike the one written last is kept (§8, revision 184:
+  `IdentityKeyStore.boundAnswered`, the record kept in write order). `BlockListWatch`, a contact's removal, a declined request (a DM request's Delete,
+  an add-back request's Dismiss) and a request thread the retention sweep drops whole forget the peer's entries: the
+  pending ones at once, the stored ones on the writer's IO scope, never the caller's thread (a tap on Main would wait on
+  a Keystore seal). The writer's flush and forget share one monitor, the batch taken inside it, so a forget racing a
+  flush never lets the flush write the peer back. A restore writes its state-loss marks and the restored record, for
+  wiped peers only, at start before the transport, and drops the other peers' entries from the file (revision 53); a
+  mark write that fails there is redone at the restore's finish, and one that fails again keeps the restore pending.
+  A lost database key writes its marks the same way, at start before the restore's, with a state loss of its own kind
+  (`lostKey`) that never replaces a restore's (revisions 176 and 183; the revision entry above).
+  At entry the aliases join the dropped list as `ANSWERED`, with or without a state loss, and a re-served one whose
+  frame passes its AEAD enters its peer (revision 48, read literally). An entry the record misses costs §13's known
+  edge (a pre-wipe init added again), never a message. Regression: `IdentityKeyStoreAnsweredTest`,
+  `AnsweredInitWriterTest`, `RatchetSessionsSetTest`, `BackupWriterKeystoreTest`, `MessageRequestsViewModelTest`'s
+  decline, `MeshManagerTest`'s restore-mark and `aLostDatabaseKey…` cases, `LostDatabaseKeyTest`.
 - **When touching `RatchetEngine.open`'s ladder (`Ladder`, `RootCandidate`), `RecvEpoch` / `SkippedKey`, the keys of
   `ratchet_recv_epochs` / `ratchet_skipped_keys`, or `RatchetCrypto.rootTag`:** READ ADR 2026-10.gcrd. A receive
   chain and a skipped key carry the tag of the root that derived it, and each root candidate reads only its own: a
@@ -137,17 +602,123 @@ LoRa plane (2026-09.ggq4).
   any root change since the open (`rootGeneration`, read before the peek); the 60 s tick re-delivers it through
   `onDeliver` (`relay = false`) once `resetFloorOpen` says so on the open path's wall clock, never `clock()`, and after
   an adoption anchored on its ephemeral replays the resetter's rowless custodied DMs whose header carries that init,
-  oldest first. In memory: a restart loses it with the floor. Regression: `RatchetEngineTest`'s #251 cases,
+  oldest first, through the one replay every adoption takes (`MeshManager.replayAnchoredInit`, the relay-reroot entry
+  below). In memory: a restart loses it with the floor. Regression: `RatchetEngineTest`'s #251 cases,
   `InboundPipelineTest`'s floored-reset cases, `ResetOverRelayLabTest.aResetBobsFloorRefusedIsReOpenedWhenTheFloorEndsAndItsDmLands`.
 - **When touching `OpenableLater` or `InboundPipeline.mayOpenLater`, or adding a failed-open path:** READ ADR 062 and ADR
   2026-11.p76f. The spool persists a §9.6 accounted id only for a copy the router admitted and `mayOpenLater` then calls
   settled, and a 24–48 h band
   frame custody refused has no other way back than that re-pull after a restart. Noted: group `NO_KEY` / `AEAD_FAIL`, a
-  signed `RESET_FLOORED` and any signed DM failure `FlooredResets.explains`, a seed `PendingGroupKeys` parked; never a
-  duplicate, a bad header, an unexplained DM failure (its cure is the sender's re-seal, a new blob) or an unsigned frame.
+  signed `RESET_FLOORED` and any signed DM failure `FlooredResets.explains`, a signed DM whose unflagged init our
+  incidental floor alone refused (`InboundPipeline.unflaggedInitFloored`, the relay-reroot entry below; its `AEAD_FAIL`,
+  or the `DUPLICATE` a restarted numbering meets), a seed `PendingGroupKeys` parked; never another duplicate, a bad header,
+  a stale re-root, an unexplained DM failure (its cure is the sender's re-seal, a new blob) or an unsigned frame.
   Cleared by that sender's commit or held row (`settleOpened`, the group commit). Keyed by id; a copy the router dedups
   is never persisted whatever this says, since its id is anyone's to claim; in memory, 512 ids oldest first, no side effect on read. Every doubt leans true: a stale
   true costs one re-pull. Regression: `OpenableLaterTest`, `InboundPipelineTest`'s `mayOpenLater` cases.
+- **When touching the stamp a seal toward a set peer goes out on — `StampSource` / `StampMark`, `RatchetSessions.SealAad`,
+  the `sentAt` of `TaggedSeal` / `AnswerSeal.Sealed` / `ResetSeal.Sealed`, `SetSealer.Request.stamp`, the
+  `ratchet_set_peers` columns `stampLast` / `stampLastClock` (`SessionSetStore.stampMark` / `storeStampMark`), the facade's
+  `stampClock` (the wall clock by default, the lab node's in the lab), or `MeshManager.stampOwnReaction`:** READ the session-set contract §8 and §13 (revision 147, "One stamp per
+  seal", and revision 148). One source per set peer, drawn under the facade's `locked {}` inside `sealSetUnderLock` from a
+  clock it reads itself, never a caller's `now`: the clock as read on a step back (`StampSource.isStepBack`: the clock below
+  the last draw's reading and the last stamp more than θ = 10 s ahead of it), else `max(clock, last + 1)`. A mark without
+  its clock reading reads it as the last stamp; peer stamps never feed it. The mark persists on the
+  peer's set row in the seal's own unit, so it moves only on commit, survives a restart and goes with the set (a wipe, a
+  removal). Callers build the AAD from the draw (`SealAad`) and take the returned `sentAt` for the envelope, the row's
+  `sentAt` / `frameSentAt` on a first send, a minted init's `at`, and the compact LoRa copy; a classical seal (FSR §7) keeps
+  `SealAad.classical`, byte for byte. Verbatim re-serves keep their bytes and stamp; every re-seal draws afresh. A held
+  reaction's flush seals the reactor's current state, and a reaction's seal stamps our own row's `updatedAt` with the draw
+  in the same unit (`writeTx`), so its echo ties. Regression: `StampSourceTest`, `ResendStampTest`, `RatchetSessionsSetTest`'s
+  one-millisecond and delayed-seal cases, `SessionSetRepositoryTest`'s mark case, `KnitDatabaseMigrationTest`'s 42→43
+  case, `MeshManagerTest`'s held-reaction and waited-DM cases, `SessionSetNamedSchedules`' revision 147 schedules.
+- **When touching a re-send's stamp or the session set's re-seal runs — `ResendStamp`, `MessageContent.ot` /
+  `MessageContentV2` label 23, `MeshManager.resealAndFlood` / `resealSetDmsTo` / `releaseResealBatches` / `stillOwedAtStart`,
+  `ResealRuns` / `SecondPasses`, `RatchetSessions.sealsInSet`, `InboundPipeline.writtenAt` / `deletedCopy` / `heldOrDeleted`,
+  `messages.frameSentAt` (`MessageDao.raiseFrameSentAt`, `PullThroughGate`), or the deleted record (`deleted_dms`,
+  `DeletedDmEntity`, `MessageRepository.isDeleted` / `forgetDeletedFrom` / `DELETED_KEPT_PER_PEER`):** READ the session-set
+  contract §4, §6, §8 and §13 (revisions 68, 69, 70, 71, 75, 80, 81, 85 and 147) and `docs/WIRE_COMPAT.md`'s written-time
+  precedent. Toward a peer in the set every seal takes its `sentAt`, in the AAD and the envelope, from the peer's stamp source
+  (the entry below); `ResendStamp` decides only `ot`. A first send's row takes the draw as its `sentAt` and `frameSentAt`
+  and carries no `ot`; every re-send, and the first flight of a DM that waited, carries the written time in `ot`. A
+  classical peer's copy and a group's keep the written time, byte for byte. The receiver reads `ot`
+  only off a sealed DM's plaintext, never a ctl, addressed to it in its one-to-one thread with the sender, clamped to at most
+  the frame's `sentAt` plus the skew: the row's `sentAt` and both notification stamps. Carriers, custody, the spool and the
+  core read the frame's stamp (`FrameOpened.sentAt`, option (b)'s answer stamp). `messages.frameSentAt` is the latest copy's
+  frame stamp (written at delivery and our send, raised by our re-send and by a fresh seal of a held row); pull-through's
+  `until` reads it alone. A set re-seal is a run: the newest 50 unacked not yet sealed in it, the next batch at the first
+  60 s pass after a ✓✓ for any DM of the last (a delete releases nothing), a new run replacing one going, in memory; each
+  batch its own dmgw second pass, never replaced, keeping ids whose latest copy is within custody's DM TTL plus the skew
+  (or which didn't seal); that filter is a set pass's only, a classical pass keeping FSR §7's. A batch's own ids whose seal
+  failed are retried at every pass with no ✓✓ (revision 90). A ✓✓ releases the next batch when the database ticks a DM of
+  the last one or when a sealed ✓✓ for one was noted in memory (`ResealRuns.noteTick`, `InboundPipeline`'s
+  `onSealedTick`), so deleting the ✓✓'d DMs never stalls a run (D8). A set re-seal is held for the spool plane under the
+  session it was sealed under (`Resealed.sessionTag`, the seal's own root tag, and that session's scope). A classical
+  reset's single pass replaces the peer's earlier one, as before. The start re-seal has
+  no 48 h gate toward a set peer. The deleted record keeps the user's deletes of a set peer's DMs to us (one, or a whole
+  thread; `recordsDeletesOf`, revisions 82 and 85: written and read for set peers only), by (sender, id) and the delete's time only, never when a message was written, at
+  least 1,000 a peer oldest deleted first, never retention's trims; a contact removal drops it, `BlockListWatch`
+  doesn't drop it, a backup carries it (`BackupTables.CARRIED`); a set peer's later copy of a deleted id files nothing and draws its
+  ✓✓ through the sealed-again path. §13's known edge (revision 85): a DM deleted while its sender was classical can file once
+  more after the sender enters the set and sends it again. Regression: `ResendStampTest`, `ResealRunsTest`, `MessageContentTest` /
+  `MessageContentV2Test`'s `ot` cases, `GoldenVectorTest`, `MeshManagerTest`'s run cases, `InboundPipelineTest`'s
+  written-time and deleted-record cases, `DeletedDmRecordTest`, `KnitDatabaseMigrationTest`'s 47 → 48 frame-stamp case,
+  `ResealOverRelayLabTest.aSetPairsDmUnackedPastTheRelaysWindowArrivesOnItsReSealAtItsWrittenTime`,
+  `PqSessionLabTest.aPeersInitStartedBeforeItHeardOurDeclarationStaysReceiveOnlyAfterASealedAgainCopyConfirms`.
+- **When touching `blocked_frames` (`BlockedFrameEntity`, `BlockedFrame`), `MessageRepository.recordBlocked` /
+  `heldByBlockRecord` / `isBlockRecorded` / `BLOCKED_KEPT_PER_ENTRY` / `BLOCKED_KEPT_TOTAL`, `mesh/BlockedFrames`
+  (`recordAtGate`, `recordBeforeUnblock`), `InboundPipeline.heldByBlockRecord` / `heldStep` / `opensAsCtl` / `rowRefusal`,
+  `HeldFrame.blocked`, `SettingsStore.unblock`'s `beforeUnblock` / `blockedSince` (`BlockStarts`), or
+  `DropReason.BLOCK_RECORDED`:** READ ADR 2026-09.bts9's 2026-12-18 amendment (draft) and the session-set contract §4
+  (revision 180). What a block hides stays hidden. Fails closed (`MessageRepository.writePendingBlocked`;
+  `SettingsStore.unblock` answers false when `beforeUnblock` throws). `blocked_frames` keeps `BLOCKED_KEPT_PER_ENTRY`
+  (2,048) per bucket and `BLOCKED_KEPT_TOTAL` (16,384) in all, is carried in a backup (`BackupTables.CARRIED`) and kept
+  through a contact removal; `blocked_since` stays off a backup (`SettingsKeys.TRANSIENT_PREFIXES`). Read on the delivery
+  path only, never by custody (ADR 2026-09.bts9); `InboundPipeline.heldStep`, and an unsigned frame takes ADR 059's
+  door.
+  Regression: `BlockHidesLabTest`, `BlockedFrameRecordTest`, `BlockedFramesLoadTest`, `InboundPipelineTest`'s
+  `blocked_frames` cases, `SettingsStoreTest`'s `beforeUnblock` and `blockedSince` cases, `KnitDatabaseMigrationTest`'s
+  47 → 48 `blocked_frames` case.
+- **When touching the quota hold on re-sent copies — `ResendQuota` (`admit`, `hold`, `fitting`, `recordCopy`, `tag`,
+  `LIMIT`, `Wait` / `WaitKind`), `resent_copies` (`ResentCopyEntity`, `MessageDao.recordResentCopy` / `resentCopiesIn` /
+  `pruneResentCopies`, `MessageRepository.liveResentCopies`), `resend_waits` (`ResendWaitEntity`,
+  `MessageRepository.resendWaits` / `addResendWait` / `forgetResendWaitsOf`), `MeshManager.sealOwedBatch` /
+  `sealHeldBatches` / `sealStartChunks` / `sealStoredBatch` / `sealRetryWait` / `resealStartIds`:** READ the session-set
+  contract §6, "How a re-seal runs" and §13 (revisions 86 to 95). A batch
+  of re-sends toward a set peer, a run's first, every later one and the start pass's (batches of 50), goes only while the
+  union of this phone's live re-sent copies toward every set peer and the batch's ids stays within 100, half a carrier's
+  per-sender quota (`ForwardRepository.DEFAULT_MAX_PER_SENDER`). Live: stamped within custody's DM TTL plus the skew
+  before now and no more than the skew after it. A batch adding no new id goes at once only while no batch is held and
+  able to go; held batches go first held, first admitted, across peers. The head is the first wait able to go now
+  (revision 92, `RatchetSessions.resendReadiness`): its peer seals in the set, isn't in `blockedNodeIds`, is in the keep set where
+  pinned, and §5 wouldn't `Wait`; one that would keeps its place and is passed over (`ResendQuota.markStalled`), one whose
+  ids all went another way is released. A second pass seals only ids already live, or new ones that fit while
+  none is held; the rest are retried at later passes. Every re-sent DM copy toward a set peer counts, a late first send
+  (never held) included; a ✓✓ or a re-answer counts nothing. The ledger is `resent_copies`, one row per copy by an unkeyed
+  tag (SHA-256 of our node id and the DM id), no peer: it outlives a delete, a trim and a contact removal, is pruned on the
+  10-min sweep and every read, is never in a backup (`BackupTables.DEVICE_LOCAL`) and goes with the database at a sign-out or
+  wipe. The waits are durable (revision 91): `resend_waits` (seq, peerId, kind, ids, heldAt), one per peer and kind (a run's
+  batch, a start chunk, second-pass ids that didn't fit), in first-held order; every pass visits every wait, due peer or
+  not, until it goes, or its peer leaves the set, enters `blockedNodeIds` or falls outside the keep set (a contact removal drops them
+  too); the end of the peer's run never drops them (revision 92). A start chunk or second-pass ids keep their place while
+  any id is left; only a run's batch is released whole when admitted. A restart reads the queue back. Device-local like `resent_copies`. Start-pass ids quota holds keep their marks until the pass ends. §13's edges: a clock step forward ages the count
+  early, a step back of more than 5 min drops copies from it for the length of the step, a restore or reinstall empties
+  it (the count is device-local; revision 93, the clock-step edge's size), and ✓✓ mints stay outside the hold (revision
+  89). Every first seal off a run's own batch, a retry's, a start chunk's or a held wait's, joins its own second pass 11
+  min later, gated like any set pass (revision 94); a retry's ids leave any pass pending from the batch whose seal failed
+  (`SecondPasses.forgetIds`). A user's delete edits the waits through the hold (`MessageRepository.resendWaitsDropped`,
+  `ResendQuota.forgetIds`), so the cached queue and `resend_waits` never part. The set's second passes are durable too
+  (revision 95): `resend_passes` (seq, peerId, dueAt, ids, unsealed), device-local, put back once per process
+  (`MeshManager.restorePasses`) and sent at the first pass after they fall due; they end as a wait does (went, the peer
+  GONE or in `blockedNodeIds`, the contact removed, the ids deleted through `MeshManager.onDmsDeleted`). A standing that can't be read
+  (no set store, a failed read) reads as in the set: `resendReadiness` is WAITS, and a classical reset whose
+  `sealsInSet` read fails takes the set's route, as a run marked `fellBack` (`ResealRuns.start`): whichever pass then reads
+  the peer out of the set ends that run with FSR §7's classical re-seal, once (`endGonePeer`), unless the peer is in `blockedNodeIds`.
+  Lock order: the quota hold's mutex and the passes' mutex are always taken inside a write transaction (`writeTx`, as the
+  ratchet facades do), and the repository's delete hook only enqueues (`deletedDms`), so it never takes a lock inside a
+  caller's transaction (a group leave); only a one-to-one thread's deletes reach it. A classical reset toward a peer whose seal goes through the set runs as the set's run
+  does, under the hold. Regression: `ResendQuotaTest`, `ResentCopiesTest`, `ResealRunsTest`, `MeshManagerTest`'s quota and
+  start-pass cases, `BackupTablesTest`, `KnitDatabaseMigrationTest`'s 47 → 48 case.
 - **When touching what a committed reset re-seals — `MeshManager.resealRecentDmsTo`, its second pass in
   `reofferToNeighbors`, `RESEAL_WINDOW_MS` / `ResetReseal.SECOND_PASS_MS`, or `SeenSet.reopen`:** READ ADR 2026-10.dmgw
   and FSR §7. The re-seal keeps the original id, so it reaches only what it meets live past each router's 10 min
@@ -223,7 +794,9 @@ LoRa plane (2026-09.ggq4).
   custody read takes only our own frame. Each seal claims the DM first (`DmReAckLedger.claim`, never a `Mutex`), reads
   the ledger second, and releases in a `finally` after it recorded or held: a record lands after the seal, and one root
   change starts two paths. A loser holds the id (`holdDeclinedTicks`, which retries past a detached set) and the claim's
-  end flushes the hold (`contest`, `flushContestedTicks`), which asks the ledger, so a claim never ends a ✓✓. Android-only: a port without the answer gate keeps 8hn6's
+  end flushes the hold (`contest`, `flushContestedTicks`), which asks the ledger, so a claim never ends a ✓✓. A set peer's first
+  delivery takes the claim before its row commits (`deliverChat`) and holds it across `acknowledge` until its ledger record
+  lands (`sealDmReceipt`'s `claimed`), so a seen copy opened in between (`answerExactCopy`) finds it held and draws nothing. Android-only: a port without the answer gate keeps 8hn6's
   rule as written.
   Regression: `DmReAckLedgerTest`, `InboundPipelineTest`'s re-ack cases, `DmTickOnceLabTest`,
   `MaliciousForkLabTest.aCompactDmUnderAnotherAuthorsIdLeavesThatAuthorsReceiptAlone`,
@@ -719,8 +1292,7 @@ any verify, the id noted in `PqDropped`, and a bucket refusal starts no hour; th
   DM half: accepted, verified or written to) is never evicted; a peer kept only through a group roster has its own tier
   capped at `ROSTER_MAX_BYTES` (2 MiB), oldest first; anyone else's is in the pool (`POOL_MAX_BYTES`), strangers before
   peers on a live link (`transport.neighbors`, the caller's snapshot), oldest first within each. The two caps are
-  independent, and each tier scans only when its own running total passes its cap. A full owed table
-  (`PqOwedResets`) gives a roster-only debt up to a direct contact's (§8, revision 39). No `PQKEYS_*` refusal is reset-triggering. The lock
+  independent, and each tier scans only when its own running total passes its cap. No `PQKEYS_*` refusal is reset-triggering. The lock
   keeps `CAP_PQ` sticky for anyone and, for a pinned peer in the keep set (revision 10; read before the row's transaction
   and handed to `storeProfileRow` as `kept`), `LOCKED_BITS` (the ratchet bits and, since revision 42, `CAP_INLINE_ACK`) and the X25519 prekey pin (reversing FSR §2.1 for it): a
   pinned stranger's profile still clears them. An answer reuses its flood's id, so a `pqkeys` id dropped unread (sender unpinned, post-quantum off) is reopened
@@ -728,100 +1300,84 @@ any verify, the id noted in `PqDropped`, and a bucket refusal starts no hour; th
   frames of `pqkeys` size, keeps a sender's first four ids within the `SeenSet` window, and never evicts a live entry for
   a new sender. Regression: `PqKeysInboundTest`, `InboundPipelineTest`'s `…Pqkeys…` and
   `aLockedPeersProfile…` cases, `PeerPqRepositoryTest`.
-- **When touching the v4 engine and the lock — `RatchetEngine.sealsV4` / `PeerKemPrekey` / `OpenContext.kemSecretForInit` /
-  `peerLocked` / `OpenOutcome.Failed.DOWNGRADE_REFUSED` / `OpenDelta.adoptedPqRoot` / `abandonedOwnInitAt`, the kind rule in
-  `resolveRace`, `RatchetSessions.PqPeer` / `pqPeer` / `kemSeedFor` / `sealPqReRoot` / `PqReRootFrame` /
-  `downgradeResetDue` / `classicalSessionPeers` / `ResetCause.PQ_ROOT`, `PqReRootPacer`, `DropReason.RATCHET_DOWNGRADE_REFUSED`,
-  `InboundPipeline.pqShapeValid` / `refusesV1Dm` / `onDowngradeRefused` / `endOwed` / `askResetAgain`, `PqOneOffWants`, or
-  `MeshManager.reRootAtOnce` / `afterPqPin` / `afterKeptByUser` / `endRestoreHold` / `downgradeWants`:** READ ADR 2026-11.d97g (its amendment "Phase 1a and 1e as built") and the pqxdh contract's §6 to §10. A v4 frame
+- **When touching the v4 engine — `RatchetEngine.sealsV4` / `PeerKemPrekey` / `OpenContext.kemSecretForInit` /
+  `OpenContext.heldRootsOnly` / `OpenOutcome.Failed.DOWNGRADE_REFUSED` / `OpenDelta.adoptedPqRoot` / `abandonedOwnInitAt`,
+  `resolveRace`, `RatchetSessions.PqPeer` / `pqPeer` / `kemSeedFor` / `downgradeResetDue`, `DropReason.RATCHET_DOWNGRADE_REFUSED`,
+  `InboundPipeline.pqShapeValid` / `refusesV1Dm`, or `MeshManager.afterPqPin` / `afterKeptByUser`:** READ ADR 2026-11.d97g (its amendment "Phase 1a and 1e as built") and the pqxdh contract's §6 to
+  §10, then the session-set contract's §9 (revisions 57 and 186) for what of it is deleted. The `CTL_PQ_ROOT` re-root
+  (§9) is deleted, with its at-once and next-seal triggers, its pacer, its skew wait and relay-reroot's rules 1 and 2
+  (the session-set contract §9, revision 186; ADR 2026-12.p57z's 2026-12-27 amendment): ctl 14 keeps its number and is a
+  no-op on receipt. A v4 frame
   is exactly one whose init carries `pq`; the seal picks it from the row under the lock, the open from the header, and the
   bad headers (v4 without `pq`, v2/v3 with it, `kct` ≠ 1,568, `kpkid` < 1, `pq` beside a carried nonce) are `BAD_HEADER`.
   One KEM secret per open, decapsulated in `contextFor` and zeroed after; a missing one nulls the prekey private, so an
-  unknown `kpkid` is the missing-prekey path. The lock binds only the keep set (revision 10: `RatchetSessions.pqKept`, read
-  outside the lock; a pinned stranger is not locked, and its classical init that would replace a post-quantum root is
-  `RATCHET_CLASSICAL_REFUSED`, uncounted). It refuses a classical init from a locked peer past the anchor, held
-  root and staleness checks (never a remnant read), and a v1 DM to us; a refusal counts `pqDowngradeRefused` and, signed,
-  live and in era, sends the v4 reset at once within the 6 h floor (`lastUnreadableResetAt`, which the re-root never
-  writes), or raises one want when not ready (`PqOneOffWants`: it lives with its debt, revision 42 — raised again by each
-  not-ready retry, ended when the owed entry settles, expires or is evicted, `InboundPipeline.endOwed` →
-  `onDowngradeWantEnded`, or when `downgradeWants` finds nothing owed (`owesDowngradeReset`, expiry read), at the pin,
-  or at readiness). The kind rule (post-quantum beats classical) runs before the ids; a race resolved over our own pending re-root or
-  reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`, revision 11; see below for revision 37's split); a responder re-roots only once its clock
-  passes the classical root's `establishedAt` plus the skew (`pqReRootPlan`), and a re-root takes the floor rule first:
-  over §9's pending classical reset (`replacesOwnClassicalReset`: `lastResetSentAt > 0` and `≥ establishedAt`, whatever
-  the slot holds, a restore's marked first contact included, never only `pendingResetInit`'s replaced-root case) it is
-  declined FLOORED inside the 60 s floor before `resetPlan`'s superseded-prekey rule, and past it re-roots carrying
-  `CTL_SESSION_RESET` (revision 42); the next-seal re-root rides only a DM the user
-  sends or `flushPendingFor`'s waiting DM, never `MeshManager.reseal`'s re-seals (`resealAndFlood`'s `reRoot`, revision
-  10); `resetPlan` judges our own pending init toward a ready peer in revision 37's order, ahead of the after-wipe rule — a
-  superseded `pkid` or `kpkid` re-roots at once (`prekeySuperseded`), our own pending classical reset inside the reset
-  floor declines any cause, then a classical init re-roots, never marked — `remarkPlan` (`REMARK_OWN` / `RESEND_OWN`)
-  follows the same order except rule 1, where a superseded prekey waits for `restoreReRoot`'s own floor and cap (dgj2,
-  revision 40); a race lost over our own pending re-root, or over §9's pending classical reset (a restore's marked first
-  contact included), re-seals the window whatever the previous-root slot holds (`RatchetEngine.loseReSeals`,
-  `ownPendingClassicalReset`, revisions 37 and 40), a race won only while its drained root leaves the slot and no peer
-  init is anchored (`keepReSeals`); and only a proven, kept asker gets others'
-  `pqkeys` (`KeyExchange.answerPq`, revision 12). The stage 3 lab's findings: a reset of any cause toward a `CAP_PQ`
-  or pinned peer (`sealResetDm`'s `pqCapable`, or the raw pin `pqPeer(…).locked`, never the keep-set-bound lock) numbers
-  past `highestLocalEpoch` and keeps receive state as the re-root
-  does — a locked peer that refused it seals on the replaced root against our old epochs — while a classical peer keeps
-  ADR 027's restart at 1 and purge; `RatchetRepository.sweepLocalEpochs` retires nothing by the acked-past rule while a
-  `prevRoot` drains; abandoning our own classical init re-holds and flushes the ✓✓ that rode it
-  by its root tag (`InboundPipeline.reAckAbandonedEra`, `DmReAckLedger.sealedUnder`, `OpenedUnder.abandonedOwnRootTag`,
-  `ResetSeal.Sealed.abandonedRootTag`; dropped toward a quiet, unaccepted peer, #377; a tick whose root moved between its seal and its record is held again, `reHoldIfRootMoved`); and each refused frame id counts once
-  (`PqRefusedFrames`, per sender), however many copies the re-open lets through; an unsigned v1 copy counts only
-  `UNSIGNED_REFUSED`. Counted is not settled: a refusal whose reset was deferred (not ready, inside the 6 h floor, a
-  reset qerd declined) stays owed per sender (`InboundPipeline.retryOwedDowngrades`) and runs its gates again, uncounted,
-  from its retry-not-before — on a copy, on `MeshManager.afterPqPin` (forced, whichever id is smaller) or on the 60 s
-  re-root tick — taking the group-only budget only on a run about to seal (refunded in a `finally` when nothing sealed).
-  Every retry reads the lock again and settles a frame from a peer no longer locked (blocked, out of every group, its
-  request ended; `onBlocked` also clears it, #329's shape); a decline backs off from 60 s doubling to the 6 h floor; an
-  owed reset expires a day after the refusal of the newest frame it carries, newest by signed time (a retry or an older
-  frame replayed keeps the anchor; declines carry over); a reset that seals settles every frame of the sender's
-  (`PqRefusedFrames.settleAll`); `PqOwedResets` evicts group-only senders before contacts; and `afterPqPin` retries
-  before a restore's reset, which then declines. A restore's reset held for readiness goes at the pin to a kept peer or a
-  group co-member (blocked or not, ADR 010); any other keeps its hold until an accept or an unblock releases it
-  (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`); at a DM accept or verify (`onAcceptanceMoved`'s newly
-added) and an unblock (`BlockListWatch.onUnblocked`) the owed retry toward that peer runs forced whether or not a hold
-exists, then the release without a second forced run (`MeshManager.afterKeptByUser`, revision 42: a roster-only debt
-deferred on the shared budget goes once the user accepts its sender); a hold ends when our reset's ask is sealed again
-under an adopted root (`InboundPipeline.askResetAgain` → `onResetAskedAgain` → `MeshManager.endRestoreHold`, revision
-42), and one whose ask fails to seal is kept; a release declined for a reason that will clear (our own
-  reset inside its floor, no usable prekey, a failed send: `InboundPipeline.sendSessionResetTyped`'s `ResetSend.Kind`, from
-  `RatchetSessions.DeclineKind`) keeps the hold, retried on the next trigger and by `pqReRootTick` after the owed retries
-  from a retry-not-before backing off 60 s doubling to 6 h (`MeshManager.sendTakenRestoreReset`, `restoreResetRetries`);
-  the pass retries only a hold that declined, never a fourth trigger; a decline because a reset already went ends it
-  (revision 38), which also retries the owed reset first, forced, as the
-  pin does: an accept pass landing after the pin would otherwise send the restore's marker ahead of the pin's retry and
-  floor the owed v4 reset 6 h. F4 (revisions 22, 25–33): a locked peer's unflagged
-  classical follow-up is read read-only at all three refusal sites (`RatchetEngine.lockedRemnantCandidates`,
-  `isLockedFollowUp`; the race remnant stays for any peer), its own chain under its own tag, never adopted or counted,
-  reported as `OpenDelta.remnantInit` (`OpenedUnder.remnantInitClassical`); a locked side with a confirmed post-quantum
-  session that reads a signed classical remnant newer than it (`init.at` against `establishedAt` on its own clock, Q4:
-  `InboundPipeline.remnantPostdates`) makes its own v4 `UNREADABLE` reset owed through the uncounted owed-downgrade path
-  (`InboundPipeline.oweResetOnRemnant`, `PqRemnantResets`: once per ephemeral, once per peer per 6 h, in memory). Revision
-  28 replaced revision 22's `CTL_SESSION_RESET` ask under the v4 root, which a wiped peer can't open and a heuristic
-  reset only answers with more classical re-seals. `InboundPipeline.meetsOwnInit` settles a refusal only while our own
-  post-quantum init is unconfirmed (revision 30); a confirmed root we initiated goes through `isLiveEvidence`, so a wiped
-  peer's flagged classical reset with no follow-up still gets our v4 reset. The remnant's run swaps `isLiveEvidence` for
-  Q4 on the remnant's raw init stamp (revision 31: revision 30's clamp before the comparison darkened a responder whose
-  peer runs ahead), stored in the owed entry clamped to `max(now, establishedAt) + MAX_FUTURE_SKEW_MS` (`PqOwedResets.Entry.stamp`) and
-  re-checked with the lock on every retry (revision 29); every gated remnant's refresh raises that stamp to the larger of
-  the stored one and its own, each clamped at its own read, never lowering it (`PqOwedResets.refresh`, revision 37), so a
-  root established between two remnants' stamps keeps the debt. The entry settles by that clock rule alone, with no root tag (revision 33,
-  withdrawing revision 32's: a root moved to the peer's own older v4 reset, delivered late after its wipe, settled the
-  debt and stranded our direction); the accepted cost is at most one redundant v4 reset, after another reset of ours
-  while the peer's clock runs ahead or when the peer's own v4 reset lands within the skew of the stored stamp (ADR 026's
-  cost). The entry expires 24 h after the newest remnant that passed the
-  gate, floored or raised (`PqOwedResets.refresh`, revision 31); a re-raise keeps its declines, its first run is not
-  deferred to the previous retry-not-before, and the back-off resumes after it (revision 32). It never reopens the id; past the
-  group-only budget it stays owed, deferred as a decline, rather than feeding the 3-frame heuristic (revision 29); it
-  takes the sender's owed entry over whatever its signed time (`PqOwedResets.owe`'s `takeOver`, revision 30: its copies
-  read DUPLICATE, so the entry is its only retry); and it never moves `pqDowngradeRefused` or the declined counter.
-  `PqRefusedFrames.defer` leaves a frame `settleAll` settled mid-run settled, and nothing is owed for it. F2's abandoned root tag
-  is set only for an abandoned classical init of ours. Vector: `ratchet-v1.json` `dmV4.resetTowardPqPeerKeepsEras`. Regression:
-  `RatchetEnginePqTest`, `RatchetSessionsPqTest`, `PqReRootPacerTest`, `PqRefusedFramesTest`, `RatchetRepositoryTest`,
-  `DmReAckLedgerTest`, `InboundPipelineTest`'s post-quantum section, `PqSessionLabTest`, `PqReRootLabTest`.
+  unknown `kpkid` is the missing-prekey path. **The lock is the session set's alone** (the session-set contract §1 and
+  §9, revision 57): every peer whose ML-DSA key is pinned enters the set at its first signed frame carrying an init or its
+  first signed v1 DM past the pin (`RatchetSessions.setPathFor`'s entry by durable evidence, below), so FSR §7's engine
+  holds no lock, no kind rule (races go by the smaller id alone, the remnant guard too) and no F4 read, and the pipeline
+  no owed downgrade reset, no one-off `pqkeys` want and no remnant debt: the core's lock refuses and declares (§3, §6),
+  minted once this phone is ready and the peer consents. The lock's v1 half (`refusesV1Dm`) still drops a kept, pinned
+  peer's v1 DM to us whatever its `sentAt`, counts it (`RATCHET_DOWNGRADE_REFUSED`, `pqDowngradeRefused` once per frame
+  id, `PqRefusedFrames`, settled at once) and reopens its id; only one dated at or after the pin less
+  `MAX_FUTURE_SKEW_MS` reaches the core (`RatchetSessions.enterOnV1Dm`). An unsigned copy counts only `UNSIGNED_REFUSED`.
+  `DropReason.RATCHET_CLASSICAL_REFUSED` stays in `metricsJson`, always 0. **Kept for classical pairs** (§9's list,
+  revision 57): F1 — a reset of any cause toward a `CAP_PQ` peer (`sealResetDm`'s `pqCapable`; the pin term went with
+  revision 57) numbers past `highestLocalEpoch` and keeps receive state (its classical case is a release phone's reset
+  toward a debug phone whose profile shows `CAP_PQ`, revisions 57 and 61), while a classical peer keeps ADR 027's
+  restart at 1 and purge; `RatchetRepository.sweepLocalEpochs` retires nothing by the acked-past rule while a `prevRoot`
+  drains (F3); a race resolved over our own pending reset re-seals the last 24 h, won or lost (`crossesOwnReRoot`,
+  revision 11; `RatchetEngine.loseReSeals`, `ownPendingClassicalReset`, revisions 37 and 40; `keepReSeals`), and the race
+  remnant read stays (`remnantCandidates`); §9's pending classical reset is `replacesOwnClassicalReset` (`lastResetSentAt
+  > 0` and `≥ establishedAt`, a restore's marked first contact included); `resetPlan` and `remarkPlan` keep revision 37's
+  order; abandoning our own classical init re-holds and flushes the ✓✓ that rode it by its root tag
+  (`InboundPipeline.reAckAbandonedEra`, `DmReAckLedger.sealedUnder`, `OpenedUnder.abandonedOwnRootTag`; dropped toward a
+  quiet, unaccepted peer, #377; a tick whose root moved between its seal and its record is held again,
+  `reHoldIfRootMoved`); and only a proven, kept asker gets others' `pqkeys` (`KeyExchange.answerPq`, revision 12). A
+  restore's reset held for readiness goes at the pin to a kept peer or a group co-member (ADR 010); any other keeps its
+  hold until the user keeps the peer (`MeshManager.takeRestoreResetOwed` / `releaseRestoreReset`, `afterKeptByUser`, from
+  `onAcceptanceMoved` and `BlockListWatch.onUnblocked`); the re-ask that once ended a hold (pqxdh revision 42) is deleted
+  with the engine's own-reset flag that fed it (the session-set contract's revision 187: every v4 init enters the set, so none
+  abandons our own reset in §7), and the hold's wait now ends only when the peer's `pqkeys` arrive and the declaration is
+  minted in the set (`SetRestoreAnchorLabTest.aRestoredPhonesFirstFrameFromALockedPeerIsAClassicalInit`); a release declined for a reason that will clear (our own reset inside its floor, no usable
+  prekey, a lock's declaration the group-only budget holds back, a failed send: `InboundPipeline.sendSessionResetTyped`'s
+  `ResetSend.Kind`, from `RatchetSessions.DeclineKind`)
+  keeps the hold, retried on the next trigger and by `pqRetryTick` from a retry-not-before backing off 60 s doubling to
+  6 h (`MeshManager.sendTakenRestoreReset`, `restoreResetRetries`, `MeshManager.RestoreRetry.declineRetryAt`); the pass
+  retries only a hold that declined, never a fourth trigger; a decline because a reset already went ends it (revision
+  38). These are the set's own inputs (the session-set contract's revisions 186 and 187): §1's wait, §10's state-loss
+  mark and the start-time rebuild. `RatchetEngine.resolveRace` reads the peer's kind for the row's bookkeeping alone; a
+  race by id relies on no §7 row outside the set holding our own v4 root, since our v4 seal always enters the set
+  (`RatchetSessionsSetTest.ourV4SealAlwaysEntersTheSet`). `pqDowngradeResetDeclined` and `pqGroupOnlyResetRefunded` stay
+  in `metricsJson`, always 0 (revision 186's counter rule). Vector: `ratchet-v1.json` `dmV4.resetTowardPqPeerKeepsEras`.
+  Regression: `RatchetEnginePqTest`, `RatchetSessionsPqTest`, `PqRefusedFramesTest`, `RatchetRepositoryTest`,
+  `DmReAckLedgerTest`, `RestoreRetryTest`, `InboundPipelineTest`'s post-quantum section, `PqSessionLabTest`, `PqReRootLabTest`.
+- **When touching `MeshManager.pqRetryTick`, `DropReason.RATCHET_STALE_RE_ROOT` or `MessageContent.CTL_PQ_ROOT`:** READ the
+  session-set contract §9 (revision 186) and ADR 2026-12.p57z's 2026-12-27 amendment. The `CTL_PQ_ROOT` re-root and
+  relay-reroot's rules 1 (the stale ctl-14 refusal) and 2 (the at-once gate) are deleted: every ctl-14 frame rode a v4
+  init, which enters the set (§1), so no FSR §7 engine meets one. ctl 14 keeps its number and is a no-op on receipt
+  (`InboundPipeline`'s ctl arm); `RATCHET_STALE_RE_ROOT` stays in `DropReason`, always 0, so `metricsJson`'s keys don't
+  move. The 60 s pass (`pqRetryTick`) runs the held restore resets that declined; it once also ran the owed
+  downgrade retries (deleted with the owed downgrade reset, the session-set contract's revision 57) and the at-once re-roots. Regression: `InboundPipelineTest`'s
+  `aRetiredCtl14IsANoOpOnReceipt` and `theResetTriggeringDropsAreTheUndecryptableOnes`, `MeshManagerTest`'s restore-hold
+  pass cases.
+- **When touching `RatchetSessions.OpenedUnder.anchoredInitEph`, `InboundPipeline.onInitAnchored` / `replayOnAnchor`,
+  `AnchorReplay`, `MeshManager.replayAnchoredInit`, `ForwardStore.liveDmChatFrames` / `ForwardDao.liveDmChatRows`,
+  `RatchetSessions.opensPastReplacementFloor` / `replacementFloorEndsAt`, `InboundPipeline.unflaggedInitFloored` /
+  `dueFloorWaits`, or `ScopeSync.repullOpenable`:** READ the relay-reroot contract's rule 4 (revisions 11, 13, 14, 15
+  and 18) and FSR §7 ("Adopting a peer's init replays what it carried"). Every commit that newly anchors a peer init
+  (an establish, a replacement, a race lost or won, a re-root, a reset, a floored reset re-opened; never a reclaim) — from
+  the decrypt path, `ratchetOnly`, the walkie chunk and the beacon — replays our custody's rowless DMs from that peer to us
+  carrying the init, oldest first, through `onDeliver`, once per adoption, after the init's answer; one frame's failure is
+  logged and the walk goes on, and the spool's re-pull runs whatever it did: selected by sender and recipient on custody's `recipientId` index (`senderId` is not
+  indexed; no schema change), the bytes of those rows alone. A replayed frame applies its whole content; it anchors and
+  abandons nothing, so the delta-driven era work (`afterKindRule`, `onPeerFrameOpened`, the hook itself) does nothing for
+  it, but a re-anchor of a root we had left (j67x) can apply a frame that already opened once more: one extra 24 h re-seal
+  pass and seed flush at most, accepted (revision 19). A spool copy custody never held, whose own failure this pull was
+  refused only by our incidental floor (a signed failure that is not curable clears the mark), is noted openable and
+  accounted in memory; the adoption, the 60 s tick once that floor ends, or a root that moved while it was delivered hands
+  it back once ever (`ScopeSync`'s `rePulled`), so the next connected round pulls it again, and a copy that fails again stays
+  accounted. The at-once gate ignores an `establishedAt` past `now` plus the skew (a fast peer's clock, revision 19). Regression: `InboundPipelineTest`'s rule 4 cases, `ScopeSyncTest`'s re-pull case,
+  `ForwardRepositoryTest`, `ReplayOnAdoptionLabTest`.
 
 ## Adding an entry
 

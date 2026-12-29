@@ -760,6 +760,12 @@
     <string name="chat_status_post_not_sent">Sin enviar</string>
     <string name="chat_status_post_unconfirmed">Puede que no haya salido</string>
     <string name="chat_time_just_now">Ahora mismo</string>
+    <string name="chat_time_arrived_late">%1$s · llegó %2$s</string>
+    <string name="chat_time_arrived_late_weekday">%1$s · llegó %2$s %3$s</string>
+    <string name="chat_time_arrived_late_date">%1$s · llegó %2$s, %3$s</string>
+    <string name="chat_time_arrived_late_a11y">Enviado: %1$s. Llegó: %2$s</string>
+    <string name="chat_time_arrived_late_weekday_a11y">Enviado: %1$s. Llegó: %2$s, %3$s</string>
+    <string name="chat_time_arrived_late_date_a11y">Enviado: %1$s. Llegó: %2$s, %3$s</string>
     <string name="chat_day_today">Hoy</string>
     <string name="chat_day_yesterday">Ayer</string>
     <string name="chat_action_copy">Copiar texto</string>
@@ -826,6 +832,7 @@
     </plurals>
     <string name="chat_user_blocked">Usuario bloqueado</string>
     <string name="chat_user_unblocked">Usuario desbloqueado</string>
+    <string name="unblock_failed">No se pudo desbloquear. Inténtalo de nuevo.</string>
     <string name="chat_mention_everyone_hint">Menciona a todos los demás miembros de este grupo y les envía una notificación</string>
     <string name="emoji_search_hint">Buscar emoji</string>
     <string name="emoji_search_clear">Borrar búsqueda</string>

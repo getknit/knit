@@ -239,7 +239,8 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
 - **When touching `ForwardRepository`'s quotas or TTLs (`DEFAULT_MAX_ROWS` / `_PER_SENDER` / `_PER_GROUP` /
   `_BROADCAST`, `DEFAULT_MAX_SIGNED_BYTES`, `DEFAULT_TTL_MS`, `DEFAULT_BROADCAST_TTL_MS`), its eviction order (`insertAndTrim`,
   `ForwardDao.largestBucketRows` with `CapEviction`, `evictOldestBy*`), its group gate (`ForwardRepository.carriesGroup`), `StoreDigest`,
-  `ForwardStore`'s live reads, `ForwardDao.deleteLongerThan`, or anything else the custody digest folds over:** READ ADR
+  `ForwardStore`'s live reads (`has`, `ForwardDao.isLive` / `deleteIfExpired`), `ForwardDao.deleteLongerThan`, or anything
+  else the custody digest folds over:** READ ADR
   006, ADR 2026-10.7mqm, ADR 2026-10.mqzv, ADR 2026-11.bmks and
   the "Bounds" and "A bounded custody quota must be *convergent*" sections of `.agents/context/store-and-forward.md`.
   Below the row cap every bound is the same on every node: a full sender, group or room bucket keeps its newest-N by the
@@ -252,19 +253,24 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   so nothing pulls its blob; a frame whose `signed` is longer than 60 KiB is refused first of all, and the sweep deletes
   such rows held from before the upgrade, the sweep's one live-set delete (mqzv: never a length filter on the live
   reads); expiry keys off `sentAt`, never `receivedAt` (cf0b6e00); the digest folds live ids only
-  (daffbc82) and every decision site reads it through `current()` (3548c123), whose invariant is `current() == liveFingerprint`. A
+  (daffbc82) and every decision site reads it through `current()` (3548c123), whose invariant is `current() == liveFingerprint`;
+  custody holds only live rows (the session-set contract's §6, revision 95, #400): `has` reads false for an expired row the
+  sweep has not reached, and storing its id deletes it in the same write, then tells the digest and the carry ledger the
+  old copy left (`StoreDigest.add` is a no-op for an id it still lists). A
   per-node input in the carry gate, a quota trim or the fold — local receive time, origin, the block list, a contact, a
   sighting, a setting — is a digest no peer can match below the cap, and the cue plane re-attempts a reconcile on every cue for as long as it holds. The TTL
   and quota constants are convergence-critical: moving one is a mesh-wide change the iOS port must mirror, checked by
-  `vectors/custody-v1.json` (`CustodyVectorTest`). Regression: `ForwardRepositoryTest`'s flood and exchange cases,
+  `vectors/custody-v1.json` (`CustodyVectorTest`). Regression: `ForwardRepositoryTest`'s flood and exchange cases and its
+  expired-unswept cases, `ForwardSyncTest.aLaterCopyUnderTheIdOfAnExpiredUnsweptRowIsStored`,
   `CustodyGroupGateTest`, `CustodyQuotaLabTest`, `MaliciousForkLabTest`'s custody cases, `CustodyHeadroomLabTest`.
 - **When touching `InboundPipeline.canCarry`, `KeyExchange.want`, or anything else that decides whether a frame enters
   custody:** READ ADR 2026-09.bts9 (amending ADR 010). The carry gate is a pinned sender and a frame signature that
   verifies — authenticated, never decrypted — and nothing per-node: the block list is a delivery-path input, so a
   blocker carries, re-serves and accounts a blocked sender's frames and drops them only on delivery (e7528cb7). A
   blocked person's photo is never their face (ADR 2026-11.nsbf: no pull, no adoption, no acceptance of their push), but
-  custody still carries and may fetch it as a carried attachment. A
-  message sent during a block stays unseen after the unblock, by design. The group gate (ADR 2026-10.7mqm) is custody's,
+  custody still carries and may fetch it as a carried attachment.
+  What a block hides stays hidden (ADR 2026-09.bts9 and its 2026-12-18 amendment).
+  The group gate (ADR 2026-10.7mqm) is custody's,
   in `ForwardRepository.store`, not this gate's: `canCarry` is also `ScopeSync.acceptClaimed`'s delivery gate, and our
   own frames skip it.
 - **When touching `ForwardSync.onAck` / `onSeen`'s `acked` tombstones, a cleartext receipt's purge, or the order a DM
@@ -273,6 +279,10 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   the frame-global TTL). A cleartext one purges the carried DM mesh-wide only when it comes from the DM's
   `recipientId`, and one that lands *before* its DM is remembered as `(ackId, acker)` for the tombstone's 24 h so
   `onSeen` refuses the DM when it arrives (2efea24a, #100) — custody must never depend on arrival order.
+- **When touching `ForwardSync.onSeen`'s keep-first rule as it meets a re-seal, or `MeshManager.reseal` /
+  `resealAndFlood`'s hand-off to `ScopeSync.onReseal`:** READ ADR 2026-10.dmgw and `.agents/context/spool.md`'s re-seal
+  entry (spec C-4.4-19, C-9.6-5). Custody's first-bytes rule does not move: a re-seal reaches a relay-only peer as a held
+  re-seal on the spool plane, never as a custody row or a mesh digest input.
 - **When touching custody of our own frames — `MeshManager.verifierBundle`, the self branch of `verifyInbound`, where
   an own frame is custodied relative to its flood, or `ForwardStore.carriedAttachments`' self rows:** READ the
   "Custody carries our own frames too" section of `.agents/context/store-and-forward.md`. A self frame is verified

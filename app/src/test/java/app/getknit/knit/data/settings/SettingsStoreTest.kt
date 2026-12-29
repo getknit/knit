@@ -39,9 +39,12 @@ class SettingsStoreTest {
     private val counter = AtomicInteger()
 
     // A fresh store (own file) per call, so tests never share DataStore state.
-    private fun TestScope.newStore(): SettingsStore {
+    private fun TestScope.newStore(
+        beforeUnblock: suspend (String) -> Unit = {},
+        clock: () -> Long = System::currentTimeMillis,
+    ): SettingsStore {
         val file = File(tmp.root, "settings-${counter.incrementAndGet()}.preferences_pb")
-        return SettingsStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { file })
+        return SettingsStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { file }, beforeUnblock, clock)
     }
 
     @Test
@@ -171,6 +174,62 @@ class SettingsStoreTest {
             store.unblock("node-a", deviceTag = "tag-a")
             assertEquals(setOf("node-b"), store.blockedNodeIds.first())
             assertTrue(store.blockedDeviceTags.first().isEmpty())
+        }
+
+    /** What a block hides stays hidden (revision 180): `beforeUnblock` runs first, while `blockedNodeIds` still holds the id. */
+    @Test
+    fun `beforeUnblock runs first, while blockedNodeIds still holds the id`() =
+        runTest {
+            var store: SettingsStore? = null
+            val seen = mutableListOf<Set<String>>()
+            store = newStore(beforeUnblock = { seen += checkNotNull(store).blockedNodeIds.first() })
+            store.block("node-a", deviceTag = "tag-a")
+
+            assertTrue(store.unblock("node-a", deviceTag = "tag-a"))
+            assertEquals(listOf(setOf("node-a")), seen)
+            assertTrue(store.blockedNodeIds.first().isEmpty())
+        }
+
+    /**
+     * `blockedSince` (revision 180), on the store's clock: set when the id enters `blockedNodeIds`, kept while it
+     * stays, gone when it leaves. An id with no kept time reads none.
+     */
+    @Test
+    fun `blockedSince keeps its first time while the id stays listed`() =
+        runTest {
+            var now = 100L
+            val store = newStore(clock = { now })
+            store.block("node-a", deviceTag = null)
+            now = 200L
+            store.block("node-a", deviceTag = null)
+            assertEquals(100L, store.blockedSince("node-a"))
+            assertNull("not listed", store.blockedSince("node-b"))
+
+            assertTrue(store.unblock("node-a"))
+            assertNull(store.blockedSince("node-a"))
+            store.block("node-a", deviceTag = null)
+            assertEquals("listed again, a new time", 200L, store.blockedSince("node-a"))
+        }
+
+    /** [BlockStarts]' stored form: an id with no entry reads none. */
+    @Test
+    fun `BlockStarts' stored form reads, writes and drops one id`() =
+        runTest {
+            assertNull(BlockStarts.of(emptySet(), "node-a"))
+            assertEquals(5L, BlockStarts.of(BlockStarts.put(setOf("node-b=1"), "node-a", 5L), "node-a"))
+            assertEquals(setOf("node-b=1"), BlockStarts.remove(setOf("node-b=1", "node-a=5"), "node-a"))
+        }
+
+    /** `unblock` answers false when `beforeUnblock` throws (revision 180): `blockedNodeIds` and `blockedDeviceTags` stay. */
+    @Test
+    fun `a failed beforeUnblock leaves both lists as they were`() =
+        runTest {
+            val store = newStore(beforeUnblock = { error("the record's write failed") })
+            store.block("node-a", deviceTag = "tag-a")
+
+            assertFalse(store.unblock("node-a", deviceTag = "tag-a"))
+            assertEquals(setOf("node-a"), store.blockedNodeIds.first())
+            assertEquals(setOf("tag-a"), store.blockedDeviceTags.first())
         }
 
     @Test

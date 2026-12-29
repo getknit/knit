@@ -217,7 +217,11 @@ lapsed ids out lazily at each read — no expiry timer for Doze to defer), the q
 live-filtered (buckets mix TTL classes, so an expired short-TTL row can be newer by `sentAt` than a live
 long-TTL row — counting it would evict a live row on the unswept node only), and a frame past its
 frame-global expiry is **refused at store time** (dead-on-arrival guard, which is also what stops a
-skewed-clock peer's re-serve resurrecting a swept frame); the sweep is pure storage GC and digest-neutral.
+skewed-clock peer's re-serve resurrecting a swept frame); the sweep is pure storage GC and digest-neutral. Whether an id
+is held reads live rows too (`ForwardStore.has`, #400): an expired-unswept row is absent, and `insertAndTrim` deletes it
+before inserting a later copy under its id (the insert ignores a conflict, so it would otherwise keep that copy out until
+the sweep while the digest folded the new expiry). A session-set re-send takes a fresh `sentAt` under the same id and
+often lands just as an earlier copy lapses, which made this routine; the session-set contract's §6, revision 95.
 
 Rule of thumb: **below the row cap, anything the content digest is folded over must be bounded by a rule that's
 identical on every node** (same key, same direction, same origins, same liveness); the global cap's choice of row is

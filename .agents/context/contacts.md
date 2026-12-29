@@ -171,7 +171,11 @@ lines.
   moves as for anyone. The block is decided before the row is written, outside its transaction. An unblock applies the
   held `peer_profiles` frame with no notice and brings the face back from its advertised hash, owed in DataStore
   (`owedFaces`) and re-wanted on every database re-arm until it shows; the watch diffs against the list it last acted
-  on (`actedOn`), recording a block before its hook and an unblock after it (#270), and the storage sweep is the
+  on (`actedOn`), recording a block before its hook and an unblock after it (#270), holds `BlockListWatch.actingOnBlock`
+  while a hook runs (read by `InboundPipeline.unblockOwed`), and `InboundPipeline.onBlocked` re-reads `blockedNodeIds`;
+  the storage sweep is the
   backstop for a block made on any path or recorded and not yet acted on. Our own profile and photo still
-  go to a blocked neighbour. A paired change with knit-ios. Regression: `InboundPipelineTest`'s block cases, `BlockListWatchTest`, `MeshManagerTest`'s block-list
+  go to the person.
+  What a block hides stays hidden (`crypto.md`'s `blocked_frames` entry, revision 180).
+  A paired change with knit-ios. Regression: `InboundPipelineTest`'s `onBlocked` cases, `BlockListWatchTest`, `MeshManagerTest`'s `blockListWatch`
   cases, `BlockAndRequestLabTest`.

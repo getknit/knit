@@ -342,6 +342,16 @@ lines.
   gets a light outline (`stickerOutline`, the ADR's 2026-11-23 amendment): two layers, never one tint toggled. Tests: `StickerShapeTest`,
   `StickerRepositoryTest`, `AttachmentStoreIngestTest`'s sticker cases, `InboundPipelineTest`'s, `ChatViewModelTest`'s
   tray cases, `ChatScreenContentTest`'s sticker cases, `StickerTrayTest` (nothing drawn until all three lists land).
+- **When touching a bubble's late-arrival time line — `ui/chat/LateArrivalStamp.kt` (`LateArrivalStamp.arrival` / `form`
+  / `of`, `LateArrivalForm`, `StampWords`, `DeviceStampWords`), `ChatRow.arrivedAt`, `BubbleMeta`'s
+  `rememberLateArrivalStamp`, or the `chat_time_arrived_late*` strings:** READ the session-set contract §6 (revisions 68,
+  80 and 81) and the re-send entry in `.agents/context/crypto.md`. Under someone else's DM filed at its written time from
+  a later copy (`MessageContent.ot`, which leaves `MessageEntity.frameSentAt` apart from `sentAt`), the time line says
+  when it arrived by our clock (`MessageEntity.arrivedAt`) beside when it was sent, once that is a minute or more later:
+  the time alone the same day, the weekday within the past six days, else the day and month; TalkBack reads both times
+  in words. Never on our own rows. Each bubble draws its own time line, so knit-ios's rule that a run shares one stamp
+  only when the arrivals share a minute has nothing to split here. knit-ios's `LateArrivalStamp` is the same rule.
+  Tests: `LateArrivalStampTest`, `LateArrivalWordsTest`, `ChatViewModelTest`'s written-time arrival case.
 - **When touching how media sits in a bubble — `ui/chat/BubbleMedia.kt` (`MEDIA_WIDTH`, `mediaSlot`, `pictureSlot`, `BubbleArm` /
   `bubbleArmOf`, `bubbleMediaLayout`, `Modifier.bleedHorizontal`, `onMediaReadTint`, `BubbleMetaStyle`),
   `ui/chat/BubbleMeta.kt`, `MessageBubble`'s padding and attachment `when`, `AttachmentImage`'s slot, `VideoBubble`'s

@@ -45,6 +45,7 @@ import app.getknit.knit.data.changes.DataChangeSink
 import app.getknit.knit.data.commons.CommonsRepository
 import app.getknit.knit.data.crypto.AndroidDeviceKeystore
 import app.getknit.knit.data.crypto.DatabaseKey
+import app.getknit.knit.data.crypto.DatabaseLossMark
 import app.getknit.knit.data.crypto.IdentityKeyStore
 import app.getknit.knit.data.crypto.KeystoreCipher
 import app.getknit.knit.data.crypto.KeystoreSecret
@@ -86,11 +87,14 @@ import app.getknit.knit.linkpreview.PreviewFetcher
 import app.getknit.knit.linkpreview.PreviewImage
 import app.getknit.knit.location.AndroidLocationSource
 import app.getknit.knit.location.LocationSource
+import app.getknit.knit.mesh.BlockedFrames
 import app.getknit.knit.mesh.CarryLedger
 import app.getknit.knit.mesh.ForwardStore
 import app.getknit.knit.mesh.crypto.MessageCrypto
 import app.getknit.knit.mesh.crypto.pq.PostQuantumSwitch
+import app.getknit.knit.mesh.crypto.ratchet.AnsweredInitWriter
 import app.getknit.knit.mesh.crypto.ratchet.GroupRatchetStore
+import app.getknit.knit.mesh.crypto.ratchet.RatchetSessions
 import app.getknit.knit.mesh.crypto.ratchet.RatchetStore
 import app.getknit.knit.mesh.lora.LoraStatusRepository
 import app.getknit.knit.mesh.spool.CommonsStore
@@ -133,7 +137,8 @@ val appModule =
                 androidContext().preferencesDataStoreFile(SettingsKeys.DATASTORE_NAME)
             }
         }
-        single { SettingsStore(get()) }
+        // What a block hides stays hidden (`BlockedFrames.recordBeforeUnblock`, revision 180).
+        single { SettingsStore(get(), beforeUnblock = { nodeId -> get<BlockedFrames>().recordBeforeUnblock(nodeId) }) }
         // The starting point the person picked (Everyday, Privacy-first, Battery saver), which supplies the defaults.
         single { PresetStore(get()) }
         // §3.14: the person's own call servers, beside the settings; read by the Settings row in every build.
@@ -346,10 +351,13 @@ val appModule =
         single { ReviewPromptStore(get()) }
         single { ReviewPrompter(androidContext(), get(), get(), get(), get()) }
 
+        // A lost database key's mark (the session-set contract §3, revision 176): the wipe writes it, the mesh's start reads it.
+        single { DatabaseLossMark.of(androidContext()) }
         single {
             DatabaseKey(
                 androidContext(),
                 KeystoreSecret(androidContext(), DatabaseKey.KEY_ALIAS, DatabaseKey.KEY_FILE, cipher = get()),
+                loss = get(),
             )
         }
         // Throws KeystoreUnavailableException, with every file left as it was, when the Keystore refuses the unwrap:
@@ -359,7 +367,18 @@ val appModule =
         // KeystoreSecret over the same alias and file IdentityKeyStore uses; the stager verifies a staged
         // database by opening it with the SQLCipher driver alone. Neither touches the live database's
         // write lock; the apply itself runs pre-Koin in KnitApplication (data/backup/RestoreApplier).
-        single { BackupWriter(androidContext(), get(), BackupWriter.identitySecret(androidContext(), get()), get(), get(), get()) }
+        single {
+            BackupWriter(
+                androidContext(),
+                get(),
+                BackupWriter.identitySecret(androidContext(), get()),
+                get(),
+                get(),
+                get(),
+                // The session set's answered-init record goes into the snapshot with every answer still pending (§3).
+                beforeSnapshot = { get<AnsweredInitWriter>().flush() },
+            )
+        }
         single { RestoreStager(androidContext(), BackupWriter::openSqlCipher) }
         single { get<KnitDatabase>().messageDao() }
         single { get<KnitDatabase>().peerDao() }
@@ -384,7 +403,16 @@ val appModule =
         // Where the repositories below report what they wrote (data/changes): the debug build's USB control change log,
         // nothing in release (di/DataChangeWiring in each variant).
         single<DataChangeSink> { dataChangeSink(androidContext()) }
-        single { MessageRepository(get(), changes = get()) }
+        single {
+            val db = get<KnitDatabase>()
+            MessageRepository(
+                get(),
+                changes = get(),
+                writeTransaction = { block -> db.withWriteTransaction { block() } },
+                // The deleted record is a session-set peer's (contract §4, revisions 82 and 85): the ratchet facade says who.
+                recordsDeletesOf = { peerId -> get<RatchetSessions>().sealsInSet(peerId) },
+            )
+        }
         single { ThreadMediaRepository(get()) }
         // Judges an inbound reply's quote against the original it names (ADR 2026-10.gpa3), labelling a rebuilt
         // quote in the reader's own strings; one backlog batch is one write transaction.
@@ -469,6 +497,16 @@ val appModule =
         // which is a UI read and deliberately not on the seam (the seam's fakes model custody, not counts).
         single { ForwardRepository(get(), get(), get(), metrics = get(), carry = get<CarryLedger>()) }
         single<ForwardStore> { get<ForwardRepository>() }
+        single {
+            BlockedFrames(
+                messages = get(),
+                groups = get(),
+                peers = get(),
+                settings = get<SettingsStore>(),
+                selfId = { get<Identity>().nodeId() },
+                custody = get<ForwardStore>(),
+            )
+        }
         // DM epoch-ratchet session state (docs/FORWARD_SECRECY_RATCHET.md), in the encrypted DB so the
         // ratchet advance commits in the same transaction as the message row it decrypted/sealed.
         single<RatchetStore> { RatchetRepository(get()) }

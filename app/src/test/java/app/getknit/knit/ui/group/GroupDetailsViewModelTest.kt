@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.ui.geometry.Offset
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.data.AvatarStore
@@ -30,8 +31,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -191,8 +194,27 @@ class GroupDetailsViewModelTest {
             advanceUntilIdle()
 
             assertEquals(listOf(groupId), mesh.sentGroupLeaves)
-            coVerify { groups.leave(groupId) }
+            assertEquals("left through the one entry point", listOf(groupId), mesh.leftGroups)
             assertEquals(1, lefts.size)
+        }
+
+    @Test
+    fun aLeaveTheScreenAbandonsMidwayStillClearsTheDraftAndTheMute() =
+        runTest {
+            val mutes = FakeChatMutes(mapOf(groupId to ChatMutes.ALWAYS))
+            val vm = vm(mutes)
+            val gate = CompletableDeferred<Unit>()
+            mesh.leaveGate = gate
+            vm.leaveGroup()
+            advanceUntilIdle()
+            assertEquals(listOf(groupId), mesh.sentGroupLeaves)
+
+            vm.viewModelScope.cancel()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(listOf(groupId), mesh.leftGroups)
+            coVerify { drafts.clear(groupId) }
+            assertEquals(emptyMap<String, Long>(), mutes.state.value)
         }
 
     @Test

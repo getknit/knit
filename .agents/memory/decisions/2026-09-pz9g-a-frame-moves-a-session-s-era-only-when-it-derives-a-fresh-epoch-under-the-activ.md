@@ -98,3 +98,9 @@ then records the frame's era effects under it (`RatchetEngine.reclaim`, then `to
 chain and skipped key included, because the root becomes the active one. Every other non-active candidate still records
 nothing. Regression: `RatchetEngineTest`'s rule C cases.
 
+## Amendment 2026-12-27 — within a session in the set this rule stands
+
+A pair in the DM session set (ADR 2026-12.p57z) holds several sessions, and moving between them is the set's rule,
+not an era move. Within one session this ADR's rule stands (the knit-pair contract `session-set` §4): only a fresh
+derivation confirms a session or moves its DH base. Classical pairs keep it as written, in FSR §7's frozen engine.
+Kept true by `RatchetEngineTest`'s cases and `RatchetSessionsSetTest`.

@@ -51,7 +51,10 @@ data class ForwardIndexRow(
 @Dao
 @Suppress("TooManyFunctions") // a handful of small carry-store queries; splitting them would obscure, not clarify
 interface ForwardDao {
-    /** Stores [row]; keyed by frame id, so a frame we already carry is silently ignored (dedup). */
+    /**
+     * Stores [row]; keyed by frame id, so a frame we already carry is silently ignored (dedup, keep-first). The repository
+     * deletes an expired row under the id first ([deleteIfExpired]), so only a live row keeps a later copy out.
+     */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(row: ForwardEntity)
 
@@ -82,8 +85,36 @@ interface ForwardDao {
         now: Long,
     ): List<ForwardEntity>
 
+    /**
+     * The live DM chat rows [senderId] addressed to [recipientId], oldest first: `ForwardStore.liveDmChatFrames`. Selected
+     * through the `recipientId` index, the sender read beside it, so only that pair's rows' bytes are loaded.
+     */
+    @Query(
+        "SELECT * FROM forward_store WHERE recipientId = :recipientId AND senderId = :senderId AND groupId IS NULL " +
+            "AND type = 'chat' AND expiresAt >= :now ORDER BY sentAt ASC, id ASC",
+    )
+    suspend fun liveDmChatRows(
+        senderId: String,
+        recipientId: String,
+        now: Long,
+    ): List<ForwardEntity>
+
+    /**
+     * Whether any row sits under [id], expired or not: a read of the table's storage, which the tests use. Whether custody
+     * holds [id] is [isLive] (contract revision 95, knit-next #400).
+     */
     @Query("SELECT EXISTS(SELECT 1 FROM forward_store WHERE id = :id)")
     suspend fun exists(id: String): Boolean
+
+    /**
+     * Whether a live row sits under [id] by [now]: custody's "held" (`ForwardStore.has`). A row past its expiry that the
+     * sweep has not reached is absent (knit-next #400), as it is to every other live read here.
+     */
+    @Query("SELECT EXISTS(SELECT 1 FROM forward_store WHERE id = :id AND expiresAt >= :now)")
+    suspend fun isLive(
+        id: String,
+        now: Long,
+    ): Boolean
 
     /** The live row [id], or null if not held or expired by [now]. */
     @Query("SELECT * FROM forward_store WHERE id = :id AND expiresAt >= :now")
@@ -101,6 +132,17 @@ interface ForwardDao {
 
     @Query("DELETE FROM forward_store WHERE expiresAt < :now")
     suspend fun deleteExpired(now: Long): Int
+
+    /**
+     * Deletes the row under [id] if it is past its expiry by [now]: what a store of a later copy under that id runs first,
+     * in its own transaction, so the copy is not ignored behind an expired row the sweep has not reached (knit-next #400).
+     * Digest-neutral, as [deleteExpired] is: no expired row is in the live fold.
+     */
+    @Query("DELETE FROM forward_store WHERE id = :id AND expiresAt < :now")
+    suspend fun deleteIfExpired(
+        id: String,
+        now: Long,
+    ): Int
 
     /** Deletes every row whose `signed` is longer than [max] bytes: what a build before the byte cap stored (#227). */
     @Query("DELETE FROM forward_store WHERE length(signed) > :max")

@@ -305,6 +305,11 @@ flavors) it writes to the flat `app/schemas/<db-class>/<version>.json`, so the d
 Room does not regenerate. Only the *current* version is ever exported; the older files are history the
 migration tests read, and clearing the directory deletes them.
 
+**Gotcha:** Room splits its generated schema check (`KnitDatabase_Impl`'s `onValidateSchema*`) by a statement count,
+and a JVM method is capped at 64 KB. At Room's default of 300 the second method failed to compile ("Method too large")
+once the session set's schema reached 58 tables, so `app/build.gradle.kts` sets
+`ksp { arg("room.validationSplitSize", "200") }`. If a new table brings the error back, lower it again.
+
 ## The debug APK packages two ABIs, not four
 
 `buildTypes.debug` sets `ndk { abiFilters }` to **`arm64-v8a` + `x86_64`** (`val debugAbis` above the
