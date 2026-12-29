@@ -40,6 +40,7 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PendingEditEntity
 import app.getknit.knit.data.message.PendingEditRepository
 import app.getknit.knit.data.message.REPLY_SNIPPET_MAX
+import app.getknit.knit.data.message.SessionResetRecord
 import app.getknit.knit.data.message.StatusNotices
 import app.getknit.knit.data.message.StyleStore
 import app.getknit.knit.data.message.hiddenByFilter
@@ -511,6 +512,9 @@ class InboundPipeline(
     private val onResealRun: suspend (peerId: String, lossSessionTag: Long?, recordedAt: Long) -> Boolean = { _, _, _ -> true },
     // Whether a pending refund cause toward the peer is due at its floor's end (revision 207): `ScopeSync.floorEndRefundDue`.
     private val floorEndRefundDue: suspend (peerId: String) -> Boolean = { false },
+    // Whether a reset of a DM session leaves a line in its thread ([MessageEntity.KIND_SESSION_RESET]): a diagnostic, on in
+    // debug builds only (di/MeshModule). Off here, so a rig's rows are the ones its test is about.
+    private val sessionResetNotices: Boolean = false,
 ) {
     // The title and avatar a notification wears, resolved from the conversation alone — the resolver the
     // conversation shortcuts share, so a refreshed shortcut and the next notification agree (ADR 2026-10.jbsa).
@@ -5840,7 +5844,8 @@ class InboundPipeline(
      *   ctl-1 frame of its own ([mintOwedDeclaration], revision 30). Not ready, or the peer outside the keep set (revision
      *   46), it stays owed, and the 60 s pass mints it once it can ([stepSetTimers]).
      * - [SessionEffect.Replay] runs through the opened frame's anchored init ([replayOnAnchor]); [SessionEffect.Dropped]'s
-     *   rows went with the commit; [SessionEffect.Added], [SessionEffect.LossHeard] and [SessionEffect.Confirmed] are logged.
+     *   rows went with the commit; [SessionEffect.Added], [SessionEffect.LossHeard] and [SessionEffect.Confirmed] are logged,
+     *   and a heard loss leaves its line in the thread where [sessionResetNotices] says so.
      */
     private suspend fun applySetEffects(
         peerId: String,
@@ -5860,6 +5865,7 @@ class InboundPipeline(
 
                 is SessionEffect.LossHeard -> {
                     Log.i(TAG, "session set: heard a loss from $peerId, session ${effect.id.short()} live")
+                    noteSessionReset(peerId, effect.id, clock(), SessionResetRecord(ours = false))
                 }
 
                 is SessionEffect.Confirmed -> {
@@ -5889,6 +5895,45 @@ class InboundPipeline(
             runCatchingUnlessCancelled { applySetEffects(fired.peerId, fired.effects) }
                 .onFailure { Log.w(TAG, "session set: applying a seal's effects for ${fired.peerId} failed: ${it.javaClass.simpleName}") }
         }
+    }
+
+    /**
+     * Leaves the thread's line for each loss this phone declared ([RatchetSessions.declaredLosses]), where
+     * [sessionResetNotices] says so. Collected for the mesh's run from before anything can seal: the flow replays nothing,
+     * and a restore's declaration is minted by the start's own step. Never returns while the lines are on.
+     */
+    internal suspend fun noteDeclaredLosses() {
+        if (!sessionResetNotices) return
+        ratchet.declaredLosses.collect { loss ->
+            val cause =
+                when (loss.cause) {
+                    RatchetSessions.DeclaredCause.STATE_LOSS -> SessionResetRecord.Cause.STATE_LOST
+                    RatchetSessions.DeclaredCause.UNDECRYPTABLE -> SessionResetRecord.Cause.UNREADABLE
+                    RatchetSessions.DeclaredCause.LOCK -> SessionResetRecord.Cause.DOWNGRADE
+                    RatchetSessions.DeclaredCause.RETRY -> SessionResetRecord.Cause.UNANSWERED
+                    RatchetSessions.DeclaredCause.UPGRADE -> SessionResetRecord.Cause.UPGRADED
+                    RatchetSessions.DeclaredCause.REQUESTED -> SessionResetRecord.Cause.REQUESTED
+                }
+            noteSessionReset(loss.peerId, loss.sessionId, loss.at, SessionResetRecord(ours = true, cause = cause))
+        }
+    }
+
+    /**
+     * The DM with [peerId] was reset at [at], this phone's clock, starting [session]: one line per reset, the first write
+     * kept. None for a blocked peer. A diagnostic, so a failed write is logged and nothing behind it (a heard loss's re-seal)
+     * is lost with it.
+     */
+    private suspend fun noteSessionReset(
+        peerId: String,
+        session: SessionId,
+        at: Long,
+        record: SessionResetRecord,
+    ) {
+        if (!sessionResetNotices) return
+        runCatchingUnlessCancelled {
+            if (peerId in settings.blockedNodeIds.first()) return
+            savePeerNotice(peerId, StatusNotices.sessionReset(peerId, session.toString(), at, record), once = true)
+        }.onFailure { Log.w(TAG, "session set: no reset line for $peerId: ${it.javaClass.simpleName}") }
     }
 
     /**

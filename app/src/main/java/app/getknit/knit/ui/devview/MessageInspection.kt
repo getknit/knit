@@ -252,6 +252,7 @@ object MessageInspection {
 
 /** The stored codes [MessageInspection] shows, by the name the code gives them. */
 private object CodeNames {
+    @Suppress("CyclomaticComplexMethod") // one name per kind
     fun kindName(kind: Int): String =
         when (kind) {
             MessageEntity.KIND_NORMAL -> "NORMAL"
@@ -266,6 +267,7 @@ private object CodeNames {
             MessageEntity.KIND_MEMBER_REJOINED -> "MEMBER_REJOINED"
             MessageEntity.KIND_CALL -> "CALL"
             MessageEntity.KIND_APP_UPDATE_REQUEST -> "APP_UPDATE_REQUEST"
+            MessageEntity.KIND_SESSION_RESET -> "SESSION_RESET"
             else -> "unknown ($kind)"
         }
 

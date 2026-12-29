@@ -545,6 +545,30 @@ LoRa plane (2026-09.ggq4).
   `ResealOverRelayLabTest.aDowngradeRefusedDmIsReSealedUnderTheDeclarationAndOpensOnArrival`,
   `MaliciousForkLabTest.aSetContactsRefusalPastTheSpentBudgetDeclaresAtOnce`. A set database written before step 3a (step 2's bridge, which sealed
   on the classical row) is not reconciled: no installed build ever held v48, so such a database is wiped, not migrated.
+- **When touching the local signal of our own declarations (`RatchetSessions.declaredLosses` / `DeclaredLoss` /
+  `DeclaredCause`, `declaredCause` / `declaredHint` / `queueDeclaredLoss`, `sealSetUnderLock`'s `declaredHint`):**
+  READ ADR 2026-12.p57z (§6's declaration) and the seal-path entry above. Local and debug-facing only (a chat status line
+  that is never sent): no wire, no vector, no `SessionEffect` (effects are `vectors/session-set-v1.json`'s, shared with
+  iOS), and never `setEffects`, whose buffer carries re-seal debt. One event per minted declaration
+  (`SetSealer.Outcome.Sealed.declared`), queued under the mutex and taken in `locked()`'s inner `finally` beside
+  `takeViewMoves()`, emitted after the critical section only once the unit committed (no replay, `DROP_OLDEST`,
+  `tryEmit`): a rolled-back mint, a fold into a standing under a minute old and an unflagged first start emit nothing,
+  and neither do FSR §7's classical resets. The cause reads, in order: the state loss owed before the seal; a
+  `DeclareLoss` in the seal's own effects (its Tick's 48 h retry); the declaration owed before the seal; the reset's own
+  cause from `mintDeclaration` (`declaredHint`: an entry at a reset carries no §7 cause in its record); the upgrade
+  replacing our classical declaration (`SendRules.upgradeReplacesDeclaration`, read before the seal). `at` is the
+  seal's `now` (this phone's clock), never the stamp, which may lead by θ. A loss nothing names logs and reads as
+  `REQUESTED`. An outer transaction a caller opened around `locked()` can still roll back after the event (as for
+  view moves). Regression: `RatchetSessionsSetTest`'s `…Emits…` cases.
+- **When touching the thread's "reset the session" lines (`InboundPipeline.sessionResetNotices`, `noteDeclaredLosses`,
+  `noteSessionReset`, `KIND_SESSION_RESET`, `SessionResetRecord`, `StatusNotices.sessionReset`):** a diagnostic, written
+  by debug builds only (`di/MeshModule` passes `BuildConfig.DEBUG`; the default is off, so a rig's rows are its own) and
+  drawn by any build that finds a row. One line per declared loss of the session set, ours from `declaredLosses` and the
+  peer's from `SessionEffect.LossHeard`; none for FSR §7's resets, a blocked peer or a thread with no message. Keyed by
+  the declared session and written once, at **this phone's clock**, unlike every other status notice. `MeshManager.start`
+  subscribes before anything else it launches, since the flow replays nothing and the start's own step mints a restore's
+  declaration. A failed write is logged and never stops the re-seal behind it. Nothing bounds how many lines one peer's
+  flagged inits can write in its own thread: accepted for a debug build, and owed a bound before a release writes them.
 - **When touching option (d)'s answered-init record (`AnsweredInit`, `IdentityKeyStore.answeredInits` /
   `recordAnsweredInits` / `forgetAnswered` / `forgetAnsweredWhere` / `boundAnswered`, `AnsweredInitWriter`,
   `RatchetSessions`' `onAnswered`, `SessionSetRestoredEntity.answered`, `SessionSetStore.restoredAnswered`,

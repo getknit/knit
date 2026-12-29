@@ -229,6 +229,7 @@ import app.getknit.knit.update.UpdateSignals
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -672,6 +673,8 @@ class MeshManager(
     // A lost database key's mark (the session-set contract §3, revision 176), which `DatabaseKey`'s wipe writes: read at
     // start, before the transport, to mark option (d)'s record ([markLostKeyIfPending]). Null in a rig that loses no key.
     private val databaseLoss: DatabaseLossMark? = null,
+    // Whether a reset of a DM session leaves a line in its thread, a diagnostic handed to the pipeline: debug builds only.
+    sessionResetNotices: Boolean = false,
 ) : MeshController,
     TransferSignals,
     UpdateSignals,
@@ -1328,6 +1331,7 @@ class MeshManager(
             resealSince = ::resealSince,
             pendingEdits = pendingEdits,
             editSeen = editSeen,
+            sessionResetNotices = sessionResetNotices,
         )
 
     // Reconstructed per session so its inbound collector + relay jobs live on the session scope and are
@@ -1950,6 +1954,8 @@ class MeshManager(
         val session =
             CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + sessionDispatcher + meshExceptionHandler)
         sessionScope = session
+        // First, before anything that can seal: a seal may declare a loss, and the flow replays nothing.
+        session.launch(start = CoroutineStart.UNDISPATCHED) { pipeline.noteDeclaredLosses() }
         // A holder passed over for a photo past its ceiling stays passed over past the session (ADR 2026-11.4ckq).
         partials.onMarked = { hash, holder -> session.launch { blobs.markOverCeiling(hash, holder) } }
         relayedPresence.start()
@@ -1968,10 +1974,7 @@ class MeshManager(
         clearOwnPresenceKey()
         transport.start()
         watchNeighbors(session)
-        // A link that ended a file's stream frees its parked asks at once (ADR 2026-10.g24x).
-        session.launch { transport.fileFeedsChanged.collect { blobExchange.feedsChanged() } }
-        // A file streaming in is reported back to its sender, which times its parked asks by it (ADR 2026-10.nsr7).
-        session.launch { transport.fileProgress.collect { blobExchange.onFileProgress(it) } }
+        watchFileStreams(session)
         watchFastLinks(session)
         watchReachable(session)
         watchMetPeers(session)
@@ -2007,6 +2010,14 @@ class MeshManager(
         scopeIssuer?.start(session)
         watchRoute(session)
         watchScopeInputs(session)
+    }
+
+    /** What the links say of the files streaming over them, handed to the blob exchange. */
+    private fun watchFileStreams(session: CoroutineScope) {
+        // A link that ended a file's stream frees its parked asks at once (ADR 2026-10.g24x).
+        session.launch { transport.fileFeedsChanged.collect { blobExchange.feedsChanged() } }
+        // A file streaming in is reported back to its sender, which times its parked asks by it (ADR 2026-10.nsr7).
+        session.launch { transport.fileProgress.collect { blobExchange.onFileProgress(it) } }
     }
 
     /**

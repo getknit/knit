@@ -234,6 +234,7 @@ class RatchetSessions(
         var mark = -1
         var committed = false
         var moves: List<ViewMove> = emptyList()
+        var declared: List<DeclaredLoss> = emptyList()
         var reservations: List<Long> = emptyList()
         try {
             return transact
@@ -245,6 +246,7 @@ class RatchetSessions(
                             block()
                         } finally {
                             moves = takeViewMoves()
+                            declared = takeDeclaredLosses()
                             reservations = budgetReservations.toList().also { budgetReservations.clear() }
                         }
                     }
@@ -256,6 +258,8 @@ class RatchetSessions(
             // After the critical section, never under [mutex]: a collector's own run takes the lock. A set write's view move
             // is reported only once its transaction committed; a rolled-back one moved nothing.
             if (committed) moves.forEach { reportRootChange(it.peerId, it.before, it.after) }
+            // As a view move: a declaration whose unit rolled back was never minted, so it reports nothing.
+            if (committed) declared.forEach { declaredLossesFlow.tryEmit(it) }
             // Revision 190: a group-only token reserved inside this unit is spent once the unit committed, and released when it
             // rolled back (nothing was sent). The reservation counted from the mint on, so no other unit could mint on it.
             reservations.forEach { if (committed) groupOnlyBudget?.commit(it) else groupOnlyBudget?.release() }
@@ -865,6 +869,102 @@ class RatchetSessions(
             }
         }
     }
+
+    /** Why this phone declared a loss toward a set peer ([DeclaredLoss]), as the seal that minted it reads it. */
+    enum class DeclaredCause {
+        /** Our state loss (a restore, a lost database key, a wipe): [PeerSessions.owesStateLoss], or a restore's reset. */
+        STATE_LOSS,
+
+        /** §6's heuristic ([LossCause.UNDECRYPTABLE]), or FSR §7's own count (`ResetCause.UNREADABLE`) entering the peer. */
+        UNDECRYPTABLE,
+
+        /** §3's lock: the peer's downgrade refused ([LossCause.LOCK]). */
+        LOCK,
+
+        /** §6's 48 h retry of a standing declaration left unconfirmed ([LossCause.RETRY]). */
+        RETRY,
+
+        /** Revision 175 as amended: our v4 start replacing a standing classical declaration ([SendRules.upgradeReplacesDeclaration]). */
+        UPGRADE,
+
+        /** The user's on-demand reset (`ResetCause.ON_DEMAND`). */
+        REQUESTED,
+    }
+
+    /**
+     * One declaration this phone minted toward [peerId] (§6: a flagged v4 start), [sessionId] the declared session, [at]
+     * the seal's `now` on this phone's clock (never its stamp, which may lead by up to θ). Local only: a debug build's chat
+     * notice reads it, and nothing of it goes on the wire or into the set's vectors (it is no [SessionEffect]).
+     */
+    class DeclaredLoss(
+        val peerId: String,
+        val sessionId: SessionId,
+        val cause: DeclaredCause,
+        val at: Long,
+    )
+
+    private val declaredLossesFlow =
+        MutableSharedFlow<DeclaredLoss>(extraBufferCapacity = DECLARED_LOSSES_BUFFER, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Every declaration this phone minted toward a set peer ([DeclaredLoss]), once the unit that minted it committed: queued
+     * by [sealSetUnderLock] when its seal's start was flagged ([SetSealer.Outcome.Sealed.declared]), taken in [locked]'s
+     * critical section with the view moves and emitted after it, never under [mutex], and never for a unit that rolled back.
+     * A fold into a fresh standing mints nothing, so it emits nothing. FSR §7's classical resets emit nothing here. No
+     * replay: a collector that subscribes late misses what went before, and a slow one loses the oldest past
+     * [DECLARED_LOSSES_BUFFER]. A signal for the user's eyes only, never the debt (that is persisted in the core): nothing
+     * reads it to decide what to send. `tryEmit` only, so a seal never suspends on it.
+     */
+    val declaredLosses: SharedFlow<DeclaredLoss> = declaredLossesFlow.asSharedFlow()
+
+    // The declarations [sealSetUnderLock] minted in the critical section now running, under [mutex]; [locked] takes them.
+    private val declaredQueue = ArrayList<DeclaredLoss>()
+
+    /** The current critical section's queued declarations, taken. Under the lock. */
+    private fun takeDeclaredLosses(): List<DeclaredLoss> =
+        if (declaredQueue.isEmpty()) {
+            emptyList()
+        } else {
+            declaredQueue.toList().also { declaredQueue.clear() }
+        }
+
+    /**
+     * Why the declaration a seal toward [before]'s peer just minted was made, read in this order: the state loss owed before
+     * the seal; a [SessionEffect.DeclareLoss] in the seal's own [effects] (its Tick's 48 h retry); the declaration owed
+     * before the seal; the caller's [hint] (an entry at a reset, whose record owes nothing for FSR §7's causes); and the
+     * upgrade [upgrade] detected before the seal. The record checks come first: they name the debt the mint paid.
+     */
+    private fun declaredCause(
+        before: PeerSessions,
+        effects: List<SessionEffect>,
+        hint: DeclaredCause?,
+        upgrade: Boolean,
+    ): DeclaredCause? =
+        DeclaredCause.STATE_LOSS.takeIf { before.owesStateLoss }
+            ?: effects.firstNotNullOfOrNull { (it as? SessionEffect.DeclareLoss)?.cause }?.let(::declaredOf)
+            ?: before.owedDeclaration?.let(::declaredOf)
+            ?: hint
+            ?: DeclaredCause.UPGRADE.takeIf { upgrade }
+
+    private fun declaredOf(cause: LossCause): DeclaredCause =
+        when (cause) {
+            LossCause.UNDECRYPTABLE -> DeclaredCause.UNDECRYPTABLE
+            LossCause.LOCK -> DeclaredCause.LOCK
+            LossCause.RETRY -> DeclaredCause.RETRY
+        }
+
+    /**
+     * What [declaredCause] reads from a reset's own cause when the reset itself mints ([mintDeclaration]): an entry at a
+     * reset whose §7 cause the entered record doesn't carry. A restore's marker re-sends ([ResetCause.REMARK_OWN],
+     * [ResetCause.RESEND_OWN]) are a state loss's; an owed declaration names its cause in the record, so it hints nothing.
+     */
+    private fun declaredHint(cause: ResetCause): DeclaredCause? =
+        when (cause) {
+            ResetCause.ON_DEMAND -> DeclaredCause.REQUESTED
+            ResetCause.UNREADABLE -> DeclaredCause.UNDECRYPTABLE
+            ResetCause.AFTER_WIPE, ResetCause.REMARK_OWN, ResetCause.RESEND_OWN -> DeclaredCause.STATE_LOSS
+            ResetCause.OWED_DECLARATION -> null
+        }
 
     /**
      * What [exportedRoots] would report for one session: null when it exports nothing ([exports]), else the
@@ -2947,6 +3047,8 @@ class RatchetSessions(
         resend: Boolean = false,
         // [drawsOnBudget], read before the lock: a lock's debt this seal mints reserves a group-only token in this unit.
         draws: Draw = Draw.NO,
+        // [declaredHint]: the reset's own cause, for a declaration the record before the seal doesn't name ([declaredCause]).
+        declaredHint: DeclaredCause? = null,
         views: (ScopeView?, ScopeView?) -> Unit,
     ): SetSealed {
         val sets = checkNotNull(setStore)
@@ -2975,6 +3077,8 @@ class RatchetSessions(
                 resend = resend,
                 epochFloor = store.highestLocalEpoch(peerId) ?: 0,
             )
+        // Read before the seal, on the record and the context the sealer reads: its start replaces our classical declaration.
+        val upgrade = SendRules.upgradeReplacesDeclaration(record.set, ctx.ctx, carriesInit)
         val outcome = setSealer.seal(record, request)
         val sealed = outcome as? SetSealer.Outcome.Sealed
         val epochs = sealed?.newEpochs.orEmpty()
@@ -2990,6 +3094,7 @@ class RatchetSessions(
             ?.let { sending -> synchronized(sealedEffects) { sealedEffects += SetEffects(peerId, sending) } }
         if (sealed?.minted == true) onPqRoot()
         if (sealed?.declared == true) log("declared a loss to $peerId: a flagged v4 init (contract §6)")
+        if (sealed?.declared == true) queueDeclaredLoss(peerId, sealed, record.set, declaredHint, upgrade, now)
         if (outcome.effects.any { it is SessionEffect.Added || it is SessionEffect.Dropped || it is SessionEffect.LossHeard }) {
             bumpRootGeneration(peerId)
         }
@@ -3008,6 +3113,29 @@ class RatchetSessions(
                 )
             }
         return SetSealed(outcome, tagged)
+    }
+
+    /**
+     * Queues [sealed]'s declaration toward [peerId] for [locked] to emit once its unit commits ([declaredLosses]), its cause
+     * read from [before] (the record the seal started from), the seal's own effects, [hint] and [upgrade] ([declaredCause]).
+     * Under the caller's lock. A declaration whose cause reads as none (no flagged start is known to be one) is logged and
+     * reported as [DeclaredCause.REQUESTED]: the notice still shows, and the line names the gap.
+     */
+    @Suppress("LongParameterList") // the seal's outcome, the record before it, the two cause inputs and the clock
+    private fun queueDeclaredLoss(
+        peerId: String,
+        sealed: SetSealer.Outcome.Sealed,
+        before: PeerSessions,
+        hint: DeclaredCause?,
+        upgrade: Boolean,
+        now: Long,
+    ) {
+        val id = sealed.record.set.declared ?: return
+        val cause =
+            declaredCause(before, sealed.effects, hint, upgrade) ?: DeclaredCause.REQUESTED.also {
+                log("declared a loss to $peerId with no cause read: reported as requested")
+            }
+        declaredQueue += DeclaredLoss(peerId, id, cause, now)
     }
 
     /**
@@ -3551,6 +3679,7 @@ class RatchetSessions(
                 carriesInit = true,
                 declaration = true,
                 draws = r.draws,
+                declaredHint = declaredHint(r.cause),
                 views = views,
             )
         return when (sealed.outcome) {
@@ -4752,6 +4881,9 @@ class RatchetSessions(
 
         /** Pending [setEffects] a slow collector may lag by: a newer one is then dropped and counted, and the 60 s pass runs it. */
         private const val SET_EFFECTS_BUFFER = 64
+
+        /** Pending [declaredLosses] a slow collector may lag by before the oldest is dropped: a declaration is rare. */
+        private const val DECLARED_LOSSES_BUFFER = 16
 
         /**
          * pqxdh revision 16's group-only budget ([groupOnlyBudget]): lock declarations minted in an hour toward peers kept

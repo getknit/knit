@@ -216,6 +216,29 @@ object StatusNotices {
             kind = MessageEntity.KIND_GROUP_CREATED,
         )
 
+    /**
+     * [MessageEntity.KIND_SESSION_RESET] — the DM session with [peerId] was reset [at], as [record] tells it. Debug builds'
+     * diagnostic line.
+     *
+     * Keyed on [sessionId], the session the reset started, so applying one reset twice keeps one line. [at] is **this
+     * phone's clock**, unlike every other notice's: the line says when this phone reset the session or heard that the
+     * other had, which is what a trial compares with the two logs, and the two phones' lines are not meant to agree.
+     */
+    fun sessionReset(
+        peerId: String,
+        sessionId: String,
+        at: Long,
+        record: SessionResetRecord,
+    ): MessageEntity =
+        notice(
+            id = "sessionreset:$peerId:$sessionId",
+            subjectId = peerId,
+            conversationId = peerId,
+            sentAt = at,
+            kind = MessageEntity.KIND_SESSION_RESET,
+            body = record.encode(),
+        )
+
     private fun notice(
         id: String,
         subjectId: String,

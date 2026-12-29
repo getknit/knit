@@ -137,10 +137,16 @@ class RatchetSessionsSetTest {
          */
         var afterCommit: suspend () -> Unit = {}
 
+        /** Whether each unit's transaction throws at its end, after its block ran: everything it wrote rolls back. */
+        var failCommit = false
+
         /** The write transaction outer, as `di/MeshModule` wires it: a commit that throws rolls everything back. */
         val transactor =
             object : SessionTransactor {
-                override suspend fun <T> transact(block: suspend () -> T): T = db.withWriteTransaction { block() }.also { afterCommit() }
+                override suspend fun <T> transact(block: suspend () -> T): T =
+                    db
+                        .withWriteTransaction { block().also { check(!failCommit) { "commit failed" } } }
+                        .also { afterCommit() }
             }
 
         var sessions = facade()
@@ -4635,6 +4641,180 @@ class RatchetSessionsSetTest {
             assertNotNull("a v4 init", checkNotNull(reset.r).init?.pq)
             assertNotNull("in the set", d.record())
             assertNoOwnV4RootOutsideTheSet(d)
+        }
+
+    // --- the local notice's signal: our own declarations ([RatchetSessions.declaredLosses]) ---
+
+    /** Every [RatchetSessions.declaredLosses] [side]'s current facade emits from now on: subscribed before the act. */
+    private fun TestScope.declaredBy(side: Side): MutableList<RatchetSessions.DeclaredLoss> {
+        val seen = java.util.Collections.synchronizedList(mutableListOf<RatchetSessions.DeclaredLoss>())
+        backgroundScope.launch(kotlinx.coroutines.Dispatchers.Unconfined) { side.sessions.declaredLosses.collect { seen += it } }
+        return seen
+    }
+
+    /** [seen]'s one declaration: toward [side]'s peer, the declared session [side]'s record now names, at [at]. */
+    private suspend fun assertOneDeclared(
+        seen: List<RatchetSessions.DeclaredLoss>,
+        side: Side,
+        cause: RatchetSessions.DeclaredCause,
+        at: Long,
+    ) {
+        val loss = seen.toList().single()
+        assertEquals(cause, loss.cause)
+        assertEquals(side.peer.nodeId, loss.peerId)
+        assertEquals("the declared session", checkNotNull(side.record()).set.declared, loss.sessionId)
+        assertEquals("the seal's own clock", at, loss.at)
+    }
+
+    /**
+     * The user's on-demand reset mints a declaration: one event, [RatchetSessions.DeclaredCause.REQUESTED]. A second press
+     * under a minute later folds into that standing (revision 175 as amended): it mints nothing, so nothing more is emitted.
+     * Neither side's plain first contact emits anything.
+     */
+    @Test
+    fun anOnDemandResetEmitsOneRequestedDeclarationAndItsFoldNone() =
+        runTest {
+            val (a, b) = pair()
+            a.ready = true
+            b.ready = true
+            val byA = declaredBy(a)
+            val byB = declaredBy(b)
+            b.open(a.seal("hello"))
+            assertEquals("hi", text(a.open(b.seal("hi", T + 1), T + 1)))
+            assertTrue("a first contact declares nothing: ${byA.toList()} ${byB.toList()}", byA.isEmpty() && byB.isEmpty())
+
+            assertTrue(b.declare(T + 3, RatchetSessions.ResetCause.ON_DEMAND) is ResetSeal.Sealed)
+            assertOneDeclared(byB, b, RatchetSessions.DeclaredCause.REQUESTED, T + 3)
+            assertTrue(
+                "the fold: one frame under the standing",
+                b.declare(T + 3 + 10_000, RatchetSessions.ResetCause.ON_DEMAND) is ResetSeal.Sealed,
+            )
+            assertEquals("the fold minted nothing", 1, byB.size)
+            assertTrue(byA.isEmpty())
+        }
+
+    /**
+     * FSR §7's heuristic reset toward a peer §1 admits enters it at the seal and mints there (revision 57); the entered
+     * record owes nothing, so the reset's own cause names it: [RatchetSessions.DeclaredCause.UNDECRYPTABLE], never
+     * REQUESTED.
+     */
+    @Test
+    fun anUnreadableResetThatEntersAtTheSealEmitsUndecryptable() =
+        runTest {
+            val (a, b) = pair()
+            classicalPairWithATail(a, b)
+            a.ready = true
+            a.pqOn = true
+            assertNull("the setup: not in the set yet", a.record())
+            val byA = declaredBy(a)
+            assertNotNull(
+                "a v4 init",
+                a
+                    .reset(T + TEN_MINUTES)
+                    .r
+                    ?.init
+                    ?.pq,
+            )
+            assertNotNull("entered at the seal", a.record())
+            assertOneDeclared(byA, a, RatchetSessions.DeclaredCause.UNDECRYPTABLE, T + TEN_MINUTES)
+        }
+
+    /** §3's lock owes a declaration (revision 26); its mint once ready emits [RatchetSessions.DeclaredCause.LOCK], once. */
+    @Test
+    fun theLocksOwedDeclarationEmitsLockWhenMinted() =
+        runTest {
+            val (a, b) = pair()
+            classicalPairWithATail(a, b)
+            a.ready = true
+            b.open(a.reset(T + TEN_MINUTES), T + TEN_MINUTES)
+            a.ready = false
+            b.locked = true
+            checkNotNull(b.fail(a.reset(T + SEVEN_HOURS), "f1", T + SEVEN_HOURS))
+            assertEquals("the setup", LossCause.LOCK, checkNotNull(b.record()).set.owedDeclaration)
+            val byB = declaredBy(b)
+            b.ready = true
+            assertTrue(b.declare(T + SEVEN_HOURS + 1, RatchetSessions.ResetCause.OWED_DECLARATION) is ResetSeal.Sealed)
+            assertOneDeclared(byB, b, RatchetSessions.DeclaredCause.LOCK, T + SEVEN_HOURS + 1)
+        }
+
+    /** A lost database key's owed state loss (revision 183), minted once the peer is kept: [RatchetSessions.DeclaredCause.STATE_LOSS]. */
+    @Test
+    fun aLostKeysStateLossEmitsStateLossWhenMinted() =
+        runTest {
+            val lost = lostKeyAfterAnsweringADeclaration()
+            val bob = lost.bob
+            val byBob = declaredBy(bob)
+            val at = lost.lostAt + MINUTE
+            bob.deliver(lost.declaration, "declaration", at)
+            assertTrue("the setup: owed", checkNotNull(bob.record()).set.owesStateLoss)
+            assertTrue("owed, not minted yet", byBob.isEmpty())
+            assertTrue(bob.declare(at + MINUTE, RatchetSessions.ResetCause.OWED_DECLARATION) is ResetSeal.Sealed)
+            assertOneDeclared(byBob, bob, RatchetSessions.DeclaredCause.STATE_LOSS, at + MINUTE)
+        }
+
+    /**
+     * §6's 48 h retry made owed by a DM's own seal Tick (no 60 s pass between) and minted by that DM: the cause comes from the
+     * seal's own [SessionEffect.DeclareLoss], [RatchetSessions.DeclaredCause.RETRY].
+     */
+    @Test
+    fun aRetryOwedAtADmsOwnTickEmitsRetry() =
+        runTest {
+            val (a, _) = converged()
+            val at = T + HOUR
+            a.clock = at
+            assertTrue(a.reset(at, RatchetSessions.ResetCause.ON_DEMAND, "decl") is ResetSeal.Sealed)
+            val byA = declaredBy(a)
+            val late = at + 49 * HOUR
+            assertTrue("flagged", checkNotNull(a.seal("late", late).r).flags and RatchetHeader.FLAG_RESET != 0)
+            assertOneDeclared(byA, a, RatchetSessions.DeclaredCause.RETRY, late)
+        }
+
+    /**
+     * Revision 175 as amended: our classical §7 reset, migrated as the declared session, is replaced by the v4 upgrade at
+     * the first seal that can carry an init once we're ready toward a kept peer. A flagged start nothing owed:
+     * [RatchetSessions.DeclaredCause.UPGRADE].
+     */
+    @Test
+    fun theUpgradeReplacingAClassicalDeclarationEmitsUpgrade() =
+        runTest {
+            val (a, b) = pair()
+            classicalPairWithATail(a, b)
+            assertNull(
+                "a classical reset",
+                b
+                    .reset(T + TEN_MINUTES)
+                    .r
+                    ?.init
+                    ?.pq,
+            )
+            b.pqOn = true
+            b.locked = true
+            b.ready = true
+            val byB = declaredBy(b)
+            val upgrade = b.seal("upgrade", T + TWENTY_MINUTES)
+            assertNotNull("a v4 init", upgrade.r?.init?.pq)
+            assertEquals(RatchetHeader.FLAG_RESET, checkNotNull(upgrade.r).flags and RatchetHeader.FLAG_RESET)
+            assertOneDeclared(byB, b, RatchetSessions.DeclaredCause.UPGRADE, T + TWENTY_MINUTES)
+        }
+
+    /** A declaration whose unit's transaction rolls back was never minted: nothing is emitted, and the retry then emits one. */
+    @Test
+    fun aDeclarationWhoseTransactionRollsBackEmitsNothing() =
+        runTest {
+            val (a, b) = pair()
+            a.ready = true
+            b.ready = true
+            b.open(a.seal("hello"))
+            val byB = declaredBy(b)
+            b.failCommit = true
+            val failed = runCatching { b.declare(T + 3, RatchetSessions.ResetCause.ON_DEMAND) }
+            assertTrue("the setup: the commit threw", failed.exceptionOrNull() is IllegalStateException)
+            assertNull("rolled back: nothing declared", checkNotNull(b.record()).set.declared)
+            assertTrue("nothing emitted: ${byB.toList()}", byB.isEmpty())
+
+            b.failCommit = false
+            assertTrue(b.declare(T + 4, RatchetSessions.ResetCause.ON_DEMAND) is ResetSeal.Sealed)
+            assertOneDeclared(byB, b, RatchetSessions.DeclaredCause.REQUESTED, T + 4)
         }
 
     private companion object {

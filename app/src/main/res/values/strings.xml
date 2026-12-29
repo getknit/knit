@@ -1082,6 +1082,18 @@
     <string name="chat_notice_group_created">%1$s created this group</string>
     <string name="chat_notice_group_created_you">You created this group</string>
     <string name="chat_notice_key_pin_refused">A profile update for %1$s was refused: it didn\'t match their pinned key</string>
+    <!-- Diagnostic lines in a DM that only debug builds write, so they stay in English; translate them if a release ever does. -->
+    <string name="chat_notice_session_reset" translatable="false">The session was reset</string>
+    <string name="chat_notice_session_reset_theirs" translatable="false">%1$s reset the session</string>
+    <string name="chat_notice_session_reset_ours" translatable="false">You reset the session</string>
+    <string name="chat_notice_session_reset_ours_state_lost" translatable="false">You reset the session (this phone lost its keys)</string>
+    <string name="chat_notice_session_reset_ours_unreadable" translatable="false">You reset the session (unreadable messages)</string>
+    <string name="chat_notice_session_reset_ours_downgrade" translatable="false">You reset the session (refused a downgrade)</string>
+    <string name="chat_notice_session_reset_ours_unanswered" translatable="false">You reset the session (no answer to the last reset)</string>
+    <string name="chat_notice_session_reset_ours_upgraded" translatable="false">You reset the session (again, with post-quantum keys)</string>
+    <string name="chat_notice_session_reset_ours_requested" translatable="false">You reset the session (requested)</string>
+    <!-- One of the lines above, then the time it happened. -->
+    <string name="chat_notice_session_reset_at" translatable="false">%1$s · %2$s</string>
     <string name="group_details_title">Group info</string>
     <string name="group_details_members">Members</string>
     <string name="group_details_view_photo">View photo</string>

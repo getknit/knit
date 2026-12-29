@@ -510,6 +510,14 @@ data class MessageEntity(
          * here only, never carried on the wire. Drawn as a card (`ui/update/UpdateRequestCard`), not a line.
          */
         const val KIND_APP_UPDATE_REQUEST = 11
+
+        /**
+         * [kind]: the DM session with this contact was reset (a declared loss of the session set, ADR 2026-12.p57z): by
+         * this phone or by theirs, as [body]'s [SessionResetRecord] says; [senderId] is the contact either way. A diagnostic
+         * line, written by debug builds only (`InboundPipeline.sessionResetNotices`), each phone for itself; nothing about
+         * it crosses the wire. Any build draws a row it finds.
+         */
+        const val KIND_SESSION_RESET = 12
     }
 }
 

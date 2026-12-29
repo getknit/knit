@@ -41,6 +41,7 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PeerRename
 import app.getknit.knit.data.message.QuoteSettlement
 import app.getknit.knit.data.message.REPLY_SNIPPET_MAX
+import app.getknit.knit.data.message.SessionResetRecord
 import app.getknit.knit.data.message.StatusNotices
 import app.getknit.knit.data.message.album
 import app.getknit.knit.data.message.isStatusNotice
@@ -187,6 +188,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -406,6 +408,8 @@ class InboundPipelineTest {
         // Whether a seal's stamp and the open path read [nowMs], as production's one clock and a lab node's do; the wall clock
         // otherwise.
         private val stampOnRigClock: Boolean = false,
+        // Whether a DM session's reset leaves its line in the thread, as a debug build's does.
+        private val sessionResetNotices: Boolean = false,
     ) {
         /** The post-quantum switch the pipeline reads, live; and the keep set ([PqKeepSet]) it reads. */
         @Volatile
@@ -974,6 +978,8 @@ class InboundPipelineTest {
             pipeline = newPipeline()
             // As MeshManager runs it from its start: what a seal toward a set peer fired is applied (contract §8, revision 142).
             scope.launch(CoroutineName(SET_EFFECTS_COLLECTOR)) { pipeline.applySealedSetEffects() }
+            // As MeshManager subscribes it: before anything can seal, since the flow replays nothing.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { pipeline.noteDeclaredLosses() }
         }
 
         /** A pipeline over this rig's stores; [restartPipeline] builds a second one, as a process restart does. */
@@ -1007,6 +1013,7 @@ class InboundPipelineTest {
                 ratchet = ratchet,
                 groupRatchet = groupRatchet,
                 clock = { nowMs },
+                sessionResetNotices = sessionResetNotices,
                 openClock = stampAndOpenClock,
                 downgradeClock = { wallMs ?: System.currentTimeMillis() },
                 originate = { originated += it },
@@ -10822,6 +10829,148 @@ class InboundPipelineTest {
             assertEquals("once, from the core's step", listOf(alice.nodeId), rig.resealed)
             assertEquals(listOf(alice.nodeId to true), rig.groupKeysFlushed)
             assertEquals("its init replayed once (rule 4 by session)", listOf("reset"), rig.anchored.map { it.third })
+        }
+
+    /** [p]'s DM with one ordinary message in it, the least a status line needs. */
+    private fun Rig.hasThreadWith(p: Party) {
+        msgMap["m1"] = MessageEntity(id = "m1", senderId = p.nodeId, conversationId = p.nodeId, body = "hi", sentAt = 1L)
+    }
+
+    private fun Rig.resetLines(): List<MessageEntity> = msgMap.values.filter { it.kind == MessageEntity.KIND_SESSION_RESET }
+
+    /** [p]'s flagged v4 reset [id], authored at [at]. */
+    private fun Rig.flaggedReset(
+        p: Party,
+        id: String = "reset",
+        at: Long = 30 * 60_000L,
+    ) = V2Author(p, this, at = at, kem = selfKem())
+        .dm(id, "", ctl = MessageContent.CTL_SESSION_RESET, sentAt = at, flags = RatchetHeader.FLAG_RESET)
+
+    /** A debug build's line for a loss the peer declared: one per reset, on this phone's clock, never the frame's. */
+    @Test
+    fun aHeardLossLeavesOneLineInTheThreadPerReset() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, sessionResetNotices = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.hasThreadWith(alice)
+            rig.nowMs = 50 * 60_000L
+            rig.deliver(alice, rig.flaggedReset(alice))
+
+            val line = rig.resetLines().single()
+            assertEquals(alice.nodeId, line.conversationId)
+            assertEquals(SessionResetRecord(ours = false), SessionResetRecord.decode(line.body))
+            assertEquals("when this phone heard it", 50 * 60_000L, line.sentAt)
+
+            // The set put back to before the second reset, so its re-served copy is heard as a loss again: the one line for
+            // that session keeps the time it was first heard.
+            val before = checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+            val second = rig.flaggedReset(alice, id = "reset-2", at = 45 * 60_000L)
+            rig.nowMs = 52 * 60_000L
+            rig.deliver(alice, second)
+            val firstHeard =
+                checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+                    .set.sessions
+                    .last { it.heardLoss }
+                    .id
+            rig.ratchetStore.storeSet(alice.nodeId, before)
+            rig.nowMs = 53 * 60_000L
+            rig.deliver(alice, second)
+            val heardAgain =
+                checkNotNull(rig.ratchetStore.loadSet(alice.nodeId))
+                    .set.sessions
+                    .last { it.heardLoss }
+                    .id
+            assertEquals("the control: the same loss was heard again", firstHeard, heardAgain)
+            assertEquals("one line per reset", listOf(50 * 60_000L, 52 * 60_000L), rig.resetLines().map { it.sentAt }.sorted())
+        }
+
+    @Test
+    fun aHeardLossLeavesNoLineWithTheFlagOffOrWithNoThread() =
+        runTest {
+            suspend fun linesAfterAReset(
+                notices: Boolean = true,
+                thread: Boolean = true,
+            ): Int {
+                val rig = Rig(backgroundScope, pq = true, sessionSet = true, sessionResetNotices = notices)
+                val alice = party()
+                rig.ownConfirmedPqRootWith(alice)
+                if (thread) rig.hasThreadWith(alice)
+                rig.deliver(alice, rig.flaggedReset(alice))
+                assertEquals("the loss was heard", listOf(alice.nodeId), rig.resealed)
+                return rig.resetLines().size
+            }
+            assertEquals("the control", 1, linesAfterAReset())
+            assertEquals("the flag off", 0, linesAfterAReset(notices = false))
+            assertEquals("no thread to put it in", 0, linesAfterAReset(thread = false))
+        }
+
+    /** A blocked peer's own frames never open, so the loss that could still leave a line is one this phone declares. */
+    @Test
+    fun ourDeclaredLossTowardABlockedPeerLeavesNoLine() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, sessionResetNotices = true)
+            val (alice, bob) = party() to party()
+            listOf(alice, bob).forEach { p ->
+                rig.ownConfirmedPqRootWith(p)
+                rig.msgMap["m-${p.nodeId}"] =
+                    MessageEntity(id = "m-${p.nodeId}", senderId = p.nodeId, conversationId = p.nodeId, body = "hi", sentAt = 1L)
+                rig.deliver(p, rig.flaggedReset(p, id = "reset-${p.nodeId}"))
+            }
+            rig.settings.blocked.value = setOf(alice.nodeId)
+            listOf(alice, bob).forEach { p ->
+                assertNull(rig.pipeline.sendOnDemandReset(p.nodeId, rig.self.nodeId, rig.nowMs))
+                rig.assertDeclaredOnceTo(p)
+            }
+            testScheduler.runCurrent()
+
+            val ours = rig.resetLines().filter { SessionResetRecord.decode(it.body)?.ours == true }
+            assertEquals("bob's alone", listOf(bob.nodeId), ours.map { it.conversationId })
+            assertEquals(SessionResetRecord.Cause.REQUESTED, SessionResetRecord.decode(ours.single().body)?.cause)
+        }
+
+    /** The line is a diagnostic: the re-seal the loss owes runs whatever became of it. */
+    @Test
+    fun aResetLineThatCannotBeWrittenStillReSeals() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, sessionResetNotices = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.hasThreadWith(alice)
+            var refused = 0
+            coEvery { rig.messages.saveIfAbsent(match { it.kind == MessageEntity.KIND_SESSION_RESET }) } answers {
+                refused++
+                error("disk full")
+            }
+            rig.deliver(alice, rig.flaggedReset(alice))
+            assertEquals("the write was tried", 1, refused)
+            assertEquals(listOf(alice.nodeId), rig.resealed)
+        }
+
+    /** A loss this phone declares leaves its own line, with the reason: here three frames that would not open. */
+    @Test
+    fun ourDeclaredLossLeavesALineSayingWhy() =
+        runTest {
+            val rig = Rig(backgroundScope, pq = true, sessionSet = true, sessionResetNotices = true)
+            val alice = party()
+            rig.ownConfirmedPqRootWith(alice)
+            rig.hasThreadWith(alice)
+            rig.deliver(alice, rig.flaggedReset(alice))
+            (1..3).forEach { i ->
+                val at = 40 * 60_000L + i
+                val frame =
+                    V2Author(alice, rig, at = at, kem = rig.selfKem()).dm("gone-$i", "x", sentAt = at) { h ->
+                        val init = checkNotNull(h.init)
+                        RatchetHeader(h.se, h.ek, h.pe, h.n, RatchetInit(init.eph, SPK_ID + 9, init.at, init.pq), h.flags)
+                    }
+                rig.deliver(alice, frame)
+            }
+            rig.assertDeclaredOnceTo(alice)
+            // The declared-loss collector writes on its own coroutine.
+            testScheduler.runCurrent()
+
+            val ours = rig.resetLines().mapNotNull { SessionResetRecord.decode(it.body) }.single { it.ours }
+            assertEquals(SessionResetRecord.Cause.UNREADABLE, ours.cause)
         }
 
     /** The root tag of the session [p]'s heard loss added, read off the stored set. */

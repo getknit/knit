@@ -730,7 +730,8 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   declaration's mint, revisions 189 and 190, counts its refusal nowhere new; kept so a reader's keys don't move, as
   `RATCHET_CLASSICAL_REFUSED` is), and the session set's §12 counters `dmSessionsAdded` /
   `dmSessionsDropped` / `dmLossesDeclared` / `dmLossesHeard` (ADR 2026-12.p57z: sessions added and dropped, losses this
-  phone declared and the peer's it applied; the dump's `sessionSet` line shows each session), and `setEffectsDropped` (a
+  phone declared and the peer's it applied, each also a line in the DM on a debug build, "You reset the session" or "Ada
+  reset the session"; the dump's `sessionSet` line shows each session), and `setEffectsDropped` (a
   seal's re-seal or declaration the effects buffer was full for, run instead by the 60 s pass; logcat `a seal's effects
   toward <id> were dropped`); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
   `published post-quantum keys at version <v>` (MeshManager) are the oracle lines. Exists because every gate in the recovery path returns

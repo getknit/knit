@@ -5327,6 +5327,10 @@ private fun statusNoticeText(
             stringResource(R.string.chat_notice_key_pin_refused, row.senderName)
         }
 
+        MessageEntity.KIND_SESSION_RESET -> {
+            sessionResetNoticeText(row.body, peerName = row.senderName, at = row.sentAt)
+        }
+
         else -> {
             null
         }
