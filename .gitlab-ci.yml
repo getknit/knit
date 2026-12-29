@@ -26,7 +26,7 @@ variables:
   # The single-use daemon's heap, written into the CI gradle.properties by .android's before_script (the why is
   # there). Every job that compiles runs on skuld or bigmem; verify:ktlint, which can land on the 2 GB runner and
   # compiles nothing, keeps the 2 GB profile's 1664m.
-  GRADLE_HEAP: "3g"
+  GRADLE_HEAP: "4g"
   ANDROID_HOME: "${CI_PROJECT_DIR}/.android-sdk"
   ANDROID_SDK_ROOT: "${CI_PROJECT_DIR}/.android-sdk"
   # Pinned tool versions — bump deliberately (see .gitlab-ci notes in the repo plan).
@@ -109,12 +109,13 @@ workflow:
     - export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$PATH"
     # CI memory profile, written to $GRADLE_USER_HOME so it overrides the project gradle.properties.
     # NO metaspace cap: a 384m cap starved Metaspace and crashed the daemon (job 462). Heap is $GRADLE_HEAP,
-    # 3g wherever Gradle compiles: a cold :app:compileDebugKotlin + compileDebugUnitTestKotlin in one daemon
-    # holds ~1.65 GB live (GC log, 2026-11-03; ~1.26 GB on 2026-10-18), past the 1608 MB a 1664m heap can
-    # use, so 1664m GC-thrashed and OOMed compileDebugUnitTestKotlin (jobs 11790, 11792, 11810) on every job
-    # that missed build:debug's build cache. Splitting main and test compiles into two invocations is no
-    # cure: each alone holds ~1.5 GB. 3g halves a cold compile (4m48s to 2m12s locally) and fits skuld's 8 GiB
-    # job container with the test JVM after it, since the compile daemon exits first (.compile-unit-tests).
+    # 4g wherever Gradle compiles: a cold :app:compileDebugKotlin + compileDebugUnitTestKotlin in one daemon
+    # holds ~2.2 GB live (GC log, 2026-12-29; ~1.65 GB on 2026-11-03, ~1.26 GB on 2026-10-18), past the 2 GB old
+    # generation SerialGC makes of a 3g heap, so at 3g compileDebugUnitTestKotlin spent half its time in full GCs
+    # (256 s against 165 s at 4g, and 5g is no faster) on every job that missed build:debug's build cache, as 1664m
+    # had before it (jobs 11790, 11792, 11810). Splitting main and test compiles into two invocations is no
+    # cure: the test compile alone holds ~1.9 GB. 4g fits skuld's 8 GiB job container with the test JVMs after it,
+    # since the compile daemon exits first (.compile-unit-tests).
     # 1664m was the 1 vCPU / 2 GB runner's profile (1280m OOMed in pipeline 1121), which relied on the host's
     # 2 GB swap. SerialGC because there was only one core to GC on. Self-contained. preferIPv6Addresses: Maven
     # Central's per-IP, per-file download limit (nativeruntime-dist-compat, 2026-10-31) blocked skuld's IPv4
@@ -213,10 +214,13 @@ workflow:
 # gone before the test JVM starts and the second daemon starts near -Xms — nothing is recompiled (33 of
 # 35 tasks come back up-to-date), so the split costs one extra configuration phase and nothing else.
 # The task list is just `testDebugUnitTest`'s graph minus the Test task itself; re-derive it with
-# `./gradlew :app:testDebugUnitTest --dry-run` if AGP renames or adds one. Shared as a plain YAML anchor
-# rather than GitLab's `!reference` tag so the repo's yamllint can still parse this file.
+# `./gradlew :app:testDebugUnitTest --dry-run` if AGP renames or adds one. Leave out
+# `:app:bundleDebugClassesToRuntimeJar`, which the test run does in a second: app/build.gradle.kts takes any
+# requested task with "bundle" in its name for the Play bundle (`bundleRequested`) and turns PEER_UPDATE off, so
+# with it here the test run found another BuildConfig and compiled :app and its tests again (2.5 min of job 17185).
+# Shared as a plain YAML anchor rather than GitLab's `!reference` tag so the repo's yamllint can still parse this file.
 .compile-unit-tests: &compile-unit-tests
-  ./gradlew :app:compileDebugUnitTestJavaWithJavac :app:packageDebugUnitTestForUnitTest :app:bundleDebugClassesToRuntimeJar :app:extractDebugUnitTestJavaRes :app:compressDebugUnitTestJavaRes :app:compressDebugJavaRes :app:generateDebugUnitTestConfig :app:koverFindJar --stacktrace --console=plain
+  ./gradlew :app:compileDebugUnitTestJavaWithJavac :app:packageDebugUnitTestForUnitTest :app:extractDebugUnitTestJavaRes :app:compressDebugUnitTestJavaRes :app:compressDebugJavaRes :app:generateDebugUnitTestConfig :app:koverFindJar --stacktrace --console=plain
 
 # Every job that compiles runs on skuld for now (`tags: [skuld]` here and on the three test jobs;
 # build:release is already on bigmem). On the 1 vCPU `service` runner a cold compile alone takes ~44 min —
@@ -316,7 +320,7 @@ test:unit:
   needs: [{job: "build:debug", artifacts: false}]
   script:
     - *compile-unit-tests
-    # The mesh/lab scenarios run in test:mesh-lab (three times), not here: they shared this job's one test
+    # The mesh/lab scenarios run in test:mesh-lab (three jobs), not here: they shared this job's one test
     # JVM, and that heap is what GC-thrashed pipeline 860 into the job timeout.
     - ./gradlew :app:testDebugUnitTest -Pknit.skipMeshLab=true --stacktrace --console=plain
   artifacts:
@@ -355,17 +359,20 @@ test:wear:
 # test:unit skips them (-Pknit.skipMeshLab). They get their own job because they are the one suite where
 # real time and thread scheduling decide the outcome — N complete mesh stacks converging on
 # Dispatchers.Default, polled — so a 1-in-N flake here is a bug, either in the lab or in the mesh (the
-# router overhear-suppression bug and the lost-parked-seed gap both surfaced as flakes). Three consecutive
-# green runs are the bar; `--rerun` forces the Test task past Gradle's up-to-date check. Same compile/run
-# split as test:unit, and each run forks its own test JVM in turn, so the memory profile is test:unit's,
-# three times over. Enforced, not advisory. The awaits (MeshLab.AWAIT_MS, 30 s per convergence) are
-# headroom for a single shared vCPU, not a budget: a scenario converges in seconds even on one core, so a
-# flake here is a fixture racing the mesh, not a slow runner — reproduce it with the throttled loop in
+# router overhear-suppression bug and the lost-parked-seed gap both surfaced as flakes). Three green runs are
+# the bar, each a job of its own (`parallel: 3`): a pass is ~35 min of test time since the session-set scenarios
+# (230bbb4d9; ~13 before), so three passes in one job ran past the 60 min timeout (job 17185). Two test JVMs side
+# by side (`-Pknit.testForks=2`; `--max-workers` lifts the CI profile's one worker) roughly halve a pass, and fit the
+# 8 GiB job container because the compile daemon has exited by then (.compile-unit-tests). `--rerun` forces the
+# Test task past Gradle's up-to-date check. Enforced, not advisory. The awaits (MeshLab.AWAIT_MS, 30 s per
+# convergence) are headroom for a single shared vCPU, not a budget: a scenario converges in seconds even on one
+# core, so a flake here is a fixture racing the mesh, not a slow runner — reproduce it with the throttled loop in
 # .agents/context/testing.md before touching a timeout.
 # On skuld for now (see build:debug), so CI no longer runs the lab on one slow core; `scripts/lab-chaos.sh
 # --quota` is the slow-runner stand-in until it does again.
 test:mesh-lab:
   extends: .android
+  parallel: 3
   cache:
     - *gradle-deps-cache
     - *gradle-build-cache
@@ -375,11 +382,7 @@ test:mesh-lab:
   needs: [{job: "build:debug", artifacts: false}]
   script:
     - *compile-unit-tests
-    - |
-      for run in 1 2 3; do
-        echo "--- mesh/lab run $run ---"
-        ./gradlew :app:testDebugUnitTest --tests 'app.getknit.knit.mesh.lab.*' --rerun --stacktrace --console=plain
-      done
+    - ./gradlew :app:testDebugUnitTest --tests 'app.getknit.knit.mesh.lab.*' -Pknit.testForks=2 --max-workers=2 --rerun --stacktrace --console=plain
   artifacts:
     when: always
     reports:
@@ -391,19 +394,17 @@ test:mesh-lab:
 # The same scenarios with every node given a LoRa board (-Pknit.labBoards=true, MeshLab.BOARDS_ENV, ADR
 # 2026-10.x9fa): compact DMs and their ticks race the signed copies the plain run carries alone, which is where the
 # answer gate's restore split and three post-rebase failures showed up. None of them fails test:mesh-lab. A few
-# classes are not board-ready yet; app/build.gradle.kts lists them. Three green runs, enforced, like test:mesh-lab.
+# classes are not board-ready yet; app/build.gradle.kts lists them. Three green runs in three jobs, enforced, like
+# test:mesh-lab.
 test:mesh-lab-boards:
   extends: .android
+  parallel: 3
   stage: test
   tags: [skuld]
   needs: [{job: "build:debug", artifacts: false}]
   script:
     - *compile-unit-tests
-    - |
-      for run in 1 2 3; do
-        echo "--- mesh/lab boards run $run ---"
-        ./gradlew :app:testDebugUnitTest --tests 'app.getknit.knit.mesh.lab.*' -Pknit.labBoards=true --rerun --stacktrace --console=plain
-      done
+    - ./gradlew :app:testDebugUnitTest --tests 'app.getknit.knit.mesh.lab.*' -Pknit.labBoards=true -Pknit.testForks=2 --max-workers=2 --rerun --stacktrace --console=plain
   artifacts:
     when: always
     reports:
@@ -452,8 +453,9 @@ test:coverage:
 # rasterizer can take another SIMD path on another CPU. Then drop allow_failure, like test:mesh-lab.
 # Same compile/run split as test:unit, for the same reason: the forked rendering JVM must not start while the
 # compile daemon is still resident. The first list is validateDebugScreenshotTest's graph minus the task
-# itself (`./gradlew :app:validateDebugScreenshotTest --dry-run` re-derives it); build:debug's build cache
-# answers the main-source compile. Artifacts on failure only — the report inlines every image, ~40 MB.
+# itself (`./gradlew :app:validateDebugScreenshotTest --dry-run` re-derives it) and the runtime-jar bundle
+# (.compile-unit-tests says why); build:debug's build cache answers the main-source compile. Artifacts on failure
+# only — the report inlines every image, ~40 MB.
 test:screenshots:
   extends: .android
   stage: test
@@ -463,7 +465,7 @@ test:screenshots:
   variables:
     GIT_LFS_SKIP_SMUDGE: "0"
   script:
-    - ./gradlew :app:compileDebugScreenshotTestJavaWithJavac :app:packageDebugScreenshotTestForScreenshotTest :app:bundleDebugClassesToRuntimeJar :app:mergeDebugAssets :app:processDebugResources --stacktrace --console=plain
+    - ./gradlew :app:compileDebugScreenshotTestJavaWithJavac :app:packageDebugScreenshotTestForScreenshotTest :app:mergeDebugAssets :app:processDebugResources --stacktrace --console=plain
     # Four shards, four forks: one fork over every preview outgrows the 8 GiB job container on layoutlib's native
     # leak (see app/build.gradle.kts). Each shard overwrites the last one's results, so a failing shard's report is
     # the one left for the artifacts below.
@@ -634,9 +636,9 @@ verify:ktlint:
 # Android Lint over :app's debug variant, the check the Stop hook runs beside ktlint and detekt. Enforced, unlike those
 # two: `lint {}` in app/build.gradle.kts makes every warning an error and the module sits at zero, so a finding here is
 # new (MissingTranslation included, the gate .agents/context/translations.md names). lintVital in build:release checks
-# fatal issues only. Its own heap: lint's analysis keeps ~3.6 GB live after a full GC (GC log, 2026-11-09), so the 3g
-# every other job gets cannot hold it (lintAnalyzeDebug sat 17+ min at 95% old gen locally), and 5g finished in 4 min
-# with 46 full GCs. 6g did it in 2 min and leaves skuld's 8 GiB container ~2 GB, with no test JVM beside it.
+# fatal issues only. Its own heap: lint's analysis keeps ~3.6 GB live after a full GC (GC log, 2026-11-09), so the 4g
+# every other job gets cannot hold it (at 3g lintAnalyzeDebug sat 17+ min at 95% old gen locally), and 5g finished
+# in 4 min with 46 full GCs. 6g did it in 2 min and leaves skuld's 8 GiB container ~2 GB, with no test JVM beside it.
 verify:lint:
   extends: .android
   stage: verify

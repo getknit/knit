@@ -39,9 +39,10 @@
 
 Every JVM test outside `mesh/lab/` (`app/src/test`, `wear/src/test`) is reviewed by the `unit-test-reviewer` persona
 against this catalogue, and a Stop hook asks for it. CI's GitLab runner is one vCPU and 2 GB (two
-`Dispatchers.Default` threads), GitHub's four vCPU, and both run the suite one fork at a time, a fresh one every 100
-classes (`forkEvery` in `app/build.gradle.kts`: MockK keeps every mock a fork makes, so one fork for all ~700 classes
-ran out of heap): an ordering a workstation always wins is lost there one run in thirty. The workstation runs four
+`Dispatchers.Default` threads), GitHub's four vCPU, and both run the suite one fork at a time (GitLab's lab
+jobs take two), a fresh one every 100 classes (`forkEvery` in `app/build.gradle.kts`: MockK keeps every mock a fork
+makes, so one fork for all ~700 classes ran out of heap): an ordering a workstation always wins is lost there one run
+in thirty. The workstation runs four
 forks side by side instead (`maxParallelForks`: one per 6 cores, at most 4, and 1 wherever `CI` is set; #346), so a
 full local run takes about 4.5 minutes, not 13. The forks split the classes, so a class runs after different
 neighbours than on CI: to replay CI's order for a fork-order failure such as `UncaughtExceptionsBeforeTest` above, pass
@@ -1007,8 +1008,9 @@ hop (fixed in `MeshRouter.countOverheard`, pinned by `MeshRouterTest`).
   re-read their heard sets after the jump (2026-10-10, seeds 630240221/630240248).
 - **A failed `awaitAcquainted` prints every node's router counters** (`originated / delivered / relayed /
   deduped / suppressed / drops`) — read `suppressed` first; that is how the same-neighbor overhear bug showed.
-- **CI runs the package three times in a row in its own job** (`mesh-lab` in `.github/workflows/ci.yml`,
-  `test:mesh-lab` in `.gitlab-ci.yml`), on top of the one pass inside the full unit suite, plus once under
+- **CI runs the package three times** (`mesh-lab` in `.github/workflows/ci.yml`, in a row in one job; `test:mesh-lab`
+  in `.gitlab-ci.yml`, a job per pass with two test JVMs, since a pass is ~35 min of test time and three outran
+  GitLab's 60 min job timeout on 2026-12-29), on top of the one pass inside GitHub's full unit suite, plus once under
   chaos on GitHub (`mesh-lab-chaos`, seed = the run id, advisory until the first sweep's findings are
   triaged — CHECK `.agents/memory/roadmap.md`): this is the one
   suite where real time and scheduling decide the outcome, so a 1-in-N flake is a bug — both of the
