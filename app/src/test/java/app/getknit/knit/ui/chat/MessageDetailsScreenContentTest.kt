@@ -24,10 +24,14 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.ui.theme.KnitTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -128,6 +132,22 @@ class MessageDetailsScreenContentTest {
         compose.onNodeWithTag("message_details_sent_at").assertIsDisplayed()
         compose.onNodeWithTag("message_details_delivery").assertIsDisplayed()
         compose.onNodeWithText("Delivered over the Internet").assertIsDisplayed()
+    }
+
+    // The bubble shortens a long link, so this screen is where all of it can be read.
+    @Test
+    fun `a long link is shown whole`() {
+        val link = "https://example.org/maps?data=" + "4m2".repeat(200)
+        render(populated().copy(body = link))
+
+        val body = compose.onNodeWithTag("message_details_body")
+        body.assertTextEquals(link)
+        val layouts = mutableListOf<TextLayoutResult>()
+        body.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { read -> assertTrue(read(layouts)) }
+        val layout = layouts.single()
+        assertTrue("the link should wrap well past four lines", layout.lineCount > 4)
+        assertFalse(layout.hasVisualOverflow)
+        assertFalse(layout.isLineEllipsized(layout.lineCount - 1))
     }
 
     @Test

@@ -184,7 +184,7 @@ class MessageBubbleMenuTest {
     fun aLongPressOnALinkOpensTheMenuAndNotTheLink() {
         bubble(shown = row.copy(body = LINK))
 
-        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { longClick() }
+        compose.onNodeWithText(SHOWN_LINK, useUnmergedTree = true).performTouchInput { longClick() }
 
         compose.onNodeWithTag("chat_message_menu").assertExists()
         assertNull(openedLink())
@@ -206,7 +206,7 @@ class MessageBubbleMenuTest {
             }
         bubble(shown = row.copy(body = LINK), list = takesPresses)
 
-        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { longClick() }
+        compose.onNodeWithText(SHOWN_LINK, useUnmergedTree = true).performTouchInput { longClick() }
         compose.waitForIdle()
 
         assertEquals(1, taken)
@@ -218,7 +218,7 @@ class MessageBubbleMenuTest {
     fun aTapOnALinkStillOpensIt() {
         bubble(shown = row.copy(body = LINK))
 
-        compose.onNodeWithText(LINK, useUnmergedTree = true).performTouchInput { click() }
+        compose.onNodeWithText(SHOWN_LINK, useUnmergedTree = true).performTouchInput { click() }
         compose.waitForIdle()
 
         assertEquals(LINK, openedLink()?.dataString)
@@ -244,8 +244,9 @@ class MessageBubbleMenuTest {
     private companion object {
         const val AWAIT_MS = 5_000L
 
-        // Long enough to fill the bubble over several lines.
+        // Long enough to be drawn shortened, which leaves nothing in the bubble but the link.
         const val LINK =
             "https://example.org/a/very/long/path/that/wraps/over/several/lines/of/the/bubble/and/leaves/no/plain/words/to/press"
+        const val SHOWN_LINK = "example.org/a/very/long/path/that/wraps/…\u200E"
     }
 }

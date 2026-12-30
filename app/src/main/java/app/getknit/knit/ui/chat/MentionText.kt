@@ -114,20 +114,6 @@ fun mentionsStillIn(
     pending: List<Mention>,
 ): List<Mention> = pending.filter { text.contains("@${it.name}") }
 
-/**
- * Returns [body] with each "@<name>" occurrence styled by [spanStyle], at the spans [mentionSpans] finds.
- * Every occurrence of a matched name is highlighted; text without a literal '@' is never styled.
- */
-fun highlightMentions(
-    body: String,
-    mentions: List<Mention>,
-    spanStyle: SpanStyle,
-): AnnotatedString =
-    buildAnnotatedString {
-        append(body)
-        for (span in mentionSpans(body, mentions)) addStyle(spanStyle, span.start, span.end)
-    }
-
 /** The longest received mention name the bubble reads against labels; a stock label is at most 344 units (ADR 2026-11.p6dk). */
 const val MAX_VOUCHED_NAME = 512
 
@@ -391,7 +377,7 @@ private const val FIRST_PRINTABLE = '!'
 private const val LAST_PRINTABLE = '~'
 
 /** What ends a URL's authority: the path, the query or the fragment. */
-private val AUTHORITY_ENDS = charArrayOf('/', '?', '#')
+internal val AUTHORITY_ENDS = charArrayOf('/', '?', '#')
 
 /** The explicit directional embeddings, overrides and their pop (LRE, RLE, PDF, LRO, RLO). */
 private val BIDI_EMBEDDINGS = '\u202A'..'\u202E'
@@ -514,10 +500,11 @@ private fun trimTrailing(
 }
 
 /**
- * Builds the chat-bubble text: @-mentions highlighted with [mentionStyle] (see [highlightMentions]), the
+ * Builds the chat-bubble text: @-mentions highlighted with [mentionStyle] (see [mentionSpans]), the
  * message's formatting [styles] drawn over them ([bubbleSpanStyle], monospace on [codeBackground]; ADR
  * 2026-10.p95v), and detected URLs (see [findUrls]) turned into links styled with [linkStyle]. A link inside
- * struck words keeps [linkStyle]'s decoration and adds the line through ([linkPieces]). Tapping a link calls
+ * struck words keeps [linkStyle]'s decoration and adds the line through ([linkPieces]). A long link is drawn shortened
+ * ([shortenLinks]), so the result's offsets are not [body]'s. Tapping a link, shortened or not, calls
  * [onLinkClick] with the resolved target; when it is null the link opens via the ambient UriHandler.
  */
 fun annotateMessageBody(
@@ -530,10 +517,14 @@ fun annotateMessageBody(
     codeBackground: Color = Color.Unspecified,
 ): AnnotatedString =
     buildAnnotatedString {
-        append(highlightMentions(body, mentions, mentionStyle))
+        val urls = findUrls(body)
+        val shown = shortenLinks(body, urls, styles)
+        append(shown.text)
+        for (span in mentionSpans(body, mentions)) addStyle(mentionStyle, shown.start(span.start), shown.end(span.end))
         // After the mentions, so a bold span over a mention is bold rather than the mention's semibold.
-        for (span in styles) addStyle(bubbleSpanStyle(span.style, codeBackground), span.start, span.end)
-        val struck = styles.filter { it.style == BodyStyle.STRIKETHROUGH }
+        val drawn = styles.map { it.copy(start = shown.start(it.start), end = shown.end(it.end)) }.filter { it.start < it.end }
+        for (span in drawn) addStyle(bubbleSpanStyle(span.style, codeBackground), span.start, span.end)
+        val struck = drawn.filter { it.style == BodyStyle.STRIKETHROUGH }
         val plain = TextLinkStyles(style = linkStyle)
         val crossed =
             TextLinkStyles(
@@ -544,9 +535,9 @@ fun annotateMessageBody(
                                 ?: TextDecoration.LineThrough,
                     ),
             )
-        for (span in findUrls(body)) {
+        for (span in urls) {
             val listener = onLinkClick?.let { cb -> LinkInteractionListener { cb(span.url) } }
-            for (piece in linkPieces(span.start, span.end, struck)) {
+            for (piece in linkPieces(shown.start(span.start), shown.end(span.end), struck)) {
                 addLink(LinkAnnotation.Url(span.url, if (piece.struck) crossed else plain, listener), piece.start, piece.end)
             }
         }

@@ -566,7 +566,7 @@ that budget is a purely local knob that can differ per node without breaking cue
 
 - **Detection** — `List<Mention>.mention(nodeId)` matches on **node id**, never name; a mention of
   *me* routes to the dedicated Mentions notification path (§11).
-- **Highlighting** — `MentionText.highlightMentions(body, mentions, spanStyle)` builds `@name`
+- **Highlighting** — `MentionText.annotateMessageBody` builds `@name`
   tokens, sorts them **longest-first** (so `@Jay` can't grab a prefix of `@Jaylene`), and styles each
   non-overlapping occurrence via a per-char mask. The same file provides compose-time typeahead
   (`activeMentionQuery` / `filterCandidates`, which matches a candidate's name **or alias**); `ChatViewModel`

@@ -22,7 +22,6 @@ import app.getknit.knit.ui.chat.annotateMessageBody
 import app.getknit.knit.ui.chat.everyoneMentions
 import app.getknit.knit.ui.chat.filterCandidates
 import app.getknit.knit.ui.chat.findUrls
-import app.getknit.knit.ui.chat.highlightMentions
 import app.getknit.knit.ui.chat.inMentionWindow
 import app.getknit.knit.ui.chat.keepChipsWhole
 import app.getknit.knit.ui.chat.matchesEveryone
@@ -112,14 +111,14 @@ class MentionTextTest {
         assertEquals(2, filterCandidates(candidates, "").size)
     }
 
-    // --- highlightMentions ---
+    // --- the mentions annotateMessageBody styles ---
 
     private val style = SpanStyle(fontWeight = FontWeight.SemiBold)
 
     @Test
     fun highlightsEveryOccurrenceOfMentionedName() {
         val body = "@Coral hi @Coral"
-        val out = highlightMentions(body, listOf(Mention("n2", "Coral")), style)
+        val out = annotateMessageBody(body, listOf(Mention("n2", "Coral")), style, style)
         assertEquals(body, out.text)
         assertEquals(2, out.spanStyles.size)
         assertEquals(0, out.spanStyles[0].start)
@@ -133,9 +132,10 @@ class MentionTextTest {
         // "@Jay" must not steal the prefix of "@Jaylene".
         val body = "hi @Jaylene"
         val out =
-            highlightMentions(
+            annotateMessageBody(
                 body,
                 listOf(Mention("a", "Jay"), Mention("b", "Jaylene")),
+                style,
                 style,
             )
         assertEquals(1, out.spanStyles.size)
@@ -179,7 +179,7 @@ class MentionTextTest {
     fun aDiscriminatedTokenIsHighlightedWholeAndBeatsThePlainNamePrefix() {
         // The sender knew two Alices: one token carries the alias (ADR 058), the other is the plain name.
         val body = "hey @Alice (JoyfulFerret) and @Alice"
-        val out = highlightMentions(body, listOf(Mention("a1", "Alice (JoyfulFerret)"), Mention("a2", "Alice")), style)
+        val out = annotateMessageBody(body, listOf(Mention("a1", "Alice (JoyfulFerret)"), Mention("a2", "Alice")), style, style)
         val spans = out.spanStyles.sortedBy { it.start }
         assertEquals(2, spans.size)
         assertEquals(4, spans[0].start)
@@ -198,7 +198,7 @@ class MentionTextTest {
 
     @Test
     fun noMentionsLeavesTextUnstyled() {
-        val out = highlightMentions("plain @text", emptyList(), style)
+        val out = annotateMessageBody("plain @text", emptyList(), style, style)
         assertEquals("plain @text", out.text)
         assertTrue(out.spanStyles.isEmpty())
     }
@@ -206,7 +206,7 @@ class MentionTextTest {
     @Test
     fun nameWithoutAtIsNotStyled() {
         // The body mentions "Coral" but without the literal '@', so nothing is highlighted.
-        val out = highlightMentions("Coral is here", listOf(Mention("n2", "Coral")), style)
+        val out = annotateMessageBody("Coral is here", listOf(Mention("n2", "Coral")), style, style)
         assertTrue(out.spanStyles.isEmpty())
     }
 

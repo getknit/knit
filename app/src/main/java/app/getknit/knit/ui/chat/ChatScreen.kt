@@ -7455,6 +7455,40 @@ fun MessageBubblePhotoCaptionPreview() =
         )
     }
 
+/** A phone screenshot shared with a tracking link for its caption: the link is shortened to a few lines ([shortenLinks]). */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoLongLinkPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo-long-link",
+                    body =
+                        "https://www.example.org/maps/@/data=!4m2!21m1!1s%2Fg%2F11_2rf_519?devloc=0&hl=en-US&ram_mb=7573" +
+                            "&aos=24&ampcct=8154&cs=0&agsai=qMVWYAtbV6I&padt=117&gs_lp=Eg1nc2EtZ29vZ2xlYXBwGgIYACIkIyMjIyMjIyMj",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 5 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-shot@216x485",
+                    attachmentMime = "image/png",
+                    attachmentReady = true,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            imageRatios = hashMapOf("preview-shot@216x485" to 216f / 485f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
 /** A portrait phone screenshot with nothing beside it: drawn whole in a narrower bubble, its top and bottom bars kept. */
 @Preview(showBackground = true)
 @Composable

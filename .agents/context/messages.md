@@ -87,6 +87,17 @@ lines.
   on top: `https://` alone, the scheme lowercased. knit-ios's `LinkText.swift` mirrors `findUrls` and owes the same
   rules. Tests: `MentionTextTest`, `StatusLinksTest`, `LinkPreviewPolicyTest`, `ChatMediaViewModelTest`, and on ART
   (ICU folds case and reads `\s` its own way) the instrumented `text.ArtLinkRulesTest`.
+- **When touching how a long link is drawn — `ui/chat/ShownBody.kt` (`shortenLinks`, `ShownBody.start` / `end`,
+  `MAX_WHOLE_LINK`, `SHORT_LINK_LENGTH`), or anything that indexes the text `annotateMessageBody` returns:** a bubble
+  shortens a link over 60 characters, so a tracking link under a tall picture (ADR 2026-12.k5bq's narrowed bubble) takes
+  a few lines, not a screenful. Drawing only: a tap, Copy, search and the wire read the whole body, and a link in a
+  monospace span is drawn as written. The host is never cut (one that starts with neither a letter nor a digit, as in
+  `https:///evil.example`, leaves the link whole), `http://` always shows, and `https://` is dropped only after a plain
+  break and where the rest cannot be reordered in a right-to-left message (#385). The ellipsis carries a left-to-right
+  mark, which keeps it at the link's end there. Mentions and styles index the written body and go
+  through `ShownBody.start` / `end`. Message details draws the body whole, with no line limit, since it is where the full
+  link can be read. Tests: `ShownBodyTest`, `MessageDetailsScreenContentTest`, the `MessageBubblePhotoLongLink`
+  screenshot.
 - **When touching `translate/`, `ui/translate/`, `di/TranslateWiring`, `BuildConfig.TRANSLATE`, the `translate-native`
   pin, `TranslateDirections.kt`, `MessageDao.setTranslation` / `recentOwnSends`, `SettingsStore.translateTarget`,
   `MessageEntity.draftTranslatedFrom`, `LanguageRegistry` / `DeclaredLangs`, a frame's `lang` / `reads`,

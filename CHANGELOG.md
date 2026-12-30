@@ -24,6 +24,9 @@ document:
 
 - Bluetooth between Android phones now waits longer before switching to its slower long-range mode, and
   switches back sooner. Holding the phone in your hand is less likely to slow your messages and photos.
+- A long link in a message is now shortened to the site and the start of its address, so it no longer fills
+  the screen under a tall photo. Tapping or copying it still uses the whole link, and Message info shows all
+  of it.
 
 ### Fixed
 

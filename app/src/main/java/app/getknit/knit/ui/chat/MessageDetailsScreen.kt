@@ -43,7 +43,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,9 +61,6 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 import java.time.Instant
 import java.time.ZoneId
-
-/** A long body is a preview here, not the whole message — the bubble is where you read it. */
-private const val MAX_BODY_LINES = 4
 
 /**
  * "Message info" (keyed by [messageId]), reached from a message's long-press menu: for a message we sent,
@@ -217,8 +213,7 @@ private fun MessageSummary(state: MessageDetailsUiState) {
                     }
                 },
             style = MaterialTheme.typography.bodyLarge,
-            maxLines = MAX_BODY_LINES,
-            overflow = TextOverflow.Ellipsis,
+            // Never cut: the bubble shortens a long link ([shortenLinks]), and this is where all of it can be read.
             modifier = Modifier.testTag("message_details_body"),
         )
         Text(

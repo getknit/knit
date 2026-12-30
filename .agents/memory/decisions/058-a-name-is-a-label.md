@@ -57,7 +57,7 @@ multi-letter lookalikes (`rn` for `m`) and other scripts.*
 
 **The one wire-visible consequence.** The mention token a collided candidate inserts is the label —
 `@Alice (JoyfulFerret)` — and `Mention.name` carries that exact text, which is what lets the unchanged
-`highlightMentions`, the send-time reconciliation, and every deployed build locate the span. Detection is
+`mentionSpans`, the send-time reconciliation, and every deployed build locate the span. Detection is
 still by node id; the wire shape is untouched (`GoldenVectorTest` did not move). *Amended by ADR 2026-11.p6dk
 (2026-11-23): the sender still writes its own label, but a receiver styles a mention only when that text is the
 label the reader's own phone gives the id, or that label grown by the id's own alias tokens; any other name draws
