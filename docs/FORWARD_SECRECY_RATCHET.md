@@ -389,7 +389,16 @@ revision 57; "What left with the session set" below). The section gets no new ru
   pair. So the receiver **re-seals the same ids once more** 11 min later (the dedup window + 60 s),
   those still unacked only, once per reset; that pass records nothing and never re-arms, and a
   later reset replaces a pending one (ADR 2026-10.dmgw). A peer reachable live at neither pass
-  still misses those DMs, and the pending pass is in-memory state a restart loses. Between peers in the session set
+  is served only the originals by custody, so the receiver also **holds every re-seal for the link** (#434, ADR
+  2026-10.dmgw's 2026-12-29 amendment): its newest re-seal of each DM (a copy under a session that moved never displacing
+  one under the session that holds), byte for byte and persisted, sent point to point in
+  custody's form (`relay` true, `ttl = hops`, so the addressee floods nothing) whenever that peer is linked and the copy is
+  due — never sent on a link; or a link came up since its last send and that send is at least the 10 min dedup window
+  old; or its back-off ran out, 11 min doubling per send to 3 h — until its DM is ticked or deleted, the session it was
+  sealed under can no longer be sent on (a set peer's live or our own pending session; a classical peer's current root;
+  a copy or a root with no tag keeps), 48 h past its envelope's `sentAt`, the peer is blocked or out of the set, or the
+  bounds (400 a peer, 1,024 copies or 8 MiB overall). A peer that comes back only behind another phone still misses them.
+  Between peers in the session set
   (the knit-pair contract `session-set` §6, revisions 68, 75 and 80) every re-seal instead takes a **fresh `sentAt`** (the
   sealer's clock, in the AAD and the envelope) whatever its age, as does a first send going out more than the 5 min skew
   from when the DM was written, and the original time rides sealed in `MessageContent.ot` (named `"ot"`, compact label 24); the receiver files and
@@ -641,8 +650,10 @@ The law for a pair in the set (its gate below) is the knit-pair contract `sessio
     C-3.1-8); a run past them leaves its refund cause pending, so the floor's end refunds it (revision 206), taken by the next 60 s pass itself with no re-seal (revision 207). So a DM
     unacked across two losses within 6 h no longer runs out of places or pushes on a relay. A DM can still run out of
     places after crossing declarations and another loss (§13).
-  - **The radio half is a known limit** (#434, ADR 2026-10.dmgw's, not new in the set): a re-seal is pushed live at its
-    two passes only, and custody keeps the first bytes under an id, so a peer that neither pass reaches gets only the
-    original over radio, which it can't open after the loss, until another loss. It is fixed for every pair, classical
-    ones too, in a change of its own.
+  - **The radio half** (#434, ADR 2026-10.dmgw's 2026-12-29 amendment): custody keeps the first bytes under an id, so a
+    peer that neither live pass reaches gets only the original over radio, which it can't open after the loss. Every
+    re-seal is therefore held for the link and sent point to point when the peer next links, as §7 says for every pair;
+    a set peer's copy is kept only while the session it was sealed under is live or our own pending one, since a copy
+    under a session that went receive-only on a heard loss can't open at the peer and counts toward another declared
+    loss there. A peer that comes back only behind another phone, never linked to us nor on a relay, still misses it.
 - **What it leaves** is §13. The trace vectors are `vectors/session-set-v1.json`.

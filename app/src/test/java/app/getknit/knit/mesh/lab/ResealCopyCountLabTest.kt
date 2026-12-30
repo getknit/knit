@@ -1,6 +1,7 @@
 package app.getknit.knit.mesh.lab
 
 import app.getknit.knit.mesh.ResetReseal
+import app.getknit.knit.mesh.SeenSet
 import app.getknit.knit.mesh.protocol.WireCodec
 import app.getknit.knit.mesh.spool.FakeSpool
 import app.getknit.knit.mesh.spool.SpoolCopies
@@ -10,7 +11,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -284,12 +284,13 @@ class ResealCopyCountLabTest {
     }
 
     /**
-     * The radio half, no relay at all: Bob restores while away and his declaration reaches Alice over a link on which
-     * every copy of u she sends him is lost, the run's re-seal and its second pass 11 min on both. The link then clears.
-     * Custody keeps the first bytes under an id, so all it can serve Bob is u's original, sealed under the session his
-     * restore lost. Oracle: u reaches Bob.
+     * The radio half, no relay at all (#434): Bob restores while away and his declaration reaches Alice over a link on
+     * which every copy of u she sends him is lost, the run's re-seal and its second pass 11 min on both, and every send of
+     * her held copy between. The link then clears and drops, the routers' dedup window passes, and Bob links again, as a
+     * phone whose Bluetooth was off across both passes does. Custody keeps the first bytes under an id, so all it serves Bob
+     * is u's original, sealed under the session his restore lost; the re-seal Alice held for the link (`HeldReseals`) goes
+     * at the link-up. Oracle: u reaches Bob. Red without the hold.
      */
-    @Ignore("#434: the radio half is a known limit, fixed for every pair in its own change")
     @Test
     fun aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio() =
         runBlocking {
@@ -325,7 +326,13 @@ class ResealCopyCountLabTest {
                     if (lostU() > beforePass) 1 else 0
                 },
             )
+            assertEquals("bob has not read u", 0, bob.count(alice, "u"))
+            // The link clears and goes; Bob comes back once the routers' dedup window has passed.
             alice.transport.lossy(bob.transport)
+            lab.unlink(alice, bob)
+            // lab-lint: allow clock-jump-over-48h — one 10 min step, the routers' dedup window
+            lab.clock.advance(SeenSet.DEFAULT_TTL_MS)
+            lab.link(alice, bob)
 
             val reached =
                 lab.tryAwait(1) {
@@ -335,7 +342,7 @@ class ResealCopyCountLabTest {
                 }
             println(
                 "radio: u reached bob: $reached; copies of u lost on the air ${lostU()}; " +
-                    "drops at bob ${bob.metrics.frames().dropsByReason}",
+                    "held sent ${alice.metrics.seals().heldResealsSent}; drops at bob ${bob.metrics.frames().dropsByReason}",
             )
             lab.assertConverged(listOf(alice, bob), atLeast = 3, conversation = dmThreadOf(alice, bob))
         }

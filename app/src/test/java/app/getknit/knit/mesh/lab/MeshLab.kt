@@ -3381,7 +3381,11 @@ class LabNode internal constructor(
      * Process death and relaunch **from a backup of this node**: the live stack goes, and what comes back is
      * what `data/backup` restores — the identity and settings as they were, the database with its
      * [BackupTables.TRANSIENT] tables (custody, both ratchets) emptied exactly as the export leaves them, and
-     * the settings carrying the restore mark that makes the next `MeshManager.start` run `finishRestore`.
+     * the settings carrying the restore mark that makes the next `MeshManager.start` run `finishRestore`. Of the
+     * [BackupTables.DEVICE_LOCAL] tables, which a real restore also leaves empty, only `held_reseals` is emptied (#434):
+     * re-seals held under sessions the restore re-roots, which a restored phone would otherwise send. The rest are kept as
+     * every scenario written before ran on them (the quota hold's waits and passes, the saved-file grants, the MeshCore
+     * setup); emptying them too would move what those scenarios pin, and is left to a change of its own.
      * The snapshot is taken at the moment of the call; nothing this node held in memory survives. [lastGeneration] is
      * the `presence_key_last_generation` an older backup carried, for a second restore from one backup: null, the snapshot's.
      * [inFile] edits the restored database before the node boots on it: what the backup file itself carried (a crafted
@@ -3395,7 +3399,9 @@ class LabNode internal constructor(
         checkNoAirLinks("a restore")
         val peers = shutdownLive()
         awaitPeersSettled(peers)
-        db.withWriteTransaction { BackupTables.TRANSIENT.forEach { executeSQL("DELETE FROM $it") } }
+        // A restored phone's database is the backup's, which leaves out the device-local tables too: its held re-seals
+        // (#434) were sealed under sessions the restore re-roots, and a phone restored never holds them.
+        db.withWriteTransaction { (BackupTables.TRANSIENT + HELD_RESEALS).forEach { executeSQL("DELETE FROM $it") } }
         inFile()
         lastGeneration?.let { settings.setPresenceKeyLastGeneration(it) }
         dataStore.edit { it[booleanPreferencesKey(SettingsKeys.RESTORE_PENDING)] = true }
@@ -5598,6 +5604,8 @@ class LabNode internal constructor(
     }
 
     private companion object {
+        /** Our re-seals held for the link (#434): device-local, so a restore leaves them out ([restoreFromBackup]). */
+        const val HELD_RESEALS = "held_reseals"
         const val IMAGE_MIME = "image/jpeg"
         const val VIDEO_MIME = "video/mp4"
         const val LORA_LOG_LINES = 24

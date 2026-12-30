@@ -2480,6 +2480,31 @@ class RatchetSessionsSetTest {
             assertNull("a peer outside the set", b.sessions.heldRootTags("cccccccc"))
         }
 
+    /**
+     * [RatchetSessions.sendableRootTags] (#434): a live session's tag and our own pending one's, never a receive-only
+     * session's nor a pending one that isn't ours, which [RatchetSessions.heldRootTags] lists too; null for a peer outside
+     * the set.
+     */
+    @Test
+    fun sendableRootTagsNamesOnlyTheSessionsThisSideCanSendOn() =
+        runTest {
+            val (a, b) = pair()
+            val roots =
+                storeSessions(
+                    a,
+                    b,
+                    Spec(1, Kind.CLASSICAL, ours = false, state = SessionState.LIVE, activeAt = T, confirmed = true),
+                    Spec(2, Kind.CLASSICAL, ours = false, state = SessionState.RECEIVE_ONLY, activeAt = T, confirmed = true),
+                    Spec(3, Kind.CLASSICAL, ours = true, state = SessionState.PENDING, activeAt = T, confirmed = false, initOut = true),
+                    // A PENDING row that isn't ours: never a send session at our side, whatever state a stored row names.
+                    Spec(4, Kind.CLASSICAL, ours = false, state = SessionState.PENDING, activeAt = T, confirmed = false),
+                )
+            val tag = { fill: Int -> RatchetCrypto.rootTag(roots.getValue(fill)) }
+            assertEquals(setOf(tag(1), tag(3)), b.sessions.sendableRootTags(a.nodeId))
+            assertEquals("held lists every session", setOf(tag(1), tag(2), tag(3), tag(4)), b.sessions.heldRootTags(a.nodeId))
+            assertNull("a peer outside the set", b.sessions.sendableRootTags("cccccccc"))
+        }
+
     /** Revision 95: a standing that can't be read reads as in the set: no set store, or a failed read, is WAITS. */
     @Test
     fun anUnreadableStandingReadsAsWaits() =

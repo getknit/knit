@@ -62,6 +62,13 @@ class BackupTablesTest {
     }
 
     @Test
+    fun theHeldResealsNeverRideABackup() {
+        // Our re-seals kept for the link (#434): sealed under sessions a restore re-roots, so a restored phone holds none.
+        assertTrue("held_reseals" in BackupTables.DEVICE_LOCAL)
+        assertFalse("held_reseals" in BackupTables.CARRIED)
+    }
+
+    @Test
     fun theCopyCountNeverRidesABackup() {
         // The spool plane's copy count and its refund floor (the session-set contract §11): a restored phone pushed nothing.
         listOf("spool_copies", "spool_copy_refunds", "spool_roster_key").forEach {

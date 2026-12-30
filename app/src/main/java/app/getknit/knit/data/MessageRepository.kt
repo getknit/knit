@@ -16,6 +16,8 @@ import app.getknit.knit.data.message.ConversationSender
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeletedDmEntity
 import app.getknit.knit.data.message.DeliveryPlane
+import app.getknit.knit.data.message.HeldResealEntity
+import app.getknit.knit.data.message.HeldResealSize
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MessagePlace
@@ -83,8 +85,12 @@ class MessageRepository(
         writeTransaction {
             result = delete()
             gone = dropOwedReAnswersGone(conversationId)
-            // A ✓✓ held toward the thread's author goes with its DM too (revision 177).
-            if (Conversations.kindFor(conversationId) == ConversationKind.DM) dao.dropHeldReceiptsGone(conversationId)
+            // A ✓✓ held toward the thread's author goes with its DM too (revision 177), and so does a re-seal of ours held for
+            // the link (#434).
+            if (Conversations.kindFor(conversationId) == ConversationKind.DM) {
+                dao.dropHeldReceiptsGone(conversationId)
+                dropHeldResealsGone(conversationId)
+            }
         }
         // Revision 72: the pacer's in-memory copy follows, after the commit (it only ever drops).
         if (wholeThread) {
@@ -95,6 +101,14 @@ class MessageRepository(
         if (Conversations.kindFor(conversationId) == ConversationKind.DM) heldReceiptsDropped?.invoke(conversationId, wholeThread)
         @Suppress("UNCHECKED_CAST") // assigned inside the lambda, which ran
         return result as T
+    }
+
+    /** Drops our held re-seals toward [peerId] ([HeldResealEntity], #434) whose DM's row is gone. */
+    private suspend fun dropHeldResealsGone(peerId: String) {
+        val held = dao.heldResealsOf(peerId).map { it.messageId }
+        if (held.isEmpty()) return
+        val present = held.chunked(ACKED_AMONG_CHUNK).flatMapTo(HashSet()) { dao.idsPresent(it) }
+        held.filterNot { it in present }.chunked(ACKED_AMONG_CHUNK).forEach { dao.deleteHeldResealsAmong(peerId, it) }
     }
 
     /** Drops [peerId]'s owed sealed-again ✓✓ ids whose rows are gone; the ids it dropped. */
@@ -660,6 +674,45 @@ class MessageRepository(
 
     /** Every wait of the quota hold, first held first. */
     suspend fun resendWaits(): List<ResendWaitEntity> = dao.resendWaits()
+
+    /** [peerId]'s held re-seal of [messageId] ([HeldResealEntity], #434), if any. */
+    suspend fun heldReseal(
+        peerId: String,
+        messageId: String,
+    ): HeldResealEntity? = dao.heldReseal(peerId, messageId)
+
+    /** Writes [row] over the one held for its (peer, id). */
+    suspend fun putHeldReseal(row: HeldResealEntity) = dao.upsertHeldReseal(row)
+
+    /** [peerId]'s held re-seals, oldest seal first. */
+    suspend fun heldResealsOf(peerId: String): List<HeldResealEntity> = dao.heldResealsOf(peerId)
+
+    /** Every peer with a held re-seal. */
+    suspend fun heldResealPeers(): Set<String> = dao.heldResealPeers().toSet()
+
+    /** Each peer's held re-seals, counted, and their bytes. */
+    suspend fun heldResealSizes(): List<HeldResealSize> = dao.heldResealSizes()
+
+    /** The highest seal order held, or null with none. */
+    suspend fun maxHeldResealSeq(): Long? = dao.maxHeldResealSeq()
+
+    /** Drops [peerId]'s held re-seal of [messageId] while it is still the seal [sealSeq]. */
+    suspend fun removeHeldReseal(
+        peerId: String,
+        messageId: String,
+        sealSeq: Long,
+    ) = dao.deleteHeldReseal(peerId, messageId, sealSeq)
+
+    /** Drops every held re-seal toward [peerId]. */
+    suspend fun forgetHeldResealsOf(peerId: String) = dao.deleteHeldResealsOf(peerId)
+
+    /** Records that [peerId]'s held re-seal [messageId], still the seal [sealSeq], went over a link at [at]. */
+    suspend fun markHeldResealSent(
+        peerId: String,
+        messageId: String,
+        sealSeq: Long,
+        at: Long,
+    ) = dao.markHeldResealSent(peerId, messageId, sealSeq, at)
 
     /** Drops the re-sent copies past custody's DM TTL plus the skew at [now] (the 10-min sweep). */
     suspend fun pruneResentCopies(now: Long) = dao.pruneResentCopies(now - ForwardRepository.DEFAULT_TTL_MS - Protocol.MAX_FUTURE_SKEW_MS)

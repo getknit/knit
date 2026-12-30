@@ -50,6 +50,7 @@ import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.DeliveryPlane
 import app.getknit.knit.data.message.EditRules
 import app.getknit.knit.data.message.EditSeenRepository
+import app.getknit.knit.data.message.HeldResealEntity
 import app.getknit.knit.data.message.MentionStore
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.PendingEditRepository
@@ -7850,6 +7851,8 @@ class MeshManager(
         // reads from; skipped with nobody linked, where a want has nowhere to go anyway.
         if (neighbors.isNotEmpty()) rewantMissingBlobs()
         forwardSync.retainOffers(neighbors.mapTo(HashSet()) { it.nodeId })
+        // Every held re-seal (#434): sent to a linked peer when due, swept for every other. Each peer's look is caught.
+        heldResealsTick(neighbors)
         neighbors.forEach { peer ->
             // Re-advertise our custody digest → pull anything we lack, held back while our offers draw nothing (§7, #64).
             forwardSync.reoffer(peer, force)
@@ -8003,8 +8006,11 @@ class MeshManager(
             // already widened (ADR 2026-10.f7gg). Ahead of the per-newcomer hooks, so the digest stays the last send
             // after the blob steps — the step `mesh/lab` waits on (an owed `pqkeys` flood may still follow it).
             if (newcomers.isNotEmpty()) blobExchange.reask()
+            departed.forEach { linkUps.remove(it) }
             newcomers.forEach {
                 pushProfileTo(it)
+                // Our held re-seals to it (#434), ahead of custody's digest: the copy it can open crosses before the original.
+                sendHeldReseals(it, linkUp = true)
                 forwardSync.onNeighborAdded(it) // re-offer carried DMs addressed to / routable via it
                 keyExchange.onNeighborAdded(it) // re-ask the new neighbor for keys we're still missing
                 ackSync.onNeighborAdded(it) // re-send any broadcast/group delivery tick we owe it, over the link
@@ -9632,7 +9638,8 @@ class MeshManager(
         groupLane?.takeIf { it.up }?.send(wire)
     }
 
-    // A copy of [wire] whose hop is spent, so no build relays it.
+    // A copy of [wire] whose hop is spent, so no build relays it (both routers stop at `hops >= min(ttl, 8)`): a group call's
+    // lane and bridge copies, and a held re-seal sent to its peer over a link ([sendHeldReseals], #434).
     private fun hopSpent(wire: WireEnvelope) =
         WireEnvelope(ttl = GROUP_CALL_TTL, hops = GROUP_CALL_TTL, relay = wire.relay, sig = wire.sig, signed = wire.signed)
 
@@ -11195,6 +11202,41 @@ class MeshManager(
     private val resendQuota = ResendQuota(ResendQuotaStore(messages) { identity.nodeId() }, transact = writeTx)
 
     /**
+     * Our re-seals of DMs kept for the link (#434, ADR 2026-10.dmgw's 2026-12-29 amendment): every re-seal [reseal] floods is
+     * held byte for byte, persisted, and sent point to point to its peer while linked ([sendHeldReseals]) until the ✓✓, so a
+     * peer both live passes missed still gets it on the radios, where custody serves only the original.
+     */
+    private val heldReseals = HeldReseals(HeldResealsStore(messages), transact = writeTx)
+
+    /** When each linked peer's current link came up, this phone's clock ([neighborPass]): [HeldReseals.isDue] reads it. */
+    private val linkUps = ConcurrentHashMap<String, Long>()
+
+    /** What [heldReseals]' looks read: the block list, the DMs' rows, and the sessions the copies were sealed under. */
+    private val heldResealFacts =
+        object : HeldReseals.Facts {
+            override suspend fun blocked(): Set<String> = settings.blockedNodeIds.first()
+
+            override suspend fun acked(
+                peerId: String,
+                ids: Collection<String>,
+            ): Set<String> = messages.ackedAmong(ids, identity.nodeId(), peerId)
+
+            override suspend fun present(
+                peerId: String,
+                ids: Collection<String>,
+            ): Set<String> = messages.presentAmong(ids, identity.nodeId(), peerId)
+
+            // A set peer's copies keep while their session can still be sent on (never a receive-only one: the design
+            // pass's A1), and all go once the peer is out of the set or the keep set; a classical peer's, while its root is
+            // the one they were sealed under.
+            override suspend fun session(peerId: String): HeldReseals.Session {
+                val sendable = ratchet.sendableRootTags(peerId) ?: return HeldReseals.Session.Classical(ratchet.rootTagFor(peerId))
+                val gone = ratchet.resendReadiness(peerId, clock()) == RatchetSessions.ResendReadiness.GONE
+                return HeldReseals.Session.InSet(sendable, gone)
+            }
+        }
+
+    /**
      * A user's deletes of DMs, for the quota hold's waits and the stored passes to let go of (revisions 92 and 95). The
      * repository's hook only enqueues here, never takes a lock: it can run inside a caller's write transaction (a group
      * leave deletes its thread in one), and this side's locks are taken transaction first. Drained on [scope] by
@@ -11215,9 +11257,12 @@ class MeshManager(
      * [reofferToNeighbors]), when any window this pass ran into has lapsed (#171, ADR 2026-10.dmgw). The peer's own
      * router keeps a DM it could not open unmarked until a copy opens (`SeenSet.reopen`'s guard, #347), so a copy of
      * an original that reaches it between the passes no longer costs it the second. A peer reachable live at neither
-     * pass still misses them on the radios, where custody serves only the originals; a relay carries each pass's re-seal
-     * ([reseal] → `ScopeSync.onReseal`, spec C-4.4-19). So does one behind a relay that first saw an original
-     * after the reset (a custody pull inside the window), whose own window can cover the second pass too.
+     * pass is served only the originals by custody, so every re-seal is also held for the link ([reseal] → [holdForLink],
+     * #434): kept on disk and sent point to point when that peer next links to us, until its ✓✓ or its session moves on,
+     * restarts included. A relay carries each pass's re-seal too ([reseal] → `ScopeSync.onReseal`, spec C-4.4-19). What
+     * neither covers: a peer that comes back only behind another phone, never linked to us nor on a relay, and one behind
+     * a relay that first saw an original after the reset (a custody pull inside the window), whose own window can cover
+     * the second pass too.
      */
     internal suspend fun resealRecentDmsTo(recipientId: String) {
         // Toward a peer whose seal goes through the set (in it, or admitted at this seal) every re-send travels, so it goes
@@ -11304,6 +11349,8 @@ class MeshManager(
         resealRuns.end(peer)
         resendQuota.drop(peer)
         dropPassesOf(peer)
+        // Its copies held for the link too (#434): a re-seal FSR §7's fallback seals below is held afresh.
+        heldReseals.dropPeer(peer)
         if (fellBack && !blocked) sealPass(peer, unackedToReseal(peer, RESEAL_WINDOW_MS), RESEAL_WINDOW_MS, replaces = true)
     }
 
@@ -11853,6 +11900,9 @@ class MeshManager(
                 unsealed += row.id
                 return@forEach
             }
+            // Held for the link whether or not a relay runs (#434): custody keeps the original's bytes under the id, so a peer
+            // both live passes miss is sent these again when it next links to us ([sendHeldReseals]).
+            holdForLink(recipientId, copy)
             if (sync == null) return@forEach
             // Read per copy, after its seal: the pass's first seal may enter the peer into the set (§10's entry at seal), and
             // every copy after it is then the set's.
@@ -11879,6 +11929,96 @@ class MeshManager(
         if (sync != null && resealed.isNotEmpty()) sync.onReseal(recipientId, resealed)
         return unsealed
     }
+
+    /**
+     * Keeps [copy], a re-seal of a DM to [recipientId] just flooded, for the link ([heldReseals], #434): replaced only by a
+     * newer seal of the same DM. A failed write costs this copy's link sends and never the re-seal: the flood went.
+     */
+    private suspend fun holdForLink(
+        recipientId: String,
+        copy: ResealedCopy,
+    ) {
+        val seq = copy.sealSeq ?: return
+        // The peer's session, read outside the hold's transaction: a copy under a root that moved never displaces one under
+        // the root that holds (the crypto review). A failed read leaves the stamp and seal order to decide.
+        val session = runCatchingUnlessCancelled { heldResealFacts.session(recipientId) }.getOrNull()
+        runCatchingUnlessCancelled {
+            heldReseals.hold(
+                HeldResealEntity(
+                    peerId = recipientId,
+                    messageId = copy.frame.envelope.id,
+                    rootTag = copy.rootTag,
+                    envelopeSentAt = copy.frame.envelope.sentAt,
+                    sealSeq = seq,
+                    heldAt = clock(),
+                    lastSentAt = null,
+                    attempts = 0,
+                    sig = copy.frame.sig,
+                    signed = copy.frame.signed,
+                ),
+                session,
+            )
+        }.onFailure { Log.w(TAG, "held re-seal of ${copy.frame.envelope.id} not kept: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Sends [peer], linked now, the held re-seals that are due ([HeldReseals.look], #434): each in the form custody serves,
+     * `relay` true (a `relay = false` CHAT to its recipient reads as the sealed-tick form, and custody would not take it),
+     * its signed bytes verbatim and its hop spent ([hopSpent]), so the peer delivers and custodies it and floods nothing.
+     * [linkUp] says its link just came up ([neighborPass]): run ahead of custody's digest, so the re-seal crosses before
+     * the original custody would serve. Idempotent, as a link-up hook must be: what went is marked, and is due again only
+     * past the routers' dedup window. Caught here, so a failure costs this look and never the link-up's other hooks.
+     */
+    private suspend fun sendHeldReseals(
+        peer: Peer,
+        linkUp: Boolean = false,
+    ) {
+        try {
+            val now = clock()
+            if (linkUp) linkUps[peer.nodeId] = now
+            val due = heldReseals.look(peer.nodeId, now, linked = true, linkUpAt = linkUps[peer.nodeId], facts = heldResealFacts)
+            if (due.isEmpty()) return
+            due.forEach { row -> transport.send(hopSpent(WireEnvelope(relay = true, sig = row.sig, signed = row.signed)), peer) }
+            heldReseals.markSent(due, now)
+            metrics.onHeldResealsSent(due.size)
+            Log.d(TAG, "held re-seals: ${due.size} sent to ${peer.nodeId} over its link${if (linkUp) " (link-up)" else ""}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Exception, // never fails the link-up pass or the 60 s tick
+        ) {
+            Log.w(TAG, "held re-seals to ${peer.nodeId} failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * The 60 s tick's pass over every held re-seal (#434): a linked peer is sent what is due ([sendHeldReseals]); every other
+     * peer's rows are only swept, so a ticked, deleted, expired or session-moved copy, or a blocked peer's, goes whether or not
+     * the peer ever links again.
+     */
+    private suspend fun heldResealsTick(neighbors: Collection<Peer>) {
+        val linked = neighbors.associateBy { it.nodeId }
+        // A failed read costs this pass alone, never the tick's custody re-offer after it.
+        val held =
+            runCatchingUnlessCancelled { heldReseals.peers() }.getOrElse {
+                Log.w(TAG, "held re-seals unreadable: ${it.javaClass.simpleName}")
+                return
+            }
+        for (peerId in held) {
+            val peer = linked[peerId]
+            guardedPass("held re-seals toward $peerId") {
+                if (peer != null) {
+                    sendHeldReseals(peer)
+                } else {
+                    heldReseals.look(peerId, clock(), linked = false, linkUpAt = null, facts = heldResealFacts)
+                }
+            }
+        }
+    }
+
+    /** The held re-seals toward [peerId], oldest seal first (the tests' and the lab's read). */
+    @VisibleForTesting
+    internal suspend fun heldResealsTo(peerId: String): List<HeldResealEntity> = messages.heldResealsOf(peerId)
 
     /**
      * Starts the Internet plane, then re-seals once, under the current roots, the DMs its hold was carrying when the last
@@ -12122,6 +12262,8 @@ class MeshManager(
     private class ResealedCopy(
         val frame: CarriedFrame,
         val rootTag: Long?,
+        // The seal order drawn right after the seal ([HeldReseals.nextSeq]); null for a first flight, which is never held.
+        val sealSeq: Long? = null,
     )
 
     /**
@@ -12156,6 +12298,8 @@ class MeshManager(
         // the store is in memory) and goes without one.
         // A standing that can't be read reads as in the set (revision 95): the copy travels.
         val inSet = runCatchingUnlessCancelled { ratchet.sealsInSet(recipientId) }.getOrDefault(true)
+        // Where the seal order starts, read before the seal, so the draw right after it never waits on the store (#434).
+        if (!firstFlight) runCatchingUnlessCancelled { heldReseals.primeSeq() }
         val stamp = ResendStamp.of(row.sentAt, clock(), inSet)
         val content = row.sealedContent(previewThumbs.get(me, row.id)).copy(ot = stamp.ot)
         val seal =
@@ -12172,6 +12316,10 @@ class MeshManager(
                 ) as? ChatSealing.Sealed
             )?.seal
                 ?: return null
+        // A re-send's seal order, drawn before anything else can run between: two re-seals of one id are held in the order
+        // they sealed (#434, the design pass's A7). Primed above, so it never suspends here. A failed draw holds nothing and
+        // never stops the flood.
+        val sealSeq = if (firstFlight) null else runCatchingUnlessCancelled { heldReseals.nextSeq() }.getOrNull()
         val envelope = seal.envelope
         if (!seal.confirmed && row.sealedConfirmed) messages.clearSealedConfirmed(row.id)
         // The latest copy's frame stamp (revision 81): toward a set peer every copy goes on its seal's draw (§8, revision 147),
@@ -12200,7 +12348,7 @@ class MeshManager(
         // [originateSigned]'s path, keeping the signed wire it floods.
         val wire = sign(env)
         originateWire(wire, env)
-        return ResealedCopy(CarriedFrame(env, wire.sig, wire.signed), seal.rootTag)
+        return ResealedCopy(CarriedFrame(env, wire.sig, wire.signed), seal.rootTag, sealSeq)
     }
 
     private suspend fun flushSeenStamps() {

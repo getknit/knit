@@ -2255,6 +2255,8 @@ class DebugBridgeReceiver :
             // refused for want of a verifying bind signature.
             .put("sealedProfilePadMisses", snap.seals.sealedProfilePadMisses)
             .put("meshcoreBindUnproven", snap.seals.meshcoreBindUnproven)
+            // #434: held re-seals sent again over a link to their peer, the device trial's oracle.
+            .put("heldResealsSent", snap.seals.heldResealsSent)
             .put("receiptsSealed", snap.receipts.receiptsSealed)
             .put("receiptsSealedFallback", snap.receipts.receiptsSealedFallback)
             .put("receiptsCustodied", snap.receipts.receiptsCustodied)

@@ -468,6 +468,64 @@ interface MessageDao :
     @Query("SELECT * FROM resend_waits ORDER BY seq")
     suspend fun resendWaits(): List<ResendWaitEntity>
 
+    /** [peerId]'s held re-seal of [messageId] ([HeldResealEntity], #434), if any. */
+    @Query("SELECT * FROM held_reseals WHERE peerId = :peerId AND messageId = :messageId")
+    suspend fun heldReseal(
+        peerId: String,
+        messageId: String,
+    ): HeldResealEntity?
+
+    /** Writes [row], replacing the one held for its (peer, id): the caller has judged it newer. */
+    @Upsert
+    suspend fun upsertHeldReseal(row: HeldResealEntity)
+
+    /** [peerId]'s held re-seals, oldest seal first. */
+    @Query("SELECT * FROM held_reseals WHERE peerId = :peerId ORDER BY sealSeq")
+    suspend fun heldResealsOf(peerId: String): List<HeldResealEntity>
+
+    /** Every peer with a held re-seal. */
+    @Query("SELECT DISTINCT peerId FROM held_reseals")
+    suspend fun heldResealPeers(): List<String>
+
+    /** Each peer's held re-seals, counted, and the bytes of their frames: what the overall bounds read. */
+    @Query("SELECT peerId, COUNT(*) AS count, SUM(LENGTH(sig) + LENGTH(signed)) AS bytes FROM held_reseals GROUP BY peerId")
+    suspend fun heldResealSizes(): List<HeldResealSize>
+
+    /** The highest seal order held, or null with none: where a process's seal order starts. */
+    @Query("SELECT MAX(sealSeq) FROM held_reseals")
+    suspend fun maxHeldResealSeq(): Long?
+
+    /** Drops [peerId]'s held re-seal of [messageId] while it is still the seal [sealSeq]: a newer one written since stays. */
+    @Query("DELETE FROM held_reseals WHERE peerId = :peerId AND messageId = :messageId AND sealSeq = :sealSeq")
+    suspend fun deleteHeldReseal(
+        peerId: String,
+        messageId: String,
+        sealSeq: Long,
+    )
+
+    /** Drops [peerId]'s held re-seals of [ids], whatever seal: their DMs were deleted. Callers chunk [ids]. */
+    @Query("DELETE FROM held_reseals WHERE peerId = :peerId AND messageId IN (:ids)")
+    suspend fun deleteHeldResealsAmong(
+        peerId: String,
+        ids: List<String>,
+    )
+
+    /** Drops every held re-seal toward [peerId]. */
+    @Query("DELETE FROM held_reseals WHERE peerId = :peerId")
+    suspend fun deleteHeldResealsOf(peerId: String)
+
+    /** Records that [peerId]'s held re-seal [messageId], still the seal [sealSeq], went over a link at [at]. */
+    @Query(
+        "UPDATE held_reseals SET lastSentAt = :at, attempts = attempts + 1 " +
+            "WHERE peerId = :peerId AND messageId = :messageId AND sealSeq = :sealSeq",
+    )
+    suspend fun markHeldResealSent(
+        peerId: String,
+        messageId: String,
+        sealSeq: Long,
+        at: Long,
+    )
+
     /** Drops the re-sent copies stamped before [from]: aged out of every carrier. */
     @Query("DELETE FROM resent_copies WHERE stampedAt < :from")
     suspend fun pruneResentCopies(from: Long)

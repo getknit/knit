@@ -2240,6 +2240,25 @@ class RatchetSessions(
         }
 
     /**
+     * The [RatchetCrypto.rootTag] of every session held with [peerId] that this side can still send on: a live one, or our
+     * own pending one. Null while the peer isn't in the set ([rootTagFor] is the §7 row's). Narrower than [heldRootTags],
+     * which lists receive-only sessions too: what a re-seal held for the link is kept against (#434, ADR 2026-10.dmgw's
+     * 2026-12-29 amendment). A copy sealed under a session that went receive-only after we heard the peer's loss can't
+     * open at the peer, and each such copy it meets counts toward another declared loss there (`LossRules`' undecryptable
+     * count). Under the lock.
+     */
+    suspend fun sendableRootTags(peerId: String): Set<Long>? =
+        locked {
+            val record = setStore?.loadSet(peerId) ?: return@locked null
+            record.set.sessions
+                .filter { it.state == SessionState.LIVE || (it.ours && it.state == SessionState.PENDING) }
+                .mapNotNullTo(LinkedHashSet()) { session ->
+                    record.keys[session.id]?.let { RatchetCrypto.rootTag(it.root) }
+                        ?: session.rootTag
+                }
+        }
+
+    /**
      * Seals one outbound DM under the peer's session, creating it (X3DH against [peerSpk]) on first
      * use and advancing epochs per the engine's rules. Runs read → seal → persist atomically under the
      * session lock and returns the finished [EncEnvelope] — v2, or v3 when [scheme] says the peer reads it

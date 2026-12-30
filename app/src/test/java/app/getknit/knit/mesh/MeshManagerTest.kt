@@ -399,10 +399,14 @@ class MeshManagerTest {
         /** Whom each custody digest went to, in order — the newcomer batch's digest and the re-offer round's. */
         val digestsTo = CopyOnWriteArrayList<String>()
 
+        /** Each custody digest's peer and how many frames [sent] held when it went: a digest's place among the frames. */
+        val digestsAt = CopyOnWriteArrayList<Pair<String, Int>>()
+
         override suspend fun sendDigest(
             to: Peer,
             ids: List<String>,
         ) {
+            digestsAt += to.nodeId to sent.size
             digestsTo += to.nodeId
         }
 
@@ -5315,6 +5319,110 @@ class MeshManagerTest {
                 listOf(2, 3, 3, 1),
                 listOf(acked, stillOwed, alsoOwed, afterReset).map { seals(it.id) },
             )
+        }
+
+    /**
+     * #434: every re-seal is held for the link, and a linked peer is sent it point to point in the form custody serves —
+     * `relay` true, its signed bytes verbatim, its hop spent so the peer floods nothing — oldest seal first and ahead of
+     * the custody digest, once until its back-off; an acked DM's copy goes, and a newer re-seal replaces the row and goes in
+     * its place. Unlinked, nothing goes; a blocked peer is sent nothing and loses its copies.
+     */
+    @Test
+    @Suppress("LongMethod") // one sequence of ticks, each step's oracle read off the one before
+    fun aHeldResealGoesToItsLinkedPeerVerbatimWithItsHopSpentUntilTheTick() =
+        runTest(UnconfinedTestDispatcher()) {
+            val rig = Rig(backgroundScope, realMessages = true)
+            rig.pin(rig.bob)
+            repeat(2) { i -> assertTrue(rig.manager.sendChat("dm $i", recipientId = rig.bob.nodeId)) }
+            advanceUntilIdle()
+            val (first, second) = rig.saved.toList()
+            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } returns listOf(first, second)
+            val acked = HashSet<String>()
+            coEvery { rig.messages.ackedAmong(any(), rig.me.nodeId, rig.bob.nodeId) } answers {
+                firstArg<Collection<String>>().filterTo(HashSet()) { id -> id in acked }
+            }
+            coEvery { rig.messages.presentAmong(any(), rig.me.nodeId, rig.bob.nodeId) } answers { firstArg<Collection<String>>().toSet() }
+
+            rig.manager.resealRecentDmsTo(rig.bob.nodeId)
+            advanceUntilIdle()
+            val held = rig.manager.heldResealsTo(rig.bob.nodeId)
+            assertEquals("each re-seal held, in seal order", listOf(first.id, second.id), held.map { it.messageId })
+            // The held bytes are the flood's: the last flooded copy of each id.
+            val floods =
+                rig.transport.sent
+                    .filter { it.second == null }
+                    .map { it.first }
+            held.forEach { row ->
+                val flood = floods.last { WireCodec.decodeEnvelope(it.signed)?.id == row.messageId }
+                assertArrayEquals(flood.signed, row.signed)
+                assertArrayEquals(flood.sig, row.sig)
+            }
+
+            // Unlinked: swept, never sent.
+            rig.manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertTrue(rig.transport.sent.none { it.second?.nodeId == rig.bob.nodeId })
+
+            rig.transport.nearby.value = setOf(Peer(rig.bob.nodeId))
+            val sentBefore = rig.transport.sent.size
+            val digestsBefore = rig.transport.digestsAt.size
+            // Forced, so the custody digest goes whatever its back-off says: the order is what this reads.
+            rig.manager.reofferToNeighbors(force = true)
+            advanceUntilIdle()
+            val toBob =
+                rig.transport.sent
+                    .filter { it.second?.nodeId == rig.bob.nodeId }
+                    .map { it.first }
+            val copies = toBob.filter { w -> held.any { it.signed.contentEquals(w.signed) } }
+            assertEquals(
+                "each held copy once, oldest seal first",
+                held.map { it.messageId },
+                copies.map { WireCodec.decodeEnvelope(it.signed)?.id },
+            )
+            copies.forEach { wire ->
+                assertTrue("the form custody serves: a relay = false CHAT reads as the sealed tick", wire.relay)
+                assertEquals("its hop spent: the peer delivers and floods nothing", wire.ttl, wire.hops)
+            }
+            assertEquals("ahead of any other frame the tick sends the peer", copies, toBob.take(copies.size))
+            // And ahead of the tick's custody digest to it (the tick only: the link-up's order isn't driven here).
+            val lastCopyAt =
+                rig.transport.sent
+                    .withIndex()
+                    .drop(sentBefore)
+                    .last { (_, sent) -> copies.any { it === sent.first } }
+                    .index
+            val digest =
+                rig.transport.digestsAt
+                    .drop(digestsBefore)
+                    .firstOrNull { it.first == rig.bob.nodeId }
+            assertTrue("the tick offered bob its digest", digest != null)
+            assertTrue("every copy went before the digest: $digest, last copy at $lastCopyAt", checkNotNull(digest).second > lastCopyAt)
+            assertEquals(2L, rig.metrics.seals().heldResealsSent)
+
+            // Inside the back-off: not again.
+            rig.manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals(2L, rig.metrics.seals().heldResealsSent)
+
+            // The first is acked; the second pass re-seals the second, whose newer seal replaces its row and goes at once.
+            acked += first.id
+            coEvery { rig.messages.unackedDmsTo(rig.bob.nodeId, rig.me.nodeId, any()) } returns listOf(second)
+            rig.clockNow += ResetReseal.SECOND_PASS_MS
+            rig.manager.reofferToNeighbors()
+            advanceUntilIdle()
+            val now = rig.manager.heldResealsTo(rig.bob.nodeId)
+            assertEquals("the acked copy went", listOf(second.id), now.map { it.messageId })
+            assertTrue("the second pass's seal replaced the row", now.single().sealSeq > held.last().sealSeq)
+            assertEquals("and went to bob", rig.clockNow, now.single().lastSentAt)
+            assertEquals(3L, rig.metrics.seals().heldResealsSent)
+
+            // Blocked: sent nothing, its copies gone.
+            coEvery { rig.settings.blockedNodeIds } returns MutableStateFlow(setOf(rig.bob.nodeId))
+            rig.clockNow += HeldReseals.MAX_BACKOFF_MS
+            rig.manager.reofferToNeighbors()
+            advanceUntilIdle()
+            assertEquals(3L, rig.metrics.seals().heldResealsSent)
+            assertTrue(rig.manager.heldResealsTo(rig.bob.nodeId).isEmpty())
         }
 
     /**

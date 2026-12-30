@@ -733,7 +733,9 @@ carries `-f 0x20` (`FLAG_INCLUDE_STOPPED_PACKAGES`); `scripts/bridge.sh` always 
   phone declared and the peer's it applied, each also a line in the DM on a debug build, "You reset the session" or "Ada
   reset the session"; the dump's `sessionSet` line shows each session), and `setEffectsDropped` (a
   seal's re-seal or declaration the effects buffer was full for, run instead by the 60 s pass; logcat `a seal's effects
-  toward <id> were dropped`); logcat `pinned post-quantum keys of <id> at version <v>` (InboundPipeline) and
+  toward <id> were dropped`), and `heldResealsSent` (#434: re-seals held for the link and sent again to a linked peer;
+  logcat `held re-seals: <n> sent to <id> over its link`, ` (link-up)` at a link-up); logcat `pinned post-quantum keys of
+  <id> at version <v>` (InboundPipeline) and
   `published post-quantum keys at version <v>` (MeshManager) are the oracle lines. Exists because every gate in the recovery path returns
   *silently*: a peer we hold no prekey for (`peerPrekeyPinned:false` — a reset from this side is impossible
   until their profile lands), one inside its 6 h floor (`lastResetSentAt` recent), and one whose heuristic

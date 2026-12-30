@@ -146,8 +146,8 @@ LoRa plane (2026-09.ggq4).
   the floor runs, the spool plane records every re-seal toward the peer sealed under that session, its id and signature,
   at seal time, whatever path sealed it, and gives only those DMs that session's scope's place and, for a recorded copy,
   held or carried by custody, one push past the 8 until the floor ends (`SpoolCopies.openDebt` / `recordReseals`,
-  `.agents/context/spool.md`). The radio half of a re-seal both passes miss is a known limit (#434, ADR 2026-10.dmgw's
-  2026-12-29 note).
+  `.agents/context/spool.md`). The radio half of a re-seal both passes miss is held for the link (#434, ADR 2026-10.dmgw's
+  2026-12-29 amendment, draft; `HeldReseals`, below).
   Revision 168 (§6): a declaration is minted only on a frame id that has never gone out. `SendRules.declaresFirst` (via
   `SessionSet.declaresFirst`) is true when a re-send's §5 choice is a start the core would flag (a declaration owed, a state
   loss's, or the upgrade replacing a standing classical declaration, revision 175); `SetSealer` then answers `Outcome.DeclareFirst`
@@ -748,8 +748,33 @@ LoRa plane (2026-09.ggq4).
   and FSR §7. The re-seal keeps the original id, so it reaches only what it meets live past each router's 10 min
   dedup window (custody keeps the originals): it goes out once at the reset and once more 11 min later, for the ids
   still unacked, once per reset — the second pass never records an entry, and the drain is clock-driven, outside
-  the link-set guards. Regression: `MeshManagerTest.aResetsResealGoesOutOnceMoreAfterTheDedupWindow`,
-  `RestoreLabTest`'s relayed-restore scenarios.
+  the link-set guards. Every copy either pass seals is also held for the link (#434, the held re-seals entry below).
+  Regression: `MeshManagerTest.aResetsResealGoesOutOnceMoreAfterTheDedupWindow`, `RestoreLabTest`'s relayed-restore
+  scenarios.
+- **When touching the re-seals held for the link — `HeldReseals` (`look`, `hold`, `wins`, `primeSeq`, `nextSeq`, `isDue`, `backoffMs`,
+  `sessionMoved`, `MAX_BACKOFF_MS`), `HeldResealsStore`, `HeldResealEntity` / `held_reseals`, `MeshManager.holdForLink` /
+  `sendHeldReseals` / `heldResealsTick`, `RatchetSessions.sendableRootTags`, or `MeshMetrics.onHeldResealsSent`:** READ
+  ADR 2026-10.dmgw's 2026-12-29 amendment (draft, #434) and FSR §7. Every re-seal `MeshManager.reseal` floods is held,
+  one seal per (peer, DM) — by the peer's current session first (a copy whose session moved never displaces one whose
+  session holds, `HeldReseals.wins`), then envelope `sentAt` and seal order (start read before the seal, `primeSeq`) —
+  persisted (DB v49, device-local), and sent point to
+  point to a linked peer in custody's form (`relay` true, hop spent) — at the link-up ahead of custody's digest, and on
+  the 60 s tick — when never sent on a link, or a link came up since its last send at least `SeenSet.DEFAULT_TTL_MS` ago,
+  or its back-off (`ResetReseal.SECOND_PASS_MS` doubling to 3 h) ran out. The flood is no attempt. It leaves on ✓✓,
+  delete, 48 h past the envelope's `sentAt`, a block (any peer, read before every send), a set peer out of the set or
+  keep set, or once its session can't be sent on: a set peer's live or our own pending session, never a receive-only one
+  (`sendableRootTags`, not `heldRootTags`: a copy under a lost session counts toward the peer's next declared loss); a
+  classical peer's current root. A copy sent at a link-up before we hear the peer's newest loss can add ids to its
+  undecryptable count (custody's original may be gone, and the peer clears its list at each declaration): accepted, at
+  most one extra declaration per 6 h, no loop, since hearing the loss drops those copies. Toward a classical peer the only
+  guard is ADR 026's era gate, so a copy counts only while younger than the sender's clock lead; still at most one extra
+  reset per 6 h, and the copies go once we adopt its reset and our root moves. Never defer the link-up send to
+  a tick: a Wi-Fi Aware link can close first. Traps: never count the flood as an attempt or retry inside the dedup window; never
+  remove or mark a row by id alone (by its `sealSeq`, so a newer seal written meanwhile survives); never send it
+  `relay = false` (the sealed-tick form, which custody won't take). Regression: `HeldResealsTest`,
+  `MeshManagerTest.aHeldResealGoesToItsLinkedPeerVerbatimWithItsHopSpentUntilTheTick`, `HeldResealLabTest`,
+  `ResealCopyCountLabTest.aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio`, `KnitDatabaseMigrationTest`'s
+  48 → 49 case, `BackupTablesTest`.
 - **When touching the reopen guard — `SeenSet.guardFor` / `spendTry` / `settle` / `makeRoom`, `REOPEN_GUARD_MS` /
   `REOPEN_TRIES` / `REOPEN_KEYS` / `REOPENED_MAX`, `MeshRouter.handleGuarded` / `settle` / `verifyReopened`,
   `InboundPipeline.signedBySender` / `settleReopened`, or `DropReason.REOPENED_UNVERIFIED` / `REOPENED_SPENT`:** READ ADR

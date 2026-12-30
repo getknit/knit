@@ -139,6 +139,8 @@ object BackupTables {
             "resend_waits",
             // And its pending second passes (revision 95).
             "resend_passes",
+            // Our re-seals held for the link (#434): sealed under the sessions this phone holds, which a restore re-roots.
+            "held_reseals",
         )
 
     /** Never copied: an index over `messages.body` that Room's content-sync triggers refill as the rows land. */

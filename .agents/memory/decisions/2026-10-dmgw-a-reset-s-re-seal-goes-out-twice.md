@@ -190,11 +190,71 @@ pass rides each batch, and keeps every id whose latest copy went out within cust
 revision 69); the reset-triggered re-seal itself doesn't run for such a pair. Classical pairs keep this ADR as
 written, in FSR §7's frozen engine. Kept true by `ResealRunsTest` and the session-set lab cases.
 
-## Note 2026-12-29 — a re-seal both passes miss stays unread over radio (#434)
+## Amendment 2026-12-29 — every re-seal is held for the link (#434)
 
-A known limit of this ADR, recorded by the session-set contract's revision 196 and not new in the set. A re-seal goes
-out live at its two passes only, and every custody keeps the first bytes under an id, so a peer that neither pass
-reaches (both lost on the air, say) is served only the original by custody, sealed under the session its loss took, and
-reads the DM only after another loss draws another run. Over a relay the held re-seal covers it (the 2026-12-07
-amendment). The fix is for every pair, classical ones too, in a change of its own (#434);
-`ResealCopyCountLabTest.aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio` pins it and is ignored until then.
+Status: Draft (2026-12-29), for the maintainer. Replaces this ADR's note of the same date, which recorded the gap as a
+known limit (the session-set contract's revision 196). Sender-local: no wire, vector or custody change. It binds every DM
+re-seal, classical too, so it reaches release builds. The iOS half is filed as a knit-ios issue.
+
+**What was observed.** A re-seal goes out live at its two passes only, and every custody keeps the first bytes under an id,
+so a contact that neither pass reaches (both lost on the air, or Bluetooth off across both) is served only the original,
+sealed under the session its loss took, and reads the DM only after another loss draws another re-seal. Seen on the
+2026-12-28 device trial; `ResealCopyCountLabTest.aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio` pinned it.
+The relay half was already covered (the 2026-12-07 amendment); the radio had nothing.
+
+**What changed.**
+
+- **Every re-seal is held** (`MeshManager.reseal` → `holdForLink`, `HeldReseals`, the `held_reseals` table, DB v49):
+  the newest re-seal of each DM to a peer, its signed bytes verbatim, whether or not a relay is set up, persisted so a
+  restart keeps it. A write replaces the row only when it is newer, by the envelope's `sentAt`, then this phone's seal
+  order drawn right after the seal: two re-seals of one id can finish out of order. Never a first flight.
+- **It is sent point to point** while the peer is linked: at the link-up, after the profile push and before custody's
+  digest, and on the 60 s tick. In custody's form, `relay` true (a `relay = false` CHAT to its recipient reads as the
+  sealed tick, and custody would not take it), with its hop spent (`ttl = hops`), so the addressee delivers and custodies
+  it and floods nothing.
+- **It is held by session first**: a write replaces the row when the row's session has moved and the copy's has not,
+  and a copy whose session has moved never displaces one whose session holds, given the peer's session read just before
+  the write (a failed read leaves the stamp and seal order alone to decide). The seal order's start is read before the
+  seal, so its draw after the seal never waits. Without this, a tick's copy under the root a reset just ended could
+  outrank the reset's own (a classical peer's copies all carry the written time) and be dropped, leaving nothing held.
+- **It is due** when it never went on a link (the flood is no attempt), when a link came up since its last send and that
+  send is at least `SeenSet.DEFAULT_TTL_MS` old, or when its back-off ran out: `ResetReseal.SECOND_PASS_MS`, doubling per
+  send, to 3 h. Once per link-up is too often on Wi-Fi Aware, which links many times an hour, and gives a Bluetooth link
+  that stays up for days no second try; a retry inside the routers' window is a duplicate the far router, and the link's
+  crossing memo, drop. At most 50 a peer a look, oldest seal first.
+- **It leaves** when its DM is ticked or its row is gone (the repository drops the row with a delete); when the session it
+  was sealed under can no longer be sent on at our side — a set peer's live or our own pending session
+  (`RatchetSessions.sendableRootTags`, narrower than `heldRootTags`), a classical peer's current root (a copy, or a root,
+  with no tag keeps until ack or expiry); 48 h past its envelope's own `sentAt`; when the peer is in `blockedNodeIds`
+  (read before every send, for every peer), out of the set or outside the keep set; and under the bounds, 400 a peer and
+  1,024 copies or 8 MiB overall, the largest holder losing its oldest seal first. A read that fails keeps that peer's
+  copies and sends nothing that look.
+
+**Why the session rule is narrow.** After we hear the peer's loss, a copy sealed under the session it lost can't open
+there, and every such copy it meets counts toward another declared loss (`LossRules`' undecryptable count): a remedy that
+would manufacture its own evidence. A copy sent at a link-up before we hear the peer's newest loss is sealed under the
+session that loss took, and it **can** add ids to the peer's undecryptable count: custody no longer serves an id past
+its 24 h or once its quota evicted it, so the held copy may be the only frame of that id the peer meets, and the peer
+clears its list at each declaration, so an id custody re-served before is new to it again. The link-up send stays: a
+Wi-Fi Aware link can close before the next tick, which would lose the very case this fix exists for. The accepted cost is
+at most one extra declaration per 6 h (the peer's heuristic floor), never a loop: hearing that loss makes its session
+receive-only here, and every copy under it leaves at the next look (A1), so the copies that fed the count stop. A
+classical peer has no such list of sessions: its only guard is ADR 026's era gate, so a copy is counted there only
+while its stamp is younger than the sender's clock lead over the peer's (a copy past that reads as from before the era).
+The cost is the same, at most one extra reset per 6 h, and the copies leave when we adopt the peer's reset and our root
+moves past theirs.
+
+**Alternatives.** Once per link-up (the issue's first idea), for the reasons above. In memory, as the relay hold is: a
+restart between the passes and the link loses it, and with no relay set up nothing marks it either (the maintainer's
+call: store the copies). Letting custody replace a frame's bytes when its author re-seals it changes every holder's
+keep-first rule and needs a forgery guard (the 2026-12-07 amendment's reasoning).
+
+**What it costs.** One row per unacked re-sealed DM (about a kilobyte), one ack and one row read per held peer per tick,
+and a send per copy per link-up or back-off step while it is unacked. A peer that already opened the original pays one
+exists-gate re-ack per copy past its window, as a flooded re-seal costs.
+
+**What it leaves.** A contact that comes back only behind another phone, never linked to us nor on a relay, still misses
+the copy: closing that needs custody's keep-first rule changed on every carrier. Re-sent edits have the same gap for
+classical pairs (#434 item 2). Regression: `HeldResealsTest`, `MeshManagerTest.aHeldResealGoesToItsLinkedPeerVerbatimWithItsHopSpentUntilTheTick`,
+`KnitDatabaseMigrationTest`'s 48 → 49 case, `ResealCopyCountLabTest.aReSealBothPassesOfWhichMissedThePeerReachesItOnTheRadio`
+(un-ignored, red without the hold) and `HeldResealLabTest`.

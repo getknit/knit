@@ -1115,6 +1115,23 @@ object KnitMigrations {
             }
         }
 
+    /**
+     * v48 → v49 (#434, ADR 2026-10.dmgw's 2026-12-29 amendment): one empty `held_reseals` table, our newest re-seal of each
+     * unacked DM kept for the link. Nothing was held before it. The SQL must stay byte-equivalent to what Room generates
+     * for `app/schemas/**/49.json`.
+     */
+    val MIGRATION_48_49 =
+        object : Migration(48, 49) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `held_reseals` (`peerId` TEXT NOT NULL, `messageId` TEXT NOT NULL, " +
+                        "`rootTag` INTEGER, `envelopeSentAt` INTEGER NOT NULL, `sealSeq` INTEGER NOT NULL, " +
+                        "`heldAt` INTEGER NOT NULL, `lastSentAt` INTEGER, `attempts` INTEGER NOT NULL, `sig` BLOB NOT NULL, " +
+                        "`signed` BLOB NOT NULL, PRIMARY KEY(`peerId`, `messageId`))",
+                )
+            }
+        }
+
     /** Create the `_v48` table, copy [columns] with the sentinel fingerprint, drop the old table, rename, re-index. */
     private fun rebuild(
         connection: SQLiteConnection,
@@ -1222,5 +1239,6 @@ object KnitMigrations {
             MIGRATION_45_46,
             MIGRATION_46_47,
             MIGRATION_47_48,
+            MIGRATION_48_49,
         )
 }

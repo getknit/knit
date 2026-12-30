@@ -1910,6 +1910,54 @@ class KnitDatabaseMigrationTest {
             }
         }
 
+    /**
+     * #434 (ADR 2026-10.dmgw's 2026-12-29 amendment): our re-seals held for the link, one row per (peer, DM), arriving
+     * empty; a second write of the same (peer, DM) replaces the first, and the two nullable columns take null.
+     */
+    @Test
+    fun `migrate 48 to 49 adds the empty held re-seals`() =
+        runTest {
+            helper.createDatabase(48).close()
+            helper.runMigrationsAndValidate(49, listOf(KnitMigrations.MIGRATION_48_49)).use { c ->
+                c.prepare("SELECT name FROM pragma_table_info('held_reseals') ORDER BY cid").use { s ->
+                    val columns = buildList { while (s.step()) add(s.getText(0)) }
+                    assertEquals(
+                        listOf(
+                            "peerId",
+                            "messageId",
+                            "rootTag",
+                            "envelopeSentAt",
+                            "sealSeq",
+                            "heldAt",
+                            "lastSentAt",
+                            "attempts",
+                            "sig",
+                            "signed",
+                        ),
+                        columns,
+                    )
+                }
+                c.prepare("SELECT COUNT(*) FROM held_reseals").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("nothing was held before it", 0L, s.getLong(0))
+                }
+                c.execSQL(
+                    "INSERT INTO held_reseals (peerId, messageId, rootTag, envelopeSentAt, sealSeq, heldAt, lastSentAt, attempts, " +
+                        "sig, signed) VALUES ('bob', 'm1', NULL, 5, 1, 6, NULL, 0, x'01', x'02')",
+                )
+                c.execSQL(
+                    "INSERT OR REPLACE INTO held_reseals (peerId, messageId, rootTag, envelopeSentAt, sealSeq, heldAt, lastSentAt, " +
+                        "attempts, sig, signed) VALUES ('bob', 'm1', 77, 9, 2, 9, NULL, 0, x'03', x'04')",
+                )
+                c.prepare("SELECT COUNT(*), MAX(sealSeq), MAX(rootTag) FROM held_reseals WHERE peerId = 'bob'").use { s ->
+                    assertTrue(s.step())
+                    assertEquals("one row per (peer, DM)", 1L, s.getLong(0))
+                    assertEquals(2L, s.getLong(1))
+                    assertEquals(77L, s.getLong(2))
+                }
+            }
+        }
+
     /** A classical session ([v42]: with the post-quantum columns), its local epoch, a receive chain and a skipped key. */
     private fun seedRatchetRows(
         c: SQLiteConnection,
@@ -2021,7 +2069,7 @@ class KnitDatabaseMigrationTest {
          * KnitDatabase `@Database(version = …)` — bump alongside the DB (its retention is CLASS, so the version
          * can't be read reflectively). A missing schemas/<db>/<version>.json fails the smoke test.
          */
-        const val CURRENT_VERSION = 48
+        const val CURRENT_VERSION = 49
 
         /** The v16 column list with an attachment — MIGRATION_16_17's test seeds rows through it. */
         const val INSERT_V16 =

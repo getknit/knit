@@ -32,6 +32,7 @@ import app.getknit.knit.data.message.BlockedFrameEntity
 import app.getknit.knit.data.message.DeletedDmEntity
 import app.getknit.knit.data.message.EditSeenDao
 import app.getknit.knit.data.message.EditSeenEntity
+import app.getknit.knit.data.message.HeldResealEntity
 import app.getknit.knit.data.message.MessageDao
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.message.MessageFtsEntity
@@ -114,7 +115,7 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
  * The `@Database` version, as a top-level constant so the annotation and [KnitDatabase.SCHEMA_VERSION] read
  * one number (an annotation argument cannot name the class's own companion).
  */
-internal const val KNIT_DB_SCHEMA_VERSION = 48
+internal const val KNIT_DB_SCHEMA_VERSION = 49
 
 @Database(
     entities = [
@@ -140,7 +141,7 @@ internal const val KNIT_DB_SCHEMA_VERSION = 48
         SessionSetLocalEpochEntity::class,
         SessionSetRestoredEntity::class, DeletedDmEntity::class, ResentCopyEntity::class, ResendWaitEntity::class,
         ResendPassEntity::class, SpoolCopyEntity::class, SpoolCopyRefundEntity::class,
-        SpoolRosterKeyEntity::class, BlockedFrameEntity::class, HeldReceiptEntity::class,
+        SpoolRosterKeyEntity::class, BlockedFrameEntity::class, HeldReceiptEntity::class, HeldResealEntity::class,
     ],
     // v1: frozen launch baseline. The pre-1.0 alpha schema churn (the old destructive v2…v22 bumps that
     //     rode the wire/crypto breaks) is collapsed; docs/WIRE_COMPAT.md keeps the historical break record.
@@ -419,6 +420,9 @@ internal const val KNIT_DB_SCHEMA_VERSION = 48
     //     what a block hides stays hidden (revision 180), carried in a backup and empty on arrival; and
     //     `held_receipts`, the DM ✓✓ this phone holds toward their authors (revision 177), device state left out of a
     //     backup and empty on arrival. Migrated by KnitMigrations.MIGRATION_47_48.
+    // v49: one `held_reseals` table, our newest re-seal of each unacked DM kept byte for byte and sent again over a link
+    //     to its recipient until the ✓✓ (#434, ADR 2026-10.dmgw's 2026-12-29 amendment). Device-local, never in a backup,
+    //     never on the wire. Empty on arrival. Migrated by KnitMigrations.MIGRATION_48_49.
     version = KNIT_DB_SCHEMA_VERSION,
     // Export the schema JSON to app/schemas/ (location set by the androidx.room Gradle plugin's
     // room { schemaDirectory(...) } in app/build.gradle.kts). Keeps the schema diffable in review and feeds

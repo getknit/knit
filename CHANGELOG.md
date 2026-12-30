@@ -32,6 +32,8 @@ document:
   you to open Knit so it can search again.
 - Holding down a link, a quoted message or a button inside a message now opens the message's menu. Before, a
   message that was mostly one long link was hard to react or reply to.
+- If a contact restored or reinstalled Knit, a message still on its way to them could be lost when your phones
+  stayed out of range. Your phone now keeps a copy and sends it the next time the two of you are nearby.
 
 ## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
 

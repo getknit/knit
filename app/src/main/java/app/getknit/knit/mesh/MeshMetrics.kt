@@ -849,6 +849,7 @@ class MeshMetrics {
     private val sealedProfilesSpared = AtomicLong()
     private val sealedProfilesStale = AtomicLong()
     private val sealedProfilePadMisses = AtomicLong()
+    private val heldResealsSent = AtomicLong()
     private val meshcoreBindUnproven = AtomicLong()
     private val ticksUnsigned = AtomicLong()
     private val dmSealedV1Fallback = AtomicLong()
@@ -1430,6 +1431,14 @@ class MeshMetrics {
     ) {
         sealedProfilesSpared.addAndGet(spared.toLong())
         sealedProfilesStale.addAndGet(stale.toLong())
+    }
+
+    /**
+     * Held re-seals sent point to point to a linked peer (`MeshManager.sendHeldReseals`, #434): copies of DMs a re-seal's
+     * two live passes may have missed, sent again over the link until the ✓✓. Each copy counts once per send.
+     */
+    fun onHeldResealsSent(count: Int) {
+        heldResealsSent.addAndGet(count.toLong())
     }
 
     /**
@@ -2731,6 +2740,7 @@ class MeshMetrics {
             sealedProfilesSpared = sealedProfilesSpared.get(),
             sealedProfilesStale = sealedProfilesStale.get(),
             sealedProfilePadMisses = sealedProfilePadMisses.get(),
+            heldResealsSent = heldResealsSent.get(),
             meshcoreBindUnproven = meshcoreBindUnproven.get(),
             reactionsSealed = reactionsSealed.get(),
             reactionsSealedFallback = reactionsSealedFallback.get(),
@@ -3120,6 +3130,8 @@ class MeshMetrics {
             val sealedProfilesStale: Long = 0,
             // Stage 5d: a keyless copy sent unpadded (a bug if ever non-zero), and a received claim with no proof.
             val sealedProfilePadMisses: Long = 0,
+            // #434: held re-seals sent again over a link to their peer.
+            val heldResealsSent: Long = 0,
             val meshcoreBindUnproven: Long = 0,
             val reactionsSealed: Long = 0,
             val reactionsSealedFallback: Long = 0,
