@@ -1,5 +1,6 @@
 package app.getknit.knit.ui.preview
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -17,6 +18,9 @@ import coil3.annotation.ExperimentalCoilApi
 import coil3.asImage
 import coil3.compose.AsyncImagePreviewHandler
 import coil3.compose.LocalAsyncImagePreviewHandler
+import coil3.request.ImageRequest
+import coil3.request.transformations
+import coil3.size.Size
 
 /**
  * A fixed "now" for previews so relative-timestamp rendering (e.g. "5m", "1h") is deterministic
@@ -59,7 +63,7 @@ fun KnitPreview(
 @OptIn(ExperimentalCoilApi::class)
 @Composable
 fun PreviewMedia(content: @Composable () -> Unit) {
-    val handler = remember { AsyncImagePreviewHandler { request -> previewPicture((request.data as? BlobImage)?.hash) } }
+    val handler = remember { AsyncImagePreviewHandler { request -> previewImage(request) } }
     CompositionLocalProvider(LocalAsyncImagePreviewHandler provides handler) {
         KnitPreview(content = content)
     }
@@ -76,7 +80,13 @@ private const val STATUS_BAR = 0.04f
 private const val NAV_BAR = 0.05f
 private val PICTURE_SHAPE = Regex("@(\\d+)x(\\d+)$")
 
-private fun previewPicture(hash: String?): Image {
+// The handler stands in for Coil's whole engine, so a request's transformations are applied here.
+private suspend fun previewImage(request: ImageRequest): Image =
+    request.transformations
+        .fold(previewPicture((request.data as? BlobImage)?.hash)) { bitmap, step -> step.transform(bitmap, Size.ORIGINAL) }
+        .asImage()
+
+private fun previewPicture(hash: String?): Bitmap {
     val shape = hash?.let { PICTURE_SHAPE.find(it) }?.destructured
     val width = shape?.component1()?.toInt() ?: PICTURE_WIDTH
     val height = shape?.component2()?.toInt() ?: PICTURE_HEIGHT
@@ -91,5 +101,5 @@ private fun previewPicture(hash: String?): Image {
         canvas.drawRect(0f, 0f, w, h * STATUS_BAR, bar)
         canvas.drawRect(0f, h * (1f - NAV_BAR), w, h, bar)
     }
-    return bitmap.asImage()
+    return bitmap
 }

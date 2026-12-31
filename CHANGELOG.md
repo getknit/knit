@@ -27,6 +27,8 @@ document:
 - A long link in a message is now shortened to the site and the start of its address, so it no longer fills
   the screen under a tall photo. Tapping or copying it still uses the whole link, and Message info shows all
   of it.
+- A longer message under a tall photo now gets a wider bubble, so it no longer runs down the screen in a
+  narrow column. You still see the whole photo, with a blurred copy of it at the sides.
 
 ### Fixed
 

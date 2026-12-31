@@ -91,6 +91,22 @@ class BubbleMediaTest {
     }
 
     @Test
+    fun onlyAPictureNarrowEnoughToSqueezeItsCaptionCanBeWidened() {
+        // The 1080 × 2424 screenshot leaves its caption 160 dp less the bubble's padding.
+        assertEquals(360f * 1080f / 2424f - 24f, narrowCaptionWidth(1080f / 2424f)!!.value, 0.01f)
+        // A 9:16 photo (203 dp) would trade 17 dp of caption for two thin strips; a 3:4 one is full width already.
+        assertNull(narrowCaptionWidth(9f / 16f))
+        assertNull(narrowCaptionWidth(3f / 4f))
+        assertNull(narrowCaptionWidth(null))
+    }
+
+    @Test
+    fun aWidenedSlotKeepsTheHeightThatDrawsThePictureWhole() {
+        val narrow = pictureSlot(1080f / 2424f)!!
+        assertEquals(DpSize(MEDIA_WIDTH, PICTURE_MAX_HEIGHT), widenedSlot(narrow))
+    }
+
+    @Test
     fun aRatioThatSaysNothingLeavesTheSlotToTheFallback() {
         for (slot in listOf(::mediaSlotOf, ::pictureSlot)) {
             assertNull(slot(null))

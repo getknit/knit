@@ -211,6 +211,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -299,6 +300,7 @@ import app.getknit.knit.ui.components.verticalScrollIndicator
 import app.getknit.knit.ui.edit.PhotoEditorScreenContent
 import app.getknit.knit.ui.icons.KnitIcons
 import app.getknit.knit.ui.image.BlobImage
+import app.getknit.knit.ui.image.backdropRequest
 import app.getknit.knit.ui.image.thumbBitmap
 import app.getknit.knit.ui.image.thumbRatio
 import app.getknit.knit.ui.launchOrSay
@@ -3602,7 +3604,14 @@ internal fun MessageBubble(
                 ?: row.thumb?.let(::thumbRatio),
         )
     }
-    val mediaWidth = if (arm == BubbleArm.Photo) pictureSlot(pictureRatio)?.width ?: MEDIA_WIDTH else MEDIA_WIDTH
+    // A caption that a narrow slot would run down the screen widens it back, the picture still whole over a blur of itself
+    // (the 2026-12-30 amendment). Decided on the message's own words, never the translation or the filter's notice shown
+    // in their place, so a tap that swaps those does not resize the picture.
+    val emojiCount = emojiOnlyCount(shownBody)
+    val bodyStyle = bubbleBodyStyle(emojiCount)
+    val narrowCaption = if (arm == BubbleArm.Photo && shownBody.isNotBlank()) narrowCaptionWidth(pictureRatio) else null
+    val widened = narrowCaption != null && captionWidens(shownBody, bodyStyle, narrowCaption)
+    val mediaWidth = if (arm == BubbleArm.Photo && !widened) pictureSlot(pictureRatio)?.width ?: MEDIA_WIDTH else MEDIA_WIDTH
     val media =
         bubbleMediaLayout(
             arm = arm,
@@ -3967,6 +3976,7 @@ internal fun MessageBubble(
                                             arrival = arrival,
                                             imageRatios = imageRatios,
                                             ratio = pictureRatio,
+                                            widened = widened,
                                             onRatio = { pictureRatio = it },
                                             onImageClick = {
                                                 onImageClick(
@@ -4060,21 +4070,6 @@ internal fun MessageBubble(
                                         color = accentText,
                                         textDecoration = TextDecoration.Underline,
                                     )
-                                // A short emoji-only message renders enlarged (Signal-style), scaling
-                                // down as the count grows. annotateMessageBody is a no-op on it (an
-                                // all-emoji body has no mentions/URLs), so the call stays shared.
-                                val emojiCount = emojiOnlyCount(shownBody)
-                                // The Appearance screen's text size scales the body only (GitHub #17), enlarged emoji
-                                // with it; names, times and the composer keep theirs.
-                                val textScale = LocalChatAppearance.current.textSize.scale
-                                val plainBody = MaterialTheme.typography.bodyLarge.scaledBy(textScale)
-                                val bodyStyle =
-                                    when (emojiCount) {
-                                        0 -> MaterialTheme.typography.bodyLarge
-                                        1 -> MaterialTheme.typography.bodyLarge.copy(fontSize = 44.sp, lineHeight = 52.sp)
-                                        in 2..3 -> MaterialTheme.typography.bodyLarge.copy(fontSize = 34.sp, lineHeight = 42.sp)
-                                        else -> MaterialTheme.typography.bodyLarge.copy(fontSize = 26.sp, lineHeight = 34.sp)
-                                    }.scaledBy(textScale)
                                 // A translation in hand takes the original's place (ADR 2026-10.t2h6); the toggle under it
                                 // brings the original back.
                                 val translated = translation?.takeIf { BUBBLE_TRANSLATES } as? TranslationShown.Text
@@ -4102,7 +4097,7 @@ internal fun MessageBubble(
                                                     linkStyle,
                                                     onLinkClick = { url -> openUrl(context, url) },
                                                 ),
-                                            style = plainBody,
+                                            style = bubbleBodyStyle(emojiCount = 0),
                                             modifier = Modifier.longPressOverTaps { showPicker = true },
                                         )
                                     }
@@ -4323,6 +4318,23 @@ internal fun MessageBubble(
             }
         }
     }
+}
+
+/**
+ * How a bubble's body is set. A short emoji-only message ([emojiCount] over 0) renders enlarged (Signal-style), scaling
+ * down as the count grows; annotateMessageBody is a no-op on it (an all-emoji body has no mentions/URLs), so the call
+ * stays shared. The Appearance screen's text size scales the body only (GitHub #17), enlarged emoji with it; names, times
+ * and the composer keep theirs.
+ */
+@Composable
+private fun bubbleBodyStyle(emojiCount: Int): TextStyle {
+    val body = MaterialTheme.typography.bodyLarge
+    return when (emojiCount) {
+        0 -> body
+        1 -> body.copy(fontSize = 44.sp, lineHeight = 52.sp)
+        in 2..3 -> body.copy(fontSize = 34.sp, lineHeight = 42.sp)
+        else -> body.copy(fontSize = 26.sp, lineHeight = 34.sp)
+    }.scaledBy(LocalChatAppearance.current.textSize.scale)
 }
 
 /**
@@ -4811,7 +4823,9 @@ private fun ReactionChip(
  * The image inside a bubble, edge to edge ([pictureSlot], ADR 2026-12.k5bq): the photo/GIF once fetched (tap to open
  * fullscreen), or a loading placeholder. A picked GIF can be tiny in pixel terms, so the slot is a fixed width that
  * scales it up; the bubble's shape rounds it. Every picture is drawn whole, never cropped: a screenshot's bars and a
- * GIF's words sit at its edges. A tall one narrows the slot, and the bubble reads the same [ratio] to narrow with it.
+ * GIF's words sit at its edges. A tall one narrows the slot, and the bubble reads the same [ratio] to narrow with it,
+ * unless a long caption has [widened] the bubble: then the picture stands in the middle of a full-width slot, over a
+ * blurred copy of itself.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -4828,6 +4842,8 @@ private fun AttachmentImage(
     onLongClick: () -> Unit,
     // The picture's shape as the bubble knows it (decoded, cached or from the ThumbHash); null while nothing gives it.
     ratio: Float? = null,
+    // Whether the bubble keeps its full width for the caption under a tall picture ([captionWidens]).
+    widened: Boolean = false,
     // The shape the decoded picture measures, so the bubble narrows to it on a first view.
     onRatio: (Float) -> Unit = {},
     // The ThumbHash the message carried (ADR 2026-11.sv25), drawn while the bytes are on their way.
@@ -4844,7 +4860,7 @@ private fun AttachmentImage(
     val image = if (ready && hash != null && !failed) BlobImage(hash, mime, key) else null
     // Decoded once per thumb, at most 32 px a side; null (and the arriving card) when it will not decode.
     val placeholder = remember(thumb) { thumb?.let(::thumbBitmap) }
-    val slot = pictureSlot(ratio)
+    val slot = pictureSlot(ratio)?.let { if (widened) widenedSlot(it) else it }
     // The flagged, failed and arriving boxes take the picture's width, so the bubble does not change width when it lands.
     val boxWidth = slot?.width ?: MEDIA_WIDTH
     Box(
@@ -4922,6 +4938,15 @@ private fun AttachmentImage(
                 val inspecting = LocalInspectionMode.current
                 var decoded by remember(hash) { mutableStateOf(inspecting) }
                 Box(contentAlignment = Alignment.Center) {
+                    if (widened && slot != null) {
+                        val context = LocalContext.current
+                        AsyncImage(
+                            model = remember(context, image) { backdropRequest(context, image) },
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(slot).testTag("chat_attachment_backdrop"),
+                        )
+                    }
                     AsyncImage(
                         model = image,
                         contentDescription = stringResource(R.string.chat_attachment_image_desc),
@@ -7491,6 +7516,40 @@ fun MessageBubblePhotoLongLinkPreview() =
                     body =
                         "https://www.example.org/maps/@/data=!4m2!21m1!1s%2Fg%2F11_2rf_519?devloc=0&hl=en-US&ram_mb=7573" +
                             "&aos=24&ampcct=8154&cs=0&agsai=qMVWYAtbV6I&padt=117&gs_lp=Eg1nc2EtZ29vZ2xlYXBwGgIYACIkIyMjIyMjIyMj",
+                    mine = false,
+                    senderName = "Ada Lovelace",
+                    senderNodeId = "node-ada",
+                    avatarHash = null,
+                    sentAt = PREVIEW_NOW - 5 * 60_000L,
+                    received = true,
+                    attachmentHash = "preview-shot@216x485",
+                    attachmentMime = "image/png",
+                    attachmentReady = true,
+                ),
+            now = PREVIEW_NOW,
+            showSenderName = false,
+            imageRatios = hashMapOf("preview-shot@216x485" to 216f / 485f),
+            onImageClick = {},
+            onOpenProfile = {},
+            onReact = { _, _ -> },
+            onDelete = {},
+            onBlock = {},
+            onCopy = {},
+        )
+    }
+
+/** A phone screenshot with a long caption: the bubble keeps its full width for the words, the picture whole over a blur. */
+@Preview(showBackground = true)
+@Composable
+fun MessageBubblePhotoLongCaptionPreview() =
+    PreviewMedia {
+        MessageBubble(
+            row =
+                ChatRow(
+                    id = "m-photo-long-caption",
+                    body =
+                        "This is the trail I was telling you about. We leave from the north lot at seven, so the ridge is " +
+                            "still in the shade when we climb it, and we can be back down before the wind picks up.",
                     mine = false,
                     senderName = "Ada Lovelace",
                     senderNodeId = "node-ada",

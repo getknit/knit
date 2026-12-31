@@ -58,6 +58,21 @@ keeps them equal. Being animated no longer changes a picture's slot, so a receiv
 decodes. A video's poster keeps the crop (`mediaSlot`, `VIDEO_MAX_HEIGHT`). Tests: `BubbleMediaTest`'s picture-slot
 cases, the `MessageBubblePhotoScreenshot` screenshots.
 
+**Amendment (2026-12-30): a long caption gives a tall picture its full-width bubble back.** The narrow bubble left a
+1080 × 2424 screenshot's caption about 136 dp, so a paragraph under one ran down the screen. Signal and Telegram widen
+the bubble to the text and crop the picture, which the amendment above rejects. Here a caption that takes more than
+`CAPTION_NARROW_LINES` (2) in the narrow slot, and fewer lines at `MEDIA_WIDTH`, widens the slot (`captionWidens`,
+`widenedSlot`): the picture keeps its height and is still drawn whole, in the middle, over a blurred, dimmed copy of
+itself (`PictureBackdrop`). A picture of `PICTURE_WIDEN_BELOW` (200 dp) or wider stays as it is: a 9:16 photo's
+caption would gain 17 dp for two thin strips. The choice reads the message's own words, never a translation or the
+filter's notice, so a tap that swaps those does not resize the picture. It reads them as written: a long link counts
+in full, though it is drawn shortened, which can widen a bubble by one line's worth. The backdrop is the picture's ThumbHash drawn
+stretched, since `Modifier.blur` does nothing before Android 12; it goes through the picture's own fetcher and
+decoders, the peer bound (#401) included. A see-through picture gets none, for its ghost would show behind it. The
+cost is a second read and a small decode of the blob, once per picture while Coil's memory cache holds it. Tests:
+`BubbleMediaTest`, `BorderlessMediaBubbleTest`, `PictureBackdropTest`, the `MessageBubblePhotoLongCaption` and
+`MessageBubblePhotoLongLink` screenshots.
+
 Stickers (ADR 2026-11.rk6d), voice notes, files, the tap-to-download card and the location card keep the padding.
 
 **What it costs.** A tall or wide picture loses its edges in the thread. Previews had no picture to show: they now

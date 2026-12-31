@@ -1,16 +1,28 @@
 package app.getknit.knit.ui.chat
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.getknit.knit.data.image.ThumbHash
 import app.getknit.knit.mesh.protocol.LinkCard
 import app.getknit.knit.mesh.protocol.LinkPreviewBlob
 import app.getknit.knit.mesh.protocol.Thumb
+import app.getknit.knit.ui.image.thumbRatio
+import app.getknit.knit.ui.preview.PreviewMedia
 import app.getknit.knit.ui.theme.KnitTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -34,6 +46,7 @@ class BorderlessMediaBubbleTest {
     private fun photo(
         body: String = "",
         mine: Boolean = true,
+        thumb: Thumb = THUMB,
     ) = ChatRow(
         id = "p",
         body = body,
@@ -46,7 +59,7 @@ class BorderlessMediaBubbleTest {
         attachmentHash = "photo",
         attachmentMime = "image/jpeg",
         attachmentReady = false,
-        thumb = THUMB,
+        thumb = thumb,
     )
 
     private fun render(
@@ -54,21 +67,28 @@ class BorderlessMediaBubbleTest {
         showSenderName: Boolean = false,
     ) {
         compose.setContent {
-            KnitTheme {
-                MessageBubble(
-                    row = row,
-                    now = NOW,
-                    showSenderName = showSenderName,
-                    onImageClick = {},
-                    onOpenProfile = {},
-                    onReact = { _, _ -> },
-                    onDelete = {},
-                    onBlock = {},
-                    onCopy = {},
-                )
-            }
+            KnitTheme { Bubble(row, showSenderName) }
         }
     }
+
+    @Composable
+    private fun Bubble(
+        row: ChatRow,
+        showSenderName: Boolean = false,
+    ) = MessageBubble(
+        row = row,
+        now = NOW,
+        showSenderName = showSenderName,
+        onImageClick = {},
+        onOpenProfile = {},
+        onReact = { _, _ -> },
+        onDelete = {},
+        onBlock = {},
+        onCopy = {},
+    )
+
+    /** This row once its bytes are here: a 216 × 485 screenshot, as [PreviewMedia] reads the hash. */
+    private fun ChatRow.landed() = copy(attachmentHash = "shot@216x485", attachmentReady = true, thumb = null)
 
     private fun bounds(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot()
 
@@ -98,7 +118,7 @@ class BorderlessMediaBubbleTest {
 
     @Test
     fun aCaptionKeepsTheTimeUnderItAndWrapsToThePicture() {
-        render(photo(body = "The ridge at sunrise, before the cloud came in over the far valley and hid the whole of it"))
+        render(photo(body = LONG_CAPTION))
 
         compose.onNodeWithTag("chat_media_meta", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithTag("chat_attachment_thumb", useUnmergedTree = true).assertWidthIsEqualTo(MEDIA_WIDTH)
@@ -114,6 +134,68 @@ class BorderlessMediaBubbleTest {
             "$caption inside the padding of $picture",
             caption.left >= picture.left + inset && caption.right <= picture.right - inset,
         )
+    }
+
+    @Test
+    fun aLongCaptionKeepsATallPicturesBubbleAtItsFullWidth() {
+        render(photo(body = LONG_CAPTION, thumb = TALL_THUMB))
+
+        val picture = compose.onNodeWithTag("chat_attachment_thumb", useUnmergedTree = true)
+        picture.assertWidthIsEqualTo(MEDIA_WIDTH)
+        // As tall as it stands narrow, so the picture that lands is drawn whole.
+        val bounds = picture.getBoundsInRoot()
+        assertNear("height", PICTURE_MAX_HEIGHT, bounds.bottom - bounds.top)
+        val bubble = bounds("chat_bubble")
+        assertNear("bubble", MEDIA_WIDTH, bubble.right - bubble.left)
+    }
+
+    @Test
+    fun aCaptionThatWidthSavesNothingLeavesATallPictureNarrow() {
+        val narrow = checkNotNull(pictureSlot(thumbRatio(TALL_THUMB))).width
+        assertTrue("$narrow", narrow < PICTURE_WIDEN_BELOW)
+        var row by mutableStateOf(photo(thumb = TALL_THUMB))
+        compose.setContent { Bubble(row) }
+        // No caption, one that fits, and three short lines of the author's own.
+        for (caption in listOf("", "The ridge", "Milk\nEggs\nBread")) {
+            row = photo(body = caption, thumb = TALL_THUMB)
+            compose.waitForIdle()
+            val picture = bounds("chat_attachment_thumb")
+            assertNear("\"$caption\"", narrow, picture.right - picture.left)
+        }
+    }
+
+    @Test
+    fun aCaptionOfTwoLinesFitsANarrowPictureThoughItWouldTakeOneAtTheFullWidth() {
+        render(photo(body = TWO_LINES, thumb = TALL_THUMB))
+
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText(TWO_LINES, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { read -> assertTrue(read(layouts)) }
+        // On the edge itself: two lines here, and one with the full width's room.
+        val layout = layouts.single()
+        assertEquals(2, layout.lineCount)
+        val room = with(compose.density) { (MEDIA_WIDTH - BUBBLE_PADDING_H * 2).toPx() }
+        assertTrue("${layout.multiParagraph.maxIntrinsicWidth} in $room", layout.multiParagraph.maxIntrinsicWidth <= room)
+        val picture = bounds("chat_attachment_thumb")
+        assertNear("width", checkNotNull(pictureSlot(thumbRatio(TALL_THUMB))).width, picture.right - picture.left)
+    }
+
+    @Test
+    fun theLandedPictureStandsWholeOverItsBackdropOnlyWhereTheCaptionWidenedIt() {
+        // The picture itself, through the previews' stand-in for Coil: its hash names the shape it decodes to.
+        var row by mutableStateOf(photo(body = LONG_CAPTION).landed())
+        compose.setContent {
+            CompositionLocalProvider(LocalInspectionMode provides true) { PreviewMedia { Bubble(row) } }
+        }
+        compose.waitForIdle()
+        val backdrop = bounds("chat_attachment_backdrop")
+        assertNear("backdrop's width", MEDIA_WIDTH, backdrop.right - backdrop.left)
+        assertNear("backdrop's height", PICTURE_MAX_HEIGHT, backdrop.bottom - backdrop.top)
+
+        row = photo(body = "The ridge").landed()
+        compose.waitForIdle()
+        compose.onNodeWithTag("chat_attachment_backdrop", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test
@@ -166,6 +248,13 @@ class BorderlessMediaBubbleTest {
 
     private companion object {
         const val NOW = 1_700_000_000_000L
+
+        const val LONG_CAPTION = "The ridge at sunrise, before the cloud came in over the far valley and hid the whole of it"
+
+        const val TWO_LINES = "The ridge at sunrise"
+
+        // A phone screenshot's thumb: grey, 45 × 100.
+        val TALL_THUMB = Thumb(ThumbHash.encode(45, 100, ByteArray(45 * 100 * 4) { if (it % 4 == 3) -1 else 100 }))
 
         // The demo summit photo's ThumbHash, as the bubble previews carry it.
         val THUMB = Thumb("90d7151d866778787f87878a787888778770730837".chunked(2).map { it.toInt(16).toByte() }.toByteArray())
