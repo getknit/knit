@@ -39,6 +39,10 @@ document:
   message that was mostly one long link was hard to react or reply to.
 - If a contact restored or reinstalled Knit, a message still on its way to them could be lost when your phones
   stayed out of range. Your phone now keeps a copy and sends it the next time the two of you are nearby.
+- When a chat's encryption resets, the messages your phone sends again now reach contacts you can only reach
+  through an Internet relay. Before, those messages could stay unreadable on their phone.
+- A message that arrives just before a chat's encryption resets now shows up once the reset completes. Before,
+  it could stay unreadable.
 - Knit is stricter about what other apps on your phone can ask it to open. Its notifications and your chat
   shortcuts work as before.
 - A group request you delete now stays deleted. Before, it came back whenever another member restarted Knit.
@@ -148,10 +152,6 @@ document:
 
 ### Fixed
 
-- When a chat's encryption resets, the messages your phone sends again now reach contacts you can only reach
-  through an Internet relay. Before, those messages could stay unreadable on their phone.
-- A message that arrives just before a chat's encryption resets now shows up once the reset completes. Before,
-  it could stay unreadable.
 - Chats are stricter about what they underline as a link. A link ends at the first space, even one you can't
   see, and an address with unusual characters, such as non-Latin letters, stays plain text and gets no
   preview.
