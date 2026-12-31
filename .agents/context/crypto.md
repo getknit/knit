@@ -801,8 +801,8 @@ LoRa plane (2026-09.ggq4).
   0528b0de, and 074449d5 for a seed lost to a restart). A key request never advances an epoch; the re-distribution
   floor is 15 min per (group, member, pairwise root); a session reset forces the flush past stale acks (8a102baf).
   Eligibility is all-or-nothing per message, and a blocked member still gets seeds (ADR 010).
-- **When touching `GroupRatchetStore.retireSendChains` / `sendChains` / `purgeGroup`, `GroupRatchetEngine.SendChain.retired`
-  / `isRetired`, `needsNewEpoch`, the group send-chain sweep, or the rekey in `GroupRepository.recordDeparture` /
+- **When touching `GroupRatchetStore.retireSendChains` / `sendChains` / `purgeGroup` / `purgeGroupKeepingReceive`,
+  `GroupRatchetEngine.SendChain.retired` / `isRetired`, `needsNewEpoch`, the group send-chain sweep, or the rekey in `GroupRepository.recordDeparture` /
   `recordRejoin` / `leave` / `delete`:** READ ADR 2026-10.xgwj and GFS §4 rules 4 and 5, §6.1. A forced rekey, a local
   leave and a delete all retire the chain: every seed and chain key goes in the same transaction, the newest epoch's
   number stays on a key-less row, and the next mint numbers past it — the same people re-created are the same group
@@ -822,6 +822,8 @@ LoRa plane (2026-09.ggq4).
   member with no row pins the group from the seed through `reconcileGroup`'s one door (the relay-only case,
   #47); a seed without one (an older build's) is parked, never consumed. A departed member's frames, the seed
   included, are still accepted, but change neither the name nor the photo unless they rejoin them (ADR 2026-11.zpdc).
+  A group request the user deleted is refused on first sight, its seeds parked unopened and its receive chains kept
+  (`GroupRepository.decline`, ADR 2026-12.tv8z).
 - **When touching the exists-gate's DM re-ack — `InboundPipeline.acknowledge`'s `reDelivery` / `answeredInEra` /
   `claimUnansweredDmAcks`, `InboundPipeline.sealDmReceipt`'s record, `MeshManager.flushDmAcks` / `flushHeldTicks` /
   `originateDeliveryTick`'s record, `DmReAckLedger` and its `claim`, `RatchetSessions.sealDmTagged` / `rootTagFor`:** READ ADR

@@ -438,6 +438,11 @@ class ForwardRepository(
             WireCodec.decodeEnvelope(row.signed)?.let { CarriedFrame(it, row.sig, row.signed) }
         }
 
+    override suspend fun receivedAt(
+        id: String,
+        now: Long,
+    ): Long? = dao.liveReceivedAt(id, now)
+
     override suspend fun remove(id: String) {
         // Single delete needs no transaction, but the mutex keeps the digest.remove atomic with it and serial
         // against a concurrent store/sweep (see [mutex]).

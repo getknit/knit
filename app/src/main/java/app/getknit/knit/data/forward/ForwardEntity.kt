@@ -27,8 +27,13 @@ import androidx.room3.PrimaryKey
  * trimming each over-quota sender, group or room bucket to its newest-N *by [sentAt]*, and the global cap from the
  * largest sender bucket's oldest frame (ADR 2026-10.7mqm), keeps every node's carried set — and hence its
  * content digest — convergent; without it a chatty originator (which used to bypass the quota outright) held
- * frames a capped carrier could never accept, so the digests never matched. [receivedAt] records local arrival
- * (diagnostic + `ForwardDao.liveRows` ordering only). [expiresAt] drives the TTL sweep and is
+ * frames a capped carrier could never accept, so the digests never matched. [receivedAt] records local arrival on this
+ * phone's clock, stamped once by the write that first stores the id (a re-serve of a held id is ignored, so it is never
+ * rewritten while the row lives). It is per-node, so no eviction, expiry or digest decision may read it. Its readers: it
+ * orders `ForwardDao.liveRows`; it orders an answer's lower tiers (newest arrival first, `ForwardSync`'s serve order); it
+ * bounds and orders the block sweep (`BlockedFrames`, frames that arrived since `blockedSince`, oldest first); it shows
+ * in diagnostics; and it answers one local presentation rule, whether a contact's post first arrived after the user
+ * deleted its group request (`DeclineGate`, #386). [expiresAt] drives the TTL sweep and is
  * `sentAt + TTL` — **frame-global** like the eviction key, so every node expires the frame at the same instant and
  * the carried set (and hence its content digest) converges; keying it off local arrival let a late joiner re-store
  * a swept frame with a fresh lease so it never died mesh-wide.

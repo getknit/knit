@@ -883,6 +883,8 @@ class SettingsStore(
         dataStore.edit {
             it[KEY_ACCEPTED] = (it[KEY_ACCEPTED] ?: emptySet()) + conversationId
             it[KEY_COMMONS_ACCEPTS] = (it[KEY_COMMONS_ACCEPTS] ?: emptySet()) - conversationId
+            // An accepted group is not a declined one (#386): a stale entry would refuse it after a later chat delete.
+            DeclinedGroupStore.liftIn(it, conversationId)
         }
 
     /**
@@ -972,6 +974,16 @@ class SettingsStore(
 
     /** The requests to add someone back that stand here, and the dismissed ones (ADR 2026-11.sc3w). */
     val contactRequests: ContactRequests by lazy { ContactRequestStore(dataStore) }
+
+    /** The group requests the user deleted (#386). */
+    val declined: DeclinedGroups by lazy { DeclinedGroupStore(dataStore) }
+
+    override val declinedGroups: Flow<Map<String, Long>> get() = declined.declinedAt
+
+    override suspend fun liftDeclinedGroup(
+        groupId: String,
+        declinedAt: Long,
+    ) = declined.lift(groupId, declinedAt)
 
     suspend fun setContentFilteringEnabled(value: Boolean) = dataStore.edit { it[KEY_CONTENT_FILTERING] = value }
 

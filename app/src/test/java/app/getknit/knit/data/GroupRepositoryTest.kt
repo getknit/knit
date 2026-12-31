@@ -290,6 +290,79 @@ class GroupRepositoryTest : RoomDbTest() {
             assertNull("the clocks go with the group", db.groupDao().clocksOf("g", "b"))
         }
 
+    /** One of every ratchet row [groupId] can hold: our send chain, member b's receive chain and skipped key, b's outbox. */
+    private suspend fun seedRatchetRows(groupId: String) {
+        groupRatchet.commitSend(
+            GroupRatchetEngine.SendChain(
+                groupId = groupId,
+                epoch = 1,
+                seed = ByteArray(32),
+                chainKey = ByteArray(32),
+                count = 0,
+                mintedAt = 1L,
+                export = ByteArray(32),
+            ),
+        )
+        groupRatchet.insertRecvChain(
+            GroupRatchetEngine.RecvChain(
+                groupId = groupId,
+                senderId = "b",
+                epoch = 1,
+                mintedAt = 1L,
+                chainKey = ByteArray(32),
+                next = 1,
+                lastUsedAt = 1L,
+            ),
+        )
+        groupRatchet.applyOpen(
+            groupId,
+            "b",
+            GroupRatchetEngine.OpenDelta(
+                recvChain = null,
+                skippedInserts =
+                    listOf(GroupRatchetEngine.SkippedKey(epoch = 1, mintedAt = 1L, idx = 0, msgKey = ByteArray(32), createdAt = 1L)),
+            ),
+            headerSe = 1,
+            headerN = 1,
+        )
+        groupRatchet.markKeySent(groupId, "b", epoch = 1, at = 1L)
+    }
+
+    @Test
+    fun `decline drops the row, messages, clocks, outbox and send keys, and keeps the members' receive chains`() =
+        runTest {
+            // #386, the crypto design pass: a contact's seed adopted while the group was a request is acked and never sent
+            // again, so the receive chain must outlive the decline for the post that lifts it to open.
+            seedGroup("g", listOf("a", "b"))
+            messages.upsert(MessageEntity(id = "m1", senderId = "b", conversationId = "g", body = "hi", sentAt = 1L))
+            assertTrue(repo().recordDeparture("g", "b", leftAt = 100L))
+            seedRatchetRows("g")
+
+            repo().decline("g")
+
+            assertNull(db.groupDao().findById("g"))
+            assertFalse(messages.exists("m1"))
+            assertNull(db.groupDao().clocksOf("g", "b"))
+            assertRetiredAt(epoch = 1)
+            assertNull(groupRatchet.keySend("g", "b"))
+            assertEquals(1, groupRatchet.recvChains("g", "b", 1).size)
+            assertEquals(1, groupRatchet.skippedKeys("g", "b", 1, 0).size)
+        }
+
+    @Test
+    fun `delete still drops every ratchet row, receive chains included`() =
+        runTest {
+            seedGroup("g", listOf("a", "b"))
+            seedRatchetRows("g")
+
+            repo().delete("g")
+
+            assertRetiredAt(epoch = 1)
+            assertNull(groupRatchet.keySend("g", "b"))
+            assertTrue(groupRatchet.recvChains("g", "b", 1).isEmpty())
+            assertTrue(groupRatchet.skippedKeys("g", "b", 1, 0).isEmpty())
+        }
+
     /**
      * The trap `observeGroupsWith` exists to avoid: its source, `GroupDao.observeAll`, has no `left = 0`
      * clause — only the suspend `allActive()` does — so a group you walked out of would keep listing itself

@@ -1264,6 +1264,7 @@ class MeshManager(
             flushContestedTicks = ::flushContestedTicks,
             dmAcks = dmAcks,
             holdsLive = forwardStore::holdsLiveReceipt,
+            custodyReceivedAt = { id -> forwardStore.receivedAt(id, clock()) },
             flushPending = ::flushPendingFor,
             classifyText = ::isTextFlagged,
             resealUnacked = ::resealRecentDmsTo,

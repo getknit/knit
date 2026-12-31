@@ -112,6 +112,11 @@ class GroupRatchetRepository(
         dao.deleteKeySendsFor(groupId)
     }
 
+    override suspend fun purgeGroupKeepingReceive(groupId: String) {
+        retireSendChains(groupId)
+        dao.deleteKeySendsFor(groupId)
+    }
+
     override suspend fun keySend(
         groupId: String,
         memberId: String,

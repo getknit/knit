@@ -41,6 +41,8 @@ document:
   stayed out of range. Your phone now keeps a copy and sends it the next time the two of you are nearby.
 - Knit is stricter about what other apps on your phone can ask it to open. Its notifications and your chat
   shortcuts work as before.
+- A group request you delete now stays deleted. Before, it came back whenever another member restarted Knit.
+  If one of your contacts writes in that group later, it appears in your chats.
 
 ## [2.15.0](https://github.com/getknit/knit/releases/tag/v2.15.0) — 2026-12-23T05:08:38Z
 

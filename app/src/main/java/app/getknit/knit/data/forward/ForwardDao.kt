@@ -123,6 +123,13 @@ interface ForwardDao {
         now: Long,
     ): ForwardEntity?
 
+    /** The live row [id]'s local arrival, or null if not held or expired by [now] (`ForwardStore.receivedAt`). */
+    @Query("SELECT receivedAt FROM forward_store WHERE id = :id AND expiresAt >= :now")
+    suspend fun liveReceivedAt(
+        id: String,
+        now: Long,
+    ): Long?
+
     /** The carried DM's cleartext recipient, or null if not held — gates the recipient-authenticated purge. */
     @Query("SELECT recipientId FROM forward_store WHERE id = :id")
     suspend fun recipientOf(id: String): String?

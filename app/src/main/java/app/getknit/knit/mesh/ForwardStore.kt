@@ -182,6 +182,17 @@ interface ForwardStore {
         now: Long,
     ): CarriedFrame? = liveFrames(now).firstOrNull { it.envelope.id == id }
 
+    /**
+     * When this store first took the live frame [id], on this phone's clock, or null when it holds none by [now]. A re-serve
+     * of a held id is ignored by [store], so this is the first arrival for as long as the row lives. Read by one local
+     * presentation rule (`DeclineGate`, #386) and by no custody, relay or carry decision: it is a
+     * per-node value, and a decision keyed on it would split the digests. The default holds nothing.
+     */
+    suspend fun receivedAt(
+        id: String,
+        now: Long,
+    ): Long? = null
+
     suspend fun remove(id: String)
 
     /**

@@ -121,7 +121,12 @@ internal object ContactBridge : KoinComponent {
         val signals = signals(me)
         if (!isRequest(id, signals, verified(), blocked())) return reply("refused", "not a request: $id")
         get<DraftRepository>().clear(id)
-        if (kind == ConversationKind.GROUP) get<GroupRepository>().delete(id) else get<MessageRepository>().deleteByConversation(id)
+        if (kind == ConversationKind.GROUP) {
+            get<SettingsStore>().declined.decline(id, System.currentTimeMillis())
+            get<GroupRepository>().decline(id)
+        } else {
+            get<MessageRepository>().deleteByConversation(id)
+        }
         return null
     }
 
@@ -183,6 +188,7 @@ internal object ContactBridge : KoinComponent {
             .put("conv", id)
             .put("exists", group != null)
             .put("left", group?.left ?: JSONObject.NULL)
+            .put("declined", id in get<SettingsStore>().declinedGroups.first())
             .put("accepted", Conversations.isAccepted(id, signals.accepted, verified, signals.authored, senders))
             .put("request", isRequest(id, signals, verified, blocked()))
             .put("thread", get<MessageRepository>().hasMessagesIn(id))

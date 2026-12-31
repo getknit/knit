@@ -105,6 +105,16 @@ interface GroupRatchetStore {
      */
     suspend fun purgeGroup(groupId: String)
 
+    /**
+     * [purgeGroup] for a group request the user declined (#386, `GroupRepository.decline`): the outbox goes and the send
+     * chain is retired the same way, but the members' receive chains and skipped keys stay. A contact's seed we adopted
+     * while the group was a request is acked, so its author never sends it again; the message that lifts the decline is
+     * sealed under that chain, and without it the group would come back unreadable until a key request or a rekey. While
+     * no row is held nothing opens a frame under them (the pipeline refuses the group first), and [sweep]'s 48 h bound
+     * takes the ones nobody uses, as for any other group.
+     */
+    suspend fun purgeGroupKeepingReceive(groupId: String)
+
     /** The outbox row for one member, or null when never distributed. */
     suspend fun keySend(
         groupId: String,

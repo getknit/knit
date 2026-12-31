@@ -60,6 +60,17 @@ class SettingsStoreTest {
         }
 
     @Test
+    fun `accepting a group lifts its decline and no other`() =
+        runTest {
+            val store = newStore()
+            store.declined.decline("g-1", now = 10L)
+            store.declined.decline("g-2", now = 11L)
+            store.accept("g-1")
+            assertEquals(mapOf("g-2" to 11L), store.declinedGroups.first())
+            assertEquals(setOf("g-1"), store.acceptedConversations.first())
+        }
+
+    @Test
     fun `a commons accept is marked and a later accept by the user clears the mark`() =
         runTest {
             val store = newStore()

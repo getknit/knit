@@ -214,6 +214,39 @@ class GroupRatchetRepositoryTest : RoomDbTest() {
         }
 
     @Test
+    fun purgeGroupKeepingReceiveRetiresTheSendChainDropsTheOutboxAndKeepsTheReceiveSide() =
+        runTest {
+            // #386: a declined group request keeps its members' receive chains and skipped keys (the 48 h sweep bounds them).
+            repo.commitSend(sendChain())
+            repo.insertRecvChain(recvChain())
+            repo.applyOpen(
+                GROUP,
+                SENDER,
+                GroupRatchetEngine.OpenDelta(
+                    recvChain = null,
+                    skippedInserts =
+                        listOf(GroupRatchetEngine.SkippedKey(epoch = 1, mintedAt = NOW, idx = 0, msgKey = ByteArray(32), createdAt = NOW)),
+                ),
+                headerSe = 1,
+                headerN = 0,
+            )
+            repo.markKeySent(GROUP, MEMBER, epoch = 1, at = NOW)
+
+            repo.purgeGroupKeepingReceive(GROUP)
+
+            assertTrue(checkNotNull(repo.sendChain(GROUP)).isRetired)
+            assertTrue(repo.sendChains(GROUP).isEmpty())
+            assertNull(repo.keySend(GROUP, MEMBER))
+            assertEquals(1, repo.recvChains(GROUP, SENDER, 1).size)
+            assertEquals(1, repo.skippedKeys(GROUP, SENDER, 1, 0).size)
+
+            // And the sweep still takes them once they go unused past the window.
+            repo.sweep(NOW + GroupRatchetRepository.RECV_CHAIN_TTL_MS + 1)
+            assertTrue(repo.recvChains(GROUP, SENDER, 1).isEmpty())
+            assertTrue(repo.skippedKeys(GROUP, SENDER, 1, 0).isEmpty())
+        }
+
+    @Test
     fun sweepEnforcesTheRetentionWindows() =
         runTest {
             val old = NOW - GroupRatchetRepository.SKIPPED_TTL_MS - 1

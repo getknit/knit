@@ -38,6 +38,18 @@ interface InboundSettings {
     val chatMutedUntil: Flow<Map<String, Long>> get() = flowOf(emptyMap())
 
     /**
+     * The group requests the user deleted, group id → when ([DeclinedGroups.declinedAt], #386). Defaults to none, for the
+     * rigs that decline nothing.
+     */
+    val declinedGroups: Flow<Map<String, Long>> get() = flowOf(emptyMap())
+
+    /** A contact wrote in [groupId], declined at [declinedAt], so it is a group again ([DeclinedGroups.lift]). */
+    suspend fun liftDeclinedGroup(
+        groupId: String,
+        declinedAt: Long,
+    ) {}
+
+    /**
      * `SettingsStore.blockedSince`: [nodeId]'s kept time on this phone's clock, or null.
      */
     suspend fun blockedSince(nodeId: String): Long? = null

@@ -68,7 +68,7 @@ data class RequestRow(
  * out of the main chat list. "Accepted vs request" uses the shared [Conversations.isAccepted] predicate,
  * so this list and the notify gate agree exactly (Nearby / accepted-set / verified peer / self-authored).
  * Per row: **Accept** (persist to the accepted set), **Block** (DM only — a DM's conversationId is the
- * peer node id), or **Delete** (clear a DM's thread / hard-delete a group). All local — nothing here
+ * peer node id), or **Delete** (clear a DM's thread / hard-delete a group and remember its decline). All local — nothing here
  * touches the mesh relay/custody seam.
  *
  * A standing request to add someone back ([ContactRequests], ADR 2026-11.sc3w) is a row too, at most one per sender:
@@ -243,8 +243,9 @@ class MessageRequestsViewModel(
     }
 
     /**
-     * Decline: clear a DM's messages, or hard-delete a group so it leaves the list. A DM's request to add its sender back
-     * is dismissed with it. Local only.
+     * Decline: clear a DM's messages, or hard-delete a group and remember that it was declined, so no member's re-sent
+     * roster brings it back until a contact writes in it or the user creates it (#386). A DM's request to add its sender
+     * back is dismissed with it. Local only.
      */
     fun delete(conversationId: String) {
         viewModelScope.launch {
@@ -252,7 +253,10 @@ class MessageRequestsViewModel(
             drafts.clear(conversationId)
             when (Conversations.kindFor(conversationId)) {
                 ConversationKind.GROUP -> {
-                    groups.delete(conversationId)
+                    // The decline first: every member's phone re-sends the roster by itself, and one that lands once the
+                    // row is gone would bring the request back (#386).
+                    settings.declined.decline(conversationId, clock())
+                    groups.decline(conversationId)
                 }
 
                 ConversationKind.DM -> {

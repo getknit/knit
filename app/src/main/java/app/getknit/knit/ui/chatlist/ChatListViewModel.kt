@@ -604,6 +604,8 @@ class ChatListViewModel(
             drafts.clear(conversationId)
             when (Conversations.kindFor(conversationId)) {
                 ConversationKind.GROUP -> {
+                    // The next group frame may bring it back, so no decline an earlier crash left may stand (#386).
+                    settings.declined.lift(conversationId)
                     groups.delete(conversationId)
                 }
 

@@ -9,6 +9,7 @@ import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.message.Conversations
 import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.peer.PeerEntity
+import app.getknit.knit.data.settings.DeclinedGroups
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Alias
 import app.getknit.knit.identity.Identity
@@ -47,6 +48,7 @@ class ContactsViewModelTest {
     private val mesh = FakeMeshController()
     private val identity = mockk<Identity>(relaxed = true)
     private val settings = mockk<SettingsStore>(relaxed = true)
+    private val declined = mockk<DeclinedGroups>(relaxed = true)
     private val groups = mockk<GroupRepository>(relaxed = true)
     private val messages = mockk<MessageRepository>(relaxed = true)
 
@@ -64,6 +66,7 @@ class ContactsViewModelTest {
         coEvery { identity.nodeId() } returns "me"
         every { peers.observeDirectory() } returns peersFlow.map { directoryOf(it) }
         every { settings.blockedNodeIds } returns blockedFlow
+        every { settings.declined } returns declined
         every { settings.acceptedConversations } returns acceptedFlow
         every { messages.observeConversations(any()) } returns conversationsFlow
         every { messages.observeConversationsIAuthoredIn(any()) } returns authoredFlow
@@ -333,6 +336,8 @@ class ContactsViewModelTest {
             advanceUntilIdle()
 
             coVerify { groups.upsert(any()) }
+            // A decline of the same people's group ends when the user creates it (#386).
+            coVerify { declined.lift(Conversations.groupIdFor(listOf("a", "b", "me")), null) }
             // The id is derived from the member set (self added), so the same people always resolve identically.
             assertEquals(listOf(Conversations.groupIdFor(listOf("a", "b", "me"))), created)
             // …and the Internet plane is nudged to mint the group's spool root now: we are the creator, so

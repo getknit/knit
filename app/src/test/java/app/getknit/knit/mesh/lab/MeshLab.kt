@@ -762,6 +762,9 @@ class MeshLab {
      * contract §13's clock-step split (revisions 5 and 147): each side seals under a session the other holds and opens
      * the other's frames, so their active sessions differ for as long as the split lasts. The caller checks the split.
      *
+     * [lapsedSeeds] is how many of a node's parked group seeds a clock jump of the scenario's aged out ([LabNode.parkedSeeds]
+     * read after the jump's sweep): the park lasts an hour, so those never replay. Exact, so a seed stranded since still fails.
+     *
      * [sealedTo] is the profile leg's parity mode for a sender that spares sessions a sealed profile (ADR 2026-11.gsqu,
      * Stage 5b-1): given (holder, viewer), the newest copy the holder sealed the viewer ([SealedCopy]), or null to ask for the
      * holder's newest. A viewer that holds the holder's presentation at that version, every visible field equal, **and** the
@@ -780,6 +783,7 @@ class MeshLab {
         // False skips only the one-session agreement ([assertSessionsAgree]): for a pair whose end state is the session-set
         // contract §13's clock-step split (revisions 5 and 147), each side sealing under a session the other holds.
         sessions: Boolean = true,
+        lapsedSeeds: (LabNode) -> Long = { 0L },
         conversation: (LabNode) -> String,
     ) {
         val names = nodes.map { it.name }
@@ -827,7 +831,8 @@ class MeshLab {
 
         stores.forEach { n ->
             val snap = n.metrics.snapshot()
-            assertEquals("${n.name} parked a group seed that never replayed", snap.groups.groupSeedsHeld, snap.groups.groupSeedsReplayed)
+            val seedsOwed = snap.groups.groupSeedsHeld - lapsedSeeds(n)
+            assertEquals("${n.name} parked a group seed that never replayed", seedsOwed, snap.groups.groupSeedsReplayed)
             assertEquals("${n.name} parked a frame for a missing key that never replayed", snap.keys.framesHeld, snap.keys.framesReplayed)
             // A node never pins its own key: its own profile loops back through every peer's custody, and a
             // self row turns every seal-to-a-pinned-peer path on ourselves (the hourly self-addressed frames
@@ -3726,6 +3731,9 @@ class LabNode internal constructor(
     /** Runs the local-storage sweep the 10-minute prune loop runs, now. */
     suspend fun sweepLocalStorage() = manager.sweepLocalStorage()
 
+    /** The group seeds this node parked and has not replayed: waiting still, or aged out with their hour. */
+    fun parkedSeeds(): Long = metrics.groups().let { it.groupSeedsHeld - it.groupSeedsReplayed }
+
     /** Runs the TTL sweep the 10-minute prune loop and the heartbeat run (custody, parked frames, wants), now. */
     suspend fun sweepExpired() = manager.sweepExpired()
 
@@ -3875,6 +3883,8 @@ class LabNode internal constructor(
         val me = nodeId
         val members = (otherIds + me).distinct()
         val groupId = Conversations.groupIdFor(members)
+        // As `ContactsViewModel.createGroup`: the user's own act undoes their decline of the same people's group (#386).
+        settings.declined.lift(groupId)
         val existing = groups.find(groupId)
         if (existing != null && !existing.left) return groupId
         val createdAt = now()

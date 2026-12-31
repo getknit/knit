@@ -306,6 +306,19 @@ class InboundPipelineTest {
         val muted = MutableStateFlow(emptyMap<String, Long>())
         override val chatMutedUntil get() = muted
 
+        // The group requests the user deleted (#386), and the compare-and-remove lifts the pipeline asked for.
+        val declined = MutableStateFlow(emptyMap<String, Long>())
+        override val declinedGroups get() = declined
+        val lifts = mutableListOf<Pair<String, Long>>()
+
+        override suspend fun liftDeclinedGroup(
+            groupId: String,
+            declinedAt: Long,
+        ) {
+            lifts += groupId to declinedAt
+            if (declined.value[groupId] == declinedAt) declined.value = declined.value - groupId
+        }
+
         override suspend fun block(
             nodeId: String,
             deviceTag: String?,
@@ -326,16 +339,26 @@ class InboundPipelineTest {
         // id → how far [age] moved the row's expiry back.
         private val aged = mutableMapOf<String, Long>()
 
+        // id → when the first write took it, on [arrivalClock] (the rig's clock; the rig's ForwardSync stamps 0).
+        private val arrivals = mutableMapOf<String, Long>()
+        var arrivalClock: (() -> Long)? = null
+
         override suspend fun store(
             frame: CarriedFrame,
             origin: Int,
             now: Long,
             source: String?,
         ): Boolean {
-            frames.putIfAbsent(frame.envelope.id, frame)
+            if (frames.putIfAbsent(frame.envelope.id, frame) == null) arrivals[frame.envelope.id] = arrivalClock?.invoke() ?: now
             sources[frame.envelope.id] = source
             return true
         }
+
+        // A live row's first arrival, as `ForwardDao.liveReceivedAt` reads it.
+        override suspend fun receivedAt(
+            id: String,
+            now: Long,
+        ): Long? = arrivals[id]?.takeIf { frame(id, now) != null }
 
         override suspend fun liveFrames(now: Long): List<CarriedFrame> = frames.values.toList()
 
@@ -722,6 +745,11 @@ class InboundPipelineTest {
          */
         var nowMs = 42L
 
+        init {
+            // Custody's arrival stamp on the pipeline's clock, as production's one clock stamps both (#386's lift reads it).
+            forwardStore.arrivalClock = { nowMs }
+        }
+
         // The downgrade lock's wall clock (`InboundPipeline.downgradeClock`): the real one unless a test stages a later day.
         var wallMs: Long? = null
 
@@ -1028,6 +1056,7 @@ class InboundPipelineTest {
                 dmReAcks = dmReAcks,
                 seedAcks = seedAcks,
                 holdsLive = forwardStore::holdsLiveReceipt,
+                custodyReceivedAt = { id -> forwardStore.receivedAt(id, nowMs) },
                 offerLoraReceipt = { author, frameId, _, content ->
                     heldAtLoraOffer += heldTicks.size
                     duringLoraReceiptOffer()
@@ -24097,6 +24126,274 @@ class InboundPipelineTest {
             assertNull(rig.receiptMap[a to alice.nodeId]?.readAt)
             assertNotNull(rig.receiptMap[b to alice.nodeId]?.readAt)
             assertEquals(DeliveryPlane.LoRa.code, rig.receiptMap[b to alice.nodeId]?.via)
+        }
+
+    // --- a group request the user deleted stays deleted (#386) ---
+
+    /**
+     * The rig after the user deleted [group]'s request at [at]: the decline recorded and no row held, as
+     * `MessageRequestsViewModel.delete` leaves it ([GroupRepository.decline] is mocked here, so its row and ratchet halves
+     * are applied by hand: the row goes, the receive chains stay).
+     */
+    private suspend fun Rig.decline(
+        group: GroupInfo,
+        at: Long,
+    ) {
+        settings.declined.value = settings.declined.value + (group.id to at)
+        groupMap.remove(group.id)
+        groupRatchetStore.purgeGroupKeepingReceive(group.id)
+    }
+
+    @Test
+    fun aDeclinedGroupIsNotBroughtBackByASeedARenameOrAStrangersPostNorByAContactsSeedOrRename() =
+        runTest {
+            // #386: every member re-sends the roster by itself (the root-only seed after each restart), so the deleted
+            // request used to come back on the next one. Seeds and renames never lift a decline, even from a contact:
+            // the app sends those with no act of its user's; and a stranger's post is no reason to bring it back.
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            rig.settings.accepted.value = setOf(alice.nodeId) // alice is a contact; bob, who made the group, is not
+            val group = rig.unknownRatchetGroup(bob, alice).copy(name = "Bob's")
+            rig.decline(group, at = HOUR_MS)
+            val bobs = GroupRatchetAuthor(bob, group.id)
+            val alices = GroupRatchetAuthor(alice, group.id)
+            val later = HOUR_MS + 60_000L
+
+            rig.deliver(bob, rig.rosterSeed(bobs, group, "seed-bob", sentAt = later))
+            val aliceDms = V2Author(alice, rig)
+            rig.deliver(
+                alice,
+                aliceDms.dm(
+                    "seed-alice",
+                    "",
+                    ctl = MessageContent.CTL_GROUP_KEY,
+                    gk = GroupKeyPayload(group.id, keys = listOf(alices.seed()), group = group),
+                    sentAt = later,
+                ),
+            )
+            rig.deliver(
+                alice,
+                aliceDms.dm(
+                    "seed-alice-again",
+                    "",
+                    ctl = MessageContent.CTL_GROUP_KEY,
+                    gk = GroupKeyPayload(group.id, keys = listOf(alices.seed()), group = group),
+                    sentAt = later + 1,
+                ),
+            )
+            rig.deliver(alice, rig.groupUpdate(alice, group.copy(name = "Renamed"), sentAt = later + 2))
+            rig.deliver(bob, rig.groupUpdate(bob, group.copy(name = "Bob's again"), sentAt = later + 3))
+            rig.deliver(bob, bobs.groupFrame(group, "g-bob", "come back", sentAt = later + 4))
+
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertFalse(rig.msgMap.containsKey("g-bob"))
+            assertFalse(rig.msgMap.containsKey("created:${group.id}"))
+            assertEquals(mapOf(group.id to HOUR_MS), rig.settings.declined.value)
+            assertTrue(rig.settings.lifts.isEmpty())
+            coVerify(exactly = 0) { rig.notifier.notifyMessageRequests(any()) }
+            coVerify(exactly = 0) { rig.notifier.notify(any(), any(), any(), any(), any()) }
+            // The seeds parked unopened (holdGroupKeyForUnknownGroup), so a contact's later post can still read them.
+            assertEquals(3L, rig.metrics.groups().groupSeedsHeld)
+            assertTrue(rig.groupRatchetStore.recvChains(group.id, alice.nodeId, 1).isEmpty())
+        }
+
+    @Test
+    fun aContactsNewerPostBringsADeclinedGroupBackLiftsTheDeclineAndOpensFromTheSeedParkedBeforeIt() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val group = rig.unknownRatchetGroup(bob, alice)
+            rig.decline(group, at = HOUR_MS)
+            val alices = GroupRatchetAuthor(alice, group.id)
+
+            rig.deliver(alice, rig.rosterSeed(alices, group, "seed-alice", sentAt = HOUR_MS + 1))
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertEquals(1L, rig.metrics.groups().groupSeedsHeld)
+
+            rig.deliver(alice, alices.groupFrame(group, "g-alice", "it's me", sentAt = HOUR_MS + 2))
+
+            assertTrue(rig.groupMap.containsKey(group.id))
+            assertEquals("it's me", rig.msgMap["g-alice"]?.body)
+            assertEquals(listOf(group.id to HOUR_MS), rig.settings.lifts)
+            assertTrue(
+                rig.settings.declined.value
+                    .isEmpty(),
+            )
+            assertEquals(1L, rig.metrics.groups().groupSeedsReplayed)
+            assertEquals(0L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
+            // The lift replays the group's custody once, after the post opened (the seed adoption replayed alice's frames).
+            assertEquals(listOf<Pair<String?, String?>>(group.id to alice.nodeId, group.id to null), rig.custodyReplays)
+        }
+
+    @Test
+    fun aContactsPostOpensUnderTheChainAdoptedWhileTheGroupWasARequest() =
+        runTest {
+            // The crypto design pass's blocking finding: a contact's seed adopted while the group was a request is acked,
+            // so its author never sends it again. The decline keeps the receive chain, and the lifting post opens under it.
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val group = rig.unknownRatchetGroup(bob, alice)
+            val alices = GroupRatchetAuthor(alice, group.id)
+            rig.deliver(alice, rig.rosterSeed(alices, group, "seed-alice", sentAt = HOUR_MS / 2))
+            assertEquals(1, rig.groupRatchetStore.recvChains(group.id, alice.nodeId, 1).size)
+
+            rig.decline(group, at = HOUR_MS)
+            assertEquals(1, rig.groupRatchetStore.recvChains(group.id, alice.nodeId, 1).size)
+            rig.deliver(alice, alices.groupFrame(group, "g-alice", "one message", sentAt = HOUR_MS + 1))
+
+            assertEquals("one message", rig.msgMap["g-alice"]?.body)
+            assertEquals(0L, rig.drops(DropReason.GROUP_RATCHET_NO_KEY))
+            assertTrue(
+                rig.settings.declined.value
+                    .isEmpty(),
+            )
+            // A lift through a kept chain adopts no seed: the lift's own replay is what brings the posts refused meanwhile.
+            assertEquals(group.id to null, rig.custodyReplays.last())
+        }
+
+    @Test
+    fun aNonMembersFrameNamingADeclinedGroupMakesNoAcceptanceReadAndLiftsNothing() =
+        runTest {
+            // The security review: the acceptance read scans the messages table, so a frame from outside the group's founding
+            // set must not reach it, however its sender stands with us; nor may it write the declined line.
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            val mallory = party()
+            rig.pin(alice)
+            rig.pin(mallory)
+            rig.settings.accepted.value = setOf(mallory.nodeId) // even a contact
+            val group = rig.unknownRatchetGroup(party(), alice)
+            rig.decline(group, at = HOUR_MS)
+
+            rig.deliver(mallory, GroupRatchetAuthor(mallory, group.id).groupFrame(group, "g-forged", "let me in", sentAt = HOUR_MS + 1))
+
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertEquals(mapOf(group.id to HOUR_MS), rig.settings.declined.value)
+            assertTrue(rig.settings.lifts.isEmpty())
+            assertEquals(1L, rig.drops(DropReason.GROUP_ROSTER_REFUSED))
+            coVerify(exactly = 0) { rig.messages.conversationsIAuthoredIn(any()) }
+        }
+
+    @Test
+    fun aContactsPostStampedBeforeTheDeclineDoesNotBringItBack() =
+        runTest {
+            // Custody re-serves a post for a day: one the contact wrote before the user deleted the request is no reason.
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val group = rig.unknownRatchetGroup(party(), alice)
+            rig.decline(group, at = HOUR_MS)
+
+            rig.deliver(alice, GroupRatchetAuthor(alice, group.id).groupFrame(group, "g-old", "before", sentAt = HOUR_MS - 1))
+
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertFalse(rig.msgMap.containsKey("g-old"))
+            assertEquals(mapOf(group.id to HOUR_MS), rig.settings.declined.value)
+            assertTrue(rig.settings.lifts.isEmpty())
+        }
+
+    @Test
+    fun aContactsPostThatArrivedBeforeTheDeclineDoesNotBringItBackWhateverItsStamp() =
+        runTest {
+            // The crypto design pass's second blocking finding: a contact whose clock runs ahead stamps a post we read
+            // before the decline as after it, and custody re-serves it hourly. Its first arrival here, on our clock, rules.
+            val rig = Rig(backgroundScope)
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val group = rig.unknownRatchetGroup(party(), alice)
+            val post = GroupRatchetAuthor(alice, group.id).groupFrame(group, "g-ahead", "from the future", sentAt = HOUR_MS + 2)
+            rig.nowMs = HOUR_MS // the post lands at 1 h, its stamp two ms ahead of the decline to come
+            val wire = alice.sign(post)
+            rig.forwardStore.store(CarriedFrame(post, wire.sig, wire.signed), ForwardStore.ORIGIN_RELAY, 0L)
+
+            rig.nowMs = 2 * HOUR_MS
+            rig.decline(group, at = HOUR_MS + 1)
+            rig.deliver(alice, post) // custody's re-serve of the copy it already holds
+
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertFalse(rig.msgMap.containsKey("g-ahead"))
+            assertEquals(mapOf(group.id to HOUR_MS + 1), rig.settings.declined.value)
+        }
+
+    @Test
+    fun aContactsPostCustodyDoesNotHoldCountsAsArrivingNow() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            rig.pin(alice)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            val group = rig.unknownRatchetGroup(party(), alice)
+            rig.decline(group, at = HOUR_MS)
+
+            // Point to point, so custody keeps no copy and has no arrival to read.
+            rig.deliverOnLink(
+                alice,
+                GroupRatchetAuthor(alice, group.id).groupFrame(group, "g-p2p", "direct", sentAt = HOUR_MS + 1),
+                TransportKind.Other,
+                onLink = false,
+                proven = false,
+            )
+
+            assertFalse(rig.forwardStore.has("g-p2p"))
+            assertTrue(rig.groupMap.containsKey(group.id))
+            assertEquals(listOf(group.id to HOUR_MS), rig.settings.lifts)
+        }
+
+    @Test
+    fun aContactsPostDoesNotBringBackADeclinedGroupWhoseCreatorIsBlocked() =
+        runTest {
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val alice = party()
+            val bob = party()
+            rig.pin(alice)
+            rig.pin(bob)
+            rig.settings.accepted.value = setOf(alice.nodeId)
+            rig.settings.blocked.value = setOf(bob.nodeId)
+            val group = rig.unknownRatchetGroup(bob, alice)
+            rig.decline(group, at = HOUR_MS)
+
+            rig.deliver(alice, GroupRatchetAuthor(alice, group.id).groupFrame(group, "g-alice", "hi", sentAt = HOUR_MS + 1))
+
+            assertFalse(rig.groupMap.containsKey(group.id))
+            assertEquals(mapOf(group.id to HOUR_MS), rig.settings.declined.value)
+            assertTrue(rig.settings.lifts.isEmpty())
+        }
+
+    @Test
+    fun aDeclineNeverRefusesAGroupRowThatIsHeld() =
+        runTest {
+            // The race with the delete, or a stale entry: a held row is reconciled as ever, whoever writes.
+            val rig = Rig(backgroundScope)
+            rig.nowMs = 2 * HOUR_MS
+            val bob = party()
+            rig.pin(bob)
+            val group = rig.seedRatchetGroup(bob)
+            rig.settings.declined.value = mapOf(group.id to HOUR_MS)
+
+            rig.deliver(bob, rig.groupUpdate(bob, group.copy(name = "Still here"), sentAt = HOUR_MS + 1))
+
+            assertEquals("Still here", rig.groupMap[group.id]?.name)
+            assertTrue(rig.settings.lifts.isEmpty())
         }
 
     // --- hostile input on the decrypt, seed and roster paths: refused, never committed, never evidence ---

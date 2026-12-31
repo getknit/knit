@@ -20,6 +20,7 @@ import app.getknit.knit.data.message.MessageEntity
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.relay.RelayFacts
 import app.getknit.knit.data.settings.ChatMutes
+import app.getknit.knit.data.settings.DeclinedGroups
 import app.getknit.knit.data.settings.FakeChatMutes
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Alias
@@ -443,6 +444,22 @@ class ChatListViewModelTest {
             advanceUntilIdle()
             coVerify(exactly = 1) { commons.leave(room) }
             assertTrue(mesh.relaysRefreshed)
+        }
+
+    /** Unlike Message Requests' Delete (#386), this one leaves the next message free to bring the group back. */
+    @Test
+    fun deletingAGroupChatDeclinesNothingAndClearsAStaleDecline() =
+        runTest {
+            val declined = mockk<DeclinedGroups>(relaxed = true)
+            every { settings.declined } returns declined
+            val vm = vm()
+
+            vm.deleteConversation("g-1")
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { groups.delete("g-1") }
+            coVerify(exactly = 1) { declined.lift("g-1", null) }
+            coVerify(exactly = 0) { declined.decline(any(), any()) }
         }
 
     @Test

@@ -179,6 +179,10 @@ object SettingsKeys {
     // one JSON value. Rides a backup, as the accepted set it feeds does; matches no [TRANSIENT_PREFIXES] entry.
     const val CONTACT_REQUESTS = "contact_requests"
 
+    // The group requests the user deleted (#386, `DeclinedGroupStore`): one JSON value, group id → when. Rides a backup,
+    // so a restored phone's members don't bring them back; matches no [TRANSIENT_PREFIXES] entry.
+    const val DECLINED_GROUPS = "declined_groups"
+
     /**
      * Keys a backup never carries: state about *this phone's* radios and ROM (the Aware give-up and
      * initiator-hold journals, the model poison-pill latch), and the paired LoRa board's address, names and

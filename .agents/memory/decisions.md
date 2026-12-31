@@ -373,5 +373,6 @@ carries; never renumber an old one.
 | [2026-12.qu5z](decisions/2026-12-qu5z-knit-runs-its-own-f-droid-binary-repository-at-fdroid-getknit-app.md) | Knit runs its own F-Droid binary repository at fdroid.getknit.app | release, fdroid, signing, distribution |
 | [2026-12.tpnz](decisions/2026-12-tpnz-photo-albums.md) | Photo albums: one message per picture, tagged | messages, wire |
 | [2026-12.traq](decisions/2026-12-traq-a-disappearing-message-is-deleted-from-both-phones.md) | a disappearing message is deleted from both phones, not made undecryptable | messages, storage, privacy, wire, convergence |
+| [2026-12.tv8z](decisions/2026-12-tv8z-a-deleted-group-request-stays-deleted-until-a-contact-writes-in-it.md) | A deleted group request stays deleted until a contact writes in it | contacts, crypto |
 | [2026-12.xhy9](decisions/2026-12-xhy9-sticker-packs-come-from-other-apps-through-a-consented-import.md) | Sticker packs come from other apps through a consented import | attachments, ui, distribution |
 | [2026-12.zffz](decisions/2026-12-zffz-a-peer-s-local-photo-is-local-and-never-leaves-the-phone.md) | A peer's local photo is local and never leaves the phone | contacts, ui |

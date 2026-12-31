@@ -61,7 +61,7 @@ class ContactsViewModel(
     peers: PeerRepository,
     private val meshManager: MeshController,
     private val identity: Identity,
-    settings: SettingsStore,
+    private val settings: SettingsStore,
     private val groups: GroupRepository,
     private val messages: MessageRepository,
 ) : ViewModel() {
@@ -90,6 +90,8 @@ class ContactsViewModel(
             val me = identity.nodeId()
             val members = (memberIds + me).distinct()
             val groupId = Conversations.groupIdFor(members)
+            // The user's own act undoes their decline of the same people's group (#386), held already or not.
+            settings.declined.lift(groupId)
             val existing = groups.find(groupId)
             if (existing != null && !existing.left) {
                 _created.tryEmit(groupId) // already have this exact group — just open it

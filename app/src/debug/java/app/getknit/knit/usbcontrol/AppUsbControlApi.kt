@@ -446,7 +446,8 @@ internal class AppUsbControlApi :
         requirePending(conversation)
         drafts.clear(conversation)
         if (Conversations.kindFor(conversation) == ConversationKind.GROUP) {
-            groups.delete(conversation)
+            settings.declined.decline(conversation, System.currentTimeMillis())
+            groups.decline(conversation)
         } else {
             messages.deleteByConversation(conversation)
         }

@@ -111,6 +111,8 @@ class SessionTransactorOrderTest {
 
         override suspend fun purgeGroup(groupId: String) = Unit
 
+        override suspend fun purgeGroupKeepingReceive(groupId: String) = Unit
+
         override suspend fun keySend(
             groupId: String,
             memberId: String,

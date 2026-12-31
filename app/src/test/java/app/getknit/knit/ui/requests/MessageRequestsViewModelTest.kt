@@ -10,6 +10,7 @@ import app.getknit.knit.data.draft.DraftRepository
 import app.getknit.knit.data.group.GroupEntity
 import app.getknit.knit.data.peer.PeerEntity
 import app.getknit.knit.data.settings.ContactRequestBook
+import app.getknit.knit.data.settings.DeclinedGroups
 import app.getknit.knit.data.settings.FakeContactRequests
 import app.getknit.knit.data.settings.SettingsStore
 import app.getknit.knit.identity.Identity
@@ -21,6 +22,7 @@ import app.getknit.knit.ui.msg
 import app.getknit.knit.ui.peer
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -397,6 +399,8 @@ class MessageRequestsViewModelTest {
     @Test
     fun deleteClearsADmThreadButHardDeletesAGroup() =
         runTest {
+            val declined = mockk<DeclinedGroups>(relaxed = true)
+            every { settings.declined } returns declined
             val vm = vm()
             store.set(msg(senderId = "b", sentAt = 100, conversationId = "b", recipientId = "me"))
 
@@ -405,6 +409,11 @@ class MessageRequestsViewModelTest {
             advanceUntilIdle()
 
             assertNull(messages.observeMessage("b#b#100").first())
-            coVerify { groups.delete("g-1") }
+            // The decline is on record before the row goes: a member's re-sent roster can land between the two (#386).
+            coVerifyOrder {
+                declined.decline("g-1", 500L)
+                groups.decline("g-1")
+            }
+            coVerify(exactly = 0) { declined.decline("b", any()) }
         }
 }

@@ -123,6 +123,15 @@ lines.
   stranger's DM still confirms through the sealed ✓✓. Paired with knit-ios. Regression: `IntroSyncTest`,
   `ContactRequestStoreTest`, `InboundPipelineTest`'s contact-request cases, `RatchetSessionsExportTest`,
   `OneSidedAddLabTest`.
+- **When touching what Delete on a group request does — `data/settings/DeclinedGroupStore` (`DeclinedGroups`,
+  `DeclinedGroupBook`, `declined_groups`), `InboundSettings.declinedGroups` / `liftDeclinedGroup`,
+  `GroupRepository.decline`, `mesh/DeclineGate`, `InboundPipeline.declineOf` / `liftDecline` / `deliverGroupPost`, or
+  `groupFrameRefused`'s declined rule:** READ ADR 2026-12.tv8z. A declined group is refused
+  on first sight on every roster path; only the user creating or accepting it, or a contact's chat frame both stamped and
+  first received here after the decline, brings it back. Never test `sentAt` alone (custody replays a fast clock's frame
+  hourly), and `decline` keeps the receive chains `delete` purges. The chat list's delete records no decline. Regression:
+  `DeclinedGroupStoreTest`, `DeclineGateTest`, `InboundPipelineTest`'s declined-group cases, `DeclinedGroupLabTest`,
+  `MessageRequestsViewModelTest`.
 - **When touching a peer's nickname — `PeerNicknameEntity` / `PeerNicknameDao` (`peer_nicknames`, DB v46),
   `PeerRepository.setNickname` / `clearNickname` / `observeNicknames`, `PeerLabels.index`'s `nicknames`,
   `PeerDirectory.publicLabel` / `publicLabels` / `nickname`, `MentionCandidate.nickname`, `ChatRow.senderPublicName`,

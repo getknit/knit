@@ -252,7 +252,8 @@ Adjacent routing that stays where its owner is, because another subsystem owns i
   roster derives to its id and names its sender (7mqm), and `store` answers false for a frame its own write evicted,
   so nothing pulls its blob; a frame whose `signed` is longer than 60 KiB is refused first of all, and the sweep deletes
   such rows held from before the upgrade, the sweep's one live-set delete (mqzv: never a length filter on the live
-  reads); expiry keys off `sentAt`, never `receivedAt` (cf0b6e00); the digest folds live ids only
+  reads); expiry keys off `sentAt`, never `receivedAt` (cf0b6e00), which is per-node and
+  feeds ordering and local rules alone (`ForwardStore.receivedAt`, ADR 2026-12.tv8z); the digest folds live ids only
   (daffbc82) and every decision site reads it through `current()` (3548c123), whose invariant is `current() == liveFingerprint`;
   custody holds only live rows (the session-set contract's §6, revision 95, #400): `has` reads false for an expired row the
   sweep has not reached, and storing its id deletes it in the same write, then tells the digest and the carry ledger the

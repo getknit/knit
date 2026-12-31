@@ -298,6 +298,10 @@ class InboundPipeline(
     // so it does not seal the epoch this pipeline's own ack sealed. The rigs' default is a ledger nothing else reads.
     private val seedAcks: SeedAckLedger = SeedAckLedger(),
     private val holdsLive: suspend (frameId: String, me: String, now: Long) -> Boolean = { _, _, _ -> false },
+    // When our own custody first stored a frame, on this phone's clock (`ForwardStore.receivedAt`), or null when it holds
+    // none: the arrival [DeclineGate] compares with a decline (#386), and nothing else. The rigs' default holds nothing,
+    // so every frame there is arriving now.
+    private val custodyReceivedAt: suspend (frameId: String) -> Long? = { null },
     private val flushPending: suspend (String) -> Unit,
     private val classifyText: suspend (String, String, Boolean) -> Boolean,
     // Re-seals our recent unacked DMs to a peer whose ratchet session was just replaced (the recovery
@@ -2038,10 +2042,7 @@ class InboundPipeline(
         // Group messages take the membership-gated path; they carry recipientId null, so they must be
         // handled before the DM check below (which would otherwise treat them as broadcast).
         if (group != null) {
-            if (reconcileGroup(group, env.senderId, clampFuture(env.sentAt), me)) {
-                // The source too: it names the hop the picture's first blind ask ranks next (ADR 2026-10.f7gg).
-                decryptAndDeliver(env, content, me, group.id, plane, signed, source)
-            }
+            deliverGroupPost(env, content, me, group, plane, signed, source)
             return
         }
         // A DM addressed to someone else: we're only relaying it (the router floods it onward). It
@@ -2055,6 +2056,31 @@ class InboundPipeline(
         // ages out quietly. Our own broadcast posts and group frames are untouched: they carry no recipient.
         if (env.senderId == me && env.recipientId == me) return
         decryptAndDeliver(env, content, me, Conversations.idFor(env.senderId, env.recipientId, me), plane, signed, source)
+    }
+
+    /**
+     * [handleChat]'s group arm: the roster through [reconcileGroup], then the post's own open. A post that lifted its group's
+     * decline (#386) replays our custody's undelivered frames of that group once it has opened: the posts refused while the
+     * group was declined are custodied here, so no peer re-serves them, and a lift through a chain the decline kept adopts
+     * no seed, which is what otherwise triggers that replay. After the post's own delivery, so the replay never re-enters
+     * it. A post the user read before the decline has had its key spent and drops as `GROUP_RATCHET_DUPLICATE`, which feeds
+     * no heuristic; one whose chain the sweep took drops as `GROUP_RATCHET_NO_KEY`, as the heal's and the start's replays
+     * already count it.
+     */
+    private suspend fun deliverGroupPost(
+        env: RelayEnvelope,
+        content: ChatContent,
+        me: String,
+        group: GroupInfo,
+        plane: DeliveryPlane,
+        signed: Boolean,
+        source: InboundFrame?,
+    ) {
+        var lifted = false
+        if (!reconcileGroup(group, env.senderId, clampFuture(env.sentAt), me, postId = env.id, onLift = { lifted = true })) return
+        // The source too: it names the hop the picture's first blind ask ranks next (ADR 2026-10.f7gg).
+        decryptAndDeliver(env, content, me, group.id, plane, signed, source)
+        if (lifted) replayGroupCustody(group.id, null)
     }
 
     /**
@@ -5145,6 +5171,13 @@ class InboundPipeline(
      * ([replayHeldGroupKeys]). [adoptGroupSeeds]'s other gates (left, a non-member) are not pre-judged here —
      * the frame takes the ordinary path. A group with a full hold (the per-group cap) also takes the ordinary
      * path — the pre-existing behaviour — rather than being refused outright.
+     *
+     * A group whose request the user deleted (#386) takes this path too, on purpose: its seed's roster is refused
+     * ([groupFrameRefused]), no row is held, and the seed parks unopened rather than being committed. Committing it
+     * would consume it with nothing adopted, and then the contact's post that lifts the decline would wait for a
+     * re-send its author has no reason to make; parked (and, past a restart, left unopened in our custody for
+     * [reconcileGroup]'s first-sight replay), it is adopted the moment that post re-creates the row. The parks a
+     * declined group's root gossip takes are bounded like any other (1 h, the per-group and global caps).
      */
     private suspend fun holdGroupKeyForUnknownGroup(
         source: InboundFrame,
@@ -7291,6 +7324,15 @@ class InboundPipeline(
      * changes neither, and the frame is reconciled as if it carried no name and no photo. Everything else about it
      * is unchanged: it is still accepted, and its chat, reaction or seed is handled as before. It runs here, the
      * one door every roster passes (a `groupupdate`, a chat frame, a seed's roster), so no entry path skips it.
+     *
+     * **A group request the user deleted stays deleted** (#386, `InboundSettings.declinedGroups`): with no row held, a
+     * declined id is refused on every path ([groupFrameRefused]), so neither the root-only seed every member re-sends
+     * after a restart, nor a rename, nor a stranger's post brings the request back. A held row is never affected. One
+     * frame lifts it: a chat post ([postId], from [handleChat] alone) whose sender's own DM the user accepted
+     * ([AcceptanceSnapshot.isAccepted]), stamped after the decline on the sender's clock, **and** first arrived here
+     * after it on ours ([DeclineGate]). Seeds, root gossip and renames never lift, even from a contact: their app sends
+     * those by itself. The lift is compare-and-remove against the decline read here, after the commit. The record and
+     * every read of it are local presentation: no custody, relay or carry decision reads it, and nothing is sent.
      */
     private suspend fun reconcileGroup(
         group: GroupInfo,
@@ -7301,11 +7343,19 @@ class InboundPipeline(
         // [heldByBlockRecord] (revision 180): what a block hides stays hidden; its shared state merges as any post's
         // does (the roster's checks, the name and the photo by their stamps), with no notice row and no fetch.
         quiet: Boolean = false,
+        // The chat frame's id when [handleChat] reconciles a post: the one kind of frame that may lift a decline (#386).
+        // Null on every other path (a seed's roster, a `groupupdate`, [heldByBlockRecord]'s quiet merge).
+        postId: String? = null,
+        // Told once this post's lift of the decline has been written ([deliverGroupPost]).
+        onLift: () -> Unit = {},
     ): Boolean {
         // DataStore read hoisted out of the transaction: it can't enroll in a Room transaction, and holding the
         // exclusive DB lock across a DataStore suspend would stall every other writer.
         val blocked = settings.blockedNodeIds.first()
         val filtering = settings.contentFilteringEnabled.first()
+        // The decline (#386) and, for a declined id only, whether this post lifts it: DataStore, custody and the
+        // acceptance reads, all hoisted out of the transaction for the same reason.
+        val decline = declineOf(group, postId.takeUnless { quiet }, senderId, sentAt, me)
         // find → refuse-check → upsert run in one transaction, re-reading `existing` inside, so the left-tombstone
         // check and the upsert can't tear apart from a concurrent transactional GroupRepository.leave()/
         // delete(): otherwise a find that read left=false just before leave() commits would blind-upsert left=false
@@ -7317,7 +7367,8 @@ class InboundPipeline(
             // Reconciled returned at the end.
             db.withWriteTransaction<Reconciled?> {
                 val existing = groups.find(group.id)
-                if (groupFrameRefused(group, senderId, existing, blocked)) return@withWriteTransaction null
+                val declined = decline.verdict == DeclineGate.Verdict.REFUSE
+                if (groupFrameRefused(group, senderId, existing, blocked, declined)) return@withWriteTransaction null
                 val rejoining = existing != null && rejoinBy(group, senderId, existing, sentAt)
                 val roster = acceptedRoster(group, senderId, existing, me, rejoining) ?: return@withWriteTransaction null
                 // Whether the sender is a member on the roster this frame leaves us with: no row (a first sight has
@@ -7358,6 +7409,8 @@ class InboundPipeline(
                 val seedRejoiner = rejoining && recordRejoinFloored(group.id, senderId, sentAt, notice = !quiet)
                 Reconciled(decision, departed.toSet(), firstSight = existing == null, seedRejoiner = seedRejoiner, rejoined = rejoining)
             } ?: return false
+        // Before the replays below, so a seed they re-enter finds the group as the user will.
+        liftDecline(group.id, decline, postId, senderId, onLift)
         val (photo, departed, firstSight) = reconciled
         // A decided photo whose bytes we don't hold yet: pull it hop-by-hop (after the upsert stored it, so
         // settleArrivedGroupPhoto finds the row waiting on it). Outside the transaction — a network-bound blob
@@ -7573,18 +7626,91 @@ class InboundPipeline(
     /**
      * Whether an inbound group frame must be ignored on grounds other than its roster (that's
      * [vetRoster]): a blocked sender, a group we've left (never re-upserted so a frame can't resurrect
-     * it), or a *new* group whose creator we've blocked (covers the proxy case where a non-blocked
-     * member relays the first frame carrying a blocked createdBy).
+     * it), a *new* group whose creator we've blocked (covers the proxy case where a non-blocked
+     * member relays the first frame carrying a blocked createdBy), or a *new* group whose request the user
+     * deleted (#386): [declined] is the decline [reconcileGroup] read, already false when this frame lifts it. A row
+     * held is never refused for a decline (the race with the delete, or the user's own re-creation), and the block
+     * rules are asked first, so a contact's post never brings back a group whose creator is blocked. Logs the
+     * declined refusal alone, a device trial's oracle: once per pass of a frame that could make the row (its roster
+     * verifies and names us and its sender, [declineOf]), so a carrier's traffic and a non-member's frames never log it,
+     * but each pass does: every re-serve, and every start and heal replay of each held frame of the group.
      */
     private fun groupFrameRefused(
         group: GroupInfo,
         senderId: String,
         existing: GroupEntity?,
         blocked: Set<String>,
+        declined: Boolean = false,
     ): Boolean =
         senderId in blocked ||
             existing?.left == true ||
-            (existing == null && group.createdBy in blocked)
+            (existing == null && (group.createdBy in blocked || declinedRefusal(group.id, senderId, declined)))
+
+    /** [groupFrameRefused]'s last clause, asked only of a group with no row whose creator is not blocked: logs a refusal. */
+    private fun declinedRefusal(
+        groupId: String,
+        senderId: String,
+        declined: Boolean,
+    ): Boolean {
+        if (declined) Log.i(TAG, "drop group $groupId frame from $senderId: a request the user deleted")
+        return declined
+    }
+
+    /** A group's decline as [reconcileGroup] read it ([DeclineGate]): when it was made, and what this frame does to it. */
+    private class Decline(
+        val declinedAt: Long?,
+        val verdict: DeclineGate.Verdict,
+    )
+
+    /**
+     * [DeclineGate]'s verdict on a frame of [group] from [senderId] stamped [sentAt] (already clamped), [postId] the chat
+     * frame's id when it is a post that may lift (#386). The DataStore read runs for every group frame. Then only a frame
+     * that could make the row counts as meeting the decline: one whose roster [vetRoster] would accept on first sight (the
+     * id is the hash of its founding set, and we and the sender are in it). Any other frame is answered not declined, and
+     * the transaction's own [vetRoster] refuses or ignores it as before: so a carrier's traffic and a non-member's frame
+     * naming the id draw no custody or acceptance read (the acceptance scans the messages table), no lift and no line.
+     * Outside any transaction.
+     */
+    private suspend fun declineOf(
+        group: GroupInfo,
+        postId: String?,
+        senderId: String,
+        sentAt: Long,
+        me: String,
+    ): Decline {
+        val declinedAt =
+            settings.declinedGroups
+                .first()[group.id]
+                ?.takeIf { vetRoster(group, senderId, existing = null, me = me) is RosterVerdict.Accept }
+        val reads =
+            DeclineGate.Reads(
+                me = me,
+                now = clock,
+                arrivedAt = { id -> runCatchingUnlessCancelled { custodyReceivedAt(id) }.getOrNull() },
+                contact = { peer -> acceptance(me).isAccepted(peer) },
+            )
+        val post = postId?.let { DeclineGate.Post(it, senderId, sentAt) }
+        return Decline(declinedAt, DeclineGate.verdict(declinedAt, post, reads))
+    }
+
+    /**
+     * After [reconcileGroup]'s commit, lifts the decline a post lifted: compare-and-remove against the one read, so a
+     * decline the user made again since stands. A failed write leaves the entry, which the held row now outranks.
+     */
+    private suspend fun liftDecline(
+        groupId: String,
+        decline: Decline,
+        postId: String?,
+        senderId: String,
+        onLift: () -> Unit,
+    ) {
+        val declinedAt = decline.declinedAt?.takeIf { decline.verdict == DeclineGate.Verdict.LIFT } ?: return
+        runCatchingUnlessCancelled { settings.liftDeclinedGroup(groupId, declinedAt) }
+            .onSuccess {
+                Log.i(TAG, "lifted the decline of group $groupId: post $postId from contact $senderId")
+                onLift()
+            }.onFailure { Log.w(TAG, "lifting the decline of group $groupId failed: ${it.javaClass.simpleName}") }
+    }
 
     /** [vetRoster]'s verdict: the roster to store, a **silent** not-ours refusal (we are merely a
      *  carrier for someone else's group — the overwhelmingly common case on a relay path), or a

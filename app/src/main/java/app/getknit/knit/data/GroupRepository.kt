@@ -221,20 +221,37 @@ class GroupRepository(
 
     /**
      * Deletes [groupId] locally without leaving: hard-deletes the row and clears its messages, so the
-     * chat disappears now but the next inbound group frame re-creates it via MeshManager.reconcileGroup
-     * (contrast [leave], which tombstones to block re-add). The row delete + message purge run in one
-     * transaction so they can't tear apart.
+     * chat disappears now but the next inbound group frame re-creates it via `InboundPipeline.reconcileGroup`
+     * (contrast [leave], which tombstones to block re-add, and [decline]). The row delete + message purge run
+     * in one transaction so they can't tear apart.
      */
-    suspend fun delete(groupId: String) {
+    suspend fun delete(groupId: String) =
+        // A re-created group (via reconcileGroup) starts with clean ratchet state — and a clean root, so
+        // it re-adopts the current one from the first gossiping ctl DM rather than reviving a stale scope.
+        // Only the send chain's epoch number survives, key-less, so a mint after the re-creation numbers
+        // past it (ADR 2026-10.xgwj).
+        drop(groupId) { groupRatchet.purgeGroup(groupId) }
+
+    /**
+     * Drops the group request [groupId] the user deleted from Message Requests (#386). The caller records the decline
+     * first (`data/settings/DeclinedGroups`), and `InboundPipeline.reconcileGroup` then refuses the group until a contact
+     * writes in it or the user creates it. As [delete], but the members' receive chains stay: a contact's seed adopted
+     * while the group was a request is acked and never sent again, so without its chain the very message that brings the
+     * group back could not be opened. Nothing opens a group frame while no row is held, and the 48 h sweep takes the
+     * chains nobody uses.
+     */
+    suspend fun decline(groupId: String) = drop(groupId) { groupRatchet.purgeGroupKeepingReceive(groupId) }
+
+    /** The row, its messages, its clocks and its root go in one transaction, with what [purgeRatchet] takes. */
+    private suspend fun drop(
+        groupId: String,
+        purgeRatchet: suspend () -> Unit,
+    ) {
         db.withWriteTransaction {
             dao.deleteById(groupId)
             messages.deleteByConversation(groupId)
             dao.deleteClocks(groupId)
-            // A re-created group (via reconcileGroup) starts with clean ratchet state — and a clean root, so
-            // it re-adopts the current one from the first gossiping ctl DM rather than reviving a stale scope.
-            // Only the send chain's epoch number survives, key-less, so a mint after the re-creation numbers
-            // past it (ADR 2026-10.xgwj).
-            groupRatchet.purgeGroup(groupId)
+            purgeRatchet()
             groupRoots?.purge(groupId)
         }
         changes.emit(DataChange.Conversation(groupId))

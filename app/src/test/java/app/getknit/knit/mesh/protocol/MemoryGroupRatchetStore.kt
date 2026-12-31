@@ -111,6 +111,11 @@ internal class MemoryGroupRatchetStore : GroupRatchetStore {
         outbox.keys.removeAll { it.first == groupId }
     }
 
+    override suspend fun purgeGroupKeepingReceive(groupId: String) {
+        retireSendChains(groupId)
+        outbox.keys.removeAll { it.first == groupId }
+    }
+
     override suspend fun keySend(
         groupId: String,
         memberId: String,
