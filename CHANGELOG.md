@@ -20,6 +20,12 @@ document:
 
 ## Unreleased
 
+### Added
+
+- Knit now works with a Bluetooth push-to-talk button, even with your screen off. Hold it to talk in a
+  walkie-talkie call, or to record a voice note for a chat you pick. Set it up in Settings under
+  Push-to-talk button.
+
 ### Changed
 
 - Bluetooth between Android phones now waits longer before switching to its slower long-range mode, and
